@@ -5454,17 +5454,26 @@ impl SoftwareAv1Decoder {
             match parsed {
                 Av1ParsedFrame::ShowExisting {
                     frame_to_show_map_idx,
-                    ..
+                    refresh_key_frame,
                 } => {
-                    let frame = self.refs[frame_to_show_map_idx]
+                    let ref_arc = self.refs[frame_to_show_map_idx]
                         .as_ref()
                         .ok_or_else(|| {
                             format!(
                                 "AV1 show_existing_frame references empty slot {frame_to_show_map_idx}"
                             )
                         })?
-                        .to_decoded_yuv()?;
-                    out.push(frame);
+                        .clone();
+                    if refresh_key_frame {
+                        // AV1 §5.9.2 / §7.20: displaying a KEY_FRAME via show_existing_frame
+                        // refreshes all eight reference buffers and saved CDFs from that slot.
+                        let ref_cdf = self.refs_cdfs[frame_to_show_map_idx].clone();
+                        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                            self.refs[r] = Some(Arc::clone(&ref_arc));
+                            self.refs_cdfs[r] = ref_cdf.clone();
+                        }
+                    }
+                    out.push(ref_arc.to_decoded_yuv()?);
                 }
                 Av1ParsedFrame::Coded(coded) => {
                     let (internal, end_cdfs) = self.decode_coded_frame(&coded)?;
@@ -6127,7 +6136,8 @@ impl SoftwareAv1Decoder {
             planes,
             segment_ids: meta.segment_ids,
         };
-        Ok((internal, saved_end_cdfs))
+        let final_cdfs = saved_end_cdfs.unwrap_or(init_cdfs);
+        Ok((internal, Some(final_cdfs)))
     }
 }
 
@@ -6150,6 +6160,7 @@ pub struct RealAv1Encoder {
     av1c: Vec<u8>,
     order_hint: u8,
     refs: [Option<DecodedYuvFrame>; STD_VIDEO_AV1_NUM_REF_FRAMES],
+    ref_is_key: [bool; STD_VIDEO_AV1_NUM_REF_FRAMES],
 }
 
 impl RealAv1Encoder {
@@ -6184,6 +6195,7 @@ impl RealAv1Encoder {
             av1c,
             order_hint: 0,
             refs: std::array::from_fn(|_| None),
+            ref_is_key: [false; STD_VIDEO_AV1_NUM_REF_FRAMES],
         }
     }
 
@@ -6196,7 +6208,20 @@ impl RealAv1Encoder {
     }
 
     /// Build a standalone `show_existing_frame` OBU displaying reference buffer `slot` (`0..8`).
-    pub fn encode_show_existing_frame(&self, slot: u8) -> Vec<u8> {
+    ///
+    /// Per AV1 §5.9.2 / §7.20, when `slot` holds a `KEY_FRAME`, all eight encoder
+    /// reference slots are refreshed from `slot` so subsequent inter frames stay
+    /// in lockstep with conforming decoders.
+    pub fn encode_show_existing_frame(&mut self, slot: u8) -> Vec<u8> {
+        let idx = usize::from(slot & 7);
+        if self.ref_is_key[idx] {
+            if let Some(key_ref) = self.refs[idx].clone() {
+                for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                    self.refs[r] = Some(key_ref.clone());
+                    self.ref_is_key[r] = true;
+                }
+            }
+        }
         let mut w = RbspWriter::new();
         w.write_bit(true); // show_existing_frame = 1
         w.write_bits(u32::from(slot & 7), 3);
@@ -6822,6 +6847,7 @@ impl RealAv1Encoder {
             for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
                 if (eff_refresh & (1u8 << r)) != 0 {
                     self.refs[r] = Some(recon_frame.clone());
+                    self.ref_is_key[r] = is_key;
                 }
             }
         }
@@ -7337,5 +7363,159 @@ mod tests {
                 "{mp4_name}: aggregate CPU MAE {agg_mae:.6} too high (max_delta={max_delta})"
             );
         }
+    }
+
+    #[test]
+    fn show_existing_keyframe_refreshes_all_eight_reference_slots_on_real_libaom_stream() {
+        use super::av1_test_vectors::{
+            B8_AOM_FWD_KF_64X64_F12, B8_AOM_FWD_KF_64X64_F13, B8_AOM_FWD_KF_64X64_F14,
+            FNV_AOM_FWD_KF_64X64_F0, FNV_AOM_FWD_KF_64X64_F12, IVF_AOM_FWD_KF_64X64,
+        };
+
+        let (w, h, tus) = parse_ivf_frames(IVF_AOM_FWD_KF_64X64);
+        assert_eq!((w, h, tus.len()), (64, 64, 15));
+
+        // 1) Verify parser refreshes all 8 reference slots when TU 12 displays the hidden KEY_FRAME.
+        let seq = parse_av1_sequence_header_for_decode(tus[0]).expect("seq header parses");
+        let mut parser = Av1DecodeParser::new(seq);
+        let mut saw_key_show_existing = false;
+        for (tu_idx, tu) in tus.iter().enumerate() {
+            let parsed = parser
+                .parse_temporal_unit(tu)
+                .unwrap_or_else(|e| panic!("parser failed on TU {tu_idx}: {e}"));
+            if tu_idx == 12 {
+                assert_eq!(parsed.len(), 1);
+                assert!(matches!(
+                    parsed[0],
+                    Av1ParsedFrame::ShowExisting {
+                        frame_to_show_map_idx: 3,
+                        refresh_key_frame: true,
+                    }
+                ));
+                saw_key_show_existing = true;
+                for slot_idx in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                    let slot = parser.ref_slot(slot_idx).expect("slot exists");
+                    assert!(slot.valid, "slot {slot_idx} must be valid after key show_existing");
+                    assert_eq!(
+                        slot.frame_type, STD_VIDEO_AV1_FRAME_TYPE_KEY as u8,
+                        "slot {slot_idx} must carry KEY_FRAME type after key show_existing"
+                    );
+                    assert_eq!(
+                        slot.order_hint, 12,
+                        "slot {slot_idx} must carry displayed keyframe order_hint=12"
+                    );
+                }
+            }
+            if tu_idx == 13 {
+                let Av1ParsedFrame::Coded(f13) = &parsed[0] else {
+                    panic!("expected coded inter frame at TU 13");
+                };
+                for r in 1..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                    assert_eq!(
+                        f13.order_hints[r], 12,
+                        "TU 13 ref_name {r} (slot 0) must inherit refreshed keyframe order_hint=12"
+                    );
+                }
+            }
+        }
+        assert!(saw_key_show_existing);
+
+        // 2) Verify SoftwareAv1Decoder decodes all 15 frames and matches libdav1d reference
+        //    bit-for-bit on keyframes (f0, f12) and closely on post-refresh inter frames (f13, f14).
+        let mut dec = SoftwareAv1Decoder::from_sequence_obu(tus[0]).expect("open CPU AV1");
+        let mut frames = Vec::new();
+        for (tu_idx, tu) in tus.iter().enumerate() {
+            frames.extend(
+                dec.decode_temporal_unit(tu)
+                    .unwrap_or_else(|e| panic!("decode failed on TU {tu_idx}: {e}")),
+            );
+        }
+        assert_eq!(frames.len(), 15);
+        assert_eq!(
+            (fnv1a64(&frames[0].y), fnv1a64(&frames[0].u), fnv1a64(&frames[0].v)),
+            FNV_AOM_FWD_KF_64X64_F0,
+            "frame 0 must match libdav1d bit-for-bit"
+        );
+        assert_eq!(
+            (fnv1a64(&frames[12].y), fnv1a64(&frames[12].u), fnv1a64(&frames[12].v)),
+            FNV_AOM_FWD_KF_64X64_F12,
+            "displayed delayed keyframe (frame 12) must match libdav1d bit-for-bit"
+        );
+
+        for (fi, ref_b8) in [
+            (12usize, B8_AOM_FWD_KF_64X64_F12),
+            (13usize, B8_AOM_FWD_KF_64X64_F13),
+            (14usize, B8_AOM_FWD_KF_64X64_F14),
+        ] {
+            let got_b8 = block8_means(&frames[fi].y, w, h);
+            let mae: f64 = got_b8
+                .iter()
+                .zip(ref_b8.iter())
+                .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                .sum::<f64>()
+                / got_b8.len() as f64;
+            assert!(
+                mae <= 1.0,
+                "frame {fi} Y 8x8-block MAE {mae:.4} diverged from libdav1d (stale ref slot 0 bug?)"
+            );
+        }
+    }
+
+    #[test]
+    fn real_av1_encoder_delayed_keyframe_show_existing_refreshes_all_slots_end_to_end() {
+        let (w, h) = (128usize, 64usize);
+        let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
+        let av1c = enc.av1c_record();
+
+        let make_solid = |yv: u8, uv: u8, vv: u8| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            (
+                vec![yv; w * h],
+                vec![uv; (w / 2) * (h / 2)],
+                vec![vv; (w / 2) * (h / 2)],
+            )
+        };
+        let (y0, u0, v0) = make_solid(40, 80, 190); // Frame 0: dark keyframe -> slots 0..8
+        let (y1, u1, v1) = make_solid(200, 180, 70); // Frame 1: bright hidden keyframe -> slot 3 only
+        let (y2, u2, v2) = make_solid(52, 84, 186); // Frame 2: inter from slot 0 (dark) -> slot 0
+        let (y4, u4, v4) = make_solid(208, 176, 74); // Frame 4: inter from slot 0 (must now be bright!)
+
+        let tu0 = enc.encode_yuv420p(&y0, &u0, &v0, true, true, 0xFF).unwrap();
+        let tu1_hidden_kf = enc.encode_yuv420p(&y1, &u1, &v1, true, false, 1 << 3).unwrap();
+        let tu2_inter = enc.encode_yuv420p(&y2, &u2, &v2, false, true, 1 << 0).unwrap();
+        let tu3_show_kf = enc.encode_show_existing_frame(3);
+        let tu4_inter_after = enc.encode_yuv420p(&y4, &u4, &v4, false, true, 1 << 1).unwrap();
+        let tu5_show_slot5 = enc.encode_show_existing_frame(5);
+
+        let mut dec = SoftwareAv1Decoder::from_av1c(&av1c).expect("open CPU AV1");
+        let f0 = dec.decode_temporal_unit(&tu0).expect("f0");
+        assert_eq!(f0.len(), 1);
+        let f1 = dec.decode_temporal_unit(&tu1_hidden_kf).expect("f1 hidden key");
+        assert!(f1.is_empty());
+        let f2 = dec.decode_temporal_unit(&tu2_inter).expect("f2 inter");
+        assert_eq!(f2.len(), 1);
+        let f3 = dec.decode_temporal_unit(&tu3_show_kf).expect("f3 show_existing key");
+        assert_eq!(f3.len(), 1);
+        let f4 = dec.decode_temporal_unit(&tu4_inter_after).expect("f4 inter after key refresh");
+        assert_eq!(f4.len(), 1);
+        let f5 = dec.decode_temporal_unit(&tu5_show_slot5).expect("f5 show_existing slot 5");
+        assert_eq!(f5.len(), 1);
+
+        let mad = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| f64::from(x.abs_diff(y)))
+                .sum::<f64>()
+                / a.len() as f64
+        };
+        assert!(mad(&f0[0].y, &y0) < 4.0, "f0 Y MAD={:.2}", mad(&f0[0].y, &y0));
+        assert!(mad(&f2[0].y, &y2) < 4.0, "f2 Y MAD={:.2}", mad(&f2[0].y, &y2));
+        assert!(mad(&f3[0].y, &y1) < 4.0, "f3 displayed key Y MAD={:.2}", mad(&f3[0].y, &y1));
+        assert!(mad(&f4[0].y, &y4) < 4.0, "f4 post-refresh inter Y MAD={:.2}", mad(&f4[0].y, &y4));
+        assert!(mad(&f4[0].u, &u4) < 4.0, "f4 post-refresh inter U MAD={:.2}", mad(&f4[0].u, &u4));
+        assert!(mad(&f4[0].v, &v4) < 4.0, "f4 post-refresh inter V MAD={:.2}", mad(&f4[0].v, &v4));
+        // Slot 5 was refreshed from slot 3 during TU 3, so showing slot 5 must yield bright keyframe y1.
+        assert_eq!(f5[0].y, f3[0].y, "slot 5 must match displayed delayed keyframe");
+        assert_eq!(f5[0].u, f3[0].u);
+        assert_eq!(f5[0].v, f3[0].v);
     }
 }

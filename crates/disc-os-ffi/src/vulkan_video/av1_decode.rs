@@ -1477,7 +1477,14 @@ impl Av1DecodeParser {
         }
         let is_key = self.refs[idx].frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY as u8;
         if is_key {
-            self.prev_frame_id = self.refs[idx].frame_id;
+            // AV1 §5.9.2 / §7.20: when show_existing_frame displays a KEY_FRAME,
+            // refresh_frame_flags = 0xFF and all eight reference slots are refreshed
+            // from frame_to_show_map_idx.
+            let key_slot = self.refs[idx].clone();
+            self.prev_frame_id = key_slot.frame_id;
+            for slot in &mut self.refs {
+                *slot = key_slot.clone();
+            }
         }
         Ok(is_key)
     }
@@ -3345,6 +3352,106 @@ mod tests {
                 refresh_key_frame: false,
             }
         ));
+    }
+
+    #[test]
+    fn av1_decode_parser_show_existing_keyframe_refreshes_all_eight_slots() {
+        let seq_hdr = av1_sequence_header(256, 128, 30, false);
+        let seq = parse_av1_sequence_header_for_decode(&seq_hdr.obu)
+            .expect("sequence header parses for decode");
+        let mut parser = Av1DecodeParser::new(seq);
+
+        // Frame 0: shown KEY_FRAME (order_hint = 0, refreshes all 8 slots)
+        let kf0 = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_KEY,
+            true,
+            0,
+            0xFF,
+            0,
+            &[&[0x11, 0x22]],
+        );
+        parser.parse_temporal_unit(&kf0).expect("kf0 parses");
+
+        // Frame 1: hidden KEY_FRAME (show_frame = 0, order_hint = 12, refreshes only slot 3)
+        let hidden_kf = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_KEY,
+            false,
+            12,
+            1 << 3,
+            0,
+            &[&[0x33, 0x44]],
+        );
+        parser
+            .parse_temporal_unit(&hidden_kf)
+            .expect("hidden kf parses");
+        assert_eq!(parser.ref_slot(0).unwrap().order_hint, 0);
+        assert_eq!(parser.ref_slot(3).unwrap().order_hint, 12);
+
+        // Frame 2: shown INTER_FRAME (order_hint = 5, refreshes slot 0)
+        let inter1 = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_INTER,
+            true,
+            5,
+            1 << 0,
+            0,
+            &[&[0x55, 0x66]],
+        );
+        parser.parse_temporal_unit(&inter1).expect("inter1 parses");
+        assert_eq!(parser.ref_slot(0).unwrap().order_hint, 5);
+        assert_eq!(
+            parser.ref_slot(0).unwrap().frame_type,
+            STD_VIDEO_AV1_FRAME_TYPE_INTER as u8
+        );
+
+        // Frame 3: show_existing_frame referencing slot 3 (the hidden KEY_FRAME)
+        let mut sw = RbspWriter::new();
+        sw.write_bit(true); // show_existing_frame = 1
+        sw.write_bits(3, 3); // frame_to_show_map_idx = 3
+        let show_key = build_obu(OBU_FRAME_HEADER, &finish_av1_obu_bits(sw));
+        let parsed_show = parser
+            .parse_temporal_unit(&show_key)
+            .expect("show_existing keyframe parses");
+        assert_eq!(parsed_show.len(), 1);
+        assert!(matches!(
+            parsed_show[0],
+            Av1ParsedFrame::ShowExisting {
+                frame_to_show_map_idx: 3,
+                refresh_key_frame: true,
+            }
+        ));
+
+        // All 8 slots must now reflect the displayed KEY_FRAME (order_hint = 12, KEY_FRAME).
+        for idx in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            let slot = parser.ref_slot(idx).expect("slot exists");
+            assert!(slot.valid, "slot {idx} must be valid");
+            assert_eq!(
+                slot.frame_type, STD_VIDEO_AV1_FRAME_TYPE_KEY as u8,
+                "slot {idx} must be KEY_FRAME"
+            );
+            assert_eq!(
+                slot.order_hint, 12,
+                "slot {idx} must carry order_hint=12 from displayed keyframe"
+            );
+        }
+
+        // Subsequent INTER_FRAME referencing slot 0 must see order_hint = 12 (not stale 5).
+        let inter2 = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_INTER,
+            true,
+            13,
+            1 << 1,
+            0,
+            &[&[0x77, 0x88]],
+        );
+        let parsed_inter2 = parser
+            .parse_temporal_unit(&inter2)
+            .expect("inter2 after show_existing keyframe parses");
+        let Av1ParsedFrame::Coded(f) = &parsed_inter2[0] else {
+            panic!("expected coded inter frame");
+        };
+        for r in 1..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            assert_eq!(f.order_hints[r], 12);
+        }
     }
 
     #[test]

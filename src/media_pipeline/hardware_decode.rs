@@ -1491,4 +1491,66 @@ mod tests {
         );
         assert_eq!(dec.gop_history.len(), 651);
     }
+
+    #[test]
+    fn av1_video_decoder_decodes_real_libaom_delayed_keyframe_show_existing_stream() {
+        use super::super::av1::av1_test_vectors::{
+            B8_AOM_FWD_KF_64X64_F12, B8_AOM_FWD_KF_64X64_F13, B8_AOM_FWD_KF_64X64_F14,
+            IVF_AOM_FWD_KF_64X64,
+        };
+        let ivf = IVF_AOM_FWD_KF_64X64;
+        let mut off = 32usize;
+        let mut tus = Vec::new();
+        while off + 12 <= ivf.len() {
+            let sz =
+                u32::from_le_bytes([ivf[off], ivf[off + 1], ivf[off + 2], ivf[off + 3]]) as usize;
+            off += 12;
+            tus.push(&ivf[off..off + sz]);
+            off += sz;
+        }
+        assert_eq!(tus.len(), 15);
+
+        let mut dec = Av1VideoDecoder::from_sequence_obu(tus[0]).expect("open Av1VideoDecoder");
+        let mut frames = Vec::new();
+        for (i, tu) in tus.iter().enumerate() {
+            frames.extend(
+                dec.decode_temporal_unit(tu)
+                    .unwrap_or_else(|e| panic!("Av1VideoDecoder failed on TU {i}: {e}")),
+            );
+        }
+        assert_eq!(frames.len(), 15);
+
+        let block8_means = |plane: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for by in (0..64).step_by(8) {
+                for bx in (0..64).step_by(8) {
+                    let mut sum = 0u32;
+                    for y in by..by + 8 {
+                        for x in bx..bx + 8 {
+                            sum += u32::from(plane[y * 64 + x]);
+                        }
+                    }
+                    out.push(((sum + 32) / 64) as u8);
+                }
+            }
+            out
+        };
+        for (fi, ref_b8) in [
+            (12usize, B8_AOM_FWD_KF_64X64_F12),
+            (13usize, B8_AOM_FWD_KF_64X64_F13),
+            (14usize, B8_AOM_FWD_KF_64X64_F14),
+        ] {
+            let got = block8_means(&frames[fi].y);
+            let mae: f64 = got
+                .iter()
+                .zip(ref_b8.iter())
+                .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                .sum::<f64>()
+                / got.len() as f64;
+            assert!(
+                mae <= 1.0,
+                "Av1VideoDecoder frame {fi} Y 8x8-block MAE {mae:.4} diverged from libdav1d"
+            );
+        }
+    }
 }

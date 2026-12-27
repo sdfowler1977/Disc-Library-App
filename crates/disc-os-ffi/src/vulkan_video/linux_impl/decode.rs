@@ -455,6 +455,44 @@ struct Av1DecodeState {
     slot_extent: Vec<(u32, u32)>,
 }
 
+impl Av1DecodeState {
+    /// Resolve the Vulkan DPB slot, coded extent, and optional distinct-mode
+    /// cached picture for a `show_existing_frame` directive.
+    fn resolve_show_existing(
+        &self,
+        frame_to_show_map_idx: usize,
+    ) -> Result<(usize, u32, u32, Option<DecodedPicture>), String> {
+        let Some(slot) = self.ref_dpb_map[frame_to_show_map_idx] else {
+            return Err(format!(
+                "AV1 show_existing_frame references unmapped DPB slot {frame_to_show_map_idx}"
+            ));
+        };
+        let (w, h) = self.slot_extent[slot];
+        Ok((slot, w, h, self.slot_cached_pic[slot].clone()))
+    }
+
+    /// Apply AV1 §5.9.2 / §7.20 reference-buffer refresh after displaying a
+    /// `show_existing_frame`: when `refresh_key_frame` is true, all eight AV1
+    /// logical reference slots (`0..8`) are mapped to `dpb_slot` and stale
+    /// per-slot metadata on unreferenced DPB slots is cleared.
+    ///
+    /// `VulkanVideoDecoder::dpb_slot_active` is intentionally left untouched
+    /// because those DPB slots remain active inside `VkVideoSessionKHR` until
+    /// overwritten or reset.
+    fn commit_show_existing(&mut self, dpb_slot: usize, refresh_key_frame: bool) {
+        if !refresh_key_frame {
+            return;
+        }
+        self.ref_dpb_map = [Some(dpb_slot); STD_VIDEO_AV1_NUM_REF_FRAMES];
+        for s in 0..self.slot_ref_info.len() {
+            if s != dpb_slot {
+                self.slot_ref_info[s] = None;
+                self.slot_cached_pic[s] = None;
+            }
+        }
+    }
+}
+
 /// The handles the decoder owns.
 pub struct VulkanVideoDecoder {
     device: P,
@@ -2768,18 +2806,13 @@ impl VulkanVideoDecoder {
             match parsed {
                 Av1ParsedFrame::ShowExisting {
                     frame_to_show_map_idx,
-                    ..
+                    refresh_key_frame,
                 } => {
-                    let (dpb_slot, out_w, out_h, cached) = {
-                        let av1 = self.av1.as_ref().unwrap();
-                        let Some(slot) = av1.ref_dpb_map[frame_to_show_map_idx] else {
-                            return Err(format!(
-                                "AV1 show_existing_frame references unmapped DPB slot {frame_to_show_map_idx}"
-                            ));
-                        };
-                        let (w, h) = av1.slot_extent[slot];
-                        (slot, w, h, av1.slot_cached_pic[slot].clone())
-                    };
+                    let (dpb_slot, out_w, out_h, cached) = self
+                        .av1
+                        .as_ref()
+                        .unwrap()
+                        .resolve_show_existing(frame_to_show_map_idx)?;
                     if self.coincide {
                         let pic = self
                             .execute_decode_and_readback(
@@ -2805,6 +2838,10 @@ impl VulkanVideoDecoder {
                         })?;
                         outputs.push(pic);
                     }
+                    self.av1
+                        .as_mut()
+                        .unwrap()
+                        .commit_show_existing(dpb_slot, refresh_key_frame);
                 }
                 Av1ParsedFrame::Coded(frame) => {
                     if frame.frame_width > self.width
@@ -3213,5 +3250,91 @@ mod tests {
         assert_eq!(pic.y[1], 5);
         assert_eq!(pic.u, vec![128; 4]);
         assert_eq!(pic.v, vec![192; 4]);
+    }
+
+    #[test]
+    fn av1_vulkan_dpb_show_existing_keyframe_refreshes_all_eight_logical_slots() {
+        let seq_hdr = crate::vulkan_video::av1::av1_sequence_header(128, 64, 30, false);
+        let seq = crate::vulkan_video::av1::parse_av1_sequence_header_for_decode(&seq_hdr.obu)
+            .expect("seq parses");
+
+        let make_pic = |fill: u8| DecodedPicture {
+            width: 128,
+            height: 64,
+            y: vec![fill; 128 * 64],
+            u: vec![128; 64 * 32],
+            v: vec![128; 64 * 32],
+        };
+        let mut key0_info = StdVideoDecodeAV1ReferenceInfo::default();
+        key0_info.frame_type = STD_VIDEO_AV1_FRAME_TYPE_KEY as u8;
+        key0_info.order_hint = 0;
+
+        let mut key1_info = StdVideoDecodeAV1ReferenceInfo::default();
+        key1_info.frame_type = STD_VIDEO_AV1_FRAME_TYPE_KEY as u8;
+        key1_info.order_hint = 12;
+
+        let mut inter_info = StdVideoDecodeAV1ReferenceInfo::default();
+        inter_info.frame_type = 1; // INTER
+        inter_info.order_hint = 5;
+
+        let mut state = Av1DecodeState {
+            parser: Av1DecodeParser::new(seq),
+            active_seq_obu: seq_hdr.obu,
+            film_grain_enabled: false,
+            // Logical slot 0 -> DPB 2 (inter), slot 3 -> DPB 1 (hidden key), others -> DPB 0 (key0).
+            ref_dpb_map: [
+                Some(2),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+            ],
+            slot_ref_info: vec![Some(key0_info), Some(key1_info), Some(inter_info), None],
+            slot_cached_pic: vec![
+                Some(make_pic(32)),
+                Some(make_pic(200)),
+                Some(make_pic(96)),
+                None,
+            ],
+            slot_extent: vec![(128, 64); 4],
+        };
+
+        // Non-key show_existing_frame (slot 0 -> DPB 2) must NOT alter ref_dpb_map.
+        let (slot_inter, w, h, cached_inter) = state
+            .resolve_show_existing(0)
+            .expect("resolve inter show_existing");
+        assert_eq!((slot_inter, w, h), (2, 128, 64));
+        assert_eq!(cached_inter.unwrap().y[0], 96);
+        state.commit_show_existing(slot_inter, false);
+        assert_eq!(state.ref_dpb_map[0], Some(2));
+        assert_eq!(state.ref_dpb_map[3], Some(1));
+        assert_eq!(state.ref_dpb_map[5], Some(0));
+
+        // Keyframe show_existing_frame (slot 3 -> DPB 1) must refresh all 8 logical slots to DPB 1,
+        // keep DPB 1's ref_info and cached picture, and drop stale metadata on unreferenced slots.
+        let (slot_key, kw, kh, cached_key) = state
+            .resolve_show_existing(3)
+            .expect("resolve key show_existing");
+        assert_eq!((slot_key, kw, kh), (1, 128, 64));
+        assert_eq!(cached_key.unwrap().y[0], 200);
+        state.commit_show_existing(slot_key, true);
+
+        assert_eq!(state.ref_dpb_map, [Some(1); STD_VIDEO_AV1_NUM_REF_FRAMES]);
+        assert!(state.slot_ref_info[0].is_none());
+        assert_eq!(state.slot_ref_info[1].unwrap().order_hint, 12);
+        assert!(state.slot_ref_info[2].is_none());
+        assert!(state.slot_cached_pic[0].is_none());
+        assert_eq!(state.slot_cached_pic[1].as_ref().unwrap().y[0], 200);
+        assert!(state.slot_cached_pic[2].is_none());
+
+        // Subsequent show_existing_frame on slot 5 resolves to DPB 1 (the refreshed keyframe).
+        let (slot_5, _, _, cached_5) = state
+            .resolve_show_existing(5)
+            .expect("resolve slot 5 after refresh");
+        assert_eq!(slot_5, 1);
+        assert_eq!(cached_5.unwrap().y[0], 200);
     }
 }
