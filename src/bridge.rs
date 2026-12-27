@@ -6228,6 +6228,38 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "cd_rip" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "drives", "inspect", "cdtext", "rip"]
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "tracks": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 255}
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::cd_rip::OUTPUT_FORMAT_CHOICES
+                    },
+                    "name_template": {"type": "string", "minLength": 1},
+                    "write_tags": {"type": "boolean"},
+                    "write_track_sheet": {"type": "boolean"},
+                    "include_pregap": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 2304
+                    },
+                    "album": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "year": {"type": "string"}
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema

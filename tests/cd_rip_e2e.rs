@@ -1,0 +1,841 @@
+//! End-to-end tests for the audio CD rip.
+//!
+//! The test material is a real Red Book audio CD image: the product's own
+//! mastering path authors the BIN, the CUE sheet and the CD-TEXT pack area,
+//! and the rip reads that image back. The assertions are on the bytes on
+//! disk, not on the shape of the answers, so the tests cover the whole path
+//! from the optical sectors to the library folder.
+
+use disc_library::cd_rip;
+use disc_library::disc_mastering;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The sample rate of a CD-DA.
+const RATE: u32 = 44_100;
+/// The number of stereo samples one CD-DA sector holds.
+const SECTOR_SAMPLES: usize = 588;
+/// The number of bytes one CD-DA sector holds.
+const SECTOR_BYTES: usize = 2352;
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("cd-rip-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    /// The data folder the product reads its settings from.
+    fn data(&self) -> PathBuf {
+        let data = self.0.join("data");
+        fs::create_dir_all(&data).expect("the data folder is created");
+        data
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One second of a sine wave, as interleaved stereo 16-bit samples.
+///
+/// The amplitude stays low enough that the mastering quantisation and the
+/// rip's own read back are exact, so the tests can compare the samples of a
+/// ripped track with the samples that went into the image.
+fn sine(frequency: f64, seconds: f64) -> Vec<i16> {
+    let count = (seconds * RATE as f64).round() as usize;
+    let mut samples = Vec::with_capacity(count * 2);
+    for index in 0..count {
+        let time = index as f64 / RATE as f64;
+        let value = (std::f64::consts::TAU * frequency * time).sin() * 0.25;
+        let sample = (value * 32767.0).round() as i16;
+        samples.push(sample);
+        samples.push(sample);
+    }
+    samples
+}
+
+/// Write a canonical 44-byte-header stereo 16-bit WAV file.
+fn write_wav(path: &Path, samples: &[i16]) {
+    let data = samples.len() as u32 * 2;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, bytes).expect("the source wave is written");
+}
+
+/// A real audio CD image, authored by the product's own mastering path.
+struct Disc {
+    cue: PathBuf,
+    /// The samples of the first track, as they went into the image.
+    first: Vec<i16>,
+    /// The samples of the second track, as they went into the image.
+    second: Vec<i16>,
+}
+
+/// Author a two-track audio CD image with a CD-TEXT pack area.
+fn author_disc(scratch: &Scratch) -> Disc {
+    let first = sine(440.0, 1.0);
+    let second = sine(660.0, 1.0);
+    let audio = scratch.join("audio");
+    fs::create_dir_all(&audio).expect("the audio folder is created");
+    let one = audio.join("one.wav");
+    let two = audio.join("two.wav");
+    write_wav(&one, &first);
+    write_wav(&two, &second);
+
+    let image = scratch.join("image");
+    fs::create_dir_all(&image).expect("the image folder is created");
+    let cue = image.join("night_sessions.cue");
+    let response = disc_mastering::operation(&json!({
+        "action": "author_cdda",
+        "output": cue.to_string_lossy(),
+        "album_title": "Night Sessions",
+        "album_performer": "The Lantern",
+        "genre": "Ambient",
+        "date": "2026",
+        "write_cdtext_binary": true,
+        "tracks": [
+            {
+                "source": one.to_string_lossy(),
+                "title": "Opening",
+                "performer": "The Lantern",
+                "pregap_frames": 150,
+            },
+            {
+                "source": two.to_string_lossy(),
+                "title": "Closing",
+                "performer": "The Lantern",
+                "pregap_frames": 150,
+            },
+        ],
+    }))
+    .expect("the disc image is authored");
+    let bin = PathBuf::from(
+        response["bin_path"]
+            .as_str()
+            .expect("the image names its bin"),
+    );
+    let cdt = PathBuf::from(
+        response["cdt_path"]
+            .as_str()
+            .expect("the image names its cd-text"),
+    );
+    assert!(bin.is_file(), "the image carries its bin");
+    assert!(cdt.is_file(), "the image carries its cd-text");
+    Disc {
+        cue,
+        first,
+        second,
+    }
+}
+
+/// The samples of a WAV file, read straight from its data chunk.
+fn wav_samples(path: &Path) -> Vec<i16> {
+    let bytes = fs::read(path).expect("the track file is read");
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let mut cursor = 12usize;
+    while cursor + 8 <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size = u32::from_le_bytes([
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
+        ]) as usize;
+        let body = cursor + 8;
+        if id == b"data" {
+            let mut samples = Vec::with_capacity(size / 2);
+            for chunk in bytes[body..body + size].chunks_exact(2) {
+                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            return samples;
+        }
+        cursor = body + size + (size % 2);
+    }
+    panic!("the track file carries no data chunk");
+}
+
+/// The RIFF INFO tags of a WAV file.
+fn wav_info(path: &Path) -> Vec<(String, String)> {
+    let bytes = fs::read(path).expect("the track file is read");
+    let mut tags = Vec::new();
+    let mut cursor = 12usize;
+    while cursor + 8 <= bytes.len() {
+        let id = String::from_utf8_lossy(&bytes[cursor..cursor + 4]).into_owned();
+        let size = u32::from_le_bytes([
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
+        ]) as usize;
+        let body = cursor + 8;
+        if id == "LIST" && &bytes[body..body + 4] == b"INFO" {
+            let mut inner = body + 4;
+            while inner + 8 <= body + size {
+                let tag = String::from_utf8_lossy(&bytes[inner..inner + 4]).into_owned();
+                let length = u32::from_le_bytes([
+                    bytes[inner + 4],
+                    bytes[inner + 5],
+                    bytes[inner + 6],
+                    bytes[inner + 7],
+                ]) as usize;
+                let text = String::from_utf8_lossy(&bytes[inner + 8..inner + 8 + length])
+                    .trim_end_matches('\0')
+                    .to_owned();
+                tags.push((tag, text));
+                inner += 8 + length + (length % 2);
+            }
+            return tags;
+        }
+        cursor = body + size + (size % 2);
+    }
+    tags
+}
+
+/// The library folder a rip writes into.
+fn library_dir(scratch: &Scratch) -> PathBuf {
+    scratch.join("library")
+}
+
+/// The album folder inside the library.
+fn album_dir(scratch: &Scratch) -> PathBuf {
+    library_dir(scratch)
+        .join("Music")
+        .join("The Lantern")
+        .join("Night Sessions")
+}
+
+#[test]
+fn the_table_of_contents_of_a_real_disc_reads_back() {
+    let scratch = Scratch::new("toc");
+    let disc = author_disc(&scratch);
+
+    let response = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": disc.cue.to_string_lossy(),
+    }))
+    .expect("the disc is inspected");
+
+    assert_eq!(response["action"], "inspect");
+    assert!(
+        response["source_kind"]
+            .as_str()
+            .expect("the source is named")
+            .starts_with("disc image"),
+        "the source is a disc image: {}",
+        response["source_kind"]
+    );
+    assert_eq!(response["album"], "Night Sessions");
+    assert_eq!(response["artist"], "The Lantern");
+    assert_eq!(response["genre"], "Ambient");
+
+    let tracks = response["tracks"]
+        .as_array()
+        .expect("the disc carries tracks");
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0]["number"], 1);
+    assert_eq!(tracks[0]["title"], "Opening");
+    assert_eq!(tracks[0]["performer"], "The Lantern");
+    assert_eq!(tracks[1]["number"], 2);
+    assert_eq!(tracks[1]["title"], "Closing");
+
+    // One second of audio is seventy-five sectors, and the second track
+    // carries a two-second pregap of its own.
+    assert_eq!(tracks[0]["frames"], 75);
+    assert_eq!(tracks[1]["frames"], 75);
+    assert_eq!(tracks[1]["pregap_frames"], 150);
+    assert_eq!(tracks[0]["duration_ms"], 1000);
+    assert_eq!(tracks[1]["duration_ms"], 1000);
+}
+
+#[test]
+fn the_cd_text_of_a_real_disc_reads_back() {
+    let scratch = Scratch::new("cdtext");
+    let disc = author_disc(&scratch);
+
+    let response = cd_rip::operation(&json!({
+        "action": "cdtext",
+        "source": disc.cue.to_string_lossy(),
+    }))
+    .expect("the cd-text is read");
+
+    let text = &response["cd_text"];
+    assert_eq!(text["present"], true);
+    assert_eq!(text["album_title"], "Night Sessions");
+    // The CD-TEXT of this disc carries no genre pack of its own, so the
+    // genre of the disc comes from the sheet that names it.
+    assert!(text["genre"].is_null(), "the CD-TEXT carries no genre");
+    assert_eq!(response["genre"], "Ambient");
+    assert_eq!(text["first_track"], 1);
+    assert_eq!(text["last_track"], 2);
+    assert!(
+        text["pack_count"].as_u64().expect("the packs are counted") > 0,
+        "the disc carries packs"
+    );
+
+    let tracks = response["tracks"]
+        .as_array()
+        .expect("the cd-text names tracks");
+    assert_eq!(tracks[0]["title"], "Opening");
+    assert_eq!(tracks[0]["performer"], "The Lantern");
+    assert_eq!(tracks[1]["title"], "Closing");
+}
+
+#[test]
+fn a_rip_writes_the_tracks_into_the_library_with_their_tags() {
+    let scratch = Scratch::new("rip");
+    let disc = author_disc(&scratch);
+
+    let response = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+    }))
+    .expect("the disc is ripped");
+
+    assert_eq!(response["written"], 2);
+    assert_eq!(response["album"], "Night Sessions");
+    assert_eq!(response["artist"], "The Lantern");
+    assert_eq!(response["output_format"], "wav");
+
+    let album = album_dir(&scratch);
+    let opening = album.join("01 - Opening.wav");
+    let closing = album.join("02 - Closing.wav");
+    assert!(opening.is_file(), "the first track is in the library");
+    assert!(closing.is_file(), "the second track is in the library");
+
+    // The ripped audio is the audio of the disc, sample for sample.
+    assert_eq!(wav_samples(&opening), disc.first);
+    assert_eq!(wav_samples(&closing), disc.second);
+
+    // The tags come from the CD-TEXT, not from the file name.
+    let tags = wav_info(&opening);
+    assert!(tags.contains(&("INAM".to_owned(), "Opening".to_owned())));
+    assert!(tags.contains(&("IART".to_owned(), "The Lantern".to_owned())));
+    assert!(tags.contains(&("IPRD".to_owned(), "Night Sessions".to_owned())));
+    assert!(tags.contains(&("IGNR".to_owned(), "Ambient".to_owned())));
+    assert!(tags.contains(&("ICRD".to_owned(), "2026".to_owned())));
+    assert!(tags.contains(&("ITRK".to_owned(), "1".to_owned())));
+
+    // The track sheet records what the rip did.
+    let sheet = response["track_sheet"]
+        .as_str()
+        .expect("the rip writes a track sheet");
+    let sheet_bytes = fs::read(sheet).expect("the track sheet is read");
+    let sheet_text = String::from_utf8_lossy(&sheet_bytes);
+    assert!(
+        sheet_text.contains("Opening"),
+        "the track sheet names the tracks"
+    );
+    assert!(sheet_text.contains("Closing"));
+    assert!(sheet_text.contains("Night Sessions"));
+}
+
+#[test]
+fn only_the_selected_tracks_are_ripped() {
+    let scratch = Scratch::new("select");
+    let disc = author_disc(&scratch);
+
+    let response = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [2],
+    }))
+    .expect("the disc is ripped");
+
+    assert_eq!(response["written"], 1);
+    let tracks = response["tracks"]
+        .as_array()
+        .expect("the rip names its tracks");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["number"], 2);
+    assert_eq!(tracks[0]["title"], "Closing");
+
+    let album = album_dir(&scratch);
+    assert!(album.join("02 - Closing.wav").is_file());
+    assert!(!album.join("01 - Opening.wav").exists());
+}
+
+#[test]
+fn the_pregap_is_ripped_only_when_it_is_asked_for() {
+    let scratch = Scratch::new("pregap");
+    let disc = author_disc(&scratch);
+
+    // Without the pregap the second track starts at its own first sample.
+    let plain = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [2],
+    }))
+    .expect("the disc is ripped");
+    let plain_samples = wav_samples(&PathBuf::from(
+        plain["tracks"][0]["output"]
+            .as_str()
+            .expect("the rip names its file"),
+    ));
+    assert_eq!(plain_samples, disc.second);
+
+    // With the pregap the track carries the two seconds of silence that
+    // precede it on the disc. The rip goes into its own folder, so the two
+    // rips of the same track do not stand in each other's way.
+    let with_pregap = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).join("pregap").to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [2],
+        "include_pregap": true,
+    }))
+    .expect("the disc is ripped with its pregap");
+    let pregap_samples = wav_samples(&PathBuf::from(
+        with_pregap["tracks"][0]["output"]
+            .as_str()
+            .expect("the rip names its file"),
+    ));
+    let silence = 150 * SECTOR_SAMPLES * 2;
+    assert_eq!(pregap_samples.len(), disc.second.len() + silence);
+    assert!(
+        pregap_samples[..silence].iter().all(|sample| *sample == 0),
+        "the pregap is silence"
+    );
+    assert_eq!(&pregap_samples[silence..], &disc.second[..]);
+}
+
+#[test]
+fn a_rip_refuses_to_replace_a_file_without_the_overwrite_flag() {
+    let scratch = Scratch::new("overwrite");
+    let disc = author_disc(&scratch);
+    let request = json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+    });
+
+    cd_rip::operation(&request).expect("the first rip writes the track");
+    let refusal = cd_rip::operation(&request).expect_err("the second rip is refused");
+    assert!(
+        refusal.contains("refusing to overwrite"),
+        "the refusal names the file: {refusal}"
+    );
+
+    let mut again = request.clone();
+    again["overwrite"] = json!(true);
+    cd_rip::operation(&again).expect("the rip replaces the track when it is asked to");
+}
+
+#[test]
+fn the_operation_refuses_what_it_cannot_do() {
+    let scratch = Scratch::new("refuse");
+    let disc = author_disc(&scratch);
+
+    let unknown_field = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": disc.cue.to_string_lossy(),
+        "colour": "blue",
+    }))
+    .expect_err("an unknown field is refused");
+    assert!(unknown_field.contains("colour"), "the refusal names the field");
+
+    let unknown_format = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "8-track",
+    }))
+    .expect_err("an unknown container is refused");
+    assert!(
+        unknown_format.contains("unsupported output format"),
+        "the refusal names the container: {unknown_format}"
+    );
+
+    let missing_source = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": scratch.join("nowhere.cue").to_string_lossy(),
+    }))
+    .expect_err("a missing disc is refused");
+    assert!(
+        missing_source.contains("nowhere.cue"),
+        "the refusal names the disc: {missing_source}"
+    );
+
+    let unknown_track = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "tracks": [9],
+    }))
+    .expect_err("a track the disc does not carry is refused");
+    assert!(
+        unknown_track.contains("9"),
+        "the refusal names the track: {unknown_track}"
+    );
+
+    let missing_output = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+    }))
+    .expect_err("a rip with no library folder is refused");
+    assert!(
+        missing_output.contains("output_dir"),
+        "the refusal names the folder: {missing_output}"
+    );
+}
+
+#[test]
+fn the_operation_reports_what_it_can_do() {
+    let response = cd_rip::operation(&json!({"action": "status"}))
+        .expect("the status is read");
+    assert_eq!(response["action"], "status");
+    assert_eq!(response["sample_rate"], RATE);
+    assert_eq!(response["channels"], 2);
+    assert_eq!(response["frame_bytes"], SECTOR_BYTES);
+    let formats = response["output_formats"]
+        .as_array()
+        .expect("the containers are listed");
+    assert!(formats.iter().any(|value| value == "wav"));
+    assert!(formats.iter().any(|value| value == "flac"));
+    assert_eq!(response["output_format"], "flac");
+    assert_eq!(response["library_layout"], "Music/<artist>/<album>/<track>");
+}
+
+#[test]
+fn the_saved_defaults_are_validated() {
+    fn defaults(body: Value) -> serde_json::Map<String, Value> {
+        body.as_object().expect("the body is an object").clone()
+    }
+    cd_rip::validate_defaults(&defaults(json!({"output_format": "flac"})))
+        .expect("a known container is accepted");
+    cd_rip::validate_defaults(&defaults(json!({"output_format": "8-track"})))
+        .expect_err("an unknown container is refused");
+    cd_rip::validate_defaults(&defaults(json!({"write_tags": true})))
+        .expect("a known field is accepted");
+    cd_rip::validate_defaults(&defaults(json!({"colour": "blue"})))
+        .expect_err("an unknown field is refused");
+    cd_rip::validate_default_field("bitrate_kbps", json!(192))
+        .expect("a bitrate in range is accepted");
+    cd_rip::validate_default_field("bitrate_kbps", json!(8))
+        .expect_err("a bitrate out of range is refused");
+}
+
+#[test]
+fn the_settings_registry_carries_the_rip_preferences() {
+    use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+    let mut registry = SettingsRegistry::new();
+    for key in [
+        "cd_rip.output_format",
+        "cd_rip.name_template",
+        "cd_rip.write_tags",
+        "cd_rip.write_track_sheet",
+        "cd_rip.include_pregap",
+        "cd_rip.overwrite",
+        "cd_rip.bitrate_kbps",
+    ] {
+        assert!(
+            registry.descriptors().iter().any(|d| d.key == key),
+            "the registry carries {key}"
+        );
+    }
+
+    registry
+        .set(
+            "cd_rip.output_format",
+            SettingValue::Text("mp3".into()),
+            Origin::UserOverride,
+        )
+        .expect("a known container is accepted");
+    let refused = registry.set(
+        "cd_rip.output_format",
+        SettingValue::Text("8-track".into()),
+        Origin::UserOverride,
+    );
+    assert!(refused.is_err(), "an unknown container is refused");
+}
+
+// ---------------------------------------------------------------------------
+// Command line and served RPC helpers.
+// ---------------------------------------------------------------------------
+
+/// The product binary under test.
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_disc-library")
+}
+
+/// A command that reads the product's settings from `data`.
+fn command(data: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary());
+    command.args(args).env("DISC_LIBRARY_DATA", data);
+    command
+}
+
+/// Everything the command wrote, in one string.
+fn combined(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// One free loopback port, taken and released for the server to bind.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener
+        .local_addr()
+        .expect("the port is reported")
+        .port()
+}
+
+/// The settings file the served product reads; line index 9 is the MCP door
+/// and must be true before `--serve` will listen.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+#[test]
+fn the_command_line_rips_a_disc() {
+    let scratch = Scratch::new("cli");
+    let disc = author_disc(&scratch);
+    let body = json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+    })
+    .to_string();
+
+    let output = command(scratch.data().as_path(), &["--cd-rip", &body])
+        .output()
+        .expect("the product binary runs");
+    assert!(
+        output.status.success(),
+        "the command line succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("\"written\":2"),
+        "the command line reports the rip: {text}"
+    );
+    assert!(album_dir(&scratch).join("01 - Opening.wav").is_file());
+    assert!(album_dir(&scratch).join("02 - Closing.wav").is_file());
+}
+
+#[test]
+fn the_command_line_refuses_what_the_operation_refuses() {
+    let scratch = Scratch::new("cli-refuse");
+    let disc = author_disc(&scratch);
+    let body = json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "8-track",
+    })
+    .to_string();
+
+    let output = command(scratch.data().as_path(), &["--cd-rip", &body])
+        .output()
+        .expect("the product binary runs");
+    assert!(!output.status.success(), "the command line refuses");
+    let text = combined(&output);
+    assert!(
+        text.contains("unsupported output format"),
+        "the refusal names the container: {text}"
+    );
+}
+
+/// The served MCP surface.
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        seed_settings(data);
+        let mut child = command(data, &["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("server.key"))
+            .expect("the bearer key exists once the server starts");
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+            })
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn tools_list(&self) -> Value {
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_served_mcp_surface_rips_a_disc() {
+    let scratch = Scratch::new("mcp");
+    let disc = author_disc(&scratch);
+    let server = Server::start(scratch.data().as_path());
+
+    let listed = server.tools_list();
+    let tools = listed["tools"].as_array().expect("the tools are listed");
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "cd_rip")
+        .expect("the rip is served as a tool");
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert!(properties.get("source").is_some(), "the tool takes a disc");
+    assert!(
+        properties.get("output_dir").is_some(),
+        "the tool takes a library"
+    );
+    assert!(
+        properties.get("tracks").is_some(),
+        "the tool takes a track list"
+    );
+    assert!(properties.get("action").is_some(), "the tool takes an action");
+
+    let called = server.call(
+        "cd_rip",
+        json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": library_dir(&scratch).to_string_lossy(),
+            "output_format": "wav",
+        }),
+    );
+    let text = called["content"][0]["text"]
+        .as_str()
+        .expect("the tool answers");
+    assert!(
+        text.contains("\"written\":2"),
+        "the tool reports the rip: {text}"
+    );
+    assert!(album_dir(&scratch).join("01 - Opening.wav").is_file());
+    assert!(album_dir(&scratch).join("02 - Closing.wav").is_file());
+}

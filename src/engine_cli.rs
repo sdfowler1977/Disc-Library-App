@@ -4974,6 +4974,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "cd_rip"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -5422,6 +5423,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "cd_rip" {
+        crate::cd_rip::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5526,6 +5530,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("cd_rip.") {
+        crate::cd_rip::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5815,6 +5822,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "cd_rip"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5832,6 +5840,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5841,6 +5850,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "cd_rip" {
+                crate::cd_rip::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5877,6 +5889,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "dvd_remote" => Some("dvd_remote."),
@@ -6404,6 +6417,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "cd_rip" => crate::cd_rip::operation(&x),
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
