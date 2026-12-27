@@ -109,6 +109,7 @@ mod alpha_channel;
 mod webp;
 mod webp_sequence;
 mod captions_operation;
+mod midi_control_operation;
 mod edit;
 mod sound;
 mod picture;
