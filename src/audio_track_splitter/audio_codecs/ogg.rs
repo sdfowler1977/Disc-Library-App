@@ -2363,6 +2363,63 @@ fn build_vorbis_window(
     w
 }
 
+/// Stateful per-packet Vorbis decoder that decodes one audio packet at a time
+/// into a reusable R16-budgeted frame buffer without retaining full-track PCM.
+pub struct VorbisStreamDecoder {
+    inner: VorbisDecoder,
+    scratch: Vec<f32>,
+    _lease: crate::memory_budget::BudgetLease,
+}
+
+impl VorbisStreamDecoder {
+    pub fn from_headers(
+        id_pkt: &[u8],
+        comment_pkt: &[u8],
+        setup_pkt: &[u8],
+    ) -> Result<Self, String> {
+        let inner = VorbisDecoder::from_headers(id_pkt, comment_pkt, setup_pkt)?;
+        let max_samples = inner
+            .blocksize_1
+            .checked_mul(inner.channels)
+            .ok_or("Vorbis frame scratch sample count overflow")?;
+        let scratch_bytes = (max_samples as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or("Vorbis frame scratch byte count overflow")?;
+        let lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-vorbis-decoder",
+            scratch_bytes,
+            false,
+        )?;
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(max_samples)
+            .map_err(|_| "Unable to allocate Vorbis frame scratch")?;
+        Ok(Self {
+            inner,
+            scratch,
+            _lease: lease,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.inner.channels
+    }
+
+    /// Decode one Vorbis audio packet and return the number of PCM sample
+    /// frames it produced, discarding the samples immediately afterward.
+    pub fn decode_packet_frame_count(&mut self, pkt: &[u8]) -> Result<u64, String> {
+        self.scratch.clear();
+        self.inner.decode_packet(pkt, &mut self.scratch)?;
+        let frames = self.scratch.len() / self.inner.channels.max(1);
+        self.scratch.clear();
+        Ok(frames as u64)
+    }
+}
+
 /// Decode Vorbis packets given the 3 setup headers and raw audio packets
 /// (reusable for both Ogg Vorbis and Matroska `A_VORBIS`).
 pub fn decode_vorbis_packets(
