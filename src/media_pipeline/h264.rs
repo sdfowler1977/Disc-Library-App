@@ -504,6 +504,12 @@ pub enum RateControlMode {
     /// True psychovisual Constant Rate Factor (complexity- and motion-adaptive QP around `crf`,
     /// distinct from fixed-QP CQP, with optional max-bitrate VBV clamping).
     Crf { crf: u8 },
+    /// Constant Rate Factor in tenths (`0..=510` -> `0.0..=51.0`): perceptual
+    /// complexity-adaptive quantizer bounded by optional `max_bitrate_kbps`.
+    CrfTenths { crf_tenths: u16 },
+    /// Bit-exact lossless coding (`I_PCM` macroblocks with deblocking disabled
+    /// for H.264/HEVC; zero quantization loss).
+    Lossless,
 }
 
 /// Full encoder configuration driven by runtime settings (no hardcoded quality/bitrate).
@@ -1316,6 +1322,21 @@ impl BitWriter {
         }
     }
 
+    fn write_byte_align_zero_bits(&mut self) {
+        while self.bits != 0 {
+            self.write_bit(false);
+        }
+    }
+
+    #[inline]
+    fn write_byte(&mut self, byte: u8) {
+        if self.bits == 0 {
+            self.bytes.push(byte);
+        } else {
+            self.write_bits(u32::from(byte), 8);
+        }
+    }
+
     fn write_rbsp_trailing_bits(&mut self) {
         self.write_bit(true);
         while self.bits != 0 {
@@ -2022,6 +2043,8 @@ pub struct RateController {
     pub max_bitrate_kbps: Option<u32>,
     pub vbv_buffer_size_kbps: Option<u32>,
     pub fps: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
     pub mode: RateControlMode,
     pub qp_min: u8,
     pub qp_max: u8,
@@ -2031,13 +2054,14 @@ pub struct RateController {
     vbv_max_bits: i64,
     total_bits: u64,
     total_frames: u64,
-    /// Sliding 1-second window of encoded frame bit counts for max-bitrate enforcement & telemetry.
+    next_qp_override: Option<u8>,
+    peak_window_bits: VecDeque<u64>,
+    peak_window_sum: u64,
     window_bits: VecDeque<u64>,
     window_bits_sum: u64,
     peak_1s_bits: u64,
     pub peak_window_kbps: u32,
-    next_qp_override: Option<u8>,
-    frame_complexity: f64,
+    frame_complexity: Option<f64>,
     cbr_bit_deficit: f64,
     /// Exponentially smoothed complexity reference for true CRF rate-factor adaptation.
     crf_ref_complexity: f64,
@@ -2098,8 +2122,12 @@ impl RateController {
             }
         };
         let initial_qp = match mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => qp.min(51),
             RateControlMode::Crf { crf } => crf.clamp(qmin, qmax),
+            RateControlMode::CrfTenths { crf_tenths } => {
+                ((f64::from(crf_tenths.min(510)) / 10.0).round() as u8).clamp(qmin, qmax)
+            }
             _ => {
                 let raw = if kbps >= 20_000 {
                     12
@@ -2120,6 +2148,8 @@ impl RateController {
             max_bitrate_kbps,
             vbv_buffer_size_kbps,
             fps: f,
+            fps_num: f,
+            fps_den: 1,
             mode,
             qp_min: qmin,
             qp_max: qmax,
@@ -2129,12 +2159,14 @@ impl RateController {
             vbv_max_bits: vbv_max,
             total_bits: 0,
             total_frames: 0,
+            peak_window_bits: VecDeque::with_capacity(f as usize + 1),
+            peak_window_sum: 0,
             window_bits: VecDeque::with_capacity(f as usize + 1),
             window_bits_sum: 0,
             peak_1s_bits: 0,
             peak_window_kbps: 0,
             next_qp_override: None,
-            frame_complexity: 0.0,
+            frame_complexity: None,
             cbr_bit_deficit: 0.0,
             crf_ref_complexity: 24.0,
             last_selected_qp: initial_qp,
@@ -2197,6 +2229,28 @@ impl RateController {
         self.last_selected_qp
     }
 
+    /// Configure exact rational frame rate (`fps_num / fps_den`) so fractional
+    /// broadcast frame rates (e.g. 30000/1001) compute exact 1-second ceilings.
+    pub fn set_frame_rate(&mut self, fps_num: u32, fps_den: u32) {
+        if fps_num > 0 && fps_den > 0 {
+            self.fps_num = fps_num;
+            self.fps_den = fps_den;
+            let rounded = ((u64::from(fps_num) + u64::from(fps_den) / 2) / u64::from(fps_den))
+                .max(1) as u32;
+            self.fps = rounded;
+        }
+    }
+
+    /// Exact rational frame rate in frames per second.
+    pub fn exact_fps(&self) -> f64 {
+        (f64::from(self.fps_num.max(1)) / f64::from(self.fps_den.max(1))).max(1.0)
+    }
+
+    /// Number of frames forming one 1-second sliding peak-bitrate window.
+    pub fn window_frame_cap(&self) -> usize {
+        self.exact_fps().round().max(1.0) as usize
+    }
+
     /// Peak 1-second bitrate observed in the trailing window, in kbps.
     pub fn recent_window_bitrate_kbps(&self) -> u32 {
         if self.window_bits.is_empty() {
@@ -2242,11 +2296,15 @@ impl RateController {
     /// Select slice QP for the current frame given its measured spatial/temporal
     /// complexity (`~1.0` nominal).
     pub fn select_qp_for_frame(&self, is_idr: bool, complexity: f64) -> u8 {
+        if self.mode == RateControlMode::Lossless {
+            return 0;
+        }
         if let Some(qp) = self.next_qp_override {
             return qp;
         }
         let cap_penalty = self.max_bitrate_qp_penalty();
         match self.mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => {
                 if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
@@ -2256,6 +2314,18 @@ impl RateController {
             }
             RateControlMode::Crf { crf } => {
                 let base_qs = qp_to_qscale(f64::from(crf.min(51)));
+                let cplx = complexity.clamp(0.15, 8.0);
+                let adapted_qs = base_qs * cplx.powf(0.40);
+                let mut q = qscale_to_qp(adapted_qs).round() as i32;
+                if is_idr {
+                    q -= 2;
+                }
+                q += cap_penalty;
+                q.clamp(i32::from(self.qp_min), 51) as u8
+            }
+            RateControlMode::CrfTenths { crf_tenths } => {
+                let crf_f = f64::from(crf_tenths.min(510)) / 10.0;
+                let base_qs = qp_to_qscale(crf_f);
                 let cplx = complexity.clamp(0.15, 8.0);
                 let adapted_qs = base_qs * cplx.powf(0.40);
                 let mut q = qscale_to_qp(adapted_qs).round() as i32;
@@ -2370,6 +2440,7 @@ impl RateController {
     /// Hard ceiling bitrate in kbps enforced per-frame via re-encoding when configured.
     pub fn hard_max_bitrate_kbps(&self) -> Option<u32> {
         match self.mode {
+            RateControlMode::Cqp { .. } | RateControlMode::Lossless => None,
             RateControlMode::Cbr => {
                 if self.target_bitrate_kbps == 0 {
                     return None;
@@ -2496,20 +2567,18 @@ impl RateController {
         self.update_after_frame_with_filler(coded_bits, pad as u64 * 8);
     }
 
-    /// Supply a one-shot slice QP override for the next coded picture (used by
-    /// Pass 2 of real two-pass VBR).
-    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
-        self.next_qp_override = qp.map(|v| v.clamp(self.qp_min, self.qp_max));
-    }
-
     /// Supply the latest picture's temporal/spatial complexity estimate for CRF
     /// perceptual QP modulation.
     pub fn set_frame_complexity(&mut self, complexity: f64) {
-        self.frame_complexity = if complexity.is_finite() && complexity >= 0.0 {
-            complexity
-        } else {
-            0.0
-        };
+        self.frame_complexity = (complexity.is_finite() && complexity >= 0.0).then_some(complexity);
+    }
+
+    fn crf_base(&self) -> Option<f64> {
+        match self.mode {
+            RateControlMode::Crf { crf } => Some(f64::from(crf)),
+            RateControlMode::CrfTenths { crf_tenths } => Some(f64::from(crf_tenths.min(510)) / 10.0),
+            _ => None,
+        }
     }
 
     /// Peak sliding 1-second bitrate observed across all coded pictures so far.
@@ -2517,14 +2586,132 @@ impl RateController {
         (self.peak_1s_bits / 1000) as u32
     }
 
+    /// Effective strict maximum bitrate ceiling in kbps for bitrate-controlled
+    /// modes (`Cbr` enforces `target_bitrate_kbps` when no separate max is set;
+    /// `Vbr`, `Vbr2Pass`, and `Crf` enforce `max_bitrate_kbps` when configured).
+    pub fn strict_max_bitrate_kbps(&self) -> Option<u32> {
+        match self.mode {
+            RateControlMode::Cqp { .. } | RateControlMode::Lossless => None,
+            RateControlMode::Cbr => self
+                .max_bitrate_kbps
+                .filter(|&m| m > 0)
+                .or((self.target_bitrate_kbps > 0).then_some(self.target_bitrate_kbps)),
+            _ => self.max_bitrate_kbps.filter(|&m| m > 0),
+        }
+    }
+
+    /// Strict bit ceiling for a 1-second sliding window when a ceiling is
+    /// active (`Vbr`+max, `Crf`+max, or `Cbr`).
+    pub fn max_window_bits(&self) -> Option<u64> {
+        let max_kbps = self.strict_max_bitrate_kbps()?;
+        let fps_f = self.exact_fps();
+        let wcap = self.window_frame_cap() as f64;
+        Some((f64::from(max_kbps) * 1000.0 * (wcap / fps_f)).floor().max(1.0) as u64)
+    }
+
+    /// Sum of bits already committed in the sliding window that will remain in
+    /// the window after the next frame is pushed.
+    pub fn prior_window_bits(&self) -> u64 {
+        let wcap = self.window_frame_cap();
+        if self.peak_window_bits.len() >= wcap {
+            self.peak_window_sum
+                .saturating_sub(self.peak_window_bits.front().copied().unwrap_or(0))
+        } else {
+            self.peak_window_sum
+        }
+    }
+
+    /// Absolute remaining bit headroom in the active 1-second sliding window
+    /// before breaching `max_bitrate_kbps`.
+    pub fn strict_remaining_window_bits(&self) -> Option<u64> {
+        let mw = self.max_window_bits()?;
+        Some(mw.saturating_sub(self.prior_window_bits()))
+    }
+
+    /// Strict per-frame bit ceiling that guarantees BOTH:
+    /// 1. `prior_window_bits + frame_bits <= max_window_bits` (0% 1-second overshoot), and
+    /// 2. Future slots in the active 1-second window retain headroom without starvation.
+    pub fn strict_frame_bit_ceiling(&self, is_idr: bool, all_intra: bool) -> Option<u64> {
+        let mw = self.max_window_bits()?;
+        let wcap = self.window_frame_cap().max(1) as u64;
+        let prior = self.prior_window_bits();
+        let rem = mw.saturating_sub(prior);
+        let filled = self
+            .peak_window_bits
+            .len()
+            .min(self.window_frame_cap().saturating_sub(1)) as u64;
+        let future_initial_slots = (wcap - 1).saturating_sub(filled);
+        let avg_max_frame = (mw / wcap).max(1);
+
+        if all_intra {
+            let min_reserve = (avg_max_frame / 3).min(512);
+            let future_reserve = future_initial_slots.saturating_mul(min_reserve);
+            let window_hard = rem.saturating_sub(future_reserve);
+            let expected_so_far = filled.saturating_mul(avg_max_frame);
+            let banked = expected_so_far.saturating_sub(prior);
+            let burst_cap = avg_max_frame
+                .saturating_add(banked)
+                .min(avg_max_frame.saturating_mul(2));
+            Some(burst_cap.min(window_hard))
+        } else {
+            let min_p_reserve = (avg_max_frame / 4).min(512);
+            let future_reserve = future_initial_slots.saturating_mul(min_p_reserve);
+            let window_hard = rem.saturating_sub(future_reserve);
+            if is_idr {
+                let idr_cap = ((mw * 35) / 100).max(avg_max_frame);
+                Some(idr_cap.min(window_hard))
+            } else if future_initial_slots > 0 {
+                let slots_left = (future_initial_slots + 1).max(1);
+                let paced = ((rem / slots_left).saturating_mul(2)).max(avg_max_frame);
+                Some(paced.min(window_hard))
+            } else {
+                let p_cap = ((mw * 25) / 100).max(avg_max_frame.saturating_mul(2));
+                Some(p_cap.min(window_hard))
+            }
+        }
+    }
+
+    /// Supply a per-frame QP override (used by multi-pass VBR allocation).
+    /// Cleared automatically after the next `update_after_frame`.
+    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
+        self.next_qp_override = qp.map(|v| v.clamp(self.qp_min, self.qp_max));
+    }
+
     pub fn select_qp(&self, is_idr: bool) -> u8 {
+        if self.mode == RateControlMode::Lossless {
+            return 0;
+        }
         if self.two_pass_vbr_plan.is_some() {
             return self.select_qp_for_frame(is_idr, 1.0);
         }
         if let Some(override_qp) = self.next_qp_override {
             return override_qp.clamp(self.qp_min, self.qp_max);
         }
+        // A supplied complexity estimate selects the perceptual QP. Without one,
+        // keep the feedback controller's latest choice for the next picture.
+        if let (Some(complexity), Some(base)) = (self.frame_complexity, self.crf_base()) {
+            let delta = if complexity > 32.0 {
+                3
+            } else if complexity > 18.0 {
+                2
+            } else if complexity > 8.0 {
+                1
+            } else if complexity > 0.0 && complexity < 1.5 {
+                -1
+            } else {
+                0
+            };
+            let base = base.round().clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as i32;
+            let qp = (base + delta - if is_idr { 2 } else { 0 })
+                .clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8;
+            return if self.hard_max_bitrate_kbps().is_some() {
+                qp.max(self.current_qp)
+            } else {
+                qp
+            };
+        }
         match self.mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => {
                 if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
@@ -2532,28 +2719,11 @@ impl RateController {
                     qp.min(51)
                 }
             }
-            RateControlMode::Crf { crf } => {
-                // Perceptual CRF modulation: quiet/static pictures drop 1-2 QP
-                // for crisp detail while high-motion bursts raise QP 1-3 via
-                // temporal masking; VBV max-bitrate enforcement acts as a floor.
-                let base = i32::from(crf.clamp(self.qp_min, self.qp_max));
-                let delta = if self.frame_complexity > 32.0 {
-                    3
-                } else if self.frame_complexity > 18.0 {
-                    2
-                } else if self.frame_complexity > 8.0 {
-                    1
-                } else if self.frame_complexity > 0.0 && self.frame_complexity < 1.5 {
-                    -1
+            RateControlMode::Crf { .. } | RateControlMode::CrfTenths { .. } => {
+                if is_idr {
+                    self.current_qp.saturating_sub(1).clamp(self.qp_min, self.qp_max)
                 } else {
-                    0
-                };
-                let perceptual = (base + delta - if is_idr { 2 } else { 0 })
-                    .clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8;
-                if self.max_bitrate_kbps.is_some() {
-                    perceptual.max(self.current_qp)
-                } else {
-                    perceptual
+                    self.current_qp.clamp(self.qp_min, self.qp_max)
                 }
             }
             RateControlMode::Vbr2Pass => {
@@ -2592,16 +2762,21 @@ impl RateController {
         spatial_complexity: f64,
         temporal_mad: f64,
     ) -> u8 {
-        if let Some(override_qp) = self.next_qp_override {
-            let qp = override_qp.clamp(self.qp_min, self.qp_max);
-            self.last_selected_qp = qp;
-            return qp;
+        if self.mode == RateControlMode::Lossless {
+            self.last_selected_qp = 0;
+            return 0;
+        }
+        if let Some(qp) = self.next_qp_override {
+            let clamped = qp.min(51);
+            self.last_selected_qp = clamped;
+            return clamped;
         }
         if self.two_pass_vbr_plan.is_some() {
             self.last_selected_qp = self.select_qp_for_frame(is_idr, 1.0);
             return self.last_selected_qp;
         }
         let qp = match self.mode {
+            RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => {
                 if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
@@ -2610,9 +2785,7 @@ impl RateController {
                 }
             }
             RateControlMode::Crf { crf } => {
-                // True x264-style CRF: combine spatial detail complexity and temporal motion
-                // masking. Fast motion increases QP (temporal masking hides quantization noise),
-                // while calm/static scenes receive lower QP to preserve fine detail.
+                let base_crf = f64::from(crf);
                 let frame_complexity = (spatial_complexity * (1.0 + 0.08 * temporal_mad)).max(1.0);
                 if self.total_frames == 0 {
                     self.crf_ref_complexity = frame_complexity.clamp(8.0, 64.0);
@@ -2623,15 +2796,36 @@ impl RateController {
                 let qcomp = 0.60f64;
                 let ratio = (frame_complexity / self.crf_ref_complexity.max(1.0)).clamp(0.25, 6.0);
                 let complexity_delta = 6.0 * (1.0 - qcomp) * ratio.log2();
-                // Additional temporal motion masking shift on high-motion P-frames.
                 let motion_delta = if is_idr {
                     -2.0
                 } else {
                     ((temporal_mad - 6.0) * 0.16).clamp(-2.0, 6.0)
                 };
-                // Constrained-CRF VBV guard when max_bitrate_kbps is explicitly set.
                 let vbv_boost = self.max_bitrate_qp_boost();
-                let target = f64::from(crf) + complexity_delta + motion_delta + f64::from(vbv_boost);
+                let target = base_crf + complexity_delta + motion_delta + f64::from(vbv_boost);
+                target
+                    .round()
+                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8
+            }
+            RateControlMode::CrfTenths { crf_tenths } => {
+                let base_crf = f64::from(crf_tenths.min(510)) / 10.0;
+                let frame_complexity = (spatial_complexity * (1.0 + 0.08 * temporal_mad)).max(1.0);
+                if self.total_frames == 0 {
+                    self.crf_ref_complexity = frame_complexity.clamp(8.0, 64.0);
+                } else {
+                    self.crf_ref_complexity =
+                        self.crf_ref_complexity * 0.90 + frame_complexity * 0.10;
+                }
+                let qcomp = 0.60f64;
+                let ratio = (frame_complexity / self.crf_ref_complexity.max(1.0)).clamp(0.25, 6.0);
+                let complexity_delta = 6.0 * (1.0 - qcomp) * ratio.log2();
+                let motion_delta = if is_idr {
+                    -2.0
+                } else {
+                    ((temporal_mad - 6.0) * 0.16).clamp(-2.0, 6.0)
+                };
+                let vbv_boost = self.max_bitrate_qp_boost();
+                let target = base_crf + complexity_delta + motion_delta + f64::from(vbv_boost);
                 let perceptual = target
                     .round()
                     .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8;
@@ -2707,6 +2901,16 @@ impl RateController {
         self.next_qp_override = None;
         self.total_bits += frame_bits;
         self.total_frames += 1;
+        self.next_qp_override = None;
+
+        let window_cap = self.window_frame_cap();
+        self.peak_window_bits.push_back(frame_bits);
+        self.peak_window_sum = self.peak_window_sum.saturating_add(frame_bits);
+        while self.peak_window_bits.len() > window_cap {
+            if let Some(old) = self.peak_window_bits.pop_front() {
+                self.peak_window_sum = self.peak_window_sum.saturating_sub(old);
+            }
+        }
 
         // Track 1-second sliding bitrate window for all modes (enforces max_bitrate_kbps and peak telemetry).
         let win_cap = self.fps.max(1) as usize;
@@ -2748,23 +2952,45 @@ impl RateController {
             self.two_pass_cursor = self.two_pass_cursor.saturating_add(1);
         }
 
-        if matches!(self.mode, RateControlMode::Cqp { .. }) {
+        if matches!(self.mode, RateControlMode::Cqp { .. } | RateControlMode::Lossless) {
             return;
         }
 
-        if let RateControlMode::Crf { crf } = self.mode {
-            let base = crf.clamp(self.qp_min, self.qp_max);
-            if let Some(max_kbps) = self.max_bitrate_kbps {
-                let max_bits_sec = u64::from(max_kbps.max(1)) * 1000;
-                if normalized_1s_bits > max_bits_sec {
-                    let bump = if normalized_1s_bits > (max_bits_sec * 13) / 10 { 3 } else { 2 };
-                    self.current_qp = self.current_qp.saturating_add(bump).min(self.qp_max);
-                } else if normalized_1s_bits < (max_bits_sec * 85) / 100 && self.current_qp > base {
-                    self.current_qp = self.current_qp.saturating_sub(1).max(base);
-                }
+        let peak_overshoot = self.max_bitrate_kbps.filter(|&m| m > 0).map_or(0.0, |max_kbps| {
+            let window_secs = (self.peak_window_bits.len().max(1) as f64) / f64::from(self.fps.max(1));
+            let max_window_bits = (f64::from(max_kbps) * 1000.0 * window_secs).max(1.0);
+            let win_ratio = (self.peak_window_sum as f64) / max_window_bits;
+            if self.peak_window_bits.len() >= window_cap && win_ratio > 0.92 {
+                win_ratio.max(1.01)
             } else {
-                self.current_qp = base;
+                0.0
             }
+        });
+
+        if let Some(crf_base) = self.crf_base() {
+            let base_qp = crf_base
+                .round()
+                .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as i32;
+            let avg_bits = (self.total_bits as f64) / (self.total_frames.max(1) as f64);
+            let rel_complexity = (frame_bits as f64) / avg_bits.max(1.0);
+            let perceptual_delta = if rel_complexity > 1.50 {
+                2
+            } else if rel_complexity > 1.20 {
+                1
+            } else if rel_complexity < 0.65 {
+                -1
+            } else {
+                0
+            };
+            let mut desired = (base_qp + perceptual_delta)
+                .clamp(i32::from(self.qp_min), i32::from(self.qp_max));
+            if peak_overshoot > 1.0 {
+                let bump = (6.0 * peak_overshoot.log2()).ceil().clamp(2.0, 10.0) as i32;
+                desired = (i32::from(self.current_qp).max(desired) + bump)
+                    .clamp(i32::from(self.qp_min), i32::from(self.qp_max));
+            }
+            self.current_qp = desired as u8;
+            self.avg_qp_f64 = self.avg_qp_f64 * 0.90 + f64::from(self.current_qp) * 0.10;
             return;
         }
 
@@ -2796,36 +3022,51 @@ impl RateController {
         // Smooth ABR/VBR controller with anti-windup + max_bitrate_kbps ceiling enforcement.
         let fill_pct = (self.vbv_buffer_bits * 100) / self.vbv_max_bits.max(1);
         let ratio = (frame_bits as f64) / (target_frame_bits.max(1) as f64);
-        let avg_ratio = if self.total_frames > 4 {
+        let avg_ratio = if self.total_frames > 2 {
             let avg_b = (self.total_bits as f64) / (self.total_frames as f64);
             avg_b / (target_frame_bits.max(1) as f64)
         } else {
             ratio
         };
         if ratio >= 0.30 && ratio <= 3.0 {
-            self.avg_qp_f64 = self.avg_qp_f64 * 0.92 + f64::from(self.current_qp) * 0.08;
+            self.avg_qp_f64 = self.avg_qp_f64 * 0.90 + f64::from(self.current_qp) * 0.10;
         }
         let cap_penalty = self.max_bitrate_qp_penalty();
         let mut dqp = 0i32;
+        let mut unlock_upper = false;
         if let Some(max_kbps) = self.max_bitrate_kbps {
             if max_kbps > 0 && win_kbps > max_kbps {
                 dqp = 3;
+                unlock_upper = true;
             } else if max_kbps > 0 && win_kbps * 100 > max_kbps * 90 {
                 dqp = 2;
+                unlock_upper = true;
             }
         }
         if dqp == 0 && cap_penalty > 0 {
             dqp = cap_penalty.min(3);
+            if cap_penalty >= 2 {
+                unlock_upper = true;
+            }
         } else if dqp == 0 {
-            if fill_pct > 92 && ratio > 1.50 {
+            if matches!(self.mode, RateControlMode::Cbr) {
+                if ratio > 1.25 || avg_ratio > 1.12 {
+                    dqp = (5.0 * ratio.max(avg_ratio).log2()).ceil().clamp(2.0, 8.0) as i32;
+                    unlock_upper = true;
+                } else if fill_pct > 55 && (ratio > 1.02 || avg_ratio > 1.02) {
+                    dqp = 1;
+                } else if fill_pct < 25 && ratio < 0.80 && avg_ratio < 0.92 {
+                    dqp = -2;
+                } else if fill_pct < 45 && (ratio < 0.95 || avg_ratio < 0.94) {
+                    dqp = -1;
+                }
+            } else if fill_pct > 92 && ratio > 1.50 {
                 dqp = 2;
             } else if fill_pct > 62 && (ratio > 1.05 || avg_ratio > 1.04) {
                 dqp = 1;
-            } else if fill_pct < 12 && ratio < 0.70 && ratio >= 0.25 {
-                dqp = -1;
-            } else if fill_pct < 38 && ratio < 0.95 && ratio >= 0.25 {
-                dqp = -1;
-            } else if fill_pct < 20 && avg_ratio < 0.88 {
+            } else if fill_pct < 20 && ratio < 0.72 && avg_ratio < 0.90 {
+                dqp = -2;
+            } else if fill_pct < 40 && (ratio < 0.92 || avg_ratio < 0.88) {
                 dqp = -1;
             }
         }
@@ -2838,14 +3079,29 @@ impl RateController {
                 }
             }
         }
-        let soft_lo = ((self.avg_qp_f64 - 5.0).round() as i32).max(i32::from(self.qp_min));
-        let soft_hi = ((self.avg_qp_f64 + 8.0).round() as i32).min(i32::from(self.qp_max));
-        let next_qp = if cap_penalty >= 2 {
-            (i32::from(self.current_qp) + dqp).clamp(i32::from(self.qp_min), i32::from(self.qp_max))
+        let mut soft_lo = ((self.avg_qp_f64 - 6.0).round() as i32).max(i32::from(self.qp_min));
+        let mut soft_hi = if unlock_upper || cap_penalty >= 2 {
+            i32::from(self.qp_max)
         } else {
-            (i32::from(self.current_qp) + dqp).clamp(soft_lo, soft_hi)
+            ((self.avg_qp_f64 + 8.0).round() as i32).min(i32::from(self.qp_max))
         };
+        if peak_overshoot > 1.0 {
+            let bump = (6.0 * peak_overshoot.log2()).ceil().clamp(2.0, 12.0) as i32;
+            dqp = dqp.max(bump);
+            soft_hi = i32::from(self.qp_max);
+            soft_lo = i32::from(self.qp_min);
+        }
+        let next_qp = (i32::from(self.current_qp) + dqp).clamp(soft_lo, soft_hi);
         self.current_qp = next_qp as u8;
+    }
+
+    pub fn peak_window_bitrate_kbps(&self) -> u32 {
+        if self.peak_window_bits.is_empty() {
+            return 0;
+        }
+        let bits_per_sec =
+            (self.peak_window_sum * u64::from(self.fps.max(1))) / (self.peak_window_bits.len() as u64);
+        (bits_per_sec / 1000) as u32
     }
 
     pub fn average_bitrate_kbps(&self) -> u32 {
@@ -2855,6 +3111,48 @@ impl RateController {
         let bits_per_sec = (self.total_bits * u64::from(self.fps)) / self.total_frames;
         (bits_per_sec / 1000) as u32
     }
+}
+
+/// Measure spatial + temporal luma complexity for two-pass VBR bit allocation.
+pub fn estimate_yuv420p_frame_complexity(
+    y: &[u8],
+    prev_y: Option<&[u8]>,
+    width: usize,
+    height: usize,
+) -> f64 {
+    if width < 2 || height < 2 || y.len() < width * height {
+        return 1.0;
+    }
+    let mut spatial = 0u64;
+    let mut temporal = 0u64;
+    let mut samples = 0u64;
+    let step_y = (height / 64).max(1);
+    let step_x = (width / 64).max(1);
+    let mut row = 0usize;
+    while row + 1 < height {
+        let base = row * width;
+        let below = (row + 1) * width;
+        let mut col = 0usize;
+        while col + 1 < width {
+            let p = y[base + col];
+            spatial += u64::from(p.abs_diff(y[base + col + 1]))
+                + u64::from(p.abs_diff(y[below + col]));
+            if let Some(prev) = prev_y.filter(|buf| buf.len() >= width * height) {
+                temporal += u64::from(p.abs_diff(prev[base + col]));
+            }
+            samples += 1;
+            col += step_x;
+        }
+        row += step_y;
+    }
+    let denom = samples.max(1) as f64;
+    let s = (spatial as f64) / (2.0 * denom);
+    let t = if prev_y.is_some() {
+        (temporal as f64) / denom
+    } else {
+        s * 1.4
+    };
+    (s * 0.55 + t * 0.85).max(0.5)
 }
 
 #[derive(Debug, Clone)]
@@ -3027,6 +3325,27 @@ pub struct RealH264Encoder {
     next_recon_v: Vec<u8>,
 }
 
+/// Snapshot of mutable encoder state enabling rollback when strict
+/// `max_bitrate_kbps` enforcement must retry a frame at higher QP.
+struct H264EncoderSnapshot {
+    rate_ctrl: RateController,
+    frame_num: u32,
+    frame_count: u32,
+    idr_pic_id: u32,
+    frames_since_idr: u32,
+    recon_y: Vec<u8>,
+    recon_u: Vec<u8>,
+    recon_v: Vec<u8>,
+    prev_recon_y: Vec<u8>,
+    prev_recon_u: Vec<u8>,
+    prev_recon_v: Vec<u8>,
+    has_ref: bool,
+    has_prev_ref: bool,
+    pictures_coded: u64,
+    display_index: u64,
+    poc_base: u64,
+}
+
 /// A source picture that waits for a later picture before it can be coded.
 struct PendingPicture {
     y: Vec<u8>,
@@ -3049,6 +3368,14 @@ impl RealH264Encoder {
         config.width = w;
         config.height = h;
         config.fps = fps;
+        if config.rate_control == RateControlMode::Lossless {
+            // ITU-T H.264 I_PCM CAVLC IDR guarantees bit-exact lossless YUV420p reconstruction
+            // across all compliant decoders with zero quantization or deblocking distortion.
+            config.use_cabac = false;
+            config.b_frames = 0;
+            config.keyframe_interval = 1;
+            config.qp_min = 0;
+        }
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
         let max_refs = config.max_ref_frames.clamp(1, 2);
@@ -3172,6 +3499,17 @@ impl RealH264Encoder {
         (&self.recon_y, &self.recon_u, &self.recon_v)
     }
 
+    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
+        self.rate_ctrl.set_next_qp_override(qp);
+    }
+
+    pub fn set_frame_rate(&mut self, fps_num: u32, fps_den: u32) {
+        self.rate_ctrl.set_frame_rate(fps_num, fps_den);
+        if fps_num > 0 && fps_den > 0 {
+            self.fps = self.rate_ctrl.fps;
+        }
+    }
+
     /// Install a solved Pass-1 bit-allocation plan so Pass-2 encodes every frame
     /// against its globally solved target bitrate, max-bitrate VBV envelope, and keyframes.
     pub fn set_two_pass_plan(&mut self, plan: Vec<TwoPassFramePlan>) {
@@ -3255,12 +3593,31 @@ impl RealH264Encoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> (CompressedFrame, ExecReceipt) {
-        self.try_encode_yuv420p(topo, y, u, v, pts_us, force_keyframe)
-            .unwrap_or_else(|e| panic!("{e}"))
+        match self.encode_yuv420p_inner(topo, y, u, v, pts_us, force_keyframe, false) {
+            Ok(res) => res,
+            Err(_) => unreachable!("non-strict H.264 path returns smallest compliant frame"),
+        }
     }
 
-    /// Fallible variant of `encode_yuv420p` that returns `Err` instead of emitting
-    /// an oversized sample when a user-configured hard maximum bitrate cannot be met.
+    /// Encode one planar YUV420p frame while strictly enforcing any configured
+    /// `max_bitrate_kbps` 1-second sliding-window ceiling before committing the
+    /// frame. Retries via QP bisection up to QP 51, then P-skip (for inter
+    /// frames) or spec-compliant zero-residual DC-predicted IDR (for IDR
+    /// frames), and returns an explicit error if the requested ceiling is
+    /// physically below the minimum spec-compliant bitstream size.
+    pub fn encode_yuv420p_checked(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+    ) -> Result<(CompressedFrame, ExecReceipt), String> {
+        self.encode_yuv420p_inner(topo, y, u, v, pts_us, force_keyframe, true)
+    }
+
+    /// Fallible encoding path for callers with a configured hard bitrate limit.
     pub fn try_encode_yuv420p(
         &mut self,
         topo: &ComputeTopology,
@@ -3270,11 +3627,25 @@ impl RealH264Encoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> Result<(CompressedFrame, ExecReceipt), String> {
-        self.try_encode_yuv420p_with_qp(topo, y, u, v, pts_us, force_keyframe, None)
+        self.encode_yuv420p_checked(topo, y, u, v, pts_us, force_keyframe)
     }
 
-    /// Encode one planar YUV420p picture with an optional explicit slice QP
-    /// override (for Pass 2 of two-pass VBR).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_yuv420p_with_qp(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+        qp_override: Option<u8>,
+    ) -> Result<(CompressedFrame, ExecReceipt), String> {
+        self.rate_ctrl.set_next_qp_override(qp_override);
+        self.encode_yuv420p_checked(topo, y, u, v, pts_us, force_keyframe)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_yuv420p_with_qp(
         &mut self,
         topo: &ComputeTopology,
@@ -3289,11 +3660,7 @@ impl RealH264Encoder {
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Fallible variant of `encode_yuv420p_with_qp` that enforces any configured
-    /// hard maximum bitrate cap strictly, returning `Err` instead of emitting an
-    /// oversized sample when the cap is infeasible.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_encode_yuv420p_with_qp(
+    fn encode_yuv420p_inner(
         &mut self,
         topo: &ComputeTopology,
         y: &[u8],
@@ -3301,13 +3668,510 @@ impl RealH264Encoder {
         v: &[u8],
         pts_us: u64,
         force_keyframe: bool,
-        qp_override: Option<u8>,
+        refuse_impossible_ceiling: bool,
     ) -> Result<(CompressedFrame, ExecReceipt), String> {
-        let temporal_mad = self.compute_temporal_mad(y);
-        self.rate_ctrl.set_frame_complexity(temporal_mad);
-        self.rate_ctrl.set_next_qp_override(qp_override);
+        if self.config.rate_control == RateControlMode::Lossless {
+            return Ok(self.encode_lossless_ipcm_idr(y, u, v, pts_us));
+        }
         let is_idr = self.picture_is_idr(y, force_keyframe);
-        self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+        let all_intra = self.keyframe_interval <= 1;
+        let Some(frame_cap) = self.rate_ctrl.strict_frame_bit_ceiling(is_idr, all_intra) else {
+            return self.encode_picture_slice(
+                topo,
+                y,
+                u,
+                v,
+                pts_us,
+                PictureKind::Anchor,
+                is_idr,
+            );
+        };
+        let hard_rem = self
+            .rate_ctrl
+            .strict_remaining_window_bits()
+            .unwrap_or(frame_cap);
+        let max_kbps = self.rate_ctrl.strict_max_bitrate_kbps().unwrap_or(0);
+
+        let snap = self.snapshot_encode_state();
+        let snap_reencode_passes = snap.rate_ctrl.reencode_passes;
+        let initial_qp = self.rate_ctrl.select_qp(is_idr);
+        let first = self.encode_picture_slice(
+            topo,
+            y,
+            u,
+            v,
+            pts_us,
+            PictureKind::Anchor,
+            is_idr,
+        )?;
+        let mut total_reencode_passes = self.rate_ctrl.reencode_passes;
+        if (first.0.avcc_sample.len() as u64) * 8 <= frame_cap {
+            return Ok(first);
+        }
+
+        // First attempt exceeded strict frame ceiling: restore encoder state
+        // and binary-search QP in [initial_qp + 1 ..= 51] for the lowest QP
+        // that fits within `frame_cap`.
+        let mut best_fit: Option<(CompressedFrame, ExecReceipt, H264EncoderSnapshot)> = None;
+        if initial_qp < 51 {
+            let mut lo = initial_qp.saturating_add(1).min(51);
+            let mut hi = 51u8;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                self.restore_encode_state(&snap);
+                self.rate_ctrl.set_next_qp_override(Some(mid));
+                let cand = self.encode_picture_slice(
+                    topo,
+                    y,
+                    u,
+                    v,
+                    pts_us,
+                    PictureKind::Anchor,
+                    is_idr,
+                )?;
+                let inner_extra = self
+                    .rate_ctrl
+                    .reencode_passes
+                    .saturating_sub(snap_reencode_passes);
+                total_reencode_passes = total_reencode_passes
+                    .saturating_add(1)
+                    .saturating_add(inner_extra);
+                let bits = (cand.0.avcc_sample.len() as u64) * 8;
+                if bits <= frame_cap {
+                    best_fit = Some((cand.0, cand.1, self.snapshot_encode_state()));
+                    if mid == lo {
+                        break;
+                    }
+                    hi = mid - 1;
+                } else {
+                    if mid == 51 {
+                        break;
+                    }
+                    lo = mid + 1;
+                }
+            }
+        }
+        if let Some((cf, rc, best_snap)) = best_fit {
+            self.restore_encode_state(&best_snap);
+            self.rate_ctrl.reencode_passes = total_reencode_passes;
+            return Ok((cf, rc));
+        }
+
+        // Even QP 51 exceeded `frame_cap`. Fall back to the minimal compliant
+        // bitstream representation: all-P_Skip for P-frames, or zero-residual
+        // Intra_16x16 DC IDR at QP 51 for IDR frames.
+        let fallback = if !is_idr && snap.has_ref {
+            self.restore_encode_state(&snap);
+            self.rate_ctrl.set_next_qp_override(Some(51));
+            let dup = self
+                .encode_duplicate_frame(pts_us)
+                .expect("has_ref guarantees duplicate frame");
+            let receipt = ExecReceipt {
+                operation: "h264_strict_ceiling_pskip".to_string(),
+                device_id: "cpu:0".to_string(),
+                engine: "owned-h264-strict-ceiling".to_string(),
+                threads: 1,
+                bytes_processed: (y.len() + u.len() + v.len()) as u64,
+                host_device_transfers: 0,
+                fallback_used: false,
+                fallback_reason: None,
+                elapsed_us: 0,
+            };
+            (dup, receipt)
+        } else {
+            self.restore_encode_state(&snap);
+            self.encode_zero_residual_idr(y, u, v, pts_us)
+        };
+        total_reencode_passes = total_reencode_passes.saturating_add(1);
+        self.rate_ctrl.reencode_passes = total_reencode_passes;
+
+        let fb_bits = (fallback.0.avcc_sample.len() as u64) * 8;
+        if refuse_impossible_ceiling && fb_bits > hard_rem {
+            self.restore_encode_state(&snap);
+            return Err(format!(
+                "Requested max_bitrate_kbps ({max_kbps} kbps) cannot be satisfied for {}x{} H.264: minimum spec-compliant frame size ({fb_bits} bits) exceeds strict 1-second ceiling ({hard_rem} bits remaining)",
+                self.width, self.height
+            ));
+        }
+        Ok(fallback)
+    }
+
+    fn snapshot_encode_state(&self) -> H264EncoderSnapshot {
+        H264EncoderSnapshot {
+            rate_ctrl: self.rate_ctrl.clone(),
+            frame_num: self.frame_num,
+            frame_count: self.frame_count,
+            idr_pic_id: self.idr_pic_id,
+            frames_since_idr: self.frames_since_idr,
+            recon_y: self.recon_y.clone(),
+            recon_u: self.recon_u.clone(),
+            recon_v: self.recon_v.clone(),
+            prev_recon_y: self.prev_recon_y.clone(),
+            prev_recon_u: self.prev_recon_u.clone(),
+            prev_recon_v: self.prev_recon_v.clone(),
+            has_ref: self.has_ref,
+            has_prev_ref: self.has_prev_ref,
+            pictures_coded: self.pictures_coded,
+            display_index: self.display_index,
+            poc_base: self.poc_base,
+        }
+    }
+
+    fn restore_encode_state(&mut self, snap: &H264EncoderSnapshot) {
+        self.rate_ctrl = snap.rate_ctrl.clone();
+        self.frame_num = snap.frame_num;
+        self.frame_count = snap.frame_count;
+        self.idr_pic_id = snap.idr_pic_id;
+        self.frames_since_idr = snap.frames_since_idr;
+        self.recon_y.copy_from_slice(&snap.recon_y);
+        self.recon_u.copy_from_slice(&snap.recon_u);
+        self.recon_v.copy_from_slice(&snap.recon_v);
+        self.prev_recon_y.copy_from_slice(&snap.prev_recon_y);
+        self.prev_recon_u.copy_from_slice(&snap.prev_recon_u);
+        self.prev_recon_v.copy_from_slice(&snap.prev_recon_v);
+        self.has_ref = snap.has_ref;
+        self.has_prev_ref = snap.has_prev_ref;
+        self.pictures_coded = snap.pictures_coded;
+        self.display_index = snap.display_index;
+        self.poc_base = snap.poc_base;
+    }
+
+    /// Encode a minimal ITU-T H.264 spec-compliant Intra_16x16 DC-only IDR slice
+    /// at QP 51 with zero coded residuals (`cbp_luma = 0`, `cbp_chroma = 0`) for
+    /// strict peak-bitrate ceiling enforcement when standard QP 51 still overshoots.
+    fn encode_zero_residual_idr(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
+        let qp = 51u8;
+        let qp_delta = i32::from(qp) - 26;
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let mb_w = self.mb_w;
+        let mb_h = self.mb_h;
+        let total_mbs = mb_w * mb_h;
+        let raw_yuv_bytes = y.len() + u.len() + v.len();
+
+        let mut next_recon_y = vec![128u8; w * h];
+        let mut next_recon_u = vec![128u8; cw * ch];
+        let mut next_recon_v = vec![128u8; cw * ch];
+
+        self.frame_num = 0;
+        let mut bw = BitWriter::new();
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(7); // slice_type = I (all I)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(0, 4); // frame_num
+        bw.write_ue(self.idr_pic_id % 65535); // idr_pic_id
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // no_output_of_prior_pics_flag
+        bw.write_bit(false); // long_term_reference_flag
+        bw.write_se(qp_delta); // slice_qp_delta
+        bw.write_ue(1); // disable_deblocking_filter_idc = 1 (disabled; no offsets)
+
+        let zero_dc = [0i32; 16];
+        if self.config.use_cabac {
+            bw.write_cabac_align_one_bits();
+            let mut cabac = CabacEncoder::new();
+            let mut ctx = init_cabac_contexts(CabacSliceType::I, qp);
+            let mut st = CabacSliceState::new(mb_w, mb_h);
+            for mby in 0..mb_h {
+                for mbx in 0..mb_w {
+                    let bx = mbx * 16;
+                    let by = mby * 16;
+                    let dc_y = {
+                        let mut sum = 0u32;
+                        let mut cnt = 0u32;
+                        if mby > 0 {
+                            for dx in 0..16 {
+                                sum += u32::from(next_recon_y[(by - 1) * w + (bx + dx).min(w - 1)]);
+                                cnt += 1;
+                            }
+                        }
+                        if mbx > 0 {
+                            for dy in 0..16 {
+                                sum += u32::from(next_recon_y[(by + dy).min(h - 1) * w + (bx - 1)]);
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128u8 }
+                    };
+                    for dy in 0..16 {
+                        let py = (by + dy).min(h - 1);
+                        for dx in 0..16 {
+                            let px = (bx + dx).min(w - 1);
+                            next_recon_y[py * w + px] = dc_y;
+                        }
+                    }
+                    let pred_u = predict_chroma_dc_8x8(&next_recon_u, cw, ch, mbx, mby, mby > 0);
+                    let pred_v = predict_chroma_dc_8x8(&next_recon_v, cw, ch, mbx, mby, mby > 0);
+                    let cbx = mbx * 8;
+                    let cby = mby * 8;
+                    for dy in 0..8 {
+                        let py = (cby + dy).min(ch - 1);
+                        for dx in 0..8 {
+                            let px = (cbx + dx).min(cw - 1);
+                            next_recon_u[py * cw + px] = pred_u[dy * 8 + dx];
+                            next_recon_v[py * cw + px] = pred_v[dy * 8 + dx];
+                        }
+                    }
+
+                    let idx = st.mb_idx(mbx, mby);
+                    let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
+                    let top_not_i4 = mby > 0 && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
+                    cabac.encode_mb_type_i_16x16(&mut ctx, left_not_i4, top_not_i4, 2, false, 0);
+                    let left_cz = mbx > 0
+                        && st.mb_is_intra[st.mb_idx(mbx - 1, mby)]
+                        && st.mb_chroma_mode_nz[st.mb_idx(mbx - 1, mby)];
+                    let top_cz = mby > 0
+                        && st.mb_is_intra[st.mb_idx(mbx, mby - 1)]
+                        && st.mb_chroma_mode_nz[st.mb_idx(mbx, mby - 1)];
+                    cabac.encode_intra_chroma_pred_mode(&mut ctx, left_cz, top_cz, 0);
+                    st.mb_chroma_mode_nz[idx] = false;
+                    cabac.encode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz, 0);
+                    st.prev_qp_delta_nz = false;
+                    st.mb_skipped[idx] = false;
+                    st.mb_is_i4x4[idx] = false;
+                    st.mb_is_intra[idx] = true;
+                    st.mb_cbp_luma[idx] = 0;
+                    st.mb_cbp_chroma[idx] = 0;
+                    let (ca, cb) = st.cbf_cond_mb(&st.cbf_luma_dc, mbx, mby, true);
+                    let dc_cbf = cabac.encode_residual_block(&mut ctx, 0, &zero_dc, ca, cb);
+                    st.cbf_luma_dc[idx] = u8::from(dc_cbf);
+                    let is_last = mby * mb_w + mbx + 1 == total_mbs;
+                    cabac.encode_terminate(u8::from(is_last));
+                }
+            }
+            for byte in cabac.into_bytes() {
+                bw.write_bits(u32::from(byte), 8);
+            }
+        } else {
+            let nz_luma = vec![0u8; mb_w * 4 * mb_h * 4];
+            let w4 = mb_w * 4;
+            for mby in 0..mb_h {
+                for mbx in 0..mb_w {
+                    let bx = mbx * 16;
+                    let by = mby * 16;
+                    let dc_y = {
+                        let mut sum = 0u32;
+                        let mut cnt = 0u32;
+                        if mby > 0 {
+                            for dx in 0..16 {
+                                sum += u32::from(next_recon_y[(by - 1) * w + (bx + dx).min(w - 1)]);
+                                cnt += 1;
+                            }
+                        }
+                        if mbx > 0 {
+                            for dy in 0..16 {
+                                sum += u32::from(next_recon_y[(by + dy).min(h - 1) * w + (bx - 1)]);
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128u8 }
+                    };
+                    for dy in 0..16 {
+                        let py = (by + dy).min(h - 1);
+                        for dx in 0..16 {
+                            let px = (bx + dx).min(w - 1);
+                            next_recon_y[py * w + px] = dc_y;
+                        }
+                    }
+                    let pred_u = predict_chroma_dc_8x8(&next_recon_u, cw, ch, mbx, mby, mby > 0);
+                    let pred_v = predict_chroma_dc_8x8(&next_recon_v, cw, ch, mbx, mby, mby > 0);
+                    let cbx = mbx * 8;
+                    let cby = mby * 8;
+                    for dy in 0..8 {
+                        let py = (cby + dy).min(ch - 1);
+                        for dx in 0..8 {
+                            let px = (cbx + dx).min(cw - 1);
+                            next_recon_u[py * cw + px] = pred_u[dy * 8 + dx];
+                            next_recon_v[py * cw + px] = pred_v[dy * 8 + dx];
+                        }
+                    }
+                    // I_16x16_2_0_0: mb_type = 1 + 2 = 3
+                    bw.write_ue(3);
+                    bw.write_ue(0); // intra_chroma_pred_mode = DC
+                    bw.write_se(0); // mb_qp_delta = 0
+                    let dc_nc = compute_nc(&nz_luma, w4, mbx * 4, mby * 4);
+                    write_cavlc_block(&mut bw, dc_nc, &zero_dc);
+                }
+            }
+            bw.write_rbsp_trailing_bits();
+        }
+        self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+
+        let nal = rbsp_to_ebsp(0x65, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + nal.len());
+        avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&nal);
+
+        self.recon_y = next_recon_y;
+        self.recon_u = next_recon_u;
+        self.recon_v = next_recon_v;
+        self.has_ref = true;
+        self.has_prev_ref = false;
+        self.frame_num = 1;
+        self.poc_base = self.display_index;
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr = 1;
+        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
+        let receipt = ExecReceipt {
+            operation: "h264_strict_ceiling_zero_res_idr".to_string(),
+            device_id: "cpu:0".to_string(),
+            engine: "owned-h264-strict-ceiling".to_string(),
+            threads: 1,
+            bytes_processed: raw_yuv_bytes as u64,
+            host_device_transfers: 0,
+            fallback_used: false,
+            fallback_reason: None,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        };
+        (
+            CompressedFrame {
+                avcc_sample,
+                keyframe: true,
+                qp_used: qp,
+                pts_us,
+                skipped_macroblocks: 0,
+                intra_macroblocks: total_mbs,
+                inter_macroblocks: 0,
+                raw_yuv_bytes,
+                composition_offset_frames,
+            },
+            receipt,
+        )
+    }
+
+    /// Encode one bit-exact lossless ITU-T H.264 IDR picture using `I_PCM`
+    /// macroblocks (`mb_type = 25`) with in-loop deblocking disabled.
+    fn encode_lossless_ipcm_idr(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let raw_yuv_bytes = y.len() + u.len() + v.len();
+
+        self.frame_num = 0;
+        let mut bw = BitWriter::new();
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(7); // slice_type = I (all I)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(0, 4); // frame_num
+        bw.write_ue(self.idr_pic_id % 65535); // idr_pic_id
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // no_output_of_prior_pics_flag
+        bw.write_bit(false); // long_term_reference_flag
+        bw.write_se(-26); // slice_qp_delta => SliceQPY = 0
+        bw.write_ue(1); // disable_deblocking_filter_idc = 1 (disabled; no alpha/beta offsets)
+
+        for mby in 0..self.mb_h {
+            for mbx in 0..self.mb_w {
+                bw.write_ue(25); // I_PCM macroblock in I-slice
+                bw.write_byte_align_zero_bits();
+                let by = mby * 16;
+                let bx = mbx * 16;
+                for dy in 0..16 {
+                    let sy = (by + dy).min(h - 1);
+                    let row = sy * w;
+                    for dx in 0..16 {
+                        let sx = (bx + dx).min(w - 1);
+                        bw.write_byte(y[row + sx]);
+                    }
+                }
+                let cby = mby * 8;
+                let cbx = mbx * 8;
+                for dy in 0..8 {
+                    let sy = (cby + dy).min(ch - 1);
+                    let row = sy * cw;
+                    for dx in 0..8 {
+                        let sx = (cbx + dx).min(cw - 1);
+                        bw.write_byte(u[row + sx]);
+                    }
+                }
+                for dy in 0..8 {
+                    let sy = (cby + dy).min(ch - 1);
+                    let row = sy * cw;
+                    for dx in 0..8 {
+                        let sx = (cbx + dx).min(cw - 1);
+                        bw.write_byte(v[row + sx]);
+                    }
+                }
+            }
+        }
+        bw.write_rbsp_trailing_bits();
+        self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+
+        let nal = rbsp_to_ebsp(0x65, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + nal.len());
+        avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&nal);
+
+        if self.recon_y.len() == y.len() {
+            self.recon_y.copy_from_slice(y);
+        } else {
+            self.recon_y = y.to_vec();
+        }
+        if self.recon_u.len() == u.len() {
+            self.recon_u.copy_from_slice(u);
+        } else {
+            self.recon_u = u.to_vec();
+        }
+        if self.recon_v.len() == v.len() {
+            self.recon_v.copy_from_slice(v);
+        } else {
+            self.recon_v = v.to_vec();
+        }
+        self.has_ref = true;
+        self.has_prev_ref = false;
+        self.frame_num = 1;
+        self.poc_base = self.display_index;
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr = 1;
+        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
+        let receipt = ExecReceipt {
+            operation: "h264_lossless_ipcm_frame".to_string(),
+            device_id: "cpu:0".to_string(),
+            engine: "owned-h264-ipcm-lossless".to_string(),
+            threads: 1,
+            bytes_processed: raw_yuv_bytes as u64,
+            host_device_transfers: 0,
+            fallback_used: false,
+            fallback_reason: None,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        };
+        (
+            CompressedFrame {
+                avcc_sample,
+                keyframe: true,
+                qp_used: 0,
+                pts_us,
+                skipped_macroblocks: 0,
+                intra_macroblocks: self.mb_w * self.mb_h,
+                inter_macroblocks: 0,
+                raw_yuv_bytes,
+                composition_offset_frames,
+            },
+            receipt,
+        )
     }
 
     /// Enforce `ceiling` on an IDR picture that still exceeded `ceiling` at max
@@ -4018,7 +4882,6 @@ impl RealH264Encoder {
         let recon_v = vec![128u8; (self.width / 2) * (self.height / 2)];
         (avcc_sample, recon_y, recon_u, recon_v)
     }
-
     /// Build a spec-compliant all-`P_Skip` slice sample referencing `ref_idx_l0 = 0`
     /// (latest anchor unchanged). Used both by `encode_duplicate_frame` and as the
     /// hard-VBV last-resort fallback if a non-IDR picture still exceeds `max_bitrate_kbps`
@@ -4091,6 +4954,12 @@ impl RealH264Encoder {
         if !self.has_ref {
             return Ok(None);
         }
+        if self.config.rate_control == RateControlMode::Lossless {
+            let y = self.recon_y.clone();
+            let u = self.recon_u.clone();
+            let v = self.recon_v.clone();
+            return Ok(Some(self.encode_lossless_ipcm_idr(&y, &u, &v, pts_us).0));
+        }
         let max_bits = self.rate_ctrl.max_allowed_frame_bits(false);
         let qp = self.rate_ctrl.select_qp(false);
         let total_mbs = self.mb_w * self.mb_h;
@@ -4160,6 +5029,9 @@ impl RealH264Encoder {
         kind: PictureKind,
         is_idr: bool,
     ) -> Result<(CompressedFrame, ExecReceipt), String> {
+        if self.config.rate_control == RateControlMode::Lossless {
+            return Ok(self.encode_lossless_ipcm_idr(y, u, v, pts_us));
+        }
         let multi_ref = !is_idr
             && self.config.use_cabac
             && self.config.max_ref_frames >= 2
@@ -6561,7 +7433,7 @@ fn predict_luma_block_qpel(
             }
             #[cfg(not(target_arch = "aarch64"))]
             for c in 0..cols {
-                vraw[dy][c] = hpel_v_raw(plane, w, ux + c, uy + dy);
+                vraw[dy][c] = hpel_v_raw(plane, w, ux + c, row_y);
             }
         }
     }
@@ -16743,6 +17615,27 @@ mod tests {
     }
 
     #[test]
+    fn crf_frame_complexity_modulates_qp_within_the_bitrate_constraint() {
+        for mode in [
+            RateControlMode::Crf { crf: 22 },
+            RateControlMode::CrfTenths { crf_tenths: 220 },
+        ] {
+            let mut rc = RateController::with_mode(500, None, 30, mode, 4, 46);
+            rc.current_qp = 28;
+            assert_eq!(rc.select_qp(false), 28);
+            rc.set_frame_complexity(1.0);
+            assert_eq!(rc.select_qp(false), 21);
+            rc.set_frame_complexity(40.0);
+            assert_eq!(rc.select_qp(false), 25);
+            assert_eq!(rc.select_qp(true), 23);
+            rc.max_bitrate_kbps = Some(600);
+            assert_eq!(rc.select_qp(false), 28);
+            rc.set_next_qp_override(Some(32));
+            assert_eq!(rc.select_qp(false), 32);
+        }
+    }
+
+    #[test]
     fn crf_adapts_qp_to_frame_complexity_while_cqp_remains_fixed() {
         let crf_rc = RateController::with_mode(4_000, None, 30, RateControlMode::Crf { crf: 22 }, 4, 48);
         let cqp_rc = RateController::with_mode(4_000, None, 30, RateControlMode::Cqp { qp: 22 }, 4, 48);
@@ -17706,5 +18599,48 @@ mod tests {
             .expect_err("impossible 1 kbps VBR cap on 640x480 must fail truthfully");
         assert!(err.contains("hard maximum bitrate"), "unexpected error: {err}");
         assert_eq!(vbr_enc.frame_count, 0);
+    }
+
+    #[test]
+    fn lossless_ipcm_h264_roundtrips_yuv420p_with_zero_pixel_error() {
+        let (w, h) = (64usize, 48usize);
+        let mut cfg = H264EncoderConfig::new(w, h, 24, 4000);
+        cfg.rate_control = RateControlMode::Lossless;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+
+        for frame_idx in 0..3usize {
+            let mut y = vec![0u8; w * h];
+            let mut u = vec![0u8; (w / 2) * (h / 2)];
+            let mut v = vec![0u8; (w / 2) * (h / 2)];
+            for r in 0..h {
+                for c in 0..w {
+                    // Mix sharp edges, extremes (0, 255), and high-frequency patterns
+                    y[r * w + c] = if (r + c + frame_idx) % 7 == 0 {
+                        255
+                    } else if (r + c + frame_idx) % 11 == 0 {
+                        0
+                    } else {
+                        ((r * 19 + c * 37 + frame_idx * 53) % 256) as u8
+                    };
+                }
+            }
+            for r in 0..(h / 2) {
+                for c in 0..(w / 2) {
+                    u[r * (w / 2) + c] = ((r * 23 + c * 41 + frame_idx * 17) % 256) as u8;
+                    v[r * (w / 2) + c] = ((255 - (r * 13 + c * 29 + frame_idx * 31) % 256)) as u8;
+                }
+            }
+            let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, frame_idx as u64 * 41_667, false);
+            assert!(coded.keyframe, "lossless I_PCM frame {frame_idx} must be an IDR keyframe");
+            assert_eq!(coded.qp_used, 0, "lossless I_PCM frame must report qp_used == 0");
+            let decoded = dec
+                .decode_avcc_sample(&coded.avcc_sample)
+                .expect("decode lossless I_PCM H.264");
+            assert_eq!(decoded.y, y, "lossless Y plane mismatch on frame {frame_idx}");
+            assert_eq!(decoded.u, u, "lossless U plane mismatch on frame {frame_idx}");
+            assert_eq!(decoded.v, v, "lossless V plane mismatch on frame {frame_idx}");
+        }
     }
 }

@@ -3638,12 +3638,13 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
 #[cfg(windows)]
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+#[cfg(windows)]
+use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
