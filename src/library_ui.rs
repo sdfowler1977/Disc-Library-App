@@ -3959,7 +3959,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     for (name, page, adv) in screens {
         a.page = page;
         a.adv_open = adv;
-        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "basic" }.into();
+        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "standard" }.into();
         for (label, w, h) in sizes {
             let mut c = Canvas::new(w, h);
             a.draw(&mut c);
