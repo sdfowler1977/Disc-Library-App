@@ -38,7 +38,7 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" => {
+        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
         }
         "capture_studio_widgets" => capture::properties(props),
@@ -183,7 +183,7 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         "properties":{"input":{"anyOf":[schema,encoded]}}});
     schema["properties"]["input"] = if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip"
+        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
     ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
