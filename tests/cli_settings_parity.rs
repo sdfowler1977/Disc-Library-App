@@ -1125,7 +1125,7 @@ fn live_config_sits_only_in_the_settings_tab() {
 
     // The settings design page carries the Live Config declaration and is
     // compiled into the design surface.
-    let page = source("design/pages/page.disc-library.settings.decl.json");
+    let page = source("design/pages/page.disc-library.settings.dzv3");
     let page: serde_json::Value =
         serde_json::from_str(&page).expect("the settings page must be valid JSON");
     assert_eq!(page["title"], serde_json::json!("Settings"));

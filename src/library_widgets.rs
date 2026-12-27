@@ -46,11 +46,11 @@ use crate::library_catalog::{Catalog, CatalogEntry, DuplicateReport, SaveReceipt
 use crate::media_pipeline::metadata::verify_clean_metadata;
 use crate::vhs_restore::CONTAINER_MAGIC;
 
-/// The declaration format every shipped `.decl.json` file carries.
-pub const WIDGET_FORMAT: &str = "disc-library.declaration";
+/// The declaration format every shipped `.dzv3` file carries.
+pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
 
 /// The universal host the widget binds to.
-pub const HOST_ID: &str = "host.disc-library.universal";
+pub const HOST_ID: &str = "host.dazzle.universal";
 
 /// The slot catalog every widget in the product tree binds to.
 pub const SLOT_CATALOG_ID: &str = "slot_catalog.widget";
@@ -80,10 +80,10 @@ pub const LIBRARY_GRID_WIDGET: &str = "widget.disc-library.library-grid";
 pub const DISC_DETAIL_WIDGET: &str = "widget.disc-library.disc-detail";
 
 /// The library grid declaration, relative to the package root.
-pub const LIBRARY_GRID_DOCUMENT: &str = "design/widgets/widget.disc-library.library-grid.decl.json";
+pub const LIBRARY_GRID_DOCUMENT: &str = "design/widgets/widget.disc-library.library-grid.dzv3";
 
 /// The disc detail declaration, relative to the package root.
-pub const DISC_DETAIL_DOCUMENT: &str = "design/widgets/widget.disc-library.disc-detail.decl.json";
+pub const DISC_DETAIL_DOCUMENT: &str = "design/widgets/widget.disc-library.disc-detail.dzv3";
 
 /// The commands the library grid's action nodes carry, in focus order.
 pub const LIBRARY_GRID_ACTIONS: [&str; 3] = ["play_selected", "upscale_selected", "open_detail"];
@@ -445,7 +445,7 @@ pub fn validate_format_and_identity(document: &Value, widget_id: &str) -> Result
             message: "missing".to_owned(),
         })?;
     expect_str(host, "host_id", HOST_ID)?;
-    expect_str(host, "format", "disc-library.host-contract")?;
+    expect_str(host, "format", "dazzle.universal-host.v1")?;
     let catalog = host
         .get("slot_catalog")
         .ok_or_else(|| BindingError::Field {

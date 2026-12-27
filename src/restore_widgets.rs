@@ -21,11 +21,11 @@ use crate::vhs_restore::{
 };
 
 const RESTORE_PRESETS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.restore-presets.decl.json");
+    include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
 const VHS_RESTORE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.vhs-restore.decl.json");
+    include_str!("../design/widgets/widget.disc-library.vhs-restore.dzv3");
 const RESTORE_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.restore.decl.json");
+    include_str!("../design/pages/page.disc-library.restore.dzv3");
 
 fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
     use sha2::{Digest, Sha256};
@@ -56,12 +56,12 @@ fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
     Ok(())
 }
 
-/// Validate all shipped Restore page and widget `.decl.json` declarations embedded
+/// Validate all shipped Restore page and widget `.dzv3` declarations embedded
 /// at compile time via `include_str!`.
 pub fn validate_shipped_restore_declarations() -> R<()> {
     let page: Value = serde_json::from_str(RESTORE_PAGE_SOURCE)
         .map_err(|e| format!("restore page declaration JSON invalid: {e}"))?;
-    if page["format"].as_str() != Some("disc-library.declaration")
+    if page["format"].as_str() != Some("dazzle.source.v3")
         || page["id"].as_str() != Some("page.disc-library.restore")
     {
         return Err("restore page declaration identity mismatch".into());
@@ -1211,7 +1211,7 @@ mod tests {
 
     #[test]
     fn shipped_restore_page_and_widget_declarations_are_embedded_and_valid() {
-        validate_shipped_restore_declarations().expect("embedded restore .decl.json declarations valid");
+        validate_shipped_restore_declarations().expect("embedded restore .dzv3 declarations valid");
     }
 
     #[test]

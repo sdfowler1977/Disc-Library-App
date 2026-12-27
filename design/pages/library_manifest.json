@@ -5,9 +5,9 @@
     {
       "acceptance": "page.disc-library.import.acceptance.json",
       "adapter_requirements": "page.disc-library.import.adapter-requirements.json",
-      "content_digest": "sha256:55de980cfae2cfc231a3b7cb89d6714aa3d1b5959b6384ecbf96d4c18cac4861",
+      "content_digest": "sha256:5b4baf03351c09028c554a166709b03ca4b2f6335269ff892f7b67a5e8493c05",
       "id": "page.disc-library.import",
-      "source": "page.disc-library.import.decl.json",
+      "source": "page.disc-library.import.dzv3",
       "surface_class": "main_page",
       "title": "Disc Library",
       "web_policy": "page.disc-library.import.web-policy.json"
@@ -15,9 +15,9 @@
     {
       "acceptance": "page.disc-library.review.acceptance.json",
       "adapter_requirements": "page.disc-library.review.adapter-requirements.json",
-      "content_digest": "sha256:3c2cc5ca71c1001d882c20de4b0e2a536ffc294998210816762355120db5068f",
+      "content_digest": "sha256:75d33a78073939a3045332ee3f06be60d09ecbb2e8c8e660b13017523803043f",
       "id": "page.disc-library.review",
-      "source": "page.disc-library.review.decl.json",
+      "source": "page.disc-library.review.dzv3",
       "surface_class": "main_page",
       "title": "Review",
       "web_policy": "page.disc-library.review.web-policy.json"
@@ -25,9 +25,9 @@
     {
       "acceptance": "page.disc-library.preview.acceptance.json",
       "adapter_requirements": "page.disc-library.preview.adapter-requirements.json",
-      "content_digest": "sha256:632dc2826b81064b04aa16a24e00070f01da37fdc6e830c3343133288611b665",
+      "content_digest": "sha256:57240fbf7c77d1837a6881ed0287205bb3ccbcb0f13308330f8165c9b7d818da",
       "id": "page.disc-library.preview",
-      "source": "page.disc-library.preview.decl.json",
+      "source": "page.disc-library.preview.dzv3",
       "surface_class": "main_page",
       "title": "Preview",
       "web_policy": "page.disc-library.preview.web-policy.json"
@@ -35,15 +35,15 @@
     {
       "acceptance": "page.disc-library.connections.acceptance.json",
       "adapter_requirements": "page.disc-library.connections.adapter-requirements.json",
-      "content_digest": "sha256:14d7b36c080811ee0fea2b9eb7e5710dc47bfbc708dece45d428b7506b4f3d62",
+      "content_digest": "sha256:3f4a9dc3cbd1878dbe43aaad05b70000096c2a0cccb720bff064de49bc5356e8",
       "id": "page.disc-library.connections",
-      "source": "page.disc-library.connections.decl.json",
+      "source": "page.disc-library.connections.dzv3",
       "surface_class": "main_page",
       "title": "Connections",
       "web_policy": "page.disc-library.connections.web-policy.json"
     }
   ],
-  "format": "disc-library.library-manifest",
+  "format": "dazzle.library-manifest.v1",
   "generated_page_count": 4,
   "generated_surface_count": 4,
   "pack": "disc-library",

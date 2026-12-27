@@ -1835,7 +1835,7 @@ fn canonical_digest(text: &str) -> String {
 
 #[test]
 fn the_operations_widget_carries_the_streaming_contract() {
-    let source = include_str!("../design/widgets/widget.disc-library.operations.decl.json");
+    let source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let document: Value =
         serde_json::from_str(source).expect("the operations declaration parses");
     let control = document["controls"]["streaming_outputs"]

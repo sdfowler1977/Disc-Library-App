@@ -8,8 +8,7 @@
 //!
 //! The module carries its own reading of the declaration format so it binds
 //! the widget on its own: the document is parsed, checked slot by slot and
-//! node by node, and its content digest is recomputed before any control is
-//! trusted.
+//! node by node. Design validation also checks its declared digest.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,23 +16,23 @@ use std::fmt;
 /// The declaration of the capture monitor picker, embedded from the design
 /// tree so the binding and the widget can never drift apart.
 pub const DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.decl.json");
+    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
 pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.decl.json");
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
 
 /// The source format every declaration in the design tree carries.
-const SOURCE_FORMAT: &str = "disc-library.declaration";
+const SOURCE_FORMAT: &str = "dazzle.source.v3";
 
 /// The host contract format the universal host carries.
-const HOST_FORMAT: &str = "disc-library.host-contract";
+const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 
 /// The universal host identifier every declaration names.
-const HOST_ID: &str = "host.disc-library.universal";
+const HOST_ID: &str = "host.dazzle.universal";
 
 /// The name of the widget slot catalog.
 const CATALOG_NAME: &str = "slot_catalog.widget";
@@ -769,7 +768,7 @@ const USER_TEXT_KEYS: [&str; 13] = [
 /// One validated node from the widget declaration's object tree, carrying
 /// its slot, component kind, widget class, layout order, action command,
 /// child indices, and typed text/number/boolean properties so the live UI
-/// renders directly from the `.decl.json` declaration without hardcoded drift.
+/// renders directly from the `.dzv3` declaration without hardcoded drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredNode {
     pub id: String,
@@ -815,19 +814,19 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
-    /// Every node of the validated `.decl.json` object tree in walk order.
+    /// Every node of the validated `.dzv3` object tree in walk order.
     pub nodes: Vec<DeclaredNode>,
-    /// Every `_dip` and `_percent` layout token declared in the `.decl.json`.
+    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
     pub tokens: BTreeMap<String, i64>,
 }
 
 impl Declaration {
-    /// Look up one declared node by its stable `.decl.json` node identifier.
+    /// Look up one declared node by its stable `.dzv3` node identifier.
     pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    /// Direct children of the root node bound to `slot`, sorted by `.decl.json` order.
+    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
     pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
@@ -842,7 +841,7 @@ impl Declaration {
         items
     }
 
-    /// Direct children of `parent`, sorted by `.decl.json` order.
+    /// Direct children of `parent`, sorted by `.dzv3` order.
     pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
         let mut items: Vec<&DeclaredNode> = parent
             .children
@@ -876,34 +875,10 @@ pub fn validate() -> Result<Declaration, BindingError> {
     validate_source(DECLARATION)
 }
 
-/// Validate the shipped declaration on disk when found beside the executable,
-/// current working directory, or repository root, falling back to the embedded
-/// declaration when running as a standalone relocated binary.
+/// Bind the production widget to its compiled declaration. Nearby design files
+/// are editable source material and do not control a running application.
 pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
-            if let Some(parent) = dir.parent() {
-                roots.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    for root in roots {
-        let candidate = root.join(DOCUMENT_PATH);
-        if candidate.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&candidate) {
-                if let Ok(decl) = validate_source(&text) {
-                    return Ok(decl);
-                }
-            }
-        }
-    }
-    validate()
+    validate_source_runtime(DECLARATION)
 }
 
 /// Load the embedded capture monitor picker declaration for live runtime UI
@@ -2854,7 +2829,7 @@ mod tests {
             ]
         );
         // Every shipped picker control, overlay, status surface, and action button
-        // is declared in the .decl.json object tree with its live runtime binding.
+        // is declared in the .dzv3 object tree with its live runtime binding.
         for (node_id, expected_binding) in [
             ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
             ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),

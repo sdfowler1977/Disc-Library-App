@@ -1,7 +1,7 @@
 //! The Dazzle widget declarations this program renders for the settings panel
 //! and the library catalog.
 //!
-//! Both widgets are declared once, in a `.decl.json` file under
+//! Both widgets are declared once, in a `.dzv3` file under
 //! `design/widgets/`, and that file is the only place its geometry, its slot
 //! inventory and its labels live. Both declarations are compiled into the
 //! binary with `include_str!`, so a change to a declaration is a change to
@@ -32,27 +32,27 @@ use std::sync::OnceLock;
 
 /// The settings panel declaration, compiled into the binary.
 pub const SETTINGS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.settings-panel.decl.json");
+    include_str!("../design/widgets/widget.disc-library.settings-panel.dzv3");
 /// The library catalog declaration, compiled into the binary.
 pub const LIBRARY_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.library-catalog.decl.json");
+    include_str!("../design/widgets/widget.disc-library.library-catalog.dzv3");
 /// The capture playbooks declaration, compiled into the binary.
 pub const CAPTURE_PLAYBOOKS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-playbooks.decl.json");
+    include_str!("../design/widgets/widget.disc-library.capture-playbooks.dzv3");
 /// The hotkeys and macros declaration, compiled into the binary.
 pub const HOTKEY_MACROS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.hotkey-macros.decl.json");
+    include_str!("../design/widgets/widget.disc-library.hotkey-macros.dzv3");
 /// The media organizer catalog declaration, compiled into the binary.
 pub const ORGANIZER_CATALOG_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.organizer-catalog.decl.json");
+    include_str!("../design/widgets/widget.disc-library.organizer-catalog.dzv3");
 /// The media organizer formats declaration, compiled into the binary.
 pub const LIBRARY_FORMATS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.library-formats.decl.json");
+    include_str!("../design/widgets/widget.disc-library.library-formats.dzv3");
 
 /// The source format every declaration this program reads carries.
-pub const SOURCE_FORMAT: &str = "disc-library.declaration";
+pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The host contract format every declaration this program reads carries.
-pub const HOST_FORMAT: &str = "disc-library.host-contract";
+pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// The slot catalog schema version every declaration this program reads carries.
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 /// The catalog name both declarations claim.
@@ -1928,28 +1928,28 @@ mod tests {
     fn playbook_hotkey_organizer_and_format_declarations_conform_strictly() {
         let specs: [(&str, &str, &Declaration, &[&str], &str); 4] = [
             (
-                "design/widgets/widget.disc-library.capture-playbooks.decl.json",
+                "design/widgets/widget.disc-library.capture-playbooks.dzv3",
                 CAPTURE_PLAYBOOKS_SOURCE,
                 capture_playbooks_widget(),
                 &capture_playbooks_actions(),
                 "capture.playbooks",
             ),
             (
-                "design/widgets/widget.disc-library.hotkey-macros.decl.json",
+                "design/widgets/widget.disc-library.hotkey-macros.dzv3",
                 HOTKEY_MACROS_SOURCE,
                 hotkey_macros_widget(),
                 &hotkey_macros_actions(),
                 "capture.hotkeys",
             ),
             (
-                "design/widgets/widget.disc-library.organizer-catalog.decl.json",
+                "design/widgets/widget.disc-library.organizer-catalog.dzv3",
                 ORGANIZER_CATALOG_SOURCE,
                 organizer_catalog_widget(),
                 &organizer_catalog_actions(),
                 "organizer.catalog",
             ),
             (
-                "design/widgets/widget.disc-library.library-formats.decl.json",
+                "design/widgets/widget.disc-library.library-formats.dzv3",
                 LIBRARY_FORMATS_SOURCE,
                 library_formats_widget(),
                 &library_formats_actions(),

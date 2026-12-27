@@ -36,19 +36,19 @@ use std::collections::BTreeMap;
 
 /// The file the tone map declaration is read from.
 pub const HDR_TONEMAP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.hdr-tonemap.decl.json";
+    "design/widgets/widget.disc-library.hdr-tonemap.dzv3";
 
 /// The file the replay clip declaration is read from.
 pub const REPLAY_CLIP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.replay-clip.decl.json";
+    "design/widgets/widget.disc-library.replay-clip.dzv3";
 
 /// The tone map declaration as this tree ships it.
 pub const HDR_TONEMAP_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.hdr-tonemap.decl.json");
+    include_str!("../design/widgets/widget.disc-library.hdr-tonemap.dzv3");
 
 /// The replay clip declaration as this tree ships it.
 pub const REPLAY_CLIP_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.replay-clip.decl.json");
+    include_str!("../design/widgets/widget.disc-library.replay-clip.dzv3");
 
 /// The identifier of the tone map declaration.
 pub const HDR_TONEMAP_WIDGET_ID: &str = "widget.disc-library.hdr-tonemap";
@@ -622,7 +622,7 @@ pub const WIDGET_CATALOG_NAME: &str = "slot_catalog.widget";
 pub const WIDGET_CATALOG_SCHEMA: i64 = 2;
 
 /// The source format every widget declaration carries.
-pub const SOURCE_FORMAT: &str = "disc-library.declaration";
+pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 
 // ---------------------------------------------------------------------------
 // The declaration contract

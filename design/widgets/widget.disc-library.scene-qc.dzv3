@@ -1,0 +1,637 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "A flag carries the defect name, the run it covers and the measured receipt.",
+        "A finding the check did not measure is never shown as a flag."
+      ],
+      "id": "acceptance.widget.scene_qc.flags_carry_the_findings",
+      "statement": "Every flag names the defect and the pictures it ran over."
+    },
+    {
+      "expected": [
+        "A scene start, a title card and a chapter mark appear where the measurement found them.",
+        "A picture with no measured boundary carries no marker."
+      ],
+      "id": "acceptance.widget.scene_qc.markers_follow_the_measurement",
+      "statement": "The timeline places the measured boundaries."
+    },
+    {
+      "expected": [
+        "Each pair shows one picture from the source and one from the restored copy.",
+        "Stepping past the first or the last pair holds at that end."
+      ],
+      "id": "acceptance.widget.scene_qc.strip_pairs_the_pictures",
+      "statement": "The strip shows the same pictures before and after."
+    },
+    {
+      "expected": [
+        "Applying the crop uses the borders the measurement found.",
+        "A picture without borders is cropped by nothing."
+      ],
+      "id": "acceptance.widget.scene_qc.crop_comes_from_the_measurement",
+      "statement": "The crop in force is the measured crop."
+    },
+    {
+      "expected": [
+        "The counts come from the findings and the boundaries.",
+        "A review that found nothing reports zero, not a guess."
+      ],
+      "id": "acceptance.widget.scene_qc.summary_is_honest",
+      "statement": "The summary reports what the review measured."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "scene.review",
+    "scene.timeline"
+  ],
+  "content_digest": "sha256:283af28b99a293011f752a112862ab878c38d6d902e6dec255bedace4b42449f",
+  "data_contracts": [
+    "scene.review",
+    "scene.timeline"
+  ],
+  "declaration_kind": "widget",
+  "description": "What the visual check found, the measured boundaries of the pictures and the before and after review strip.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.scene-qc"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.scene-qc",
+  "input_contract": {
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.scene_qc.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 300,
+          "minimum_width_dip": 360,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "marker_track_height_dip": 18,
+          "marker_width_dip": 3,
+          "row_gap_dip": 6,
+          "row_height_dip": 30,
+          "strip_frame_height_dip": 64,
+          "strip_frame_width_dip": 114,
+          "strip_gap_dip": 6,
+          "summary_offset_dip": 20
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the review controls sit in.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "decoration",
+        "stable_id": "1d55a95a-04cb-3f2c-9180-3ae1503594cd",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.scene_qc.flag_list",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 90,
+          "minimum_width_dip": 320,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "fields": [
+            "finding",
+            "frames",
+            "receipt"
+          ],
+          "label": "Findings",
+          "row_height_dip": 30,
+          "title": "Findings"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The defects the visual check measured, each with the pictures it ran over.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Findings",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "eb7f000b-e116-2c5e-a1dc-6703ddeccd40",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.scene_qc.timeline",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 320,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "timeline",
+          "label": "Boundaries",
+          "marker_kinds": [
+            "scene_start",
+            "title_card",
+            "chapter_marker"
+          ],
+          "marker_track_height_dip": 18,
+          "marker_width_dip": 3,
+          "title": "Boundaries"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The scene starts, title cards and chapter marks the measurement found.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Boundaries",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "timeline",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "23677a08-5e44-ecb7-c129-9e9e36e8e76c",
+        "type": "component.v3.layout.group",
+        "widget_class": "timeline"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.scene_qc.strip_back",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 26,
+              "minimum_width_dip": 64,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "strip_back",
+              "glyph": "-",
+              "label": "Earlier"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Show the pair before the one shown.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Earlier",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d2357c87-5af8-8dbc-50db-8f6cf65b91f4",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.scene_qc.strip_forward",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 26,
+              "minimum_width_dip": 64,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "strip_forward",
+              "glyph": "+",
+              "label": "Later"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Show the pair after the one shown.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Later",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7318af4a-c999-a899-1040-0d7fb41e1402",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          }
+        ],
+        "id": "content.disc-library.scene_qc.review_strip",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 96,
+          "minimum_width_dip": 320,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "after_label": "Restored",
+          "before_label": "Source",
+          "control": "review_strip",
+          "fields": [
+            "pair_position",
+            "pair_count"
+          ],
+          "label": "Before and after",
+          "strip_frame_height_dip": 64,
+          "strip_frame_width_dip": 114,
+          "strip_gap_dip": 6,
+          "title": "Before and after"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The same pictures before and after the restoration, side by side.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Before and after",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "5c102863-be43-7961-3e58-8f696dff51df",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.scene_qc.summary",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 48,
+          "minimum_width_dip": 320,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "fields": [
+            "findings",
+            "scenes",
+            "title_cards",
+            "chapters",
+            "crop"
+          ],
+          "format": "labelled_values",
+          "label": "Review summary",
+          "offset_dip": 6,
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "What the review found, in plain words.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Review summary",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "0dd4c3b0-95b1-4efd-cb85-24d6e1e09423",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "status"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.scene_qc.run_review",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 110,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "run_review",
+          "icon": "check",
+          "label": "Run review"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Measure the pictures and put the review in force.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Run review",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "69f632a3-cad6-bbb7-c266-16784acade65",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.scene_qc.apply_crop",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 110,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "apply_crop",
+          "label": "Apply crop"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Crop the borders the measurement found.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Apply crop",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "520f30ba-31f4-e253-61a4-8771f55e6fa6",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.scene-qc",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 360,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Scene review",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "What the visual check found, the measured boundaries of the pictures and the before and after review strip.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Scene review",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "9fec6e59-bb52-e245-97c5-52bf19715352",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "9fec6e59-bb52-e245-97c5-52bf19715352",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "running",
+    "reviewed",
+    "error",
+    "disabled"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "off": "line",
+    "on": "accent",
+    "panel": "surface"
+  },
+  "title": "Scene review"
+}

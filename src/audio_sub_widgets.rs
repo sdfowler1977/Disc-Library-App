@@ -30,19 +30,19 @@ use crate::scene_qc::Picture;
 
 /// The path of the subtitles and chapters widget declaration.
 pub const SUBTITLES_CHAPTERS_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.subtitles-chapters.decl.json";
+    "design/widgets/widget.disc-library.subtitles-chapters.dzv3";
 
 /// The path of the audio mastering widget declaration.
 pub const AUDIO_MASTERING_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.audio-mastering.decl.json";
+    "design/widgets/widget.disc-library.audio-mastering.dzv3";
 
 /// The subtitles and chapters widget declaration, compiled into the program.
 pub const SUBTITLES_CHAPTERS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.subtitles-chapters.decl.json");
+    include_str!("../design/widgets/widget.disc-library.subtitles-chapters.dzv3");
 
 /// The audio mastering widget declaration, compiled into the program.
 pub const AUDIO_MASTERING_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.audio-mastering.decl.json");
+    include_str!("../design/widgets/widget.disc-library.audio-mastering.dzv3");
 
 /// The identifier of the subtitles and chapters widget.
 pub const SUBTITLES_CHAPTERS_ID: &str = "widget.disc-library.subtitles-chapters";

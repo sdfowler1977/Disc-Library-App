@@ -29,11 +29,11 @@ use sha2::{Digest, Sha256};
 // ---------------------------------------------------------------------------
 
 /// The declaration format the binding reads.
-pub const WIDGET_FORMAT: &str = "disc-library.declaration";
+pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
 /// The host contract format the declarations claim.
-pub const HOST_FORMAT: &str = "disc-library.host-contract";
+pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// The universal host the declarations are bound to.
-pub const HOST_ID: &str = "host.disc-library.universal";
+pub const HOST_ID: &str = "host.dazzle.universal";
 /// The host version the declarations claim.
 pub const HOST_VERSION: &str = "1.0.0";
 /// The slot catalog the declarations claim.
@@ -45,19 +45,19 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 pub const CAPTURE_STUDIO_WIDGET: &str = "widget.disc-library.capture-studio";
 /// The capture studio declaration's path in the work tree.
 pub const CAPTURE_STUDIO_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-studio.decl.json");
+    concat!("design", "/widgets/widget.disc-library.capture-studio.dzv3");
 /// The capture studio declaration, embedded at build time.
 pub const CAPTURE_STUDIO_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.decl.json"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.dzv3"));
 
 /// The macro pad widget identity.
 pub const STREAM_DECK_PAD_WIDGET: &str = "widget.disc-library.stream-deck-pad";
 /// The macro pad declaration's path in the work tree.
 pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.stream-deck-pad.decl.json");
+    concat!("design", "/widgets/widget.disc-library.stream-deck-pad.dzv3");
 /// The macro pad declaration, embedded at build time.
 pub const STREAM_DECK_PAD_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.stream-deck-pad.decl.json"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.stream-deck-pad.dzv3"));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
@@ -1127,28 +1127,20 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Reads one shipped declaration from disk when a valid widget directory is
-/// present, or falls back cleanly to the embedded compile-time declaration
-/// whenever the on-disk artifact is missing, unreadable, or stale.
+/// Use a validated optional override or the standalone binding.
 fn load_shipped(
     document_path: &str,
     embedded_validator: fn() -> Result<Value, BindingError>,
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    if let Some(path) = resolve_widget_document_path(document_path) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(doc) = validate_declaration(&text, widget, commands) {
-                return Ok(doc);
-            }
-        }
-    }
-    embedded_validator()
+    resolve_widget_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_declaration(&text, widget, commands).ok())
+        .map_or_else(embedded_validator, Ok)
 }
 
-/// Validates both shipped declarations on disk (or embedded fallback when no
-/// on-disk widget directory is shipped beside a relocated binary), the proof
-/// the product runs before CLI, `--serve`, or GUI startup proceeds.
+/// Validate the declarations when this widget operation is requested.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,

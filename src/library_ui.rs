@@ -1669,7 +1669,7 @@ impl App {
                 }
 
                 c.txt(x + 16, t + 468, span - 32, "AI enhancement tier", 13, true, CYAN);
-                for (i, lbl) in ["Auto", "Fast SOTA", "Temporal AI", "Max AI"]
+                for (i, lbl) in ["Auto", "Fast", "Temporal AI", "Max AI"]
                     .iter()
                     .enumerate()
                 {

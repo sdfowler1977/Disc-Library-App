@@ -4,11 +4,9 @@
 //!
 //! Every widget declaration lives under `design/widgets/` and every main page
 //! declaration lives under `design/pages/`. All five documents are embedded at
-//! build time and also verified from disk when a `design/` tree is shipped
-//! alongside the binary. Each document is checked against the universal host
-//! contract, canonical SHA-256 content digest, widget slot catalog, neutral
-//! user-facing label rule, and Basic/Professional operating mode pair before
-//! CLI, headless server, or desktop GUI startup proceeds.
+//! build time. Widget and page bindings accept valid local overrides and
+//! fall back to the embedded definition when an override is unavailable.
+//! Validation runs at the boundary of the requested surface.
 
 use std::path::{Path, PathBuf};
 
@@ -27,10 +25,10 @@ use crate::capture_studio_widgets::{
 pub const STUDIO_HEADER_CHROME_WIDGET: &str = "widget.disc-library.studio-header-chrome";
 /// Relative path to the unified top workstation header bar declaration.
 pub const STUDIO_HEADER_CHROME_PATH: &str =
-    "design/widgets/widget.disc-library.studio-header-chrome.decl.json";
+    "design/widgets/widget.disc-library.studio-header-chrome.dzv3";
 /// Embedded unified top workstation header bar declaration.
 pub const STUDIO_HEADER_CHROME_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.studio-header-chrome.decl.json");
+    include_str!("../design/widgets/widget.disc-library.studio-header-chrome.dzv3");
 
 /// Live GUI action commands bound by the unified header chrome widget.
 pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
@@ -46,10 +44,10 @@ pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
 pub const PRO_STUDIO_WORKSPACE_WIDGET: &str = "widget.disc-library.pro-studio-workspace";
 /// Relative path to the Professional Mode studio workspace declaration.
 pub const PRO_STUDIO_WORKSPACE_PATH: &str =
-    "design/widgets/widget.disc-library.pro-studio-workspace.decl.json";
+    "design/widgets/widget.disc-library.pro-studio-workspace.dzv3";
 /// Embedded Professional Mode studio workspace declaration.
 pub const PRO_STUDIO_WORKSPACE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.pro-studio-workspace.decl.json");
+    include_str!("../design/widgets/widget.disc-library.pro-studio-workspace.dzv3");
 
 /// Live GUI action commands bound by the Professional Mode studio workspace widget.
 pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
@@ -71,10 +69,10 @@ pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
 pub const SETTINGS_STUDIO_JSON_WIDGET: &str = "widget.disc-library.settings-studio-json";
 /// Relative path to the Studio Settings declaration.
 pub const SETTINGS_STUDIO_JSON_PATH: &str =
-    "design/widgets/widget.disc-library.settings-studio-json.decl.json";
+    "design/widgets/widget.disc-library.settings-studio-json.dzv3";
 /// Embedded Studio Settings declaration.
 pub const SETTINGS_STUDIO_JSON_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.settings-studio-json.decl.json");
+    include_str!("../design/widgets/widget.disc-library.settings-studio-json.dzv3");
 
 /// GUI action commands bound by the Studio Settings widget.
 pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
@@ -96,18 +94,18 @@ pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
 /// Multi-pane Professional Mode studio page surface identity.
 pub const STUDIO_PAGE_ID: &str = "page.disc-library.studio";
 /// Relative path to the studio page declaration.
-pub const STUDIO_PAGE_PATH: &str = "design/pages/page.disc-library.studio.decl.json";
+pub const STUDIO_PAGE_PATH: &str = "design/pages/page.disc-library.studio.dzv3";
 /// Embedded studio page declaration.
 pub const STUDIO_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.studio.decl.json");
+    include_str!("../design/pages/page.disc-library.studio.dzv3");
 
 /// Settings page surface identity hosting studio.json configuration.
 pub const SETTINGS_PAGE_ID: &str = "page.disc-library.settings";
 /// Relative path to the settings page declaration.
-pub const SETTINGS_PAGE_PATH: &str = "design/pages/page.disc-library.settings.decl.json";
+pub const SETTINGS_PAGE_PATH: &str = "design/pages/page.disc-library.settings.dzv3";
 /// Embedded settings page declaration.
 pub const SETTINGS_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.settings.decl.json");
+    include_str!("../design/pages/page.disc-library.settings.dzv3");
 
 /// Required workspace dock layouts in Professional Mode.
 pub const PRO_WORKSPACE_LAYOUTS: [&str; 4] = ["broadcast", "edit_color", "macros", "compact"];
@@ -404,14 +402,10 @@ fn load_shipped_widget(
     widget_id: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    if let Some(path) = resolve_shell_document_path(document_path) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(doc) = validate_declaration(&text, widget_id, commands) {
-                return Ok(doc);
-            }
-        }
-    }
-    embedded()
+    resolve_shell_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_declaration(&text, widget_id, commands).ok())
+        .map_or_else(embedded, Ok)
 }
 
 fn load_shipped_page(
@@ -420,21 +414,14 @@ fn load_shipped_page(
     page_id: &str,
     extra_check: fn(&Value) -> Result<(), BindingError>,
 ) -> Result<Value, BindingError> {
-    if let Some(path) = resolve_shell_document_path(document_path) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(document) = validate_page_declaration(&text, page_id) {
-                if extra_check(&document).is_ok() {
-                    return Ok(document);
-                }
-            }
-        }
-    }
-    embedded()
+    resolve_shell_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_page_declaration(&text, page_id).ok())
+        .filter(|document| extra_check(document).is_ok())
+        .map_or_else(embedded, Ok)
 }
 
-/// Validate all shipped unified studio shell widget and page declarations
-/// (preferring on-disk files when a `design/` tree is shipped beside the
-/// binary, falling back to embedded declarations for relocated binaries).
+/// Validate the studio shell declarations for this surface.
 pub fn validate_shipped_studio_shell() -> Result<(), BindingError> {
     load_shipped_widget(
         STUDIO_HEADER_CHROME_PATH,

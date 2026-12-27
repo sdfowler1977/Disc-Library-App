@@ -1432,12 +1432,12 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 #[test]
 fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest() {
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 48,
-        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio, got {}",
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio + color_scopes, got {}",
         controls.len()
     );
     for expected in [
@@ -1462,10 +1462,11 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
         "live_chapter_markers",
         "recording_pause",
         "whep_studio",
+        "color_scopes",
     ] {
         assert!(
             controls.contains_key(expected),
-            "operations.decl.json missing control {expected}"
+            "operations.dzv3 missing control {expected}"
         );
     }
     let declared = ops["content_digest"].as_str().expect("content_digest");
@@ -1473,7 +1474,7 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.decl.json content_digest mismatch");
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
 }
 
 #[test]
@@ -1563,7 +1564,7 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
     );
     assert_eq!(cal_r["audio_track_count"], 0, "{cal_r}");
 
-    // 2. vhs_restore accepts ALL 4 operations.decl.json field_order choices + uncapped head_switch + boundary jitter/harmonics.
+    // 2. vhs_restore accepts ALL 4 operations.dzv3 field_order choices + uncapped head_switch + boundary jitter/harmonics.
     for (choice, expected_label) in [
         ("auto", "progressive"),
         ("frames", "progressive"),
@@ -2276,7 +2277,7 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     assert_eq!(intake_props["sources"]["items"]["type"], "string");
 
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let intake_fields: Vec<&str> = ops["controls"]["legacy_intake"]["fields"]
         .as_array()
@@ -2286,7 +2287,7 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
         .collect();
     assert!(
         intake_fields.iter().any(|f| f.starts_with("sources:")),
-        "operations.decl.json legacy_intake must declare sources: {intake_fields:?}"
+        "operations.dzv3 legacy_intake must declare sources: {intake_fields:?}"
     );
 
     // Direct MCP arguments form works for legacy_intake with `sources` array,
@@ -3884,12 +3885,12 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
     let stale_widgets = cwd.join("design").join("widgets");
     fs::create_dir_all(&stale_widgets).unwrap();
     fs::write(
-        stale_widgets.join("widget.disc-library.capture-studio.decl.json"),
+        stale_widgets.join("widget.disc-library.capture-studio.dzv3"),
         r#"{"content_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
     )
     .unwrap();
     fs::write(
-        stale_widgets.join("widget.disc-library.vhs-restore.decl.json"),
+        stale_widgets.join("widget.disc-library.vhs-restore.dzv3"),
         r#"{"id":"widget.disc-library.vhs-restore"}"#,
     )
     .unwrap();

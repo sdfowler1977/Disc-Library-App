@@ -40,19 +40,19 @@ use std::collections::BTreeMap;
 
 /// The file the audio mixer declaration is read from.
 pub const AUDIO_MIXER_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.audio-mixer.decl.json";
+    "design/widgets/widget.disc-library.audio-mixer.dzv3";
 
 /// The file the timeline and scopes declaration is read from.
 pub const TIMELINE_SCOPES_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.timeline-scopes.decl.json";
+    "design/widgets/widget.disc-library.timeline-scopes.dzv3";
 
 /// The audio mixer declaration as this tree ships it.
 pub const AUDIO_MIXER_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.audio-mixer.decl.json");
+    include_str!("../design/widgets/widget.disc-library.audio-mixer.dzv3");
 
 /// The timeline and scopes declaration as this tree ships it.
 pub const TIMELINE_SCOPES_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.timeline-scopes.decl.json");
+    include_str!("../design/widgets/widget.disc-library.timeline-scopes.dzv3");
 
 /// The identifier of the audio mixer declaration.
 pub const AUDIO_MIXER_WIDGET_ID: &str = "widget.disc-library.audio-mixer";
@@ -651,7 +651,7 @@ pub const WIDGET_CATALOG_NAME: &str = "slot_catalog.widget";
 pub const WIDGET_CATALOG_SCHEMA: i64 = 2;
 
 /// The source format every widget declaration carries.
-pub const SOURCE_FORMAT: &str = "disc-library.declaration";
+pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 
 // ---------------------------------------------------------------------------
 // The declaration contract

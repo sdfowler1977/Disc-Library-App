@@ -27,9 +27,9 @@
 // The declarations are embedded so the binding and the files cannot drift
 // apart.
 const MODE_SELECTOR_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.mode-selector.decl.json");
+    include_str!("../design/widgets/widget.disc-library.mode-selector.dzv3");
 const MINI_CONTROL_PANEL_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.mini-control-panel.decl.json");
+    include_str!("../design/widgets/widget.disc-library.mini-control-panel.dzv3");
 
 // The product's own mode vocabulary and its saved-value migration, included
 // so the migration tests verify the shipped code rather than a copy of it.
@@ -605,13 +605,13 @@ const WIDGET_CATALOG: [CatalogSlot; 5] = [
 ];
 
 /// The format and identity identifiers the contract fixes.
-const WIDGET_FORMAT: &str = "disc-library.declaration";
+const WIDGET_FORMAT: &str = "dazzle.source.v3";
 const DECLARATION_KIND: &str = "widget";
 const SURFACE_CLASS: &str = "widget";
 const SLOT_CATALOG_ID: &str = "slot_catalog.widget";
 const SLOT_CATALOG_SCHEMA_VERSION: i64 = 2;
-const HOST_FORMAT: &str = "disc-library.host-contract";
-const HOST_ID: &str = "host.disc-library.universal";
+const HOST_FORMAT: &str = "dazzle.universal-host.v1";
+const HOST_ID: &str = "host.dazzle.universal";
 const ROOT_NODE_TYPE: &str = "component.v3.layout.group";
 const ACTION_NODE_TYPE: &str = "component.v3.control.button";
 

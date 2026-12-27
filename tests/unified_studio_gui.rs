@@ -1,4 +1,4 @@
-//! End-to-end tests for the unified Studio GUI shell, Dazzle `.decl.json` widget &
+//! End-to-end tests for the unified Studio GUI shell, Dazzle `.dzv3` widget &
 //! page declarations, full broadcast/NLE/Disc-Library settings union, and
 //! CLI / headless RPC workspace parity.
 

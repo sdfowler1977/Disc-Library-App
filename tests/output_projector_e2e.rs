@@ -2339,7 +2339,7 @@ fn x11_projector_window_closes_cleanly_on_escape_key() {
 }
 
 // ---------------------------------------------------------------------------
-// P0 PNG/BMP decoder round-trip & operations.decl.json merge parity regressions
+// P0 PNG/BMP decoder round-trip & operations.dzv3 merge parity regressions
 // ---------------------------------------------------------------------------
 
 fn crc32_png(kind: &[u8; 4], payload: &[u8]) -> u32 {
@@ -3006,7 +3006,7 @@ fn unrelated_cli_subcommands_never_mutate_output_projector_state() {
 fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
     use sha2::{Digest, Sha256};
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(
@@ -3026,14 +3026,14 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
         "restore_presets",
         "memory_budget",
     ] {
-        assert!(controls.contains_key(key), "operations.decl.json missing control {key}");
+        assert!(controls.contains_key(key), "operations.dzv3 missing control {key}");
     }
     let declared = doc["content_digest"].as_str().expect("content_digest");
     let mut body = doc.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.decl.json canonical content_digest mismatch");
+    assert_eq!(declared, computed, "operations.dzv3 canonical content_digest mismatch");
 }
 
 #[test]

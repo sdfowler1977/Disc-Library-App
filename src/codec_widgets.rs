@@ -4,7 +4,7 @@
 //! The two declarations are `design/widgets/widget.disc-library.hdr-color`
 //! and `design/widgets/widget.disc-library.encoder-telemetry`. Both bind to
 //! the product's one slot catalog (`slot_catalog.widget` schema version 2)
-//! and to the host `host.disc-library.universal`. This module is the binding that
+//! and to the host `host.dazzle.universal`. This module is the binding that
 //! reads them. The library binding's validators carry the format, identity,
 //! slot catalog, stored digest, node structure, slot assignment, action,
 //! neutral versionless label and web projection rules, and this module adds
@@ -51,19 +51,19 @@ pub const HDR_COLOR_WIDGET: &str = "widget.disc-library.hdr-color";
 pub const ENCODER_TELEMETRY_WIDGET: &str = "widget.disc-library.encoder-telemetry";
 
 /// The repository-relative path of the HDR and colour declaration.
-pub const HDR_COLOR_DOCUMENT: &str = "design/widgets/widget.disc-library.hdr-color.decl.json";
+pub const HDR_COLOR_DOCUMENT: &str = "design/widgets/widget.disc-library.hdr-color.dzv3";
 
 /// Embedded HDR and colour widget declaration for relocated single-file execution.
 pub const HDR_COLOR_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.hdr-color.decl.json");
+    include_str!("../design/widgets/widget.disc-library.hdr-color.dzv3");
 
 /// The repository-relative path of the encoder telemetry declaration.
 pub const ENCODER_TELEMETRY_DOCUMENT: &str =
-    "design/widgets/widget.disc-library.encoder-telemetry.decl.json";
+    "design/widgets/widget.disc-library.encoder-telemetry.dzv3";
 
 /// Embedded encoder telemetry widget declaration for relocated single-file execution.
 pub const ENCODER_TELEMETRY_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.encoder-telemetry.decl.json");
+    include_str!("../design/widgets/widget.disc-library.encoder-telemetry.dzv3");
 
 /// The command the colour widget's host answers to: it copies the reported
 /// colour facts to the clipboard.
@@ -879,23 +879,13 @@ fn load_shipped_codec_widget(
     embedded_source: &'static str,
     validator: fn(&Value) -> Result<(), BindingError>,
 ) -> Result<Value, BindingError> {
-    if let Some(path) = resolve_codec_document_path(document_path) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(doc) =
-                parse_and_validate_codec_widget(&path.display().to_string(), &text, validator)
-            {
-                return Ok(doc);
-            }
-        }
-    }
-    parse_and_validate_codec_widget(document_path, embedded_source, validator)
+    resolve_codec_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| parse_and_validate_codec_widget(document_path, &text, validator).ok())
+        .map_or_else(|| parse_and_validate_codec_widget(document_path, embedded_source, validator), Ok)
 }
 
-/// Validate both shipped codec declarations (preferring on-disk files when a
-/// valid `design/` tree is shipped beside the binary, and falling back cleanly
-/// to embedded compile-time declarations when on-disk files are absent,
-/// unreadable, or stale).
-#[allow(dead_code)]
+/// Validate the compiled codec declarations for this widget operation.
 pub fn validate_shipped_codec_declarations() -> Result<(), BindingError> {
     load_shipped_codec_widget(HDR_COLOR_DOCUMENT, HDR_COLOR_SOURCE, validate_hdr_color)?;
     load_shipped_codec_widget(

@@ -2,7 +2,7 @@
 //! scrub and seek transport, frame stepping and the before/after split view.
 //!
 //! The viewport is declared once, in
-//! `design/widgets/viewport.disc-library.preview.decl.json`, and that declaration is
+//! `design/widgets/viewport.disc-library.preview.dzv3`, and that declaration is
 //! what fixes its geometry, its controls and its labels: the numbers and the
 //! control inventory below are read from it, never restated here. The Preview
 //! page keeps one [`PreviewView`], forwards pointer events to it and paints

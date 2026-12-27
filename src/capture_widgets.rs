@@ -24,9 +24,9 @@ use std::{
 use crate::capture;
 
 /// The source format every declaration in the product claims.
-pub const SOURCE_FORMAT: &str = "disc-library.declaration";
+pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The host contract every declaration is read through.
-pub const HOST_FORMAT: &str = "disc-library.host-contract";
+pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// The catalog the capture preview declaration claims.
 pub const VIEWPORT_WIDGET_CATALOG: &str = "slot_catalog.viewport_widget";
 /// The catalog the capture controls declaration claims.
@@ -36,10 +36,10 @@ pub const CATALOG_SCHEMA: i32 = 2;
 
 /// The live capture preview declaration.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.capture.decl.json");
+    include_str!("../design/widgets/viewport.disc-library.capture.dzv3");
 /// The capture controls declaration.
 pub const CONTROLS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-controls.decl.json");
+    include_str!("../design/widgets/widget.disc-library.capture-controls.dzv3");
 
 /// The scene the preview draws the captured picture on.
 pub const SCENE_NODE: &str = "scene.disc-library.capture.viewport";

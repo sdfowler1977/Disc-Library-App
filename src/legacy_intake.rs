@@ -255,7 +255,9 @@ impl LegacyFamily {
 pub enum LegacyCodec {
     /// Digital video tape coding.
     Dv,
-    /// The third generation picture coding of a Flash file.
+    /// Sorenson Spark (FLV1, Flash Video Codec ID 2).
+    Flv1,
+    /// Standard ITU-T H.263 picture coding.
     H263,
     /// The VP6 picture coding of a Flash file.
     Vp6,
@@ -308,6 +310,7 @@ impl LegacyCodec {
     pub fn name(self) -> &'static str {
         match self {
             Self::Dv => "dv",
+            Self::Flv1 => "flv1",
             Self::H263 => "h263",
             Self::Vp6 => "vp6",
             Self::Vp8 => "vp8",
@@ -1507,15 +1510,31 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
                 let is_end_of_seq = matches!(codec_id, 7 | 12) && got >= 2 && prefix[1] == 2;
                 let track = video.get_or_insert_with(|| LegacyVideo {
                     codec: match codec_id {
-                        2 => LegacyCodec::H263,
+                        2 => LegacyCodec::Flv1,
                         4 | 5 => LegacyCodec::Vp6,
                         7 => LegacyCodec::H264,
                         12 => LegacyCodec::Hevc,
                         _ => LegacyCodec::Other,
                     },
-                    label: format!("flv{codec_id}"),
+                    label: if codec_id == 2 {
+                        "flv1".to_owned()
+                    } else {
+                        format!("flv{codec_id}")
+                    },
                     ..LegacyVideo::default()
                 });
+                if codec_id == 2 && track.width == 0 && tag.size > 1 {
+                    let mut hdr_buf = [0u8; 16];
+                    let hdr_got = walker.read_prefix(&tag, &mut hdr_buf)?;
+                    if hdr_got > 1 {
+                        if let Ok(hdr) =
+                            crate::media_pipeline::flv1::parse_flv1_header(&hdr_buf[1..hdr_got])
+                        {
+                            track.width = hdr.width;
+                            track.height = hdr.height;
+                        }
+                    }
+                }
                 if is_sequence_header && codec_id == 7 && track.width == 0 && tag.size <= 1_048_576
                 {
                     budget.reserve(tag.size, "FLV AVC sequence header")?;
@@ -3104,6 +3123,7 @@ fn mkv_video_codec_from_track(codec_id: &str, codec_private: &[u8]) -> (LegacyCo
                 let label = String::from_utf8_lossy(fcc).trim_end().to_owned();
                 let codec = match fcc {
                     b"dvsd" | b"DVSD" | b"dvc " | b"dvcp" | b"dv25" | b"DV25" => LegacyCodec::Dv,
+                    b"FLV1" | b"flv1" => LegacyCodec::Flv1,
                     b"VP6F" | b"VP60" | b"VP61" | b"VP62" => LegacyCodec::Vp6,
                     b"BIKi" | b"BIKf" | b"KB2 " => LegacyCodec::Bink,
                     b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" => LegacyCodec::ProRes,
@@ -4950,6 +4970,7 @@ struct StreamingVideoPlan {
     timescale: u32,
     default_delta: u32,
     first_pts_ticks: u64,
+    media_start_ticks: i64,
     config: Vec<u8>,
     extra_atoms: Vec<u8>,
     write_colr: bool,
@@ -5022,6 +5043,10 @@ fn iso_video_fourcc_checked(
         LegacyCodec::H264 => Ok(*b"avc1"),
         LegacyCodec::Hevc => Ok(*b"hvc1"),
         LegacyCodec::H263 => Ok(*b"s263"),
+        LegacyCodec::Flv1 => Err(format!(
+            "Unsupported video codec \"flv1\" (Sorenson Spark) for {} container (refusing to mislabel FLV1 as s263; use action=\"convert\" to transcode)",
+            if brand == CompatibilityBrand::Mov { "MOV" } else { "MP4" }
+        )),
         LegacyCodec::Mjpeg => Ok(*b"jpeg"),
         LegacyCodec::Dv => Ok(if height == 576 { *b"dvcp" } else { *b"dvc " }),
         LegacyCodec::Mpeg1 => Ok(*b"mp4v"),
@@ -5076,6 +5101,7 @@ fn mkv_video_codec_checked(
         LegacyCodec::H264 => Ok((b"V_MPEG4/ISO/AVC", None)),
         LegacyCodec::Hevc => Ok((b"V_MPEGH/ISO/HEVC", None)),
         LegacyCodec::H263 => Ok((b"V_MPEG4/ISO/ASP", None)),
+        LegacyCodec::Flv1 => Ok((b"V_MS/VFW/FOURCC", Some(*b"FLV1"))),
         LegacyCodec::Vp8 => Ok((b"V_VP8", None)),
         LegacyCodec::Vp9 => Ok((b"V_VP9", None)),
         LegacyCodec::Av1 => Ok((b"V_AV1", None)),
@@ -5126,6 +5152,97 @@ fn mkv_audio_codec_checked(codec: LegacyCodec, webm: bool) -> R<&'static [u8]> {
             other.name()
         )),
     }
+}
+
+/// Strip JPEG `COM` (`0xFF 0xFE`) comment segments and any `APP1..APP15`
+/// segments carrying third-party encoder strings (such as `Lavc...`) from an
+/// MJPEG frame without altering quantization/Huffman tables or image scan data.
+fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let has_com = data.windows(2).any(|w| w == [0xFF, 0xFE]);
+    let has_forbidden = crate::media_pipeline::metadata::FORBIDDEN_STRINGS
+        .iter()
+        .any(|needle| data.windows(needle.len()).any(|w| w == *needle));
+    if !has_com && !has_forbidden {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..2]);
+    let mut pos = 2usize;
+    while pos < data.len() {
+        if data[pos] != 0xFF {
+            out.extend_from_slice(&data[pos..]);
+            break;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            out.push(0xFF);
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            out.push(0xFF);
+            out.push(marker);
+            continue;
+        }
+        if pos + 2 > data.len() {
+            out.push(0xFF);
+            out.push(marker);
+            out.extend_from_slice(&data[pos..]);
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            out.push(0xFF);
+            out.push(marker);
+            out.extend_from_slice(&data[pos..]);
+            break;
+        }
+        let seg_body = &data[pos + 2..pos + seg_len];
+        let drop_segment = marker == 0xFE
+            || ((0xE1..=0xEF).contains(&marker)
+                && crate::media_pipeline::metadata::FORBIDDEN_STRINGS
+                    .iter()
+                    .any(|needle| seg_body.windows(needle.len()).any(|w| w == *needle)));
+        if drop_segment {
+            pos += seg_len;
+            continue;
+        }
+        out.push(0xFF);
+        out.push(marker);
+        out.extend_from_slice(&data[pos..pos + seg_len]);
+        pos += seg_len;
+        if marker == 0xDA {
+            // Copy entropy-coded scan data up to the next non-stuffed, non-RST marker.
+            let scan_start = pos;
+            while pos < data.len() {
+                if data[pos] == 0xFF {
+                    if pos + 1 >= data.len() {
+                        pos = data.len();
+                        break;
+                    }
+                    let next = data[pos + 1];
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                        pos += 2;
+                        continue;
+                    }
+                    if next == 0xFF {
+                        pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+                pos += 1;
+            }
+            out.extend_from_slice(&data[scan_start..pos]);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Build a conforming 40-byte little-endian Windows `BITMAPINFOHEADER` for
@@ -5201,6 +5318,8 @@ fn build_streaming_plan(
         std::collections::BTreeMap::new();
     let mut audio_first_headers: std::collections::BTreeMap<u32, Vec<u8>> =
         std::collections::BTreeMap::new();
+    let mut mkv_mjpeg_lengths: std::collections::BTreeMap<u64, u64> =
+        std::collections::BTreeMap::new();
 
     // Extract existing ISO-BMFF avcC / AudioSpecificConfig when source is MP4/MOV,
     // or Matroska CodecPrivate / AC-3 first headers when source is MKV/WebM/TS/M2TS.
@@ -5224,9 +5343,11 @@ fn build_streaming_plan(
             let mut video_seen = false;
             let mut aidx = 0u32;
             let mut ac3_tracks: Vec<(u32, u64)> = Vec::new();
+            let mut video_track_num: Option<u64> = None;
             for tr in &mkv.tracks {
                 if tr.track_type == 1 && !video_seen {
                     video_seen = true;
+                    video_track_num = Some(tr.track_number);
                     if matches!(tr.codec_id.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC")
                         && !tr.codec_private.is_empty()
                     {
@@ -5240,6 +5361,18 @@ fn build_streaming_plan(
                         ac3_tracks.push((aidx, tr.track_number));
                     }
                     aidx += 1;
+                }
+            }
+            if video_survey.codec == LegacyCodec::Mjpeg {
+                if let Some(vt_num) = video_track_num {
+                    for (blk_idx, blk) in mkv.blocks.iter().enumerate() {
+                        if blk.track_number == vt_num && !blk.data.is_empty() {
+                            mkv_mjpeg_lengths.insert(
+                                blk_idx as u64,
+                                strip_mjpeg_metadata(&blk.data).len() as u64,
+                            );
+                        }
+                    }
                 }
             }
             for (ord, tnum) in ac3_tracks {
@@ -5280,6 +5413,19 @@ fn build_streaming_plan(
     }
 
     let mut flv_file = if located.family == LegacyFamily::Flv {
+        Some(File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?)
+    } else {
+        None
+    };
+    let mut mjpeg_file = if video_survey.codec == LegacyCodec::Mjpeg
+        && !matches!(
+            located.family,
+            LegacyFamily::ProgramStream
+                | LegacyFamily::DvdIfo
+                | LegacyFamily::TransportStream
+                | LegacyFamily::M2ts
+                | LegacyFamily::Matroska
+        ) {
         Some(File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?)
     } else {
         None
@@ -5343,6 +5489,23 @@ fn build_streaming_plan(
                 }
                 if payload_len == 0 {
                     continue;
+                }
+                if video_survey.codec == LegacyCodec::Mjpeg {
+                    if let Some(&clean_len) = mkv_mjpeg_lengths.get(&packet.offset) {
+                        payload_len = clean_len;
+                    } else if let Some(ref mut mf) = mjpeg_file {
+                        let raw_len = payload_len;
+                        let mut frame_buf =
+                            budget.alloc_zeroed(raw_len as usize, "MJPEG COM metadata length probe")?;
+                        mf.seek(SeekFrom::Start(packet.offset + strip_prefix as u64))
+                            .map_err(|e| format!("Cannot seek MJPEG frame: {e}"))?;
+                        let got = read_partial(mf, &mut frame_buf)?;
+                        frame_buf.truncate(got);
+                        let clean_len = strip_mjpeg_metadata(&frame_buf).len() as u64;
+                        drop(frame_buf);
+                        budget.release(raw_len);
+                        payload_len = clean_len;
+                    }
                 }
                 let payload_u32 = u32::try_from(payload_len)
                     .map_err(|_| "Video packet exceeds 4 GiB ISO sample limit")?;
@@ -5471,16 +5634,11 @@ fn build_streaming_plan(
         ) && video_samples.iter().any(|s| s.timestamp_ms.is_some()))
             || (located.family == LegacyFamily::IsoBaseMedia && (is_vfr || has_mp4_ctts))
             || (located.family == LegacyFamily::Matroska && is_vfr);
-        let (timescale, default_delta, first_pts_ticks) =
+        let (timescale, default_delta, first_pts_ticks, media_start_ticks) =
             if let Some(src_ts) = mp4_exact_scale.filter(|_| is_vfr || has_mp4_ctts) {
                 let def = ((u64::from(src_ts) * u64::from(fps.1.max(1)))
                     / u64::from(fps.0.max(1)))
                 .max(1) as u32;
-                let min_pts = video_samples
-                    .iter()
-                    .filter_map(|s| s.pts_ticks)
-                    .min()
-                    .unwrap_or(0);
                 for i in 0..video_samples.len() {
                     let d = if i + 1 < video_samples.len() {
                         match (video_samples[i].dts_ticks, video_samples[i + 1].dts_ticks) {
@@ -5496,29 +5654,35 @@ fn build_streaming_plan(
                     };
                     video_samples[i].duration_ticks = d;
                 }
-                let first_movie_ticks = if min_pts > 0 {
-                    ((min_pts as u128 * u128::from(MOVIE_TIMESCALE) + u128::from(src_ts) / 2)
+                let first_dts = video_samples
+                    .first()
+                    .and_then(|s| s.dts_ticks)
+                    .unwrap_or(0);
+                let mut acc_dts: i64 = 0;
+                let mut min_media_pts: i64 = i64::MAX;
+                for s in &video_samples {
+                    let p = acc_dts.saturating_add(i64::from(s.composition_offset));
+                    if p < min_media_pts {
+                        min_media_pts = p;
+                    }
+                    acc_dts = acc_dts.saturating_add(i64::from(s.duration_ticks));
+                }
+                let media_start = if min_media_pts != i64::MAX && min_media_pts > 0 {
+                    min_media_pts
+                } else {
+                    0
+                };
+                let lead_movie_ticks = if first_dts > 0 {
+                    ((first_dts as u128 * u128::from(MOVIE_TIMESCALE) + u128::from(src_ts) / 2)
                         / u128::from(src_ts)) as u64
                 } else {
                     0
                 };
-                (src_ts, def, first_movie_ticks)
+                (src_ts, def, lead_movie_ticks, media_start)
             } else if has_explicit_ts {
                 let ts = MOVIE_TIMESCALE;
                 let def = ((u64::from(ts) * u64::from(fps.1.max(1))) / u64::from(fps.0.max(1)))
                     .max(1) as u32;
-                let first_pts_ticks = video_samples
-                    .iter()
-                    .filter_map(|s| s.pts_ticks)
-                    .min()
-                    .map(|p| p.max(0) as u64)
-                    .unwrap_or_else(|| {
-                        video_samples
-                            .first()
-                            .and_then(|s| s.timestamp_ms)
-                            .unwrap_or(0)
-                            .saturating_mul(90)
-                    });
                 for i in 0..video_samples.len() {
                     let d = if i + 1 < video_samples.len() {
                         match (
@@ -5546,18 +5710,44 @@ fn build_streaming_plan(
                                 },
                             },
                         }
+                    } else if i > 0 {
+                        video_samples[i - 1].duration_ticks.max(1)
                     } else {
                         def
                     };
                     video_samples[i].duration_ticks = d;
                 }
-                (ts, def, first_pts_ticks)
+                let mut acc_dts: i64 = 0;
+                let mut min_media_pts: i64 = i64::MAX;
+                for s in &video_samples {
+                    let p = acc_dts.saturating_add(i64::from(s.composition_offset));
+                    if p < min_media_pts {
+                        min_media_pts = p;
+                    }
+                    acc_dts = acc_dts.saturating_add(i64::from(s.duration_ticks));
+                }
+                let media_start = if min_media_pts != i64::MAX && min_media_pts > 0 {
+                    min_media_pts
+                } else {
+                    0
+                };
+                let lead_movie_ticks = video_samples
+                    .first()
+                    .and_then(|s| s.dts_ticks.map(|d| d.max(0) as u64))
+                    .unwrap_or_else(|| {
+                        video_samples
+                            .first()
+                            .and_then(|s| s.timestamp_ms)
+                            .unwrap_or(0)
+                            .saturating_mul(90)
+                    });
+                (ts, def, lead_movie_ticks, media_start)
             } else {
                 let (ts, delta) = rational_video_clock(fps);
                 for sample in &mut video_samples {
                     sample.duration_ticks = delta;
                 }
-                (ts, delta, 0u64)
+                (ts, delta, 0u64, 0i64)
             };
         let width = u16::try_from(video_survey.width)
             .ok()
@@ -5576,6 +5766,7 @@ fn build_streaming_plan(
             timescale,
             default_delta,
             first_pts_ticks,
+            media_start_ticks,
             config: video_config,
             extra_atoms: Vec::new(),
             write_colr: false,
@@ -5719,7 +5910,10 @@ fn convert_operation(
             }
             LegacyOutputContainer::Mp4
             | LegacyOutputContainer::HybridMp4
-            | LegacyOutputContainer::Mov => video_codec_src == Some(LegacyCodec::RawYuv),
+            | LegacyOutputContainer::Mov => {
+                matches!(video_codec_src, Some(LegacyCodec::RawYuv | LegacyCodec::Flv1))
+            }
+            LegacyOutputContainer::Mkv => video_codec_src == Some(LegacyCodec::Flv1),
             _ => false,
         };
 
@@ -6248,6 +6442,39 @@ fn decode_source_video_frames(
                 }
             }
         }
+        LegacyCodec::Flv1 => {
+            let mut dec = crate::media_pipeline::flv1::Flv1Decoder::new();
+            for pkt in located.packets.iter().filter(|p| p.kind == PacketKind::Video && p.size > 0) {
+                let raw = reader.read(pkt, pkt.offset, budget)?;
+                let raw_len = raw.len() as u64;
+                let payload = if located.family == LegacyFamily::Flv {
+                    if raw.len() <= 1 || (raw[0] & 0x0F) != 2 {
+                        drop(raw);
+                        budget.release(raw_len);
+                        continue;
+                    }
+                    &raw[1..]
+                } else {
+                    raw.as_slice()
+                };
+                let decoded = dec.decode_frame(payload);
+                drop(raw);
+                budget.release(raw_len);
+                let pic = decoded?;
+                out_w = pic.width;
+                out_h = pic.height;
+                let fbytes = (pic.y.len() + pic.u.len() + pic.v.len()) as u64;
+                budget.reserve(fbytes, "Decoded FLV1 YUV420p frame")?;
+                frames.push(DecodedVideoFrame {
+                    y: pic.y,
+                    u: pic.u,
+                    v: pic.v,
+                    pts_ms: pkt.timestamp_ms,
+                    pts_ticks: pkt.pts_ticks,
+                    timescale: pkt.timescale,
+                });
+            }
+        }
         LegacyCodec::ProRes | LegacyCodec::DnxHr => {
             let codec_hint = if v.codec == LegacyCodec::ProRes {
                 crate::media_pipeline::mezzanine::MezzanineCodec::ProRes422
@@ -6648,6 +6875,11 @@ fn decode_audio_track_to_f32(
         LegacyCodec::Mp2 => {
             let stream: Vec<u8> = raw_packets.iter().flat_map(|p| p.iter().copied()).collect();
             let decoded = crate::media_pipeline::mp2::decode_pcm(&stream)?;
+            Ok((decoded.sample_rate, decoded.channels as u16, decoded.samples))
+        }
+        LegacyCodec::Mp3 => {
+            let stream: Vec<u8> = raw_packets.iter().flat_map(|p| p.iter().copied()).collect();
+            let decoded = crate::disc_mastering::mp3_dec::decode_mp3_bytes(&stream, path)?;
             Ok((decoded.sample_rate, decoded.channels as u16, decoded.samples))
         }
         other => Err(format!(
@@ -7568,19 +7800,48 @@ impl<'a> IsoTrackBuild<'a> {
             .sum::<u64>()
     }
 
-    fn visible_media_ticks(&self) -> u64 {
+    fn composition_end_media_ticks(&self) -> u64 {
         let total = self.total_media_ticks();
+        if !self.is_video
+            || self.sample_composition_offsets.len() != self.sample_durations.len()
+            || !self.sample_composition_offsets.iter().any(|&o| o != 0)
+        {
+            return total;
+        }
+        let mut dts: i64 = 0;
+        let mut max_end: i64 = 0;
+        for (&dur, &ctts) in self
+            .sample_durations
+            .iter()
+            .zip(self.sample_composition_offsets.iter())
+        {
+            let end = dts
+                .saturating_add(i64::from(ctts))
+                .saturating_add(i64::from(dur));
+            if end > max_end {
+                max_end = end;
+            }
+            dts = dts.saturating_add(i64::from(dur));
+        }
+        (max_end.max(0) as u64).max(total)
+    }
+
+    fn visible_media_ticks(&self) -> u64 {
+        let end = self.composition_end_media_ticks();
         if self.media_start_ticks > 0 {
-            total.saturating_sub(self.media_start_ticks as u64)
+            end.saturating_sub(self.media_start_ticks as u64)
         } else {
-            total
+            end
         }
     }
 
     fn visible_movie_ticks(&self) -> u64 {
         let ts = u128::from(self.timescale.max(1));
         let vis = u128::from(self.visible_media_ticks());
-        ((vis * u128::from(MOVIE_TIMESCALE) + ts / 2) / ts) as u64
+        if vis == 0 {
+            return 0;
+        }
+        ((vis * u128::from(MOVIE_TIMESCALE) + ts - 1) / ts) as u64
     }
 
     fn presentation_end_movie_ticks(&self) -> u64 {
@@ -7595,7 +7856,7 @@ fn build_iso_trak(
     use_quicktime_handler: bool,
 ) -> Vec<u8> {
     let timescale = spec.timescale.max(1);
-    let total_media_ticks = spec.total_media_ticks();
+    let total_media_ticks = spec.composition_end_media_ticks();
     let visible_movie_ticks = spec.visible_movie_ticks();
     let track_movie_duration = spec.presentation_end_movie_ticks();
 
@@ -7951,11 +8212,16 @@ fn stream_write_iso_bmff(
             match pkt.kind {
                 PacketKind::Video => {
                     if let Some(vp) = video {
+                        let out_bytes = if vp.codec == LegacyCodec::Mjpeg {
+                            strip_mjpeg_metadata(&raw)
+                        } else {
+                            std::borrow::Cow::Borrowed(raw.as_slice())
+                        };
                         writer
-                            .write_all(&raw)
+                            .write_all(&out_bytes)
                             .map_err(|e| format!("write video packet: {e}"))?;
                         v_offs.push(cursor);
-                        v_sizes.push(raw.len() as u32);
+                        v_sizes.push(out_bytes.len() as u32);
                         let dur = vp
                             .samples
                             .get(v_sample_cursor)
@@ -7964,7 +8230,7 @@ fn stream_write_iso_bmff(
                         v_durs.push(dur);
                         v_keys.push(pkt.keyframe);
                         v_sample_cursor += 1;
-                        cursor = cursor.saturating_add(raw_len);
+                        cursor = cursor.saturating_add(out_bytes.len() as u64);
                     }
                 }
                 PacketKind::Audio => {
@@ -8025,7 +8291,7 @@ fn stream_write_iso_bmff(
                 bits: 0,
                 timescale: vp.timescale,
                 lead_movie_ticks: vp.first_pts_ticks,
-                media_start_ticks: 0,
+                media_start_ticks: vp.media_start_ticks,
                 config: &vp.config,
                 extra_atoms: &vp.extra_atoms,
                 write_colr: vp.write_colr,
@@ -8123,7 +8389,7 @@ fn stream_write_iso_bmff(
                 bits: 0,
                 timescale: vp.timescale,
                 lead_movie_ticks: vp.first_pts_ticks,
-                media_start_ticks: 0,
+                media_start_ticks: vp.media_start_ticks,
                 config: &vp.config,
                 extra_atoms: &vp.extra_atoms,
                 write_colr: vp.write_colr,
@@ -8192,7 +8458,7 @@ fn stream_write_iso_bmff(
                 bits: 0,
                 timescale: vp.timescale,
                 lead_movie_ticks: vp.first_pts_ticks,
-                media_start_ticks: 0,
+                media_start_ticks: vp.media_start_ticks,
                 config: &vp.config,
                 extra_atoms: &vp.extra_atoms,
                 write_colr: vp.write_colr,
@@ -8263,10 +8529,20 @@ fn stream_write_iso_bmff(
             let pkt = &located.packets[s.packet_index];
             let raw = reader.read(pkt, pkt.offset, budget)?;
             let raw_len = raw.len() as u64;
-            let slice = raw
-                .get(s.strip_prefix..s.strip_prefix + s.payload_len as usize)
+            let raw_slice = raw
+                .get(s.strip_prefix..)
                 .ok_or("Video packet truncated while streaming")?;
-            let wres = writer.write_all(slice);
+            let clean = if vp.codec == LegacyCodec::Mjpeg {
+                strip_mjpeg_metadata(raw_slice)
+            } else {
+                let end = s.strip_prefix + s.payload_len as usize;
+                let slice = raw
+                    .get(s.strip_prefix..end)
+                    .ok_or("Video packet truncated while streaming")?;
+                std::borrow::Cow::Borrowed(slice)
+            };
+            let wres = writer.write_all(&clean);
+            drop(clean);
             drop(raw);
             budget.release(raw_len);
             wres.map_err(|e| format!("write video sample: {e}"))?;
@@ -8548,8 +8824,6 @@ fn build_mkv_header(webm: bool) -> Vec<u8> {
 fn build_mkv_info(timecode: Option<&LegacyTimecode>) -> (Vec<u8>, usize) {
     let mut info_body = Vec::new();
     ebml_push_uint(&mut info_body, 0x2AD7_B1, 1_000_000);
-    ebml_push_bytes(&mut info_body, 0x4D80, b"");
-    ebml_push_bytes(&mut info_body, 0x5741, b"");
     ebml_write_id(&mut info_body, 0x4489);
     ebml_write_size(&mut info_body, 8);
     let dur_rel_in_body = info_body.len();
@@ -8677,25 +8951,27 @@ fn stream_write_matroska(
                       buf: &mut Vec<u8>,
                       cstart: &mut u64,
                       copen: &mut bool,
+                      cluster_anchor_ms: u64,
                       ts_ms: u64,
                       track_number: u64,
                       keyframe: bool,
                       payload: &[u8]|
      -> R<()> {
+        let rel_check = (ts_ms as i64) - (*cstart as i64);
         if *copen
-            && (ts_ms.saturating_sub(*cstart) >= MKV_MAX_CLUSTER_MS
+            && (rel_check >= MKV_MAX_CLUSTER_MS as i64
+                || rel_check < -(MKV_MAX_CLUSTER_MS as i64)
                 || buf.len().saturating_add(payload.len()) > MKV_MAX_CLUSTER_BYTES)
         {
             flush_cluster(w, buf, copen)?;
         }
         if !*copen {
-            *cstart = ts_ms;
-            ebml_push_uint(buf, 0xE7, ts_ms);
+            *cstart = cluster_anchor_ms.min(ts_ms);
+            ebml_push_uint(buf, 0xE7, *cstart);
             *copen = true;
         }
-        let rel = ts_ms
-            .saturating_sub(*cstart)
-            .min(i16::MAX as u64) as i16;
+        let rel = ((ts_ms as i64) - (*cstart as i64))
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
         let mut block = Vec::with_capacity(4 + payload.len());
         block.extend_from_slice(&ebml_track_vint(track_number));
         block.extend_from_slice(&rel.to_be_bytes());
@@ -8703,6 +8979,12 @@ fn stream_write_matroska(
         block.extend_from_slice(payload);
         buf.extend_from_slice(&ebml_elem(0xA3, &block));
         Ok(())
+    };
+
+    let sample_ticks_to_ms = |ticks: Option<i128>, scale: Option<u32>| -> Option<u64> {
+        let t = ticks?;
+        let denom = f64::from(scale.unwrap_or(MOVIE_TIMESCALE).max(1));
+        Some(((t as f64) * 1000.0 / denom).round().max(0.0) as u64)
     };
 
     if reader.is_sequential() {
@@ -8722,24 +9004,36 @@ fn stream_write_matroska(
             match pkt.kind {
                 PacketKind::Video => {
                     if let (Some(vp), Some(tnum)) = (video, video_track_number) {
-                        let ts_ms = pkt.timestamp_ms.unwrap_or_else(|| {
+                        let fallback_ms = pkt.timestamp_ms.unwrap_or_else(|| {
                             ((v_ticks as f64) * 1000.0 / f64::from(vp.timescale.max(1)))
                                 .round() as u64
                         });
+                        let pts_ms =
+                            sample_ticks_to_ms(pkt.pts_ticks, pkt.timescale).unwrap_or(fallback_ms);
+                        let dts_ms =
+                            sample_ticks_to_ms(pkt.dts_ticks, pkt.timescale).unwrap_or(fallback_ms);
                         v_ticks = v_ticks.saturating_add(u64::from(vp.default_delta));
-                        let end_ms =
-                            (v_ticks as f64) * 1000.0 / f64::from(vp.timescale.max(1));
+                        let end_ms = (pts_ms as f64)
+                            + (f64::from(vp.default_delta) * 1000.0
+                                / f64::from(vp.timescale.max(1)));
                         max_duration_ms = max_duration_ms.max(end_ms);
+                        let clean = if vp.codec == LegacyCodec::Mjpeg {
+                            strip_mjpeg_metadata(&raw)
+                        } else {
+                            std::borrow::Cow::Borrowed(raw.as_slice())
+                        };
                         let r = push_block(
                             &mut writer,
                             &mut cluster_buf,
                             &mut cluster_start,
                             &mut cluster_open,
-                            ts_ms,
+                            dts_ms,
+                            pts_ms,
                             tnum,
                             pkt.keyframe,
-                            &raw,
+                            &clean,
                         );
+                        drop(clean);
                         drop(raw);
                         budget.release(raw_len);
                         r?;
@@ -8753,9 +9047,9 @@ fn stream_write_matroska(
                     if let Some(&idx) = audio_track_pos.get(&tid) {
                         let ap = &audios[idx];
                         let sr = f64::from(ap.sample_rate.max(1));
-                        let ts_base = pkt.timestamp_ms.unwrap_or_else(|| {
-                            ((a_ticks[idx] as f64) * 1000.0 / sr).round() as u64
-                        });
+                        let ts_base = sample_ticks_to_ms(pkt.pts_ticks, pkt.timescale)
+                            .or(pkt.timestamp_ms)
+                            .unwrap_or_else(|| ((a_ticks[idx] as f64) * 1000.0 / sr).round() as u64);
                         let ts_ms = (ts_base as i64 + ap.resync_ms).max(0) as u64;
                         let dur = audio_sample_duration_ticks(
                             ap.codec,
@@ -8773,6 +9067,7 @@ fn stream_write_matroska(
                             &mut cluster_start,
                             &mut cluster_open,
                             ts_ms,
+                            ts_ms,
                             audio_numbers[idx],
                             true,
                             &raw,
@@ -8788,20 +9083,32 @@ fn stream_write_matroska(
             }
         }
     } else {
-        // Build lightweight presentation-ordered schedule (no payload bytes in RAM!).
-        let mut schedule: Vec<(u64, usize, u64, SampleIndex)> = Vec::new();
+        // Build lightweight decode-ordered schedule carrying exact PTS for SimpleBlocks
+        // (no payload bytes in RAM!). Video packets stay in decode order (DTS) so B-frame
+        // streams decode cleanly while each Matroska SimpleBlock carries true presentation PTS.
+        let mut schedule: Vec<(u64, usize, u64, u64, SampleIndex)> = Vec::new();
         let mut order = 0usize;
         if let (Some(vp), Some(tnum)) = (video, video_track_number) {
             let mut acc_ticks = 0u64;
             let ts_denom = f64::from(vp.timescale.max(1));
             for &s in &vp.samples {
-                let ts_ms = s
+                let fallback_ms = s
                     .timestamp_ms
                     .unwrap_or_else(|| ((acc_ticks as f64) * 1000.0 / ts_denom).round() as u64);
+                let dts_ms = sample_ticks_to_ms(s.dts_ticks, s.timescale).unwrap_or(fallback_ms);
+                let pts_ms = sample_ticks_to_ms(s.pts_ticks, s.timescale).unwrap_or_else(|| {
+                    if s.composition_offset != 0 {
+                        let cto_ms = (f64::from(s.composition_offset) * 1000.0 / ts_denom).round()
+                            as i64;
+                        (dts_ms as i64 + cto_ms).max(0) as u64
+                    } else {
+                        fallback_ms
+                    }
+                });
                 acc_ticks = acc_ticks.saturating_add(u64::from(s.duration_ticks));
-                let end_ms = ts_ms as f64 + (f64::from(s.duration_ticks) * 1000.0 / ts_denom);
+                let end_ms = pts_ms as f64 + (f64::from(s.duration_ticks) * 1000.0 / ts_denom);
                 max_duration_ms = max_duration_ms.max(end_ms);
-                schedule.push((ts_ms, order, tnum, s));
+                schedule.push((dts_ms, order, tnum, pts_ms, s));
                 order += 1;
             }
         }
@@ -8810,36 +9117,49 @@ fn stream_write_matroska(
             let mut acc_ticks = 0u64;
             let sr = f64::from(ap.sample_rate.max(1));
             for &s in &ap.samples {
-                let ts_base = s
-                    .timestamp_ms
+                let ts_base = sample_ticks_to_ms(s.pts_ticks, s.timescale)
+                    .or(s.timestamp_ms)
                     .unwrap_or_else(|| ((acc_ticks as f64) * 1000.0 / sr).round() as u64);
                 let ts_ms = (ts_base as i64 + ap.resync_ms).max(0) as u64;
                 acc_ticks = acc_ticks.saturating_add(u64::from(s.duration_ticks));
                 let end_ms = ts_ms as f64 + (f64::from(s.duration_ticks) * 1000.0 / sr);
                 max_duration_ms = max_duration_ms.max(end_ms);
-                schedule.push((ts_ms, order, tnum, s));
+                schedule.push((ts_ms, order, tnum, ts_ms, s));
                 order += 1;
             }
         }
-        schedule.sort_by_key(|&(ts, ord, _, _)| (ts, ord));
+        schedule.sort_by_key(|&(dts, ord, _, _, _)| (dts, ord));
 
-        for (ts_ms, _, tnum, s) in schedule {
+        for (dts_ms, _, tnum, pts_ms, s) in schedule {
             let pkt = &located.packets[s.packet_index];
             let raw = reader.read(pkt, pkt.offset, budget)?;
             let raw_len = raw.len() as u64;
-            let slice = raw
-                .get(s.strip_prefix..s.strip_prefix + s.payload_len as usize)
-                .ok_or("Packet truncated while streaming Matroska")?;
+            let is_mjpeg_video = video
+                .zip(video_track_number)
+                .is_some_and(|(vp, vt)| vt == tnum && vp.codec == LegacyCodec::Mjpeg);
+            let clean = if is_mjpeg_video {
+                let raw_slice = raw
+                    .get(s.strip_prefix..)
+                    .ok_or("Packet truncated while streaming Matroska")?;
+                strip_mjpeg_metadata(raw_slice)
+            } else {
+                let slice = raw
+                    .get(s.strip_prefix..s.strip_prefix + s.payload_len as usize)
+                    .ok_or("Packet truncated while streaming Matroska")?;
+                std::borrow::Cow::Borrowed(slice)
+            };
             let r = push_block(
                 &mut writer,
                 &mut cluster_buf,
                 &mut cluster_start,
                 &mut cluster_open,
-                ts_ms,
+                dts_ms,
+                pts_ms,
                 tnum,
                 s.keyframe,
-                slice,
+                &clean,
             );
+            drop(clean);
             drop(raw);
             budget.release(raw_len);
             r?;

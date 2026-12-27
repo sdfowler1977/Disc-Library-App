@@ -1293,7 +1293,7 @@ fn batch_intake_preserves_good_files_and_recovers_after_refusal() {
     // or keep the local interoperability server from starting.
     let widgets = data.join("design/widgets");
     fs::create_dir_all(&widgets).unwrap();
-    fs::write(widgets.join("widget.disc-library.vhs-restore.decl.json"), "{}").unwrap();
+    fs::write(widgets.join("widget.disc-library.vhs-restore.dzv3"), "{}").unwrap();
     let request = json!({"action":"inspect", "source":dv, "sources":[missing, avi]});
     let survey = intake_cli(&data, request.clone());
     assert_eq!(survey["sources"], 3);
@@ -1335,7 +1335,7 @@ fn intake_writes_are_exclusive_and_never_redirect_a_batch() {
 
 #[test]
 fn operations_widget_declares_legacy_intake_with_valid_digest() {
-    let text = include_str!("../design/widgets/widget.disc-library.operations.decl.json");
+    let text = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let mut document: Value = serde_json::from_str(text).expect("the operations widget is JSON");
     let stored = document["content_digest"]
         .as_str()
@@ -3178,10 +3178,10 @@ fn audit_p1_02_corrupt_design_dir_does_not_block_production_cli_or_codec_ops() {
     fs::create_dir_all(&bad_widgets).unwrap();
     // Place deliberately broken widget declarations in cwd/design/widgets.
     for name in [
-        "widget.disc-library.hdr-color.decl.json",
-        "widget.disc-library.encoder-telemetry.decl.json",
-        "widget.disc-library.capture-studio.decl.json",
-        "widget.disc-library.drive-health.decl.json",
+        "widget.disc-library.hdr-color.dzv3",
+        "widget.disc-library.encoder-telemetry.dzv3",
+        "widget.disc-library.capture-studio.dzv3",
+        "widget.disc-library.drive-health.dzv3",
     ] {
         fs::write(bad_widgets.join(name), "{ broken declaration json").unwrap();
     }
@@ -3761,5 +3761,564 @@ fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
         ts_conv["video_packets"],
         json!(3),
         "TS H.264 Annex-B transcode must decode all 3 frames, not just frame 0: {ts_conv}"
+    );
+}
+
+#[test]
+fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
+    use disc_library::media_pipeline::flv1::{encode_flv1_inter_frame, encode_flv1_intra_frame};
+    use disc_library::media_pipeline::h264::BaselineH264Decoder;
+    use disc_library::media_pipeline::metadata::verify_clean_metadata;
+    use disc_library::media_pipeline::mkv;
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    let scratch = Scratch::new("bar88-flv1");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_settings(&data);
+
+    // Build a real Sorenson Spark (FLV1, codec ID 2, version 1) 64x48 stream with
+    // NO onMetaData dimensions so width/height MUST come from the FLV1 picture header!
+    let (w, h) = (64usize, 48usize);
+    let mut y = vec![0u8; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            y[row * w + col] = if col < 32 { 64 } else { 192 };
+        }
+    }
+    let u = vec![96u8; (w / 2) * (h / 2)];
+    let v = vec![160u8; (w / 2) * (h / 2)];
+
+    let f0 = encode_flv1_intra_frame(w, h, &y, &u, &v, 1, 0, 8);
+    let f1 = encode_flv1_inter_frame(w, h, 1, 1, 8, 0, 0, 4); // P-frame with TCOEF escape residual
+    let f2 = encode_flv1_inter_frame(w, h, 1, 2, 8, 0, 0, 0); // Skipped P-frame
+
+    let mut flv = flv_header();
+    for (idx, (key, payload)) in [(true, &f0), (false, &f1), (false, &f2)].iter().enumerate() {
+        let mut tag = Vec::with_capacity(1 + payload.len());
+        tag.push(if *key { 0x12 } else { 0x22 }); // FLV1 (codec ID 2)
+        tag.extend_from_slice(payload);
+        flv.extend_from_slice(&flv_tag(9, (idx as u32) * 40, &tag));
+    }
+    // Add 44.1 kHz 16-bit mono PCM audio tags (FLV sound format 3 = little-endian PCM).
+    let pcm_chunk: Vec<u8> = (0..1764i16)
+        .flat_map(|i| ((i.wrapping_mul(197) % 12000) as i16).to_le_bytes())
+        .collect();
+    for idx in 0..3u32 {
+        let mut atag = Vec::with_capacity(1 + pcm_chunk.len());
+        atag.push(0x3E); // format=3 (PCM LE), rate=3 (44.1kHz), size=1 (16-bit), mono=0
+        atag.extend_from_slice(&pcm_chunk);
+        flv.extend_from_slice(&flv_tag(8, idx * 40, &atag));
+    }
+
+    let flv_path = scratch.path().join("sorenson_spark.flv");
+    fs::write(&flv_path, &flv).unwrap();
+
+    // 1. Probe MUST report codec="flv1" (NOT "h263") and exact 64x48 dimensions (NOT 0x0).
+    let probe = intake_cli(
+        &data,
+        json!({"action": "probe", "source": flv_path.display().to_string()}),
+    );
+    assert_eq!(probe["video"]["codec"], json!("flv1"), "FLV codec 2 must probe as flv1: {probe}");
+    assert_eq!(probe["video"]["width"], json!(64), "FLV1 width must come from picture header: {probe}");
+    assert_eq!(probe["video"]["height"], json!(48), "FLV1 height must come from picture header: {probe}");
+
+    // 2. Remux FLV1 -> MP4 and MOV MUST be refused cleanly (never mislabeled as s263).
+    for ext in ["mp4", "mov"] {
+        let out = scratch.path().join(format!("remux_refused.{ext}"));
+        let err = intake_cli_fails(
+            &data,
+            json!({
+                "action": "remux",
+                "source": flv_path.display().to_string(),
+                "output": out.display().to_string(),
+            }),
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("flv1") || err.to_ascii_lowercase().contains("s263"),
+            "FLV1 remux to {ext} must explain refusal honestly: {err}"
+        );
+        assert!(!out.exists(), "refused FLV1 remux must not leave a file behind");
+    }
+
+    // 3. Remux FLV1 -> MKV MUST use V_MS/VFW/FOURCC with FLV1 BITMAPINFOHEADER (NOT V_MPEG4/ISO/ASP) and 64x48!
+    let remux_mkv = scratch.path().join("flv1_remux.mkv");
+    let _remux_res = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": flv_path.display().to_string(),
+            "output": remux_mkv.display().to_string(),
+        }),
+    );
+    let remux_mkv_bytes = fs::read(&remux_mkv).unwrap();
+    verify_clean_metadata(&remux_mkv_bytes).expect("FLV1 remux MKV must have clean metadata");
+    let parsed_remux = mkv::read_mkv_media(&remux_mkv).expect("parse FLV1 remux MKV");
+    let rv = parsed_remux
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("MKV video track");
+    assert_eq!(rv.codec_id, "V_MS/VFW/FOURCC", "MKV remux must NOT mislabel FLV1 as V_MPEG4/ISO/ASP");
+    assert_eq!(rv.codec_private.get(16..20), Some(b"FLV1".as_slice()));
+    assert_eq!((rv.width, rv.height), (64, 48));
+
+    // 4. Convert FLV1 -> MP4, MOV, MKV, and WebM MUST transcode cleanly into decodable 64x48 bitstreams!
+    for ext in ["mp4", "mov"] {
+        let out = scratch.path().join(format!("flv1_conv.{ext}"));
+        let res = intake_cli(
+            &data,
+            json!({
+                "action": "convert",
+                "source": flv_path.display().to_string(),
+                "output": out.display().to_string(),
+            }),
+        );
+        assert_eq!(res["transcoded"], json!(true), "FLV1 convert to {ext} must transcode: {res}");
+        assert_eq!(res["video_packets"], json!(3));
+        let bytes = fs::read(&out).unwrap();
+        verify_clean_metadata(&bytes).expect("FLV1 converted ISO output must have clean metadata");
+        assert!(!bytes.windows(4).any(|w| w == b"s263"), "{ext} must never carry s263 for FLV1");
+        let tracks = read_tracks(&out).expect("read converted ISO tracks");
+        let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(vt.codec, "avc1");
+        assert_eq!((vt.width, vt.height), (64, 48));
+        assert_eq!(vt.sizes.len(), 3);
+        let mut dec = BaselineH264Decoder::from_avcc(&vt.avcc_record)
+            .expect("converted FLV1 avcC must initialize H.264 decoder");
+        let mut decoded_luma0 = Vec::new();
+        for (&off, &sz) in vt.offsets.iter().zip(vt.sizes.iter()) {
+            let sample = &bytes[off as usize..(off as usize + sz as usize)];
+            let pic = dec
+                .decode_avcc_sample(sample)
+                .expect("every transcoded FLV1 H.264 sample must decode cleanly");
+            assert_eq!((dec.width(), dec.height()), (64, 48));
+            decoded_luma0.push(pic.y[0]);
+            assert!(
+                pic.y[40] > pic.y[0] + 60,
+                "left/right luma gradient must survive FLV1->H.264 decode: left={} right={}",
+                pic.y[0],
+                pic.y[40]
+            );
+        }
+        assert!(
+            decoded_luma0[1] > decoded_luma0[0] + 4,
+            "P-frame residual brightening must survive FLV1->H.264 transcode: {decoded_luma0:?}"
+        );
+    }
+
+    // MKV convert -> H.264
+    let conv_mkv = scratch.path().join("flv1_conv.mkv");
+    let mkv_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": flv_path.display().to_string(),
+            "output": conv_mkv.display().to_string(),
+        }),
+    );
+    assert_eq!(mkv_res["transcoded"], json!(true));
+    assert_eq!(mkv_res["video_packets"], json!(3));
+    let mkv_bytes = fs::read(&conv_mkv).unwrap();
+    verify_clean_metadata(&mkv_bytes).expect("FLV1 converted MKV must have clean metadata");
+    let parsed_mkv = mkv::read_mkv_media(&conv_mkv).expect("parse converted MKV");
+    let mv = parsed_mkv
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("MKV video track");
+    assert_eq!(mv.codec_id, "V_MPEG4/ISO/AVC");
+    assert_eq!((mv.width, mv.height), (64, 48));
+    let mut mdec = BaselineH264Decoder::from_avcc(&mv.codec_private).expect("MKV avcC");
+    let vblocks: Vec<_> = parsed_mkv
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == mv.track_number)
+        .collect();
+    assert_eq!(vblocks.len(), 3);
+    for blk in &vblocks {
+        mdec.decode_avcc_sample(&blk.data)
+            .expect("MKV converted FLV1 sample must decode cleanly");
+    }
+
+    // WebM convert -> VP8 + Vorbis
+    let conv_webm = scratch.path().join("flv1_conv.webm");
+    let webm_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": flv_path.display().to_string(),
+            "output": conv_webm.display().to_string(),
+        }),
+    );
+    assert_eq!(webm_res["transcoded"], json!(true));
+    assert_eq!(webm_res["video_packets"], json!(3));
+    let webm_bytes = fs::read(&conv_webm).unwrap();
+    verify_clean_metadata(&webm_bytes).expect("FLV1 converted WebM must have clean metadata");
+    let parsed_webm = mkv::read_mkv_media(&conv_webm).expect("parse converted WebM");
+    let wv = parsed_webm
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("WebM video track");
+    assert_eq!(wv.codec_id, "V_VP8");
+    assert_eq!((wv.width, wv.height), (64, 48));
+    let wblocks: Vec<_> = parsed_webm
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == wv.track_number)
+        .collect();
+    assert_eq!(wblocks.len(), 3);
+    for blk in &wblocks {
+        assert!(blk.data.len() >= 10, "VP8 keyframe must carry 10-byte uncompressed header");
+        assert_eq!(&blk.data[3..6], &[0x9D, 0x01, 0x2A], "VP8 keyframe sync code");
+        let vp8_w = u16::from_le_bytes([blk.data[6], blk.data[7]]) & 0x3FFF;
+        let vp8_h = u16::from_le_bytes([blk.data[8], blk.data[9]]) & 0x3FFF;
+        assert_eq!((vp8_w, vp8_h), (64, 48), "VP8 frame header dimensions must match 64x48");
+    }
+}
+
+#[test]
+fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
+    use disc_library::media_pipeline::h264::RealH264Encoder;
+    use disc_library::media_pipeline::mkv;
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    let scratch = Scratch::new("bar88-flv-bframes");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_settings(&data);
+
+    // 10-frame 30 fps H.264 FLV with 2-frame B-frame reorder delay (identical to x264 -bf 2):
+    //   DTS (ms): [0, 33, 67, 100, 133, 167, 200, 233, 267, 300]
+    //   CTO (ms): [67, 133, 33, 33, 133, 33, 33, 133, 33, 33]
+    //   PTS (ms): [67, 167, 100, 133, 267, 200, 233, 367, 300, 333]
+    // Previously, MP4/MOV emitted an empty edit of 67ms + media_time=0..333ms which DROPPED
+    // the last 2 frames (PTS 333ms and 367ms), and MKV wrote DTS [0, 33, 67...] instead of PTS!
+    let schedule_dts_cto: [(u32, i32, bool); 10] = [
+        (0, 67, true),
+        (33, 133, false),
+        (67, 33, false),
+        (100, 33, false),
+        (133, 133, false),
+        (167, 33, false),
+        (200, 33, false),
+        (233, 133, false),
+        (267, 33, false),
+        (300, 33, false),
+    ];
+    let expected_pts_ms: Vec<u64> = schedule_dts_cto
+        .iter()
+        .map(|&(dts, cto, _)| (i64::from(dts) + i64::from(cto)) as u64)
+        .collect();
+
+    let avcc = RealH264Encoder::new(160, 96, 30, 1500).avcc_record();
+    let mut flv = flv_header();
+    flv.extend_from_slice(&flv_tag(18, 0, &build_metadata(0.333, 160, 96, 30.0)));
+    let mut seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq.extend_from_slice(&avcc);
+    flv.extend_from_slice(&flv_tag(9, 0, &seq));
+    flv.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x11, 0x88])); // 48 kHz mono AAC
+
+    for (idx, &(dts, cto, key)) in schedule_dts_cto.iter().enumerate() {
+        let c = (cto as u32) & 0x00FF_FFFF;
+        let payload = vec![
+            if key { 0x17 } else { 0x27 },
+            0x01,
+            ((c >> 16) & 0xFF) as u8,
+            ((c >> 8) & 0xFF) as u8,
+            (c & 0xFF) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x03,
+            if key { 0x65 } else { 0x41 },
+            0x88,
+            idx as u8,
+        ];
+        flv.extend_from_slice(&flv_tag(9, dts, &payload));
+    }
+    for aidx in 0..4u32 {
+        flv.extend_from_slice(&flv_tag(8, aidx * 21, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
+    }
+
+    let flv_path = scratch.path().join("h264_bframes_10.flv");
+    fs::write(&flv_path, &flv).unwrap();
+
+    // 1. MP4 and MOV: all 10 frames preserved, valid ctts, and elst window covers ALL 10 frames
+    //    (including the final 2 reordered frames at PTS 333ms and 367ms) with monotonic PTS!
+    for ext in ["mp4", "mov"] {
+        let out = scratch.path().join(format!("bframes_10.{ext}"));
+        let res = intake_cli(
+            &data,
+            json!({
+                "action": "convert",
+                "source": flv_path.display().to_string(),
+                "output": out.display().to_string(),
+            }),
+        );
+        assert_eq!(res["video_packets"], json!(10), "{ext} must preserve all 10 frames: {res}");
+        let bytes = fs::read(&out).unwrap();
+        let tracks = read_tracks(&out).expect("read ISO tracks");
+        let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(vt.sizes.len(), 10, "{ext} stsz must have all 10 video frames");
+        assert_eq!(vt.composition_offsets.len(), 10, "{ext} ctts must cover all 10 frames");
+        let expected_ctts: Vec<i32> = schedule_dts_cto.iter().map(|&(_, cto, _)| cto * 90).collect();
+        assert_eq!(vt.composition_offsets, expected_ctts);
+
+        // Parse video elst box body (find_iso_boxes strips the 8-byte size+type header:
+        // body[0] = version, body[4..8] = entry_count, then v1 entries of 8+8+4 bytes).
+        let elsts = find_iso_boxes(&bytes, b"elst");
+        assert!(!elsts.is_empty(), "{ext} must write elst to align positive B-frame ctts");
+        let elst = elsts[0];
+        let version = elst[0];
+        let entry_count = u32::from_be_bytes([elst[4], elst[5], elst[6], elst[7]]);
+        assert_eq!(
+            entry_count, 1,
+            "{ext} with DTS=0 and positive B-frame ctts must emit 1 media edit (no bogus empty edit)"
+        );
+        let (seg_dur, media_time) = if version == 1 {
+            (
+                u64::from_be_bytes(elst[8..16].try_into().unwrap()),
+                i64::from_be_bytes(elst[16..24].try_into().unwrap()),
+            )
+        } else {
+            (
+                u64::from(u32::from_be_bytes(elst[8..12].try_into().unwrap())),
+                i64::from(i32::from_be_bytes(elst[12..16].try_into().unwrap())),
+            )
+        };
+        assert_eq!(media_time, 67 * 90, "{ext} elst media_time must equal min_pts (67ms @ 90kHz)");
+
+        // Verify ALL 10 frames' media PTS fall strictly inside [media_time, media_time + seg_dur),
+        // proving ZERO frames are dropped at the end!
+        let mut dts_ticks: i64 = 0;
+        let mut presented_pts: Vec<i64> = Vec::with_capacity(10);
+        for (&dur, &ctts) in vt.sample_durations.iter().zip(vt.composition_offsets.iter()) {
+            let pts = dts_ticks + i64::from(ctts);
+            assert!(
+                pts >= media_time && pts < media_time + seg_dur as i64,
+                "{ext} frame PTS {pts} fell outside elst window [{media_time}, {}) (dropped frame!)",
+                media_time + seg_dur as i64
+            );
+            presented_pts.push(pts - media_time);
+            dts_ticks += i64::from(dur);
+        }
+        presented_pts.sort();
+        assert_eq!(presented_pts.len(), 10);
+        assert_eq!(presented_pts[0], 0, "{ext} first displayed frame must map to movie PTS 0");
+        for win in presented_pts.windows(2) {
+            assert!(
+                win[1] > win[0],
+                "{ext} presentation PTS must be strictly monotonic: {presented_pts:?}"
+            );
+        }
+    }
+
+    // 2. MKV: all 10 frames preserved in decode order AND SimpleBlock timestamps carry PTS (not DTS),
+    //    yielding strictly monotonic presentation timestamps once reordered!
+    let out_mkv = scratch.path().join("bframes_10.mkv");
+    let mkv_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": flv_path.display().to_string(),
+            "output": out_mkv.display().to_string(),
+        }),
+    );
+    assert_eq!(mkv_res["video_packets"], json!(10));
+    let mkv_bytes = fs::read(&out_mkv).unwrap();
+    disc_library::media_pipeline::metadata::verify_clean_metadata(&mkv_bytes)
+        .expect("B-frame MKV must have clean metadata");
+    let parsed = mkv::read_mkv_media(&out_mkv).expect("parse B-frame MKV");
+    let vt = parsed
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("MKV video track");
+    let vblocks: Vec<_> = parsed
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == vt.track_number)
+        .collect();
+    assert_eq!(vblocks.len(), 10, "MKV must preserve all 10 video frames");
+    let block_ts: Vec<u64> = vblocks.iter().map(|b| b.pts_ms).collect();
+    assert_eq!(
+        block_ts, expected_pts_ms,
+        "MKV SimpleBlock timestamps MUST carry presentation PTS (not decode-time DTS)"
+    );
+    // Verify decode-order payload tags stayed intact (0..10) so H.264 decoder sees decode order!
+    let payload_ids: Vec<u8> = vblocks.iter().map(|b| *b.data.last().unwrap()).collect();
+    assert_eq!(payload_ids, (0..10u8).collect::<Vec<_>>());
+    // Sorted presentation timestamps are 10 unique strictly monotonic values.
+    let mut sorted_pts = block_ts.clone();
+    sorted_pts.sort();
+    for win in sorted_pts.windows(2) {
+        assert!(win[1] > win[0], "MKV reordered PTS must be strictly monotonic: {sorted_pts:?}");
+    }
+}
+
+#[test]
+fn bar_audit_88_mjpeg_lavc_strip_and_radio_podcast_defaults_e2e() {
+    use disc_library::media_pipeline::metadata::verify_clean_metadata;
+    use disc_library::media_pipeline::mkv;
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    let scratch = Scratch::new("bar88-mjpeg-radio");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_settings(&data);
+
+    // 1. Construct an AVI with MJPEG frames carrying a JPEG COM (0xFF 0xFE) "Lavc60.31.102" leak.
+    let lavc_comment = b"Lavc60.31.102\0";
+    let mut dirty_jpeg = vec![0xFF, 0xD8]; // SOI
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xFE]); // COM marker
+    dirty_jpeg.extend_from_slice(&((lavc_comment.len() + 2) as u16).to_be_bytes());
+    dirty_jpeg.extend_from_slice(lavc_comment);
+    // Minimal APP0 + SOS + EOI so the JPEG structure is valid and identifiable.
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+    dirty_jpeg.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+    dirty_jpeg.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0xFF, 0xD9]);
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes()); // 25 fps
+    avih[16..20].copy_from_slice(&2u32.to_le_bytes()); // 2 frames
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes()); // 1 stream
+    avih[32..36].copy_from_slice(&64u32.to_le_bytes()); // width
+    avih[36..40].copy_from_slice(&48u32.to_le_bytes()); // height
+    let mut strh = vec![0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"MJPG");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes()); // scale
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes()); // rate
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes()); // length
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&64i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&48i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"MJPG");
+    let mut strl_body = Vec::new();
+    strl_body.extend_from_slice(&riff_chunk(b"strh", &strh));
+    strl_body.extend_from_slice(&riff_chunk(b"strf", &strf));
+    let mut hdrl_body = Vec::new();
+    hdrl_body.extend_from_slice(&riff_chunk(b"avih", &avih));
+    hdrl_body.extend_from_slice(&riff_list(b"strl", &strl_body));
+
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    for _ in 0..2 {
+        let rel_off = (movi_body.len() + 4) as u32;
+        movi_body.extend_from_slice(&riff_chunk(b"00dc", &dirty_jpeg));
+        idx1_body.extend_from_slice(&riff_index_entry(
+            b"00dc",
+            true,
+            rel_off,
+            dirty_jpeg.len() as u32,
+        ));
+    }
+    let mut avi_body = Vec::new();
+    avi_body.extend_from_slice(b"AVI ");
+    avi_body.extend_from_slice(&riff_list(b"hdrl", &hdrl_body));
+    avi_body.extend_from_slice(&riff_list(b"movi", &movi_body));
+    avi_body.extend_from_slice(&riff_chunk(b"idx1", &idx1_body));
+    let mut avi = Vec::new();
+    avi.extend_from_slice(b"RIFF");
+    avi.extend_from_slice(&(avi_body.len() as u32).to_le_bytes());
+    avi.extend_from_slice(&avi_body);
+
+    let avi_path = scratch.path().join("mjpeg_lavc.avi");
+    fs::write(&avi_path, &avi).unwrap();
+    assert!(
+        avi.windows(4).any(|w| w == b"Lavc"),
+        "test fixture must contain Lavc COM metadata before intake"
+    );
+
+    for ext in ["mp4", "mov", "mkv"] {
+        let out = scratch.path().join(format!("mjpeg_clean.{ext}"));
+        let _res = intake_cli(
+            &data,
+            json!({
+                "action": "convert",
+                "source": avi_path.display().to_string(),
+                "output": out.display().to_string(),
+            }),
+        );
+        let bytes = fs::read(&out).unwrap();
+        verify_clean_metadata(&bytes)
+            .unwrap_or_else(|e| panic!("MJPEG -> {ext} leaked forbidden metadata: {e}"));
+        assert!(
+            !bytes.windows(2).any(|w| w == [0xFF, 0xFE]),
+            "MJPEG -> {ext} must strip JPEG COM (0xFF 0xFE) segments"
+        );
+        if ext == "mkv" {
+            let parsed = mkv::read_mkv_media(&out).expect("parse cleaned MJPEG MKV");
+            assert_eq!(parsed.blocks.len(), 2);
+            for blk in &parsed.blocks {
+                assert!(blk.data.starts_with(&[0xFF, 0xD8]) && blk.data.ends_with(&[0xFF, 0xD9]));
+            }
+        } else {
+            let tracks = read_tracks(&out).expect("read cleaned MJPEG ISO tracks");
+            let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+            assert_eq!(vt.sizes.len(), 2);
+            for (&off, &sz) in vt.offsets.iter().zip(vt.sizes.iter()) {
+                let sample = &bytes[off as usize..(off as usize + sz as usize)];
+                assert!(sample.starts_with(&[0xFF, 0xD8]) && sample.ends_with(&[0xFF, 0xD9]));
+            }
+        }
+    }
+
+    // 2. Validate radio_podcast persisted defaults via both direct API and CLI settings path.
+    assert!(disc_library::radio_podcast::validate_defaults(&json!({
+        "split_on_metadata": true,
+        "write_tags": true,
+        "timeout_ms": 15_000,
+        "kind": "radio",
+        "min_bitrate_kbps": 128,
+    }))
+    .is_ok());
+    assert!(
+        disc_library::radio_podcast::validate_defaults(&json!({"url": "http://127.0.0.1/live"}))
+            .is_err()
+    );
+    assert!(
+        disc_library::radio_podcast::validate_defaults(&json!({"output_dir": "/tmp/out"}))
+            .is_err()
+    );
+    assert!(disc_library::radio_podcast::validate_defaults(&json!({"unknown_key": 1})).is_err());
+    assert!(disc_library::radio_podcast::validate_defaults(&json!({"timeout_ms": 0})).is_err());
+
+    // CLI settings write must accept valid radio_podcast defaults and reject invalid ones!
+    let _ok = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            r#"radio_podcast={"split_on_metadata":true,"write_tags":true,"timeout_ms":15000}"#,
+        ],
+    );
+    let err = cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            r#"radio_podcast={"url":"http://127.0.0.1/evil"}"#,
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("saved default")
+            || err.to_ascii_lowercase().contains("url"),
+        "CLI settings must reject request-only radio_podcast default url: {err}"
+    );
+    let err2 = cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            r#"radio_podcast={"unknown_field":42}"#,
+        ],
+    );
+    assert!(
+        err2.to_ascii_lowercase().contains("unknown"),
+        "CLI settings must reject unknown radio_podcast defaults: {err2}"
     );
 }

@@ -2763,6 +2763,100 @@ pub fn probe_radio_station(
 // Public CLI / RPC / UI Operation Dispatch
 // ---------------------------------------------------------------------------
 
+/// Validate persisted `radio_podcast` operation defaults.
+///
+/// Rejects request-only path/URL/target fields so saved defaults cannot redirect
+/// capture destinations or stream endpoints, rejects unknown keys, and validates
+/// types and bounds for every supported default preference.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let fields = input
+        .as_object()
+        .ok_or("radio_podcast defaults must be a JSON object")?;
+    for request_only in [
+        "action",
+        "url",
+        "path",
+        "output_dir",
+        "data_dir",
+        "station_id",
+        "station",
+        "name",
+        "stations",
+        "id",
+        "artist",
+        "title",
+        "label",
+        "query",
+        "start_epoch_secs",
+        "now_epoch_secs",
+    ] {
+        if fields.contains_key(request_only) {
+            return Err(format!(
+                "Provide {request_only} with the operation, not as a saved default"
+            ));
+        }
+    }
+    for (key, value) in fields {
+        if value.is_null() {
+            return Err(format!("radio_podcast default {key:?} cannot be null"));
+        }
+        match key.as_str() {
+            "split_on_metadata" | "write_tags" | "wishlist_only" | "favorites_only"
+            | "enabled" => {
+                if !value.is_boolean() {
+                    return Err(format!("radio_podcast default {key:?} must be a boolean"));
+                }
+            }
+            "timeout_ms" | "poll_interval_ms" | "max_bytes" | "max_tracks" | "max_episodes"
+            | "limit" => {
+                let n = value
+                    .as_u64()
+                    .ok_or_else(|| format!("radio_podcast default {key:?} must be a positive integer"))?;
+                if n == 0 {
+                    return Err(format!("radio_podcast default {key:?} must be greater than zero"));
+                }
+            }
+            "min_bitrate_kbps" => {
+                let n = value
+                    .as_u64()
+                    .ok_or("radio_podcast default \"min_bitrate_kbps\" must be an integer")?;
+                if n > 10_000 {
+                    return Err("radio_podcast default \"min_bitrate_kbps\" is out of range".into());
+                }
+            }
+            "interval_minutes" | "offset" => {
+                if value.as_u64().is_none() {
+                    return Err(format!("radio_podcast default {key:?} must be a non-negative integer"));
+                }
+            }
+            "genre" | "country" | "language" | "codec" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| format!("radio_podcast default {key:?} must be a string"))?;
+                if s.chars().any(|c| c.is_control()) {
+                    return Err(format!("radio_podcast default {key:?} contains control characters"));
+                }
+            }
+            "kind" => {
+                let k = value
+                    .as_str()
+                    .ok_or("radio_podcast default \"kind\" must be a string")?
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(k.as_str(), "radio" | "podcast") {
+                    return Err(format!(
+                        "radio_podcast default \"kind\" must be \"radio\" or \"podcast\", got {k:?}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("Unknown radio_podcast default {other:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute a radio capture, podcast capture, wishlist, or station scheduling operation.
 pub fn operation(input: &Value) -> R<Value> {
     let obj = input

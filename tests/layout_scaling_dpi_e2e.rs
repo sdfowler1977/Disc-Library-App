@@ -1052,7 +1052,7 @@ fn rendered_gui_snapshot_scales_with_scale_preference_and_dpi() {
 }
 
 /// P1: Relocated binary runs 100% cleanly outside the repository with zero
-/// `design/` directory on disk (all `.decl.json` scaling widgets embedded via
+/// `design/` directory on disk (all `.dzv3` scaling widgets embedded via
 /// `include_str!`).
 #[test]
 fn relocated_binary_works_without_design_directory_on_disk() {
@@ -1388,17 +1388,17 @@ fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
     assert_eq!(saved_first["physical_height"], 1800);
 }
 
-/// P2: Strict JSON, schema, settings, `operation_defaults`, and `.decl.json`
+/// P2: Strict JSON, schema, settings, `operation_defaults`, and `.dzv3`
 /// canonical digest validation across CLI, MCP `tools/list`, MCP `tools/call`,
 /// and MCP `settings_set`.
 #[test]
 fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
-    // 1. operations.decl.json declares screen_width/screen_height and its canonical digest matches.
+    // 1. operations.dzv3 declares screen_width/screen_height and its canonical digest matches.
     let ops_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value =
-        serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.decl.json"))
-            .expect("parse operations.decl.json");
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
+            .expect("parse operations.dzv3");
     let op_fields: Vec<&str> = ops["controls"]["layout_scaling"]["fields"]
         .as_array()
         .expect("layout_scaling fields")
@@ -1412,7 +1412,7 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared_digest, computed, "operations.decl.json content_digest mismatch");
+    assert_eq!(declared_digest, computed, "operations.dzv3 content_digest mismatch");
 
     let home = scratch_home("strict-cli-mcp");
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").expect("enable mcp");
@@ -1611,10 +1611,10 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
 #[test]
 fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     let ops_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value =
-        serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.decl.json"))
-            .expect("parse operations.decl.json");
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
+            .expect("parse operations.dzv3");
     let controls = ops["controls"].as_object().expect("controls map");
     assert!(controls.len() >= 40, "expected >=40 controls, got {}", controls.len());
     assert!(controls.contains_key("library_catalog"));

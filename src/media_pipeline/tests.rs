@@ -288,7 +288,7 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 36] = [
+    let sources: [(&str, &str); 37] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
@@ -301,6 +301,7 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("containers.rs", include_str!("containers.rs")),
         ("deinterlace.rs", include_str!("deinterlace.rs")),
         ("ffv1.rs", include_str!("ffv1.rs")),
+        ("flv1.rs", include_str!("flv1.rs")),
         ("h264.rs", include_str!("h264.rs")),
         ("h264_cabac.rs", include_str!("h264_cabac.rs")),
         ("h264_deblock.rs", include_str!("h264_deblock.rs")),

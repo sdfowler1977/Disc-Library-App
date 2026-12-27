@@ -11,7 +11,7 @@ fn main() {
     let mut code = String::new();
     for page in ["import", "review", "connections", "preview", "settings", "operations", "studio", "restore"] {
         let def =
-            fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.decl.json"))).unwrap();
+            fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.dzv3"))).unwrap();
         let line = def
             .lines()
             .find(|l| l.trim().starts_with("\"surface_identity\":"))

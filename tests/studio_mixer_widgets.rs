@@ -163,7 +163,7 @@ fn every_declaration_slot_matches_the_catalog_position_by_position() {
 
 #[test]
 fn the_catalog_constants_name_the_product_contract() {
-    assert_eq!(studio_mixer_widgets::SOURCE_FORMAT, "disc-library.declaration");
+    assert_eq!(studio_mixer_widgets::SOURCE_FORMAT, "dazzle.source.v3");
     assert_eq!(WIDGET_CATALOG_NAME, "slot_catalog.widget");
     assert_eq!(WIDGET_CATALOG_SCHEMA, 2);
     assert_eq!(

@@ -669,6 +669,9 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// forbidden label table entries and checker test inputs (data the label
 /// checker reads, never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
+    "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    "dazzle.universal-host.v1", // internal .dzv3 host contract identifier, never rendered in UI
+    "host.dazzle.universal", // the universal host identifier the studio widget declarations carry, never rendered in UI
     // The studio widget module carries the product label rule's forbidden token
     // table as data, and feeds its checker a label that proves the rule finds a
     // forbidden label. The rule has to name them to find them; none is drawn.
@@ -796,18 +799,18 @@ fn release_gate_neutral_user_facing_labels() {
         check_neutral("design/ui.json", s);
     }
     let pages = root().join("design/pages");
-    let mut decls: Vec<PathBuf> = Vec::new();
-    collect_files_suffix(&pages, ".decl.json", &mut decls);
-    decls.sort();
-    assert!(!decls.is_empty(), "no .decl.json design pages found under design/pages");
-    for decl in &decls {
-        let text = read(decl);
+    let mut dzv3: Vec<PathBuf> = Vec::new();
+    collect_files_suffix(&pages, ".dzv3", &mut dzv3);
+    dzv3.sort();
+    assert!(!dzv3.is_empty(), "no .dzv3 design pages found under design/pages");
+    for dz in &dzv3 {
+        let text = read(dz);
         for l in text.lines() {
             let Some(rest) = l.trim().strip_prefix("\"surface_identity\":") else {
                 continue;
             };
             let value = rest.trim().trim_end_matches(',').trim().trim_matches('"');
-            check_neutral(&format!("{} surface_identity", rel(decl)), value);
+            check_neutral(&format!("{} surface_identity", rel(dz)), value);
         }
     }
 }
@@ -936,17 +939,17 @@ fn release_gate_no_version_number_in_ui() {
         }
     }
     let pages = root().join("design/pages");
-    let mut decls: Vec<PathBuf> = Vec::new();
-    collect_files_suffix(&pages, ".decl.json", &mut decls);
-    decls.sort();
-    for decl in &decls {
-        for l in read(&decl).lines() {
+    let mut dzv3: Vec<PathBuf> = Vec::new();
+    collect_files_suffix(&pages, ".dzv3", &mut dzv3);
+    dzv3.sort();
+    for dz in &dzv3 {
+        for l in read(&dz).lines() {
             let Some(rest) = l.trim().strip_prefix("\"surface_identity\":") else {
                 continue;
             };
             let value = rest.trim().trim_end_matches(',').trim().trim_matches('"');
             for version in three_part_versions(value) {
-                panic!("{} surface_identity {value:?} carries version {version:?}", rel(&decl));
+                panic!("{} surface_identity {value:?} carries version {version:?}", rel(&dz));
             }
         }
     }

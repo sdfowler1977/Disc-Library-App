@@ -1000,7 +1000,7 @@ impl App {
     }
 
     /// Move (`!resize`) or resize (`resize`) the crop overlay rectangle by the
-    /// `.decl.json` `keyboard_move_step_px` token on even physical-pixel boundaries.
+    /// `.dzv3` `keyboard_move_step_px` token on even physical-pixel boundaries.
     fn nudge_cap_overlay_crop(&mut self, wp: usize, resize: bool) {
         let raw_step = self
             .cap_picker_decl
@@ -1698,19 +1698,12 @@ impl App {
         .into();
         Ok(())
     }
-    #[cfg(target_os="linux")]
     fn open(&self, p: PathBuf) -> R<()> {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
-        let canon = p.canonicalize().msg()?;
-        disc_os_ffi::fs::shell_open_folder(&canon)
-    }
-    #[cfg(windows)]
-    fn open(&self, p: PathBuf) -> R<()> {
-        if !p.is_dir() {
-            return Err("Choose a connected movie folder first".into());
-        }
+        #[cfg(target_os="linux")]
+        let p = p.canonicalize().msg()?;
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {

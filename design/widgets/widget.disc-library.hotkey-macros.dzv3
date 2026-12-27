@@ -1,0 +1,1052 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Every binding row renders human-readable shortcut and operation summaries without raw JSON dumps.",
+        "Scrolling reaches every configured binding without artificial truncation."
+      ],
+      "id": "acceptance.widget.hotkey_macros.formatted_scrollable_bindings",
+      "statement": "Inspect and scroll a profile carrying many shortcut bindings."
+    },
+    {
+      "expected": [
+        "The focus policy switches cleanly across always, focused and unfocused dispatch.",
+        "If any step of a macro fails mid-sequence, prior studio mutations roll back cleanly."
+      ],
+      "id": "acceptance.widget.hotkey_macros.focus_policy_and_atomic_macros",
+      "statement": "Cycle the focus policy and execute a multi-step macro."
+    },
+    {
+      "expected": [
+        "The rule list shows the rule priority, target scene and trigger condition.",
+        "Saving persists the updated rule set to the active profile on disk."
+      ],
+      "id": "acceptance.widget.hotkey_macros.scene_rules_edit_and_persist",
+      "statement": "Create or edit an automatic scene-switch rule and save it."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.hotkey-macros"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:3a8c0af16de82fc3fa2e725d0669c34f60b69b2eab5a25b746ee55a56fa72bec",
+  "data_contracts": [
+    "capture.hotkeys",
+    "capture.macros",
+    "capture.scene.rules"
+  ],
+  "declaration_kind": "widget",
+  "description": "Keyboard shortcut bindings, global focus policy, atomic multi-step macros with rollback, and automatic scene-switch rules.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "binding_table",
+      "macro_receipt",
+      "scene_rule_verdict"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.hotkey-macros"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.hotkey-macros",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 18,
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 28,
+          "title": "Hotkeys & Macros",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that carries shortcut bindings, macros, focus policy and scene-switch rules.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Hotkeys and macros panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "2cf22a24-e258-5c0f-abb3-dcf31e5e2f6c",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.binding_list",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "capture.hotkeys",
+              "empty_state": "No shortcut bindings configured.",
+              "enabled": true,
+              "fields": [
+                "stroke",
+                "operation_label"
+              ],
+              "label": "Bindings",
+              "ordering": "profile_order",
+              "summary": "Formatted key stroke and studio action rows.",
+              "title": "Bindings",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Scrollable list of key strokes and their formatted studio actions.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Shortcut bindings",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4b0147f7-8ba8-5310-ad9d-62c61693bc5b",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.focus_policy",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "control": "choice_list",
+              "data_contract": "capture.hotkeys",
+              "empty_state": "Focus policy unset.",
+              "field": "focus_policy",
+              "label": "Focus policy",
+              "options": [
+                "always",
+                "focused",
+                "unfocused"
+              ],
+              "summary": "Controls whether shortcuts fire always, only while focused or only while unfocused.",
+              "title": "Focus policy"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Controls whether shortcuts fire always, only while focused or only while unfocused.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Focus policy",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4c7278ce-2fa1-526e-b85f-8d3964e84af7",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.stroke_field",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.hotkeys",
+              "enabled": true,
+              "field": "hotkey_stroke",
+              "label": "Key",
+              "summary": "Key combination bound to the selected studio action.",
+              "title": "Key",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Key combination bound to the selected studio action.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Shortcut stroke",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "bfa798f2-210c-5515-bed0-0c61fd448f40",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.target_field",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.hotkeys",
+              "enabled": true,
+              "field": "hotkey_target",
+              "label": "Target",
+              "summary": "Target scene, endpoint or macro name for the shortcut binding.",
+              "title": "Target",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Target scene, endpoint or macro name for the shortcut binding.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Action target",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "1be56be2-40a8-5dab-98b8-e707d8c3ee34",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.macro_list",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "capture.macros",
+              "empty_state": "No macros recorded yet.",
+              "enabled": true,
+              "fields": [
+                "name",
+                "steps"
+              ],
+              "label": "Macros",
+              "ordering": "profile_order",
+              "summary": "Multi-step studio macros with atomic rollback.",
+              "title": "Macros",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Ordered multi-step studio macros executed atomically with rollback on failure.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Macro sequences",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d0b2446a-0c09-5b5a-8a42-c50db53fe7da",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.hotkey-macros.content.scene_rules",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "capture.scene.rules",
+              "empty_state": "No scene rules configured yet.",
+              "enabled": true,
+              "fields": [
+                "id",
+                "scene",
+                "trigger",
+                "priority",
+                "hold_duration"
+              ],
+              "label": "Scene Rules",
+              "ordering": "descending_priority",
+              "summary": "Automatic scene-switch rules ordered by priority with hold and release hysteresis.",
+              "title": "Scene Rules",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Automatic scene-switch rules matched against foreground window, process, audio, idle time or source availability.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Scene Rules",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "460f5e4f-6f16-587d-ac68-d57a61f7e959",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          }
+        ],
+        "id": "widget.disc-library.hotkey-macros.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "label": "Bindings, macros and scene rules",
+          "title": "Bindings, macros and scene rules",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Scrollable shortcut bindings, focus policy, macro sequences and automatic scene-switch rules.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Bindings, macros and scene rules",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "e01f385e-1da5-5d82-9f6a-2197d4f6227d",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 22,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "data_contract": "capture.hotkeys",
+          "empty_state": "Default shortcut profile loaded.",
+          "enabled": true,
+          "fields": [
+            "bindings",
+            "macros",
+            "rules",
+            "focus_policy"
+          ],
+          "format": "labelled_values",
+          "label": "Hotkey engine status",
+          "title": "Hotkey engine status",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Current shortcut profile, global grab policy, macro recording state and active scene rule.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Hotkey engine status",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "d167e87c-5500-5606-9f7a-a162c01b6b18",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.actions.bind",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "hotkey_bind",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Bind key",
+          "summary": "Bind the entered key combination to the selected studio action and persist the profile.",
+          "title": "Bind key",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Bind the entered key combination to the selected studio action and persist the profile.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Bind key",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "a3e5b818-d996-581c-9dd7-714a7e29bdd4",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.actions.focus",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "hotkey_cycle_focus",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Focus policy",
+          "summary": "Cycle the shortcut dispatch policy across always, focused and unfocused window states.",
+          "title": "Focus policy",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Cycle the shortcut dispatch policy across always, focused and unfocused window states.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Focus policy",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "c1ed091b-d531-5c50-9504-d3d293721220",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.actions.run_macro",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "macro_run",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Run",
+          "summary": "Execute the selected macro atomically, rolling back all steps on failure.",
+          "title": "Run",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Execute the selected macro atomically, rolling back all steps on failure.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Run",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "57866c26-687e-57d7-b66f-049ca27cc2af",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.actions.record_macro",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "macro_record_toggle",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Rec macro",
+          "summary": "Start or finish recording live shortcut actions into a named macro.",
+          "title": "Rec macro",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Start or finish recording live shortcut actions into a named macro.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Rec macro",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "990404b8-2a34-5048-87b1-a5171ceef152",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.hotkey-macros.actions.save_rule",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "scene_rule_save",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Save rule",
+          "summary": "Validate and persist the automatic scene-switch rule into the active profile.",
+          "title": "Save rule",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Validate and persist the automatic scene-switch rule into the active profile.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Save rule",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "6c5d6234-2a70-591e-9e29-1042ea48ffbe",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.hotkey-macros",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 380,
+      "minimum_width_dip": 420,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Hotkeys & Macros",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "Keyboard shortcut bindings, global focus policy, atomic multi-step macros with rollback, and automatic scene-switch rules.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Hotkeys & Macros",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "22053f30-dd5c-5ea1-b7dd-edadfe40bd54",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slot_catalog": {
+    "id": "slot_catalog.widget",
+    "schema_version": 2
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "22053f30-dd5c-5ea1-b7dd-edadfe40bd54",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "recording_macro",
+    "executing",
+    "error"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Hotkeys & Macros",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "operator binds keys, focus policy, macros and scene rules; engine dispatches atomically",
+    "fallback": "conflicting key grabs or failing macro steps report the error and leave prior studio state intact",
+    "inputs": [
+      "stroke_input",
+      "operation_choice",
+      "focus_policy_choice",
+      "macro_selection",
+      "scene_rule_edit"
+    ],
+    "outputs": [
+      "formatted_bindings",
+      "focus_policy_state",
+      "macro_list",
+      "scene_rules"
+    ],
+    "performance_evidence": "hotkey dispatch and atomic macro receipts",
+    "purpose": "Configures keyboard shortcuts, window focus policy, multi-step macros and automatic scene-switch rules.",
+    "risk": "bounded_by_the_hotkey_profile_and_atomic_studio_rollback",
+    "side_effects": [
+      "persists hotkey profile files",
+      "registers OS global hotkeys when policy requires",
+      "executes atomic studio macros"
+    ]
+  }
+}

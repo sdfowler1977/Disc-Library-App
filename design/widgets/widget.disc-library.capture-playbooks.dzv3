@@ -1,0 +1,995 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Every discovered playbook appears in the scrollable catalog without artificial row caps.",
+        "Invalid playbooks report an invalid status honestly rather than claiming validity."
+      ],
+      "id": "acceptance.widget.capture_playbooks.scrollable_catalog_shows_validity",
+      "statement": "Open the playbooks surface over a folder of playbooks."
+    },
+    {
+      "expected": [
+        "The saved Markdown document preserves the title, the variable table, every base action and every trigger with all of its actions.",
+        "Adding or editing a trigger updates the active playbook without discarding sibling triggers."
+      ],
+      "id": "acceptance.widget.capture_playbooks.lossless_editor_preserves_document",
+      "statement": "Edit a multi-trigger playbook and save it."
+    },
+    {
+      "expected": [
+        "Valid triggers whose boolean condition holds execute their studio actions in order.",
+        "Any failed action reports an error state rather than a false success."
+      ],
+      "id": "acceptance.widget.capture_playbooks.run_reports_failures_honestly",
+      "statement": "Run the selected playbook against the live capture studio."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.capture-playbooks"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:2c88737adc4181ff4102e8071c450385ae4d48ba39ec592fcc080477bbb913a6",
+  "data_contracts": [
+    "capture.playbooks",
+    "capture.playbook.editor",
+    "capture.playbook.status"
+  ],
+  "declaration_kind": "widget",
+  "description": "Scrollable playbook catalog and lossless Markdown editor preserving title, variables, base actions, triggers, conditions and studio commands.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "playbook_report",
+      "triggers_fired",
+      "actions_run"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.capture-playbooks"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.capture-playbooks",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 18,
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 28,
+          "title": "Capture Playbooks",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame that holds the capture playbook catalog and editor.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Capture playbooks panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "33ec5050-cf3f-5199-8243-5db30f729f6b",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.playbook_list",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "capture.playbooks",
+              "empty_state": "No playbooks found yet.",
+              "enabled": true,
+              "fields": [
+                "name",
+                "title",
+                "triggers",
+                "valid"
+              ],
+              "label": "Playbook catalog",
+              "ordering": "alphabetical_stem",
+              "summary": "Every discovered playbook with its trigger count and validation state.",
+              "title": "Playbook catalog",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Scrollable list of discovered playbooks with trigger counts and validation status.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Playbook catalog",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6fdc1e58-f2e6-52b7-b62d-4e1069aee9a9",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.playbook_title",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.playbook.editor",
+              "enabled": true,
+              "field": "playbook_title",
+              "label": "Title",
+              "summary": "Heading preserved at the top of the Markdown playbook.",
+              "title": "Title",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Heading preserved at the top of the Markdown playbook.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Playbook title",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d2fc9cd4-718a-56df-a812-cff25c411818",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.base_actions",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.playbook.editor",
+              "enabled": true,
+              "field": "base_actions",
+              "label": "Base",
+              "summary": "Actions executed unconditionally before conditional triggers run.",
+              "title": "Base",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Actions executed unconditionally before conditional triggers run.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Base actions",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d5bf195b-2f06-5255-ad4b-fe122b2ea7d0",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.trigger_name",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.playbook.editor",
+              "enabled": true,
+              "field": "trigger_name",
+              "label": "Trigger",
+              "summary": "Identifier of the currently selected trigger block.",
+              "title": "Trigger",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Identifier of the currently selected trigger block.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Trigger name",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "0d908118-4e11-582a-aac4-1fa43fe6a5e9",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.trigger_when",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.playbook.editor",
+              "enabled": true,
+              "field": "trigger_when",
+              "label": "When",
+              "summary": "Boolean expression evaluated against live studio state and caller variables.",
+              "title": "When",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Boolean expression evaluated against live studio state and caller variables.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Trigger condition",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f8072349-7522-5bb2-9fb7-091549df6555",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.capture-playbooks.content.trigger_action",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "data_contract": "capture.playbook.editor",
+              "enabled": true,
+              "field": "trigger_action",
+              "label": "Actions",
+              "summary": "Studio commands and arguments run when the trigger fires.",
+              "title": "Actions",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Studio commands and arguments run when the trigger fires.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Trigger actions",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "d58cad90-3612-57b6-9d60-257f830e02c1",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          }
+        ],
+        "id": "widget.disc-library.capture-playbooks.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "label": "Playbook catalog and editor",
+          "title": "Playbook catalog and editor",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The scrollable playbook list and lossless trigger and action fields.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Playbook catalog and editor",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "ad38f868-4b70-5577-ba37-f3f55eb6c9f5",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 22,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "data_contract": "capture.playbook.status",
+          "empty_state": "Select or create a playbook.",
+          "enabled": true,
+          "fields": [
+            "selected",
+            "valid",
+            "triggers_fired",
+            "actions_run"
+          ],
+          "format": "labelled_values",
+          "label": "Playbook status",
+          "title": "Playbook status",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Validation verdict and last execution summary for the selected playbook.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Playbook status",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "ea3dc2ba-5db5-5261-8e56-35c24232f0b0",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.actions.run",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "playbook_run",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Run selected",
+          "summary": "Validate and execute the selected playbook against the capture studio.",
+          "title": "Run selected",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Validate and execute the selected playbook against the capture studio.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Run selected",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "31446a73-cd1a-5d97-8130-48ec9c5a4435",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.actions.new",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "playbook_new",
+          "enabled": true,
+          "icon": "controls",
+          "label": "New playbook",
+          "summary": "Start a fresh playbook draft in the editor.",
+          "title": "New playbook",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Start a fresh playbook draft in the editor.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "New playbook",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "c19e4e2e-88d3-5bc5-b9f7-0cfc762ee583",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.actions.add_trigger",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "playbook_add_trigger",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Add trigger",
+          "summary": "Append a new conditional trigger block without losing existing triggers.",
+          "title": "Add trigger",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Append a new conditional trigger block without losing existing triggers.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add trigger",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "814cda0c-3c1a-55d1-8cbd-e79438a1b052",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.capture-playbooks.actions.save",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "playbook_save",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Save playbook",
+          "summary": "Validate and write the full Markdown playbook preserving variables, base actions and all triggers.",
+          "title": "Save playbook",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Validate and write the full Markdown playbook preserving variables, base actions and all triggers.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Save playbook",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "bc38856c-a210-5ab6-923f-f65f3ef99afd",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.capture-playbooks",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 380,
+      "minimum_width_dip": 420,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Capture Playbooks",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "Scrollable playbook catalog and lossless Markdown editor preserving title, variables, base actions, triggers, conditions and studio commands.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Capture Playbooks",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "0c5e8f10-4bf5-5315-84f7-e9b88818bce0",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slot_catalog": {
+    "id": "slot_catalog.widget",
+    "schema_version": 2
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "0c5e8f10-4bf5-5315-84f7-e9b88818bce0",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "editing",
+    "running",
+    "error"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Capture Playbooks",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "operator edits and triggers playbooks; studio engine validates conditions and executes actions",
+    "fallback": "an invalid playbook is flagged in the catalog and refused before execution",
+    "inputs": [
+      "playbook_selection",
+      "title_edit",
+      "base_actions_edit",
+      "trigger_condition_edit",
+      "trigger_action_edit",
+      "run_request"
+    ],
+    "outputs": [
+      "playbook_catalog",
+      "validation_verdict",
+      "execution_report"
+    ],
+    "performance_evidence": "playbook execution receipts",
+    "purpose": "Lists, validates, edits without data loss and runs capture playbooks.",
+    "risk": "bounded_by_the_studio_actions",
+    "side_effects": [
+      "writes playbook Markdown files",
+      "dispatches studio capture, scene and mixer actions"
+    ]
+  }
+}

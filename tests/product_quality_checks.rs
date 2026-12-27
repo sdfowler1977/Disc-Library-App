@@ -472,13 +472,13 @@ fn neutral_user_facing_labels() {
         if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".decl.json"))
+            .is_some_and(|n| n.ends_with(".dzv3"))
         {
             decls.push(path);
         }
     }
     decls.sort();
-    assert!(!decls.is_empty(), "no .decl.json design pages found under design/pages");
+    assert!(!decls.is_empty(), "no .dzv3 design pages found under design/pages");
     for decl in &decls {
         let text = read(decl);
         for l in text.lines() {

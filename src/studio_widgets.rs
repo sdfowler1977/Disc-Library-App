@@ -3,8 +3,8 @@
 //! This module does three jobs, and only these three:
 //!
 //! 1.  It reads the two shipped widget declarations
-//!     (`design/widgets/widget.disc-library.studio-scenes.decl.json` and
-//!     `design/widgets/widget.disc-library.studio-mixer.decl.json`), recomputes
+//!     (`design/widgets/widget.disc-library.studio-scenes.dzv3` and
+//!     `design/widgets/widget.disc-library.studio-mixer.dzv3`), recomputes
 //!     each content digest, and refuses the declaration when the document,
 //!     its catalog claim, its slot bounds, its drawn text or its digest
 //!     disagree with what the binding carries.
@@ -46,10 +46,10 @@ use crate::screen_capture::studio::sources::SourceKind;
 // ---------------------------------------------------------------------------
 
 /// The declaration format both widgets carry.
-pub const WIDGET_FORMAT: &str = "disc-library.declaration";
+pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
 
 /// The universal host both declarations are written against.
-pub const HOST_ID: &str = "host.disc-library.universal";
+pub const HOST_ID: &str = "host.dazzle.universal";
 
 /// The catalog both declarations claim, and the schema version they claim
 /// for it. A declaration that names any other catalog, or any other schema
@@ -61,8 +61,8 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 /// are shipped in.
 pub const STUDIO_SCENES_WIDGET: &str = "widget.disc-library.studio-scenes";
 pub const STUDIO_MIXER_WIDGET: &str = "widget.disc-library.studio-mixer";
-pub const STUDIO_SCENES_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-scenes.decl.json";
-pub const STUDIO_MIXER_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-mixer.decl.json";
+pub const STUDIO_SCENES_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-scenes.dzv3";
+pub const STUDIO_MIXER_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-mixer.dzv3";
 
 /// The commands the studio scenes declaration draws, in the order the
 /// action nodes appear. The binding dispatches exactly these and no others.
@@ -501,7 +501,7 @@ pub fn validate_format_and_identity(document: &Value, widget: &str) -> Result<()
             message: format!("expected {HOST_ID:?}"),
         });
     }
-    if expect_str(host, "format")? != "disc-library.host-contract" {
+    if expect_str(host, "format")? != "dazzle.universal-host.v1" {
         return Err(BindingError::Field {
             field: "host_contract.format".to_owned(),
             message: "expected the universal host format".to_owned(),
@@ -2237,14 +2237,14 @@ mod tests {
     fn a_non_json_body_is_refused() {
         let dir = scratch("parse");
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let relative = format!("target/lane46-widget-scratch/{name}/broken.decl.json");
-        fs::write(dir.join("broken.decl.json"), "{ not json").unwrap();
+        let relative = format!("target/lane46-widget-scratch/{name}/broken.dzv3");
+        fs::write(dir.join("broken.dzv3"), "{ not json").unwrap();
         let refused = load_widget(&relative);
         assert!(matches!(refused, Err(BindingError::Parse { .. })), "{refused:?}");
 
-        let good = format!("target/lane46-widget-scratch/{name}/good.decl.json");
+        let good = format!("target/lane46-widget-scratch/{name}/good.dzv3");
         fs::write(
-            dir.join("good.decl.json"),
+            dir.join("good.dzv3"),
             r#"{"id": "widget.disc-library.studio-scenes"}"#,
         )
         .unwrap();
@@ -2255,8 +2255,8 @@ mod tests {
         );
 
         let shipped = fs::read_to_string(widget_document_path(STUDIO_SCENES_DOCUMENT)).unwrap();
-        fs::write(dir.join("whole.decl.json"), shipped.as_bytes()).unwrap();
-        let whole = format!("target/lane46-widget-scratch/{name}/whole.decl.json");
+        fs::write(dir.join("whole.dzv3"), shipped.as_bytes()).unwrap();
+        let whole = format!("target/lane46-widget-scratch/{name}/whole.dzv3");
         let loaded = load_widget(&whole);
         assert!(loaded.is_ok(), "{:?}", loaded.err());
     }

@@ -33,16 +33,16 @@ use crate::series;
 
 /// The series planner declaration, relative to the design directory.
 pub const SERIES_PLANNER_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.series-planner.decl.json";
+    "design/widgets/widget.disc-library.series-planner.dzv3";
 
 /// The delivery profiles declaration, relative to the design directory.
 pub const DELIVERY_PROFILES_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.delivery-profiles.decl.json";
+    "design/widgets/widget.disc-library.delivery-profiles.dzv3";
 
 const SERIES_PLANNER_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.series-planner.decl.json");
+    include_str!("../design/widgets/widget.disc-library.series-planner.dzv3");
 const DELIVERY_PROFILES_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.delivery-profiles.decl.json");
+    include_str!("../design/widgets/widget.disc-library.delivery-profiles.dzv3");
 
 /// The stable identifier of the series planner widget.
 pub const SERIES_PLANNER_ID: &str = "widget.disc-library.series-planner";

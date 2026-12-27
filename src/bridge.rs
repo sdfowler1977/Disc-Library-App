@@ -6049,6 +6049,101 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "color_scopes" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let curve_points_schema = json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["channel", "position", "value"],
+                        "properties": {
+                            "channel": {"type": "string", "enum": ["luma", "red", "green", "blue"]},
+                            "position": {"type": "number", "minimum": 0, "maximum": 1},
+                            "value": {"type": "number"}
+                        }
+                    }
+                });
+                let keys_schema = json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "hue_low": {"type": "number"},
+                            "hue_high": {"type": "number"},
+                            "hue_softness": {"type": "number", "minimum": 0},
+                            "saturation_low": {"type": "number", "minimum": 0, "maximum": 1},
+                            "saturation_high": {"type": "number", "minimum": 0, "maximum": 1},
+                            "saturation_softness": {"type": "number", "minimum": 0},
+                            "luminance_low": {"type": "number", "minimum": 0, "maximum": 1},
+                            "luminance_high": {"type": "number", "minimum": 0, "maximum": 1},
+                            "luminance_softness": {"type": "number", "minimum": 0},
+                            "hue_turn": {"type": "number"},
+                            "saturation": {"type": "number", "minimum": 0},
+                            "luminance": {"type": "number", "minimum": 0}
+                        }
+                    }
+                });
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("action".into(), json!({"type": "string", "enum": ["measure", "grade", "export_lut"]}));
+                for path_key in ["source", "output", "report", "lut"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("scopes".into(), json!({"type": "string", "enum": ["all", "parade", "waveform", "vectorscope", "histogram"]}));
+                props.insert(
+                    "vectorscope_cells".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::color_scopes::MAX_VECTORSCOPE_CELLS
+                    }),
+                );
+                props.insert(
+                    "histogram_bins".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::color_scopes::MAX_HISTOGRAM_BINS
+                    }),
+                );
+                props.insert(
+                    "lut_edge".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": crate::color_scopes::MAX_LUT_EDGE
+                    }),
+                );
+                props.insert("lut_intensity".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                let mut workers = json!({"type":"integer","minimum":0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
+                }
+                props.insert("workers".into(), workers);
+                props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
+                props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
+                for wheel_key in [
+                    "shadow_red",
+                    "shadow_green",
+                    "shadow_blue",
+                    "midtone_red",
+                    "midtone_green",
+                    "midtone_blue",
+                    "highlight_red",
+                    "highlight_green",
+                    "highlight_blue",
+                ] {
+                    props.insert(wheel_key.into(), json!({"type": "number"}));
+                }
+                props.insert("pivot".into(), json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}));
+                props.insert("curve_points".into(), curve_points_schema);
+                props.insert("keys".into(), keys_schema);
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"] = json!({
@@ -6648,6 +6743,7 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "color_scopes"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

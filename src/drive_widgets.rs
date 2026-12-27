@@ -40,19 +40,19 @@ use crate::network_delivery::{Delivery, DeliveryOptions, DeliveryReceipt, Recove
 
 /// The path of the drive health widget declaration.
 pub const DRIVE_HEALTH_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.drive-health.decl.json";
+    "design/widgets/widget.disc-library.drive-health.dzv3";
 
 /// The path of the network delivery widget declaration.
 pub const NETWORK_DELIVERY_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.network-delivery.decl.json";
+    "design/widgets/widget.disc-library.network-delivery.dzv3";
 
 /// The drive health widget declaration, compiled into the program.
 pub const DRIVE_HEALTH_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.drive-health.decl.json");
+    include_str!("../design/widgets/widget.disc-library.drive-health.dzv3");
 
 /// The network delivery widget declaration, compiled into the program.
 pub const NETWORK_DELIVERY_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.network-delivery.decl.json");
+    include_str!("../design/widgets/widget.disc-library.network-delivery.dzv3");
 
 /// The identifier of the drive health widget.
 pub const DRIVE_HEALTH_ID: &str = "widget.disc-library.drive-health";

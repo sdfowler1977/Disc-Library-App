@@ -2,7 +2,7 @@
   "authorized": false,
   "closure_effect": "NONE",
   "dynamic_execution": "prohibited_by_default",
-  "format": "disc-library.web-policy",
+  "format": "dazzle.web-policy.v1",
   "native_authority": true,
   "same_state_action_semantics_required": true,
   "secret_projection": "prohibited",

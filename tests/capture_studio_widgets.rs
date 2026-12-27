@@ -1262,11 +1262,11 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.capture-studio.decl.json"
+        "design/widgets/widget.disc-library.capture-studio.dzv3"
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.decl.json"
+        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1316,7 +1316,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
 
 // ---------------------------------------------------------------------------
 // End-to-end persistence, --serve binding, real media verification, and
-// relocated binary .decl.json resolution
+// relocated binary .dzv3 resolution
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -1514,15 +1514,15 @@ fn wait_udp_bound(address: std::net::SocketAddr) {
 #[test]
 fn operations_and_pad_declarations_are_clean_and_uncapped() {
     // Operations widget includes capture_studio_widgets with valid digest.
-    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.decl.json");
-    let ops: Value = serde_json::from_str(ops_source).expect("operations.decl.json parses");
+    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value = serde_json::from_str(ops_source).expect("operations.dzv3 parses");
     assert!(
         ops["controls"].get("capture_studio_widgets").is_some(),
-        "operations.decl.json must declare capture_studio_widgets"
+        "operations.dzv3 must declare capture_studio_widgets"
     );
     let stored = ops["content_digest"]
         .as_str()
-        .expect("operations.decl.json carries content_digest");
+        .expect("operations.dzv3 carries content_digest");
     assert_eq!(canonical_digest(ops_source), stored);
 
     // Macro Pad clip-window node carries no hardcoded 30s floor or 86,400s ceiling.
@@ -1893,12 +1893,12 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
     let reloc_bin = reloc.join(src_bin.file_name().unwrap());
     std::fs::copy(src_bin, &reloc_bin).unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.decl.json"),
+        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.decl.json"),
+        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -1941,7 +1941,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
     // offline declaration validation still detects corrupt documents.
     let corrupt_text = "{corrupt-widget-json";
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.decl.json"),
+        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         corrupt_text,
     )
     .unwrap();
@@ -2179,7 +2179,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
     std::fs::write(
-        incomplete_pad_dir.join("widget.disc-library.capture-studio.decl.json"),
+        incomplete_pad_dir.join("widget.disc-library.capture-studio.dzv3"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
@@ -2198,7 +2198,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.decl.json"),
+        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();

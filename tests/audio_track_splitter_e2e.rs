@@ -1783,11 +1783,11 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
     use sha2::{Digest, Sha256};
 
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.decl.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(
-        &fs::read_to_string(&ops_path).expect("read widget.disc-library.operations.decl.json"),
+        &fs::read_to_string(&ops_path).expect("read widget.disc-library.operations.dzv3"),
     )
-    .expect("parse widget.disc-library.operations.decl.json");
+    .expect("parse widget.disc-library.operations.dzv3");
     let controls = ops["controls"]
         .as_object()
         .expect("operations widget carries controls object");
@@ -1821,20 +1821,20 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
     ] {
         assert!(
             controls.contains_key(expected),
-            "operations.decl.json missing control {expected}"
+            "operations.dzv3 missing control {expected}"
         );
     }
 
     let declared = ops["content_digest"]
         .as_str()
-        .expect("operations.decl.json carries content_digest");
+        .expect("operations.dzv3 carries content_digest");
     let mut body = ops.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).expect("canonical sorted-key JSON");
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
     assert_eq!(
         declared, computed,
-        "operations.decl.json content_digest must match sha256 of canonical sorted-key JSON"
+        "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
     );
 }
 

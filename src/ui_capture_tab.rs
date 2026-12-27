@@ -88,11 +88,11 @@ impl App {
         }
     }
 
-    /// Render the capture monitor picker directly from the validated `.decl.json`
+    /// Render the capture monitor picker directly from the validated `.dzv3`
     /// declaration (`self.cap_picker_decl`): every section, label, placeholder,
     /// empty-state message, pagination page size, layout dimension, action
     /// binding, status readout, and live crop-overlay preview comes from the
-    /// `.decl.json` object tree.
+    /// `.dzv3` object tree.
     fn draw_monitor_picker(&mut self, c: &mut Canvas, panel_x: i32, top: i32, lw: i32) {
         const PANEL_ID: &str = "decoration.disc-library.capture-monitor-picker.panel";
         const FOCUS_BOTH_ID: &str = "control.disc-library.capture-monitor-picker.focus-both";

@@ -7893,6 +7893,10 @@ struct SpsData {
     cpb_removal_delay_bits: u8,
     dpb_output_delay_bits: u8,
     pic_struct_present: bool,
+    vui_full_range: Option<bool>,
+    vui_matrix_coefficients: Option<u8>,
+    vui_primaries: Option<u8>,
+    vui_transfer: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -8058,8 +8062,7 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     if sub_w >= coded_w || sub_h >= coded_h {
         return Err("invalid H.264 frame cropping offsets".into());
     }
-    let (cpb_dpb_delays_present, cpb_removal_delay_bits, dpb_output_delay_bits, pic_struct_present) =
-        parse_sps_vui(&mut br).unwrap_or((false, 24, 24, false));
+    let vui = parse_sps_vui(&mut br);
     let mut scale4x4 = [[16u8; 16]; 6];
     for i in 0..6 {
         scale4x4[i] = zz_to_raster_4x4(&scale4x4_zz[i]);
@@ -8091,11 +8094,41 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         seq_scaling_present,
         scale4x4,
         scale8x8,
-        cpb_dpb_delays_present,
-        cpb_removal_delay_bits,
-        dpb_output_delay_bits,
-        pic_struct_present,
+        cpb_dpb_delays_present: vui.cpb_dpb_delays_present,
+        cpb_removal_delay_bits: vui.cpb_removal_delay_bits,
+        dpb_output_delay_bits: vui.dpb_output_delay_bits,
+        pic_struct_present: vui.pic_struct_present,
+        vui_full_range: vui.full_range,
+        vui_matrix_coefficients: vui.matrix_coefficients,
+        vui_primaries: vui.primaries,
+        vui_transfer: vui.transfer,
     })
+}
+
+struct SpsVuiInfo {
+    cpb_dpb_delays_present: bool,
+    cpb_removal_delay_bits: u8,
+    dpb_output_delay_bits: u8,
+    pic_struct_present: bool,
+    full_range: Option<bool>,
+    matrix_coefficients: Option<u8>,
+    primaries: Option<u8>,
+    transfer: Option<u8>,
+}
+
+impl Default for SpsVuiInfo {
+    fn default() -> Self {
+        Self {
+            cpb_dpb_delays_present: false,
+            cpb_removal_delay_bits: 24,
+            dpb_output_delay_bits: 24,
+            pic_struct_present: false,
+            full_range: None,
+            matrix_coefficients: None,
+            primaries: None,
+            transfer: None,
+        }
+    }
 }
 
 fn parse_hrd_delays(br: &mut BitReader<'_>) -> Option<(u8, u8)> {
@@ -8114,53 +8147,105 @@ fn parse_hrd_delays(br: &mut BitReader<'_>) -> Option<(u8, u8)> {
     Some((cpb_bits, dpb_bits))
 }
 
-fn parse_sps_vui(br: &mut BitReader<'_>) -> Option<(bool, u8, u8, bool)> {
-    if br.read_bit().ok()? == 0 {
-        return Some((false, 24, 24, false));
+fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
+    let mut info = SpsVuiInfo::default();
+    let Ok(vui_present) = br.read_bit() else {
+        return info;
+    };
+    if vui_present == 0 {
+        return info;
     }
-    if br.read_bit().ok()? != 0 {
-        let idc = br.read_bits(8).ok()?;
-        if idc == 255 {
-            let _ = br.read_bits(16).ok()?;
-            let _ = br.read_bits(16).ok()?;
+    let Ok(ar_present) = br.read_bit() else {
+        return info;
+    };
+    if ar_present != 0 {
+        let Ok(idc) = br.read_bits(8) else {
+            return info;
+        };
+        if idc == 255
+            && (br.read_bits(16).is_err() || br.read_bits(16).is_err())
+        {
+            return info;
         }
     }
-    if br.read_bit().ok()? != 0 {
-        let _ = br.read_bit().ok()?;
+    let Ok(overscan_present) = br.read_bit() else {
+        return info;
+    };
+    if overscan_present != 0 && br.read_bit().is_err() {
+        return info;
     }
-    if br.read_bit().ok()? != 0 {
-        let _ = br.read_bits(3).ok()?;
-        let _ = br.read_bit().ok()?;
-        if br.read_bit().ok()? != 0 {
-            let _ = br.read_bits(8).ok()?;
-            let _ = br.read_bits(8).ok()?;
-            let _ = br.read_bits(8).ok()?;
+    let Ok(signal_type_present) = br.read_bit() else {
+        return info;
+    };
+    if signal_type_present != 0 {
+        if br.read_bits(3).is_err() {
+            return info;
+        }
+        let Ok(full_range) = br.read_bit() else {
+            return info;
+        };
+        info.full_range = Some(full_range != 0);
+        let Ok(colour_desc_present) = br.read_bit() else {
+            return info;
+        };
+        if colour_desc_present != 0 {
+            let Ok(primaries) = br.read_bits(8) else { return info; };
+            let Ok(transfer) = br.read_bits(8) else { return info; };
+            let Ok(matrix_coeffs) = br.read_bits(8) else {
+                return info;
+            };
+            info.primaries = Some(primaries as u8);
+            info.transfer = Some(transfer as u8);
+            info.matrix_coefficients = Some(matrix_coeffs as u8);
         }
     }
-    if br.read_bit().ok()? != 0 {
-        let _ = br.read_ue().ok()?;
-        let _ = br.read_ue().ok()?;
+    let Ok(chroma_loc_present) = br.read_bit() else {
+        return info;
+    };
+    if chroma_loc_present != 0 && (br.read_ue().is_err() || br.read_ue().is_err()) {
+        return info;
     }
-    if br.read_bit().ok()? != 0 {
-        let _ = br.read_bits(32).ok()?;
-        let _ = br.read_bits(32).ok()?;
-        let _ = br.read_bit().ok()?;
+    let Ok(timing_present) = br.read_bit() else {
+        return info;
+    };
+    if timing_present != 0
+        && (br.read_bits(32).is_err() || br.read_bits(32).is_err() || br.read_bit().is_err())
+    {
+        return info;
     }
     let mut cpb_bits = 24u8;
     let mut dpb_bits = 24u8;
-    let nal_hrd = br.read_bit().ok()? != 0;
+    let Ok(nal_hrd_bit) = br.read_bit() else {
+        return info;
+    };
+    let nal_hrd = nal_hrd_bit != 0;
     if nal_hrd {
-        (cpb_bits, dpb_bits) = parse_hrd_delays(br)?;
+        let Some(delays) = parse_hrd_delays(br) else {
+            return info;
+        };
+        (cpb_bits, dpb_bits) = delays;
     }
-    let vcl_hrd = br.read_bit().ok()? != 0;
+    let Ok(vcl_hrd_bit) = br.read_bit() else {
+        return info;
+    };
+    let vcl_hrd = vcl_hrd_bit != 0;
     if vcl_hrd {
-        (cpb_bits, dpb_bits) = parse_hrd_delays(br)?;
+        let Some(delays) = parse_hrd_delays(br) else {
+            return info;
+        };
+        (cpb_bits, dpb_bits) = delays;
     }
-    if nal_hrd || vcl_hrd {
-        let _ = br.read_bit().ok()?;
+    if (nal_hrd || vcl_hrd) && br.read_bit().is_err() {
+        return info;
     }
-    let pic_struct_present = br.read_bit().ok()? != 0;
-    Some((nal_hrd || vcl_hrd, cpb_bits, dpb_bits, pic_struct_present))
+    let Ok(pic_struct_bit) = br.read_bit() else {
+        return info;
+    };
+    info.cpb_dpb_delays_present = nal_hrd || vcl_hrd;
+    info.cpb_removal_delay_bits = cpb_bits;
+    info.dpb_output_delay_bits = dpb_bits;
+    info.pic_struct_present = pic_struct_bit != 0;
+    info
 }
 
 fn parse_sei_pic_struct(rbsp: &[u8], sps: &SpsData) -> Option<u8> {
@@ -12752,6 +12837,48 @@ impl BaselineH264Decoder {
                 .iter()
                 .flatten()
                 .any(|sps| !sps.frame_mbs_only)
+    }
+
+    /// ITU-T H.273 `matrix_coefficients` signalled in the active SPS VUI, if present.
+    pub fn vui_matrix_coefficients(&self) -> Option<u8> {
+        self.sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_matrix_coefficients)
+            .or_else(|| {
+                self.sps_list
+                    .iter()
+                    .flatten()
+                    .find_map(|sps| sps.vui_matrix_coefficients)
+            })
+    }
+
+    /// Colour primaries signalled in the active SPS VUI, if present.
+    pub fn vui_primaries(&self) -> Option<u8> {
+        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_primaries)
+            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_primaries))
+    }
+
+    /// Transfer characteristics signalled in the active SPS VUI, if present.
+    pub fn vui_transfer(&self) -> Option<u8> {
+        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_transfer)
+            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_transfer))
+    }
+
+    /// `video_full_range_flag` signalled in the active SPS VUI, if present.
+    pub fn vui_full_range(&self) -> Option<bool> {
+        self.sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_full_range)
+            .or_else(|| {
+                self.sps_list
+                    .iter()
+                    .flatten()
+                    .find_map(|sps| sps.vui_full_range)
+            })
     }
 
     fn empty() -> Self {
