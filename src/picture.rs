@@ -456,29 +456,347 @@ fn refuse_key_destination(path: &Path) -> R<()> {
         )),
     }
 }
-/// A keyed picture as straight-alpha RGBA8 bytes, preserving transparency for
-/// alpha-capable still and video exports.
-fn keyed_rgba(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
-    for pixel in pixels {
-        for channel in [pixel.r, pixel.g, pixel.b, pixel.a] {
-            out.push((channel * 255.0).round().clamp(0.0, 255.0) as u8);
+/// Reserve host memory for chroma keying under `policy` before allocating.
+fn reserve_key_memory(
+    policy: &crate::memory_budget::BudgetPolicy,
+    bytes: u64,
+    what: &str,
+) -> R<crate::memory_budget::DispatchLease> {
+    crate::memory_budget::reserve_dispatch(policy, bytes, None).map_err(|err| {
+        format!(
+            "Chroma key {what} requires {bytes} bytes under the {} memory policy: {err}",
+            policy.mode.label()
+        )
+    })
+}
+
+/// Remove a newly created output file if an operation fails before completing.
+struct OutputCleanup<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> OutputCleanup<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OutputCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
         }
     }
-    out
 }
-/// A keyed picture as the alpha-less surfaces this crate writes can hold: the
-/// matte laid over black for a keyed picture, or the matte itself.
-fn keyed_rgb(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 3);
-    for pixel in pixels {
-        let level = pixel.a.clamp(0.0, 1.0);
-        for channel in [pixel.r, pixel.g, pixel.b] {
-            out.push((channel * level * 255.0).round().clamp(0.0, 255.0) as u8);
+
+/// Read one whitespace-delimited PPM header token from a buffered stream,
+/// skipping `#` comments, without reading the pixel payload into memory.
+fn read_ppm_token_stream<Rd: std::io::Read>(
+    reader: &mut std::io::BufReader<Rd>,
+    offset: &mut u64,
+) -> R<String> {
+    use std::io::Read;
+    let mut byte = [0u8; 1];
+    let mut token = Vec::new();
+    loop {
+        if reader.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+            return Err("Truncated PPM header".into());
+        }
+        *offset += 1;
+        let b = byte[0];
+        if b == b'#' {
+            loop {
+                if reader.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+                    return Err("Truncated PPM header".into());
+                }
+                *offset += 1;
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+        } else if b.is_ascii_whitespace() {
+            continue;
+        } else {
+            token.push(b);
+            break;
         }
     }
-    out
+    loop {
+        if reader.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        *offset += 1;
+        let b = byte[0];
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        token.push(b);
+        if token.len() > 64 {
+            return Err("Invalid PPM header token".into());
+        }
+    }
+    if token.is_empty() {
+        return Err("Truncated PPM header".into());
+    }
+    String::from_utf8(token).map_err(|e| e.to_string())
 }
+
+/// Open a binary P6 PPM file and parse only its header, verifying the exact
+/// remaining pixel payload length without loading the file into RAM.
+fn open_ppm_stream(path: &Path) -> R<(u32, u32, std::io::BufReader<fs::File>)> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = std::io::BufReader::new(file);
+    let mut offset = 0u64;
+    if read_ppm_token_stream(&mut reader, &mut offset)? != "P6" {
+        return Err("Only binary P6 PPM is supported".into());
+    }
+    let w = read_ppm_token_stream(&mut reader, &mut offset)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid width")?;
+    let h = read_ppm_token_stream(&mut reader, &mut offset)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid height")?;
+    if read_ppm_token_stream(&mut reader, &mut offset)? != "255" {
+        return Err("Only 8-bit PPM is supported".into());
+    }
+    if w == 0 || h == 0 {
+        return Err("Empty picture".into());
+    }
+    let expected = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture too large")?;
+    if file_len.saturating_sub(offset) != expected {
+        return Err("PPM pixel count mismatch".into());
+    }
+    Ok((w, h, reader))
+}
+
+/// Available host headroom for picking streaming strip sizes under `policy`.
+fn chroma_key_available_headroom(policy: &crate::memory_budget::BudgetPolicy) -> u64 {
+    if policy.mode.is_yolo() {
+        return crate::memory_budget::UNBOUNDED_CEILING;
+    }
+    let ledger_headroom = crate::memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .headroom_system();
+    let live = crate::memory_budget::shared_config().to_policy(policy.capacity);
+    let mut limit = policy
+        .system_ceiling()
+        .min(live.system_ceiling())
+        .min(ledger_headroom);
+    if policy.capacity.system_available != 0 {
+        limit = limit.min(policy.capacity.system_available);
+    }
+    limit
+}
+
+/// Stream a P6 PPM still through chroma keying directly into a P6 PPM output
+/// in memory-budgeted row strips without allocating a full-frame buffer.
+fn stream_ppm_to_ppm_key(
+    source: &Path,
+    output: &Path,
+    settings: &crate::chroma_key::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Value> {
+    use std::io::Read;
+    let started = std::time::Instant::now();
+    let (w, h, mut reader) = open_ppm_stream(source)?;
+    let width = w as usize;
+    let height = h as usize;
+    let row_rgb = width.checked_mul(3).ok_or("Picture row width overflows")?;
+    let row_pixels_bytes = width
+        .checked_mul(std::mem::size_of::<crate::chroma_key::Pixel>())
+        .ok_or("Picture pixel row size overflows")?;
+    let per_row_bytes = u64::try_from(
+        row_rgb
+            .checked_add(row_pixels_bytes)
+            .ok_or("Picture strip row size overflows")?,
+    )
+    .map_err(|_| "Picture strip row size overflows")?;
+
+    let desired_max = height.min(256).max(1);
+    let mut strip_rows = if policy.mode.is_yolo() {
+        desired_max
+    } else {
+        let headroom = chroma_key_available_headroom(policy);
+        let fit = usize::try_from(headroom / per_row_bytes.max(1)).unwrap_or(desired_max);
+        fit.clamp(1, desired_max)
+    };
+    let (strip_rows, _strip_lease) = loop {
+        let bytes = per_row_bytes
+            .checked_mul(strip_rows as u64)
+            .ok_or("Streaming strip size overflows")?;
+        match reserve_key_memory(policy, bytes, "streaming PPM strip buffers") {
+            Ok(lease) => break (strip_rows, lease),
+            Err(err) => {
+                if strip_rows > 1 {
+                    strip_rows = (strip_rows / 2).max(1);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let mut rgb_buf = Vec::new();
+    rgb_buf
+        .try_reserve_exact(strip_rows * row_rgb)
+        .map_err(|e| format!("Chroma key could not allocate PPM strip buffer: {e}"))?;
+    rgb_buf.resize(strip_rows * row_rgb, 0);
+    let mut pixel_buf = Vec::new();
+    pixel_buf
+        .try_reserve_exact(strip_rows * width)
+        .map_err(|e| format!("Chroma key could not allocate pixel strip buffer: {e}"))?;
+    pixel_buf.resize(
+        strip_rows * width,
+        crate::chroma_key::Pixel::opaque(0.0, 0.0, 0.0),
+    );
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    let mut cleanup = OutputCleanup::new(output);
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "P6\n{w} {h}\n255\n").map_err(|e| e.to_string())?;
+
+    let mut merged: Option<crate::chroma_key::KeyReport> = None;
+    let mut y = 0usize;
+    while y < height {
+        let rows = (height - y).min(strip_rows);
+        let rgb_slice = &mut rgb_buf[..rows * row_rgb];
+        let pixel_slice = &mut pixel_buf[..rows * width];
+        reader.read_exact(rgb_slice).map_err(|e| e.to_string())?;
+        for (src, dst) in rgb_slice.chunks_exact(3).zip(pixel_slice.iter_mut()) {
+            *dst = crate::chroma_key::Pixel::opaque(
+                f64::from(src[0]) / 255.0,
+                f64::from(src[1]) / 255.0,
+                f64::from(src[2]) / 255.0,
+            );
+        }
+        let part = crate::chroma_key::try_key_with_policy(
+            pixel_slice, width, rows, settings, policy,
+        )?;
+        merged = Some(match merged {
+            Some(mut into) => {
+                crate::chroma_key::merge_reports(&mut into, &part);
+                into
+            }
+            None => part,
+        });
+        for (src, dst) in pixel_slice.iter().zip(rgb_slice.chunks_exact_mut(3)) {
+            let level = src.a.clamp(0.0, 1.0);
+            dst[0] = (src.r * level * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst[1] = (src.g * level * 255.0).round().clamp(0.0, 255.0) as u8;
+            dst[2] = (src.b * level * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        writer.write_all(rgb_slice).map_err(|e| e.to_string())?;
+        y += rows;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    cleanup.disarm();
+
+    let mut report = merged.expect("non-empty picture produced at least one strip");
+    if settings.enabled && !settings.keys.is_empty() {
+        report.workers = crate::chroma_key::effective_workers(height, settings.workers, policy);
+    }
+    report.elapsed_ms = started.elapsed().as_millis();
+
+    let mut result = ppm_result(output, w, h);
+    result["alpha"] = json!(false);
+    result["key"] = report.to_json();
+    Ok(result)
+}
+
+/// Stream an RGBA8 frame to a newly created P6 PPM file using one row buffer.
+fn write_rgba_as_ppm_streaming(
+    output: &Path,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    row_rgb: &mut [u8],
+) -> R<()> {
+    let width = w as usize;
+    let height = h as usize;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    let mut cleanup = OutputCleanup::new(output);
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "P6\n{w} {h}\n255\n").map_err(|e| e.to_string())?;
+    for y in 0..height {
+        let src_row = &rgba[y * width * 4..(y + 1) * width * 4];
+        for (px, dst) in src_row.chunks_exact(4).zip(row_rgb.chunks_exact_mut(3)) {
+            let level = f64::from(px[3]) / 255.0;
+            dst[0] = (f64::from(px[0]) * level).round().clamp(0.0, 255.0) as u8;
+            dst[1] = (f64::from(px[1]) * level).round().clamp(0.0, 255.0) as u8;
+            dst[2] = (f64::from(px[2]) * level).round().clamp(0.0, 255.0) as u8;
+        }
+        writer.write_all(row_rgb).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    cleanup.disarm();
+    Ok(())
+}
+
+/// Stream a 16-bit RGBA sample buffer to a newly created P6 PPM file using one
+/// reserved row buffer.
+fn write_samples_as_ppm_streaming(
+    output: &Path,
+    w: u32,
+    h: u32,
+    samples: &[crate::video_filters::Sample16],
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<()> {
+    let width = w as usize;
+    let height = h as usize;
+    let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+    let _row_lease = reserve_key_memory(policy, row_bytes as u64, "PPM output row buffer")?;
+    let mut row_rgb = Vec::new();
+    row_rgb
+        .try_reserve_exact(row_bytes)
+        .map_err(|e| format!("Chroma key could not allocate PPM row buffer: {e}"))?;
+    row_rgb.resize(row_bytes, 0);
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    let mut cleanup = OutputCleanup::new(output);
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "P6\n{w} {h}\n255\n").map_err(|e| e.to_string())?;
+    for y in 0..height {
+        let src_row = &samples[y * width..(y + 1) * width];
+        for (px, dst) in src_row.iter().zip(row_rgb.chunks_exact_mut(3)) {
+            let level = f64::from(px.a) / 65535.0;
+            dst[0] = ((f64::from(px.r) / 65535.0) * level * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[1] = ((f64::from(px.g) / 65535.0) * level * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[2] = ((f64::from(px.b) / 65535.0) * level * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        writer.write_all(&row_rgb).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    cleanup.disarm();
+    Ok(())
+}
+
 fn is_still_source(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
@@ -488,46 +806,11 @@ fn is_still_source(path: &Path) -> bool {
         ),
     }
 }
-fn read_still_pixels(path: &Path) -> R<(u32, u32, Vec<crate::chroma_key::Pixel>)> {
-    if path
-        .extension()
-        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"))
-    {
-        let (w, h, rgb) = read_ppm(path)?;
-        let pixels = rgb
-            .chunks_exact(3)
-            .map(|p| {
-                crate::chroma_key::Pixel::opaque(
-                    f64::from(p[0]) / 255.0,
-                    f64::from(p[1]) / 255.0,
-                    f64::from(p[2]) / 255.0,
-                )
-            })
-            .collect();
-        return Ok((w, h, pixels));
-    }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let (frame, _) = crate::color_scopes::decode_still_picture(path, &bytes, true)?;
-    let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
-    let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
-    let count = frame.width * frame.height;
-    let mut pixels = Vec::with_capacity(count);
-    for i in 0..count {
-        pixels.push(crate::chroma_key::Pixel {
-            r: f64::from(frame.red[i]) / 65535.0,
-            g: f64::from(frame.green[i]) / 65535.0,
-            b: f64::from(frame.blue[i]) / 65535.0,
-            a: frame
-                .alpha
-                .as_ref()
-                .map_or(1.0, |plane| f64::from(plane[i]) / 65535.0),
-        });
-    }
-    Ok((w, h, pixels))
-}
+
 fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let settings = key_settings(x)?;
     refuse_key_destination(output)?;
+    let policy = crate::memory_budget::shared_system_policy();
     let out_ext = output
         .extension()
         .and_then(|e| e.to_str())
@@ -538,10 +821,137 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             Some("ppm") => "ppm",
             _ => return Err("Chroma key picture output must be a PNG or PPM file".into()),
         };
-        let (w, h, mut pixels) = read_still_pixels(source)?;
-        let report = crate::chroma_key::key(&mut pixels, w as usize, h as usize, &settings);
+        let is_ppm_source = source
+            .extension()
+            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+        if is_ppm_source {
+            if format == "ppm" && settings.choke == 0.0 && settings.feather == 0.0 {
+                return stream_ppm_to_ppm_key(source, output, &settings, &policy);
+            }
+            use std::io::Read;
+            let (w, h, mut reader) = open_ppm_stream(source)?;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_add(row_bytes)
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease =
+                reserve_key_memory(&policy, total_bytes, "decoded RGBA picture buffer")?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Chroma key could not allocate RGBA picture: {e}"))?;
+            rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Chroma key could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+            let report = crate::chroma_key::try_key_bytes_with_policy(
+                &mut rgba, width, height, false, &settings, &policy,
+            )?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "frames": 1,
+                    "alpha": true,
+                    "key": report.to_json(),
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["alpha"] = json!(false);
+            result["key"] = report.to_json();
+            return Ok(result);
+        }
+
+        // Non-PPM still (PNG, BMP, JPEG): reserve raw file bytes before read,
+        // convert to 16-bit Sample16 under a reserved lease, drop source bytes
+        // and decoded planes immediately, and key in place.
+        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+        let (w, h, mut samples, samples_lease) = {
+            let _file_lease = reserve_key_memory(&policy, file_len, "source picture file")?;
+            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+            drop(bytes);
+            drop(_file_lease);
+            let w = u32::try_from(frame.width)
+                .map_err(|_| "Picture width exceeds renderer range")?;
+            let h = u32::try_from(frame.height)
+                .map_err(|_| "Picture height exceeds renderer range")?;
+            let count = frame
+                .width
+                .checked_mul(frame.height)
+                .ok_or("Picture dimensions overflow")?;
+            let samples_bytes = u64::try_from(
+                count
+                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                    .ok_or("16-bit picture byte count overflows")?,
+            )
+            .map_err(|_| "16-bit picture byte count overflows")?;
+            let samples_lease =
+                reserve_key_memory(&policy, samples_bytes, "16-bit still picture buffer")?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Chroma key could not allocate 16-bit picture: {e}"))?;
+            for i in 0..count {
+                samples.push(crate::video_filters::Sample16 {
+                    r: frame.red[i],
+                    g: frame.green[i],
+                    b: frame.blue[i],
+                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+                });
+            }
+            (w, h, samples, samples_lease)
+        };
+        let report = crate::chroma_key::try_key_samples_with_policy(
+            &mut samples,
+            w as usize,
+            h as usize,
+            &settings,
+            &policy,
+        )?;
         if format == "png" {
-            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &keyed_rgba(&pixels))?;
+            let count = (w as usize) * (h as usize);
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA8 output byte count overflows")?;
+            let _rgba_lease =
+                reserve_key_memory(&policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Chroma key could not allocate RGBA8 buffer: {e}"))?;
+            for sample in &samples {
+                rgba.extend_from_slice(&sample.to_rgba8());
+            }
+            drop(samples);
+            drop(samples_lease);
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
             write_new(output, &png_bytes)?;
             return Ok(json!({
                 "output": output,
@@ -553,7 +963,9 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 "key": report.to_json(),
             }));
         }
-        write_ppm(output, w, h, &keyed_rgb(&pixels))?;
+        write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        drop(samples);
+        drop(samples_lease);
         let mut result = ppm_result(output, w, h);
         result["alpha"] = json!(false);
         result["key"] = report.to_json();
@@ -581,10 +993,27 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
+    let clip_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    let _clip_lease = reserve_key_memory(&policy, clip_bytes, "decoded RGBA video clip")?;
+
     let mut key_report: Option<crate::chroma_key::KeyReport> = None;
     for rgba_frame in &mut rgba_clip.frames {
-        let mut image = crate::video_filters::Frame16::from_rgba8(width, height, rgba_frame)?;
-        let measured = image.key_with(&settings);
+        let measured = crate::chroma_key::try_key_bytes_with_policy(
+            rgba_frame,
+            rgba_clip.width,
+            rgba_clip.height,
+            false,
+            &settings,
+            &policy,
+        )?;
         key_report = Some(match key_report {
             Some(mut into) => {
                 crate::chroma_key::merge_reports(&mut into, &measured);
@@ -592,7 +1021,6 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             }
             None => measured,
         });
-        *rgba_frame = image.to_rgba8();
     }
 
     let audio_preserved = compressed_audio
@@ -621,20 +1049,26 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             ("ffv1", true)
         }
         _ => {
+            let pixel_count = rgba_clip.width * rgba_clip.height;
             let rgb_frames: Vec<Vec<u8>> = rgba_clip
                 .frames
-                .iter()
-                .map(|rgba| {
-                    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-                    for q in rgba.chunks_exact(4) {
+                .into_iter()
+                .map(|mut rgba| {
+                    // Compact straight-alpha RGBA8 -> RGB8 over black in place
+                    // so no second full-clip frame buffer is allocated.
+                    for i in 0..pixel_count {
+                        let src = i * 4;
+                        let dst = i * 3;
+                        let q = [rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]];
                         let level = f64::from(q[3]) / 255.0;
-                        for source_ch in [q[0], q[1], q[2]] {
-                            rgb.push(
-                                (f64::from(source_ch) * level).round().clamp(0.0, 255.0) as u8,
-                            );
-                        }
+                        rgba[dst] = (f64::from(q[0]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 1] =
+                            (f64::from(q[1]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 2] =
+                            (f64::from(q[2]) * level).round().clamp(0.0, 255.0) as u8;
                     }
-                    rgb
+                    rgba.truncate(pixel_count * 3);
+                    rgba
                 })
                 .collect();
             let clip = crate::footage::Clip {

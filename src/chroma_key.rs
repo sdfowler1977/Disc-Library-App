@@ -781,15 +781,30 @@ fn suppress_spill(pixel: &mut Pixel, channel: usize, strength: f64, weight: f64)
     true
 }
 
+/// Fallible zero-initialized allocation that returns a scoped error on OOM
+/// rather than aborting the process.
+fn try_vec_zeroed<T: Clone>(len: usize, zero: T, what: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|err| format!("Chroma key could not allocate {len} entries for {what}: {err}"))?;
+    out.resize(len, zero);
+    Ok(out)
+}
+
 /// The smallest or largest value over every window of `radius + 1` values
-/// that ends at each index.
-fn forward_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
+/// that ends at each index, writing into caller-provided scratch buffers.
+fn forward_extremes_into(
+    values: &[f64],
+    radius: usize,
+    minimum: bool,
+    out: &mut [f64],
+    window: &mut Vec<usize>,
+) {
     let count = values.len();
-    let mut out = vec![0.0; count];
     if count == 0 {
-        return out;
+        return;
     }
-    let mut window: Vec<usize> = Vec::with_capacity(count);
+    window.clear();
     let mut head = 0usize;
     for (index, value) in values.iter().enumerate() {
         while head < window.len() {
@@ -806,52 +821,109 @@ fn forward_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
         }
         out[index] = values[window[head]];
     }
-    out
+}
+
+/// Reusable scratch buffers for 1D horizontal morphological filtering.
+struct ExtremesScratch {
+    forward: Vec<f64>,
+    reversed: Vec<f64>,
+    backward: Vec<f64>,
+    window: Vec<usize>,
+}
+
+impl ExtremesScratch {
+    fn try_new(width: usize) -> R<Self> {
+        let mut window = Vec::new();
+        window
+            .try_reserve_exact(width)
+            .map_err(|err| format!("Chroma key could not allocate filter window: {err}"))?;
+        Ok(Self {
+            forward: try_vec_zeroed(width, 0.0, "choke forward window")?,
+            reversed: try_vec_zeroed(width, 0.0, "choke reversed row")?,
+            backward: try_vec_zeroed(width, 0.0, "choke backward window")?,
+            window,
+        })
+    }
+
+    fn centred_extremes_into(&mut self, values: &[f64], radius: usize, minimum: bool, out: &mut [f64]) {
+        let count = values.len();
+        if count == 0 {
+            return;
+        }
+        let effective = radius.min(count.saturating_sub(1));
+        forward_extremes_into(
+            values,
+            effective,
+            minimum,
+            &mut self.forward[..count],
+            &mut self.window,
+        );
+        for index in 0..count {
+            self.reversed[index] = values[count - 1 - index];
+        }
+        forward_extremes_into(
+            &self.reversed[..count],
+            effective,
+            minimum,
+            &mut self.backward[..count],
+            &mut self.window,
+        );
+        for index in 0..count {
+            let left = self.forward[index];
+            let right = self.backward[count - 1 - index];
+            out[index] = if minimum {
+                left.min(right)
+            } else {
+                left.max(right)
+            };
+        }
+    }
 }
 
 /// The smallest or largest value over every window of `2 * radius + 1`
 /// values centred on an index, clamping at the ends of the run.
+#[cfg(test)]
 fn centred_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
     let count = values.len();
     if count == 0 {
         return Vec::new();
     }
-    let effective = radius.min(count.saturating_sub(1));
-    let forward = forward_extremes(values, effective, minimum);
-    let mut reversed: Vec<f64> = values.to_vec();
-    reversed.reverse();
-    let backward = forward_extremes(&reversed, effective, minimum);
+    let mut scratch = ExtremesScratch::try_new(count).expect("test scratch");
     let mut out = vec![0.0; count];
-    for index in 0..count {
-        let left = forward[index];
-        let right = backward[count - 1 - index];
-        out[index] = if minimum {
-            left.min(right)
-        } else {
-            left.max(right)
-        };
-    }
+    scratch.centred_extremes_into(values, radius, minimum, &mut out);
     out
 }
 
 /// The mean of every window of `2 * radius + 1` values centred on an index,
-/// clamping at the ends of the run.
-fn centred_average(values: &[f64], radius: usize) -> Vec<f64> {
+/// clamping at the ends of the run, using a caller-owned prefix buffer.
+fn centred_average_into(values: &[f64], radius: usize, prefix: &mut [f64], out: &mut [f64]) {
     let count = values.len();
     if count == 0 {
-        return Vec::new();
+        return;
     }
     let effective = radius.min(count.saturating_sub(1));
-    let mut prefix = vec![0.0; count + 1];
+    prefix[0] = 0.0;
     for index in 0..count {
         prefix[index + 1] = prefix[index] + values[index];
     }
-    let mut out = vec![0.0; count];
     for index in 0..count {
         let low = index.saturating_sub(effective);
         let high = index.saturating_add(effective).min(count - 1) + 1;
         out[index] = (prefix[high] - prefix[low]) / (high - low) as f64;
     }
+}
+
+/// The mean of every window of `2 * radius + 1` values centred on an index,
+/// clamping at the ends of the run.
+#[cfg(test)]
+fn centred_average(values: &[f64], radius: usize) -> Vec<f64> {
+    let count = values.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut prefix = vec![0.0; count + 1];
+    let mut out = vec![0.0; count];
+    centred_average_into(values, radius, &mut prefix, &mut out);
     out
 }
 
@@ -872,47 +944,6 @@ fn effective_radius(pixels: f32, max_extent: usize) -> (usize, f64) {
     let radius = (floored as usize).min(max_radius);
     let share = (value - floored).clamp(0.0, 1.0);
     (radius, share)
-}
-
-/// Run one window over every row of a matte and then over every column.
-fn separable<F>(
-    matte: &[f64],
-    width: usize,
-    height: usize,
-    window: F,
-    radius: usize,
-) -> Vec<f64>
-where
-    F: Fn(&[f64], usize) -> Vec<f64>,
-{
-    let count = matte.len();
-    let mut horizontal = vec![0.0; count];
-    for row in 0..height {
-        let start = row * width;
-        let filtered = window(&matte[start..start + width], radius);
-        horizontal[start..start + width].copy_from_slice(&filtered);
-    }
-    let mut out = vec![0.0; count];
-    let mut column = vec![0.0; height];
-    for col in 0..width {
-        for row in 0..height {
-            column[row] = horizontal[row * width + col];
-        }
-        let filtered = window(&column, radius);
-        for row in 0..height {
-            out[row * width + col] = filtered[row];
-        }
-    }
-    out
-}
-
-/// Blend two matte runs by `share`, which is the fraction of the second.
-fn blend(first: &[f64], second: &[f64], share: f64) -> Vec<f64> {
-    first
-        .iter()
-        .zip(second)
-        .map(|(a, b)| a + (b - a) * share)
-        .collect()
 }
 
 /// The partial measurement one band returns, summed by the caller so the
@@ -954,6 +985,7 @@ impl Measurement {
 }
 
 /// Count one matte level.
+#[inline]
 fn measure(measurement: &mut Measurement, level: f64) {
     measurement.total += level;
     measurement.lowest = measurement.lowest.min(level);
@@ -967,48 +999,150 @@ fn measure(measurement: &mut Measurement, level: f64) {
     }
 }
 
-/// How many bands a picture of `height` rows is keyed in under the active
-/// process resource policy.
-fn bands_of(height: usize, requested: usize) -> usize {
-    let policy = crate::memory_budget::shared_system_policy();
-    effective_workers(height, requested, &policy)
+/// Read-only view over a caller's pixel buffer in its native representation,
+/// avoiding full-frame pixel-conversion copies.
+#[derive(Clone, Copy)]
+enum PlaneRef<'a> {
+    Pixels(&'a [Pixel]),
+    Bytes { data: &'a [u8], bgra: bool },
+    Samples(&'a [crate::video_filters::Sample16]),
 }
 
-/// Measure one disjoint band of pixels against the keys.
-fn key_slice(
-    pixel_band: &[Pixel],
-    matte_band: &mut [f64],
-    nearest_band: &mut [u16],
-    keys: &[KeyColor],
-    space: KeySpace,
-    similarity: f64,
-    smoothness: f64,
-    invert: bool,
-    clip_black: f64,
-    clip_white: f64,
-    shadow: f64,
-    highlight: f64,
-) {
-    for ((pixel, matte_out), nearest_out) in pixel_band
-        .iter()
-        .zip(matte_band.iter_mut())
-        .zip(nearest_band.iter_mut())
-    {
-        let luma = pixel.luma();
-        let mut best = 0usize;
-        let mut best_distance = f64::MAX;
-        for (position, key) in keys.iter().enumerate() {
-            let value = distance(space, pixel, key);
-            if value < best_distance {
-                best_distance = value;
-                best = position;
+impl<'a> PlaneRef<'a> {
+    #[inline]
+    fn read_pixel(&self, index: usize) -> Pixel {
+        match *self {
+            PlaneRef::Pixels(slice) => slice[index],
+            PlaneRef::Bytes { data, bgra } => {
+                let at = index * 4;
+                let (r, g, b) = if bgra {
+                    (data[at + 2], data[at + 1], data[at])
+                } else {
+                    (data[at], data[at + 1], data[at + 2])
+                };
+                Pixel {
+                    r: f64::from(r) / 255.0,
+                    g: f64::from(g) / 255.0,
+                    b: f64::from(b) / 255.0,
+                    a: f64::from(data[at + 3]) / 255.0,
+                }
+            }
+            PlaneRef::Samples(slice) => {
+                let sample = slice[index];
+                Pixel {
+                    r: f64::from(sample.r) / 65535.0,
+                    g: f64::from(sample.g) / 65535.0,
+                    b: f64::from(sample.b) / 65535.0,
+                    a: f64::from(sample.a) / 65535.0,
+                }
             }
         }
-        let mut level = ramp(best_distance, similarity, smoothness, invert);
-        level = clip(level, clip_black, clip_white);
-        level = shade(level, luma, shadow, highlight);
-        *matte_out = level;
-        *nearest_out = best as u16;
+    }
+
+    fn subslice(self, start_pixel: usize, pixel_count: usize) -> Self {
+        match self {
+            PlaneRef::Pixels(slice) => PlaneRef::Pixels(&slice[start_pixel..start_pixel + pixel_count]),
+            PlaneRef::Bytes { data, bgra } => PlaneRef::Bytes {
+                data: &data[start_pixel * 4..(start_pixel + pixel_count) * 4],
+                bgra,
+            },
+            PlaneRef::Samples(slice) => {
+                PlaneRef::Samples(&slice[start_pixel..start_pixel + pixel_count])
+            }
+        }
+    }
+}
+
+/// Mutable view over a caller's pixel buffer in its native representation,
+/// supporting safe disjoint row-band splitting without intermediate frame copies.
+enum PlaneMut<'a> {
+    Pixels(&'a mut [Pixel]),
+    Bytes { data: &'a mut [u8], bgra: bool },
+    Samples(&'a mut [crate::video_filters::Sample16]),
+}
+
+impl<'a> PlaneMut<'a> {
+    fn pixel_len(&self) -> usize {
+        match self {
+            PlaneMut::Pixels(slice) => slice.len(),
+            PlaneMut::Bytes { data, .. } => data.len() / 4,
+            PlaneMut::Samples(slice) => slice.len(),
+        }
+    }
+
+    fn as_ref(&self) -> PlaneRef<'_> {
+        match self {
+            PlaneMut::Pixels(slice) => PlaneRef::Pixels(slice),
+            PlaneMut::Bytes { data, bgra } => PlaneRef::Bytes { data, bgra: *bgra },
+            PlaneMut::Samples(slice) => PlaneRef::Samples(slice),
+        }
+    }
+
+    #[inline]
+    fn read_pixel(&self, index: usize) -> Pixel {
+        self.as_ref().read_pixel(index)
+    }
+
+    #[inline]
+    fn write_pixel(&mut self, index: usize, pixel: Pixel) {
+        match self {
+            PlaneMut::Pixels(slice) => slice[index] = pixel,
+            PlaneMut::Bytes { data, bgra } => {
+                let at = index * 4;
+                let (first, second, third) = if *bgra {
+                    (pixel.b, pixel.g, pixel.r)
+                } else {
+                    (pixel.r, pixel.g, pixel.b)
+                };
+                data[at] = (first * 255.0).round().clamp(0.0, 255.0) as u8;
+                data[at + 1] = (second * 255.0).round().clamp(0.0, 255.0) as u8;
+                data[at + 2] = (third * 255.0).round().clamp(0.0, 255.0) as u8;
+                data[at + 3] = (pixel.a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            PlaneMut::Samples(slice) => {
+                slice[index] = crate::video_filters::Sample16 {
+                    r: (pixel.r * 65535.0).round().clamp(0.0, 65535.0) as u16,
+                    g: (pixel.g * 65535.0).round().clamp(0.0, 65535.0) as u16,
+                    b: (pixel.b * 65535.0).round().clamp(0.0, 65535.0) as u16,
+                    a: (pixel.a * 65535.0).round().clamp(0.0, 65535.0) as u16,
+                };
+            }
+        }
+    }
+
+    fn split_at_pixel(self, mid_pixel: usize) -> (Self, Self) {
+        match self {
+            PlaneMut::Pixels(slice) => {
+                let (left, right) = slice.split_at_mut(mid_pixel);
+                (PlaneMut::Pixels(left), PlaneMut::Pixels(right))
+            }
+            PlaneMut::Bytes { data, bgra } => {
+                let (left, right) = data.split_at_mut(mid_pixel * 4);
+                (
+                    PlaneMut::Bytes { data: left, bgra },
+                    PlaneMut::Bytes { data: right, bgra },
+                )
+            }
+            PlaneMut::Samples(slice) => {
+                let (left, right) = slice.split_at_mut(mid_pixel);
+                (PlaneMut::Samples(left), PlaneMut::Samples(right))
+            }
+        }
+    }
+
+    fn subslice_mut(&mut self, start_pixel: usize, pixel_count: usize) -> PlaneMut<'_> {
+        match self {
+            PlaneMut::Pixels(slice) => {
+                PlaneMut::Pixels(&mut slice[start_pixel..start_pixel + pixel_count])
+            }
+            PlaneMut::Bytes { data, bgra } => PlaneMut::Bytes {
+                data: &mut data[start_pixel * 4..(start_pixel + pixel_count) * 4],
+                bgra: *bgra,
+            },
+            PlaneMut::Samples(slice) => {
+                PlaneMut::Samples(&mut slice[start_pixel..start_pixel + pixel_count])
+            }
+        }
     }
 }
 
@@ -1028,39 +1162,116 @@ fn split_bands<T>(mut slice: &[T], width: usize, height: usize, bands: usize) ->
     out
 }
 
-/// Partition a mutable slice of `height` rows (each `width` items) into
+/// Partition a mutable pixel plane of `height` rows (each `width` pixels) into
 /// `bands` balanced, non-empty disjoint mutable bands.
-fn split_bands_mut<T>(
-    mut slice: &mut [T],
+fn split_plane_bands_mut<'a>(
+    mut plane: PlaneMut<'a>,
     width: usize,
     height: usize,
     bands: usize,
-) -> Vec<&mut [T]> {
+) -> Vec<PlaneMut<'a>> {
     let bands = bands.clamp(1, height.max(1));
     let base = height / bands;
     let extra = height % bands;
     let mut out = Vec::with_capacity(bands);
     for i in 0..bands {
         let rows = base + usize::from(i < extra);
-        let (head, tail) = slice.split_at_mut(rows * width);
+        let (head, tail) = plane.split_at_pixel(rows * width);
         out.push(head);
-        slice = tail;
+        plane = tail;
     }
     out
 }
 
-/// Measure every pixel against the keys, write the matte, and record which
-/// key each pixel was nearest to, partitioning the output buffers into safe
-/// disjoint slices across parallel workers.
-fn key_bands(
-    pixels: &[Pixel],
-    matte: &mut [f64],
-    nearest: &mut [u16],
-    width: usize,
-    height: usize,
-    bands: usize,
-    settings: &Settings,
+/// Measure one pixel against every key colour, returning the matte level and
+/// the full-width `usize` index of the nearest key colour (never truncated).
+#[inline]
+fn measure_pixel(
+    pixel: &Pixel,
+    keys: &[KeyColor],
+    space: KeySpace,
+    similarity: f64,
+    smoothness: f64,
+    invert: bool,
+    clip_black: f64,
+    clip_white: f64,
+    shadow: f64,
+    highlight: f64,
+) -> (f64, usize) {
+    let luma = pixel.luma();
+    let mut best = 0usize;
+    let mut best_distance = f64::MAX;
+    for (position, key) in keys.iter().enumerate() {
+        let value = distance(space, pixel, key);
+        if value < best_distance {
+            best_distance = value;
+            best = position;
+        }
+    }
+    let mut level = ramp(best_distance, similarity, smoothness, invert);
+    level = clip(level, clip_black, clip_white);
+    level = shade(level, luma, shadow, highlight);
+    (level, best)
+}
+
+/// Find the full-width `usize` index of the nearest key colour for one pixel.
+#[inline]
+fn nearest_key_index(pixel: &Pixel, keys: &[KeyColor], space: KeySpace) -> usize {
+    if keys.len() <= 1 {
+        return 0;
+    }
+    let mut best = 0usize;
+    let mut best_distance = f64::MAX;
+    for (position, key) in keys.iter().enumerate() {
+        let value = distance(space, pixel, key);
+        if value < best_distance {
+            best_distance = value;
+            best = position;
+        }
+    }
+    best
+}
+
+/// Apply one matte level and nearest key index to one pixel in place.
+#[inline]
+fn apply_pixel(
+    pixel: &mut Pixel,
+    level: f64,
+    nearest_key: usize,
+    keys: &[KeyColor],
+    spill_mode: SpillMode,
+    spill_strength: f64,
+    preview: MattePreview,
+    measurement: &mut Measurement,
 ) {
+    let mut corrected = false;
+    if spill_strength > 0.0 && spill_mode != SpillMode::None {
+        let channel = match spill_mode {
+            SpillMode::Auto => keys[nearest_key].dominant(),
+            SpillMode::Green => 1,
+            SpillMode::Blue => 2,
+            SpillMode::None => 0,
+        };
+        corrected = suppress_spill(pixel, channel, spill_strength, 1.0 - level);
+    }
+    pixel.a = match preview {
+        MattePreview::Keyed => pixel.a * level,
+        MattePreview::Matte => 1.0,
+    };
+    if preview == MattePreview::Matte {
+        pixel.r = level;
+        pixel.g = level;
+        pixel.b = level;
+    }
+    if corrected {
+        measurement.spill += 1;
+    }
+    measure(measurement, level);
+}
+
+/// Key one disjoint band directly in place with zero per-pixel heap buffers
+/// when no spatial matte filter (choke or feather) is active.
+fn key_direct_slice(mut band: PlaneMut<'_>, settings: &Settings) -> Measurement {
     let keys: &[KeyColor] = &settings.keys;
     let space = settings.space;
     let similarity = f64::from(settings.similarity);
@@ -1070,12 +1281,15 @@ fn key_bands(
     let clip_white = f64::from(settings.clip_white);
     let shadow = f64::from(settings.shadow);
     let highlight = f64::from(settings.highlight);
-    let bands = bands.clamp(1, height.max(1));
-    if bands == 1 {
-        key_slice(
-            pixels,
-            matte,
-            nearest,
+    let spill_mode = settings.spill.mode;
+    let spill_strength = f64::from(settings.spill.strength);
+    let preview = settings.preview;
+    let len = band.pixel_len();
+    let mut measurement = Measurement::default();
+    for index in 0..len {
+        let mut pixel = band.read_pixel(index);
+        let (level, best) = measure_pixel(
+            &pixel,
             keys,
             space,
             similarity,
@@ -1086,136 +1300,39 @@ fn key_bands(
             shadow,
             highlight,
         );
-        return;
-    }
-    let pixel_bands = split_bands(pixels, width, height, bands);
-    let matte_bands = split_bands_mut(matte, width, height, bands);
-    let nearest_bands = split_bands_mut(nearest, width, height, bands);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bands);
-        for ((pixel_band, matte_band), nearest_band) in pixel_bands
-            .into_iter()
-            .zip(matte_bands)
-            .zip(nearest_bands)
-        {
-            handles.push(scope.spawn(move || {
-                key_slice(
-                    pixel_band,
-                    matte_band,
-                    nearest_band,
-                    keys,
-                    space,
-                    similarity,
-                    smoothness,
-                    invert,
-                    clip_black,
-                    clip_white,
-                    shadow,
-                    highlight,
-                );
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap_or_else(|_| {
-                panic!("a keying worker died on a {height} row picture")
-            });
-        }
-    });
-}
-
-/// Write the matte into the alpha channel, take the spill, and measure one
-/// disjoint band of pixels.
-fn apply_slice(
-    pixel_band: &mut [Pixel],
-    matte_band: &[f64],
-    nearest_band: &[u16],
-    keys: &[KeyColor],
-    spill_mode: SpillMode,
-    spill_strength: f64,
-    preview: MattePreview,
-) -> Measurement {
-    let mut measurement = Measurement::default();
-    for ((pixel, &level), &nearest_key) in pixel_band
-        .iter_mut()
-        .zip(matte_band.iter())
-        .zip(nearest_band.iter())
-    {
-        let mut corrected = false;
-        if spill_strength > 0.0 && spill_mode != SpillMode::None {
-            let channel = match spill_mode {
-                SpillMode::Auto => keys[nearest_key as usize].dominant(),
-                SpillMode::Green => 1,
-                SpillMode::Blue => 2,
-                SpillMode::None => 0,
-            };
-            corrected = suppress_spill(pixel, channel, spill_strength, 1.0 - level);
-        }
-        pixel.a = match preview {
-            MattePreview::Keyed => pixel.a * level,
-            MattePreview::Matte => 1.0,
-        };
-        if preview == MattePreview::Matte {
-            pixel.r = level;
-            pixel.g = level;
-            pixel.b = level;
-        }
-        if corrected {
-            measurement.spill += 1;
-        }
-        measure(&mut measurement, level);
+        apply_pixel(
+            &mut pixel,
+            level,
+            best,
+            keys,
+            spill_mode,
+            spill_strength,
+            preview,
+            &mut measurement,
+        );
+        band.write_pixel(index, pixel);
     }
     measurement
 }
 
-/// Write the matte into the alpha channel, take the spill, and measure across
-/// safe disjoint slices in parallel.
-fn apply_bands(
-    pixels: &mut [Pixel],
-    matte: &[f64],
-    nearest: &[u16],
+/// Run the zero-buffer streaming pass across disjoint parallel bands.
+fn key_direct_bands(
+    plane: PlaneMut<'_>,
     width: usize,
     height: usize,
     bands: usize,
     settings: &Settings,
 ) -> Measurement {
-    let keys: &[KeyColor] = &settings.keys;
-    let spill_mode = settings.spill.mode;
-    let spill_strength = f64::from(settings.spill.strength);
-    let preview = settings.preview;
     let bands = bands.clamp(1, height.max(1));
     if bands == 1 {
-        return apply_slice(
-            pixels,
-            matte,
-            nearest,
-            keys,
-            spill_mode,
-            spill_strength,
-            preview,
-        );
+        return key_direct_slice(plane, settings);
     }
-    let pixel_bands = split_bands_mut(pixels, width, height, bands);
-    let matte_bands = split_bands(matte, width, height, bands);
-    let nearest_bands = split_bands(nearest, width, height, bands);
+    let plane_bands = split_plane_bands_mut(plane, width, height, bands);
     let mut parts = Vec::with_capacity(bands);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bands);
-        for ((pixel_band, matte_band), nearest_band) in pixel_bands
-            .into_iter()
-            .zip(matte_bands)
-            .zip(nearest_bands)
-        {
-            handles.push(scope.spawn(move || {
-                apply_slice(
-                    pixel_band,
-                    matte_band,
-                    nearest_band,
-                    keys,
-                    spill_mode,
-                    spill_strength,
-                    preview,
-                )
-            }));
+        for band in plane_bands {
+            handles.push(scope.spawn(move || key_direct_slice(band, settings)));
         }
         for handle in handles {
             parts.push(handle.join().unwrap_or_else(|_| {
@@ -1230,11 +1347,908 @@ fn apply_bands(
     total
 }
 
-/// Key one picture. `pixels` is edited in place and the measurement of the
-/// run is returned.
-pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Settings) -> KeyReport {
+/// Apply a constant scalar matte level across the picture in place with zero
+/// per-pixel heap buffers (used when choke or feather radius spans the full
+/// picture extent).
+fn key_constant_level_bands(
+    plane: PlaneMut<'_>,
+    width: usize,
+    height: usize,
+    bands: usize,
+    level: f64,
+    settings: &Settings,
+) -> Measurement {
+    let keys: &[KeyColor] = &settings.keys;
+    let space = settings.space;
+    let spill_mode = settings.spill.mode;
+    let spill_strength = f64::from(settings.spill.strength);
+    let preview = settings.preview;
+    let need_nearest = spill_strength > 0.0 && spill_mode == SpillMode::Auto && keys.len() > 1;
+    let run_band = |mut band: PlaneMut<'_>| -> Measurement {
+        let len = band.pixel_len();
+        let mut measurement = Measurement::default();
+        for index in 0..len {
+            let mut pixel = band.read_pixel(index);
+            let best = if need_nearest {
+                nearest_key_index(&pixel, keys, space)
+            } else {
+                0
+            };
+            apply_pixel(
+                &mut pixel,
+                level,
+                best,
+                keys,
+                spill_mode,
+                spill_strength,
+                preview,
+                &mut measurement,
+            );
+            band.write_pixel(index, pixel);
+        }
+        measurement
+    };
+    let bands = bands.clamp(1, height.max(1));
+    if bands == 1 {
+        return run_band(plane);
+    }
+    let plane_bands = split_plane_bands_mut(plane, width, height, bands);
+    let mut parts = Vec::with_capacity(bands);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands);
+        for band in plane_bands {
+            handles.push(scope.spawn(move || run_band(band)));
+        }
+        for handle in handles {
+            parts.push(handle.join().unwrap_or_else(|_| {
+                panic!("a keying worker died on a {height} row picture")
+            }));
+        }
+    });
+    let mut total = Measurement::default();
+    for part in &parts {
+        total.merge(part);
+    }
+    total
+}
+
+/// Compute the global minimum raw matte across the entire frame in O(1) heap.
+fn global_matte_min(
+    plane: PlaneRef<'_>,
+    width: usize,
+    height: usize,
+    bands: usize,
+    settings: &Settings,
+) -> f64 {
+    let keys: &[KeyColor] = &settings.keys;
+    let space = settings.space;
+    let similarity = f64::from(settings.similarity);
+    let smoothness = f64::from(settings.smoothness);
+    let invert = settings.invert;
+    let clip_black = f64::from(settings.clip_black);
+    let clip_white = f64::from(settings.clip_white);
+    let shadow = f64::from(settings.shadow);
+    let highlight = f64::from(settings.highlight);
+    let scan = |sub: PlaneRef<'_>, len: usize| -> f64 {
+        let mut best = f64::INFINITY;
+        for i in 0..len {
+            let px = sub.read_pixel(i);
+            let (level, _) = measure_pixel(
+                &px,
+                keys,
+                space,
+                similarity,
+                smoothness,
+                invert,
+                clip_black,
+                clip_white,
+                shadow,
+                highlight,
+            );
+            best = best.min(level);
+        }
+        best
+    };
+    let bands = bands.clamp(1, height.max(1));
+    if bands == 1 {
+        return scan(plane, width * height);
+    }
+    let base = height / bands;
+    let extra = height % bands;
+    let mut mins = Vec::with_capacity(bands);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands);
+        let mut row = 0usize;
+        for i in 0..bands {
+            let rows = base + usize::from(i < extra);
+            let sub = plane.subslice(row * width, rows * width);
+            row += rows;
+            handles.push(scope.spawn(move || scan(sub, rows * width)));
+        }
+        for handle in handles {
+            mins.push(handle.join().unwrap_or_else(|_| {
+                panic!("a keying worker died on a {height} row picture")
+            }));
+        }
+    });
+    mins.into_iter().fold(f64::INFINITY, f64::min)
+}
+
+/// Compute the global mean raw matte across the entire frame in O(1) heap.
+fn global_matte_mean(
+    plane: PlaneRef<'_>,
+    width: usize,
+    height: usize,
+    bands: usize,
+    settings: &Settings,
+) -> f64 {
+    let keys: &[KeyColor] = &settings.keys;
+    let space = settings.space;
+    let similarity = f64::from(settings.similarity);
+    let smoothness = f64::from(settings.smoothness);
+    let invert = settings.invert;
+    let clip_black = f64::from(settings.clip_black);
+    let clip_white = f64::from(settings.clip_white);
+    let shadow = f64::from(settings.shadow);
+    let highlight = f64::from(settings.highlight);
+    let scan = |sub: PlaneRef<'_>, rows: usize| -> f64 {
+        let mut sum_of_row_means = 0.0;
+        for r in 0..rows {
+            let mut row_sum = 0.0;
+            let row_base = r * width;
+            for x in 0..width {
+                let px = sub.read_pixel(row_base + x);
+                let (level, _) = measure_pixel(
+                    &px,
+                    keys,
+                    space,
+                    similarity,
+                    smoothness,
+                    invert,
+                    clip_black,
+                    clip_white,
+                    shadow,
+                    highlight,
+                );
+                row_sum += level;
+            }
+            sum_of_row_means += row_sum / width as f64;
+        }
+        sum_of_row_means
+    };
+    let bands = bands.clamp(1, height.max(1));
+    let total_row_means = if bands == 1 {
+        scan(plane, height)
+    } else {
+        let base = height / bands;
+        let extra = height % bands;
+        let mut sums = Vec::with_capacity(bands);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(bands);
+            let mut row = 0usize;
+            for i in 0..bands {
+                let rows = base + usize::from(i < extra);
+                let sub = plane.subslice(row * width, rows * width);
+                row += rows;
+                handles.push(scope.spawn(move || scan(sub, rows)));
+            }
+            for handle in handles {
+                sums.push(handle.join().unwrap_or_else(|_| {
+                    panic!("a keying worker died on a {height} row picture")
+                }));
+            }
+        });
+        sums.into_iter().sum()
+    };
+    (total_row_means / height as f64).clamp(0.0, 1.0)
+}
+
+/// Measure one row of raw matte values from `plane` into `out_row`.
+fn measure_row_into(plane: PlaneRef<'_>, row: usize, width: usize, settings: &Settings, out_row: &mut [f64]) {
+    let keys: &[KeyColor] = &settings.keys;
+    let space = settings.space;
+    let similarity = f64::from(settings.similarity);
+    let smoothness = f64::from(settings.smoothness);
+    let invert = settings.invert;
+    let clip_black = f64::from(settings.clip_black);
+    let clip_white = f64::from(settings.clip_white);
+    let shadow = f64::from(settings.shadow);
+    let highlight = f64::from(settings.highlight);
+    let base = row * width;
+    for x in 0..width {
+        let px = plane.read_pixel(base + x);
+        let (level, _) = measure_pixel(
+            &px,
+            keys,
+            space,
+            similarity,
+            smoothness,
+            invert,
+            clip_black,
+            clip_white,
+            shadow,
+            highlight,
+        );
+        out_row[x] = level;
+    }
+}
+
+/// Vertical erosion for one row `y` from the rolling horizontal-choke ring buffer.
+fn vertical_choke_row(
+    y: usize,
+    width: usize,
+    height: usize,
+    radius: usize,
+    share: f64,
+    hc_cap: usize,
+    hc_ring: &[f64],
+    hc_ring_hi: &[f64],
+    out_row: &mut [f64],
+) {
+    let low1 = y.saturating_sub(radius);
+    let high1 = y.saturating_add(radius).min(height - 1);
+    let first_slot = (low1 % hc_cap) * width;
+    out_row.copy_from_slice(&hc_ring[first_slot..first_slot + width]);
+    for r in (low1 + 1)..=high1 {
+        let slot = (r % hc_cap) * width;
+        let src = &hc_ring[slot..slot + width];
+        for (dst, &val) in out_row.iter_mut().zip(src.iter()) {
+            if val < *dst {
+                *dst = val;
+            }
+        }
+    }
+    if share > 0.0 {
+        let r2 = radius.saturating_add(1);
+        let low2 = y.saturating_sub(r2);
+        let high2 = y.saturating_add(r2).min(height - 1);
+        for x in 0..width {
+            let mut m2 = f64::INFINITY;
+            for r in low2..=high2 {
+                let val = hc_ring_hi[(r % hc_cap) * width + x];
+                if val < m2 {
+                    m2 = val;
+                }
+            }
+            out_row[x] += (m2 - out_row[x]) * share;
+        }
+    }
+}
+
+/// Vertical average across output rows `[y0..y1)` from the rolling
+/// horizontal-feather ring buffer using a single running column-sum scratch row.
+fn vertical_feather_rows(
+    y0: usize,
+    y1: usize,
+    width: usize,
+    height: usize,
+    radius: usize,
+    share: f64,
+    hf_cap: usize,
+    hf_ring: &[f64],
+    hf_ring_hi: &[f64],
+    col_sum: &mut [f64],
+    col_sum_hi: &mut [f64],
+    out_strip: &mut [f64],
+) {
+    if y0 >= y1 {
+        return;
+    }
+    let mut prev_low1 = y0.saturating_sub(radius);
+    let mut prev_high1 = y0.saturating_add(radius).min(height - 1);
+    col_sum.fill(0.0);
+    for r in prev_low1..=prev_high1 {
+        let slot = (r % hf_cap) * width;
+        for (acc, &val) in col_sum.iter_mut().zip(&hf_ring[slot..slot + width]) {
+            *acc += val;
+        }
+    }
+    let r2 = radius.saturating_add(1);
+    let mut prev_low2 = y0.saturating_sub(r2);
+    let mut prev_high2 = y0.saturating_add(r2).min(height - 1);
+    if share > 0.0 {
+        col_sum_hi.fill(0.0);
+        for r in prev_low2..=prev_high2 {
+            let slot = (r % hf_cap) * width;
+            for (acc, &val) in col_sum_hi.iter_mut().zip(&hf_ring_hi[slot..slot + width]) {
+                *acc += val;
+            }
+        }
+    }
+    for (local_y, y) in (y0..y1).enumerate() {
+        let low1 = y.saturating_sub(radius);
+        let high1 = y.saturating_add(radius).min(height - 1);
+        if local_y > 0 {
+            if low1 > prev_low1 {
+                let slot = (prev_low1 % hf_cap) * width;
+                for (acc, &val) in col_sum.iter_mut().zip(&hf_ring[slot..slot + width]) {
+                    *acc -= val;
+                }
+            }
+            if high1 > prev_high1 {
+                let slot = (high1 % hf_cap) * width;
+                for (acc, &val) in col_sum.iter_mut().zip(&hf_ring[slot..slot + width]) {
+                    *acc += val;
+                }
+            }
+            prev_low1 = low1;
+            prev_high1 = high1;
+        }
+        let inv1 = 1.0 / (high1 - low1 + 1) as f64;
+        let out_row = &mut out_strip[local_y * width..(local_y + 1) * width];
+        if share > 0.0 {
+            let low2 = y.saturating_sub(r2);
+            let high2 = y.saturating_add(r2).min(height - 1);
+            if local_y > 0 {
+                if low2 > prev_low2 {
+                    let slot = (prev_low2 % hf_cap) * width;
+                    for (acc, &val) in col_sum_hi.iter_mut().zip(&hf_ring_hi[slot..slot + width]) {
+                        *acc -= val;
+                    }
+                }
+                if high2 > prev_high2 {
+                    let slot = (high2 % hf_cap) * width;
+                    for (acc, &val) in col_sum_hi.iter_mut().zip(&hf_ring_hi[slot..slot + width]) {
+                        *acc += val;
+                    }
+                }
+                prev_low2 = low2;
+                prev_high2 = high2;
+            }
+            let inv2 = 1.0 / (high2 - low2 + 1) as f64;
+            for x in 0..width {
+                let v1 = (col_sum[x] * inv1).clamp(0.0, 1.0);
+                let v2 = (col_sum_hi[x] * inv2).clamp(0.0, 1.0);
+                out_row[x] = (v1 + (v2 - v1) * share).clamp(0.0, 1.0);
+            }
+        } else {
+            for x in 0..width {
+                out_row[x] = (col_sum[x] * inv1).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Apply one matte strip (and optional `usize` nearest-key strip) to one
+/// disjoint strip of pixels across parallel bands.
+fn apply_strip_bands(
+    plane: PlaneMut<'_>,
+    matte: &[f64],
+    nearest: Option<&[usize]>,
+    width: usize,
+    strip_rows: usize,
+    bands: usize,
+    settings: &Settings,
+) -> Measurement {
+    let keys: &[KeyColor] = &settings.keys;
+    let spill_mode = settings.spill.mode;
+    let spill_strength = f64::from(settings.spill.strength);
+    let preview = settings.preview;
+    let run_band = |mut band: PlaneMut<'_>, matte_band: &[f64], nearest_band: Option<&[usize]>| {
+        let mut measurement = Measurement::default();
+        let len = band.pixel_len();
+        for index in 0..len {
+            let mut pixel = band.read_pixel(index);
+            let nearest_key = nearest_band.map_or(0, |slice| slice[index]);
+            apply_pixel(
+                &mut pixel,
+                matte_band[index],
+                nearest_key,
+                keys,
+                spill_mode,
+                spill_strength,
+                preview,
+                &mut measurement,
+            );
+            band.write_pixel(index, pixel);
+        }
+        measurement
+    };
+    let bands = bands.clamp(1, strip_rows.max(1));
+    if bands == 1 {
+        return run_band(plane, matte, nearest);
+    }
+    let plane_bands = split_plane_bands_mut(plane, width, strip_rows, bands);
+    let matte_bands = split_bands(matte, width, strip_rows, bands);
+    let nearest_bands: Vec<Option<&[usize]>> = match nearest {
+        Some(slice) => split_bands(slice, width, strip_rows, bands)
+            .into_iter()
+            .map(Some)
+            .collect(),
+        None => vec![None; bands],
+    };
+    let mut parts = Vec::with_capacity(bands);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands);
+        for ((band, matte_band), nearest_band) in plane_bands
+            .into_iter()
+            .zip(matte_bands)
+            .zip(nearest_bands)
+        {
+            handles.push(scope.spawn(move || run_band(band, matte_band, nearest_band)));
+        }
+        for handle in handles {
+            parts.push(handle.join().unwrap_or_else(|_| {
+                panic!("a keying worker died on a {strip_rows} row strip")
+            }));
+        }
+    });
+    let mut total = Measurement::default();
+    for part in &parts {
+        total.merge(part);
+    }
+    total
+}
+
+/// Available host memory headroom in bytes under `policy` and the shared
+/// residency ledger. Returns `UNBOUNDED_CEILING` in YOLO mode.
+fn available_host_budget(policy: &crate::memory_budget::BudgetPolicy) -> u64 {
+    if policy.mode.is_yolo() {
+        return crate::memory_budget::UNBOUNDED_CEILING;
+    }
+    let ledger_headroom = crate::memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .headroom_system();
+    let live = crate::memory_budget::shared_config().to_policy(policy.capacity);
+    let mut limit = policy
+        .system_ceiling()
+        .min(live.system_ceiling())
+        .min(ledger_headroom);
+    if policy.capacity.system_available != 0 {
+        limit = limit.min(policy.capacity.system_available);
+    }
+    limit
+}
+
+/// Exact working-memory plan for one tiled spatial choke/feather pass.
+struct SpatialPlan {
+    strip_h: usize,
+    hc_cap: usize,
+    hf_cap: usize,
+    bytes: u64,
+}
+
+fn spatial_working_bytes(
+    width: usize,
+    height: usize,
+    strip_h: usize,
+    has_choke: bool,
+    choke_halo: usize,
+    choke_share: f64,
+    has_feather: bool,
+    feather_halo: usize,
+    feather_share: f64,
+    need_nearest: bool,
+) -> R<SpatialPlan> {
+    let f64_sz = std::mem::size_of::<f64>();
+    let usize_sz = std::mem::size_of::<usize>();
+    let hc_cap = if has_choke {
+        height.min(strip_h.saturating_add(choke_halo.saturating_mul(2)))
+    } else {
+        0
+    };
+    let hf_cap = if has_feather {
+        height.min(strip_h.saturating_add(feather_halo.saturating_mul(2)))
+    } else {
+        0
+    };
+    let choke_planes = if !has_choke {
+        0usize
+    } else if choke_share > 0.0 {
+        2usize
+    } else {
+        1usize
+    };
+    let feather_planes = if !has_feather {
+        0usize
+    } else if feather_share > 0.0 {
+        2usize
+    } else {
+        1usize
+    };
+    let hc_elems = choke_planes
+        .checked_mul(hc_cap)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or("Chroma key choke ring buffer size overflows")?;
+    let hf_elems = feather_planes
+        .checked_mul(hf_cap)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or("Chroma key feather ring buffer size overflows")?;
+    let matte_strip_elems = strip_h
+        .checked_mul(width)
+        .ok_or("Chroma key matte strip size overflows")?;
+    let raw_row_elems = width;
+    let m1_row_elems = if has_choke && has_feather { width } else { 0 };
+    let extremes_f64_elems = if has_choke {
+        width
+            .checked_mul(3)
+            .ok_or("Chroma key choke scratch size overflows")?
+    } else {
+        0
+    };
+    let extremes_usize_elems = if has_choke { width } else { 0 };
+    let feather_prefix_elems = if has_feather {
+        width
+            .checked_add(1)
+            .ok_or("Chroma key feather prefix size overflows")?
+    } else {
+        0
+    };
+    let col_sum_elems = if has_feather {
+        feather_planes
+            .checked_mul(width)
+            .ok_or("Chroma key feather column sum size overflows")?
+    } else {
+        0
+    };
+    let total_f64_elems = hc_elems
+        .checked_add(hf_elems)
+        .and_then(|n| n.checked_add(matte_strip_elems))
+        .and_then(|n| n.checked_add(raw_row_elems))
+        .and_then(|n| n.checked_add(m1_row_elems))
+        .and_then(|n| n.checked_add(extremes_f64_elems))
+        .and_then(|n| n.checked_add(feather_prefix_elems))
+        .and_then(|n| n.checked_add(col_sum_elems))
+        .ok_or("Chroma key working buffer count overflows")?;
+    let nearest_elems = if need_nearest {
+        strip_h
+            .checked_mul(width)
+            .ok_or("Chroma key nearest index strip size overflows")?
+    } else {
+        0
+    };
+    let total_usize_elems = extremes_usize_elems
+        .checked_add(nearest_elems)
+        .ok_or("Chroma key index buffer count overflows")?;
+    let f64_bytes = total_f64_elems
+        .checked_mul(f64_sz)
+        .ok_or("Chroma key byte size overflows")?;
+    let usize_bytes = total_usize_elems
+        .checked_mul(usize_sz)
+        .ok_or("Chroma key index byte size overflows")?;
+    let total_bytes = f64_bytes
+        .checked_add(usize_bytes)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or("Chroma key working memory exceeds addressable range")?;
+    Ok(SpatialPlan {
+        strip_h,
+        hc_cap,
+        hf_cap,
+        bytes: total_bytes,
+    })
+}
+
+/// Stream spatial choke and/or feather matte filtering in memory-budgeted row
+/// strips, reserving all working buffers under `policy` before allocation.
+fn key_spatial_tiled(
+    mut plane: PlaneMut<'_>,
+    width: usize,
+    height: usize,
+    bands: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    has_choke: bool,
+    choke_r: usize,
+    choke_share: f64,
+    has_feather: bool,
+    feather_r: usize,
+    feather_share: f64,
+) -> R<Measurement> {
+    let choke_halo = if has_choke {
+        choke_r.saturating_add(usize::from(choke_share > 0.0))
+    } else {
+        0
+    };
+    let feather_halo = if has_feather {
+        feather_r.saturating_add(usize::from(feather_share > 0.0))
+    } else {
+        0
+    };
+    let need_nearest = f64::from(settings.spill.strength) > 0.0
+        && settings.spill.mode == SpillMode::Auto
+        && settings.keys.len() > 1;
+
+    let plan_for = |strip_h: usize| {
+        spatial_working_bytes(
+            width,
+            height,
+            strip_h,
+            has_choke,
+            choke_halo,
+            choke_share,
+            has_feather,
+            feather_halo,
+            feather_share,
+            need_nearest,
+        )
+    };
+
+    // Choose the largest strip height that fits the active resource policy.
+    // YOLO lifts software caps and runs the full frame height without tiling
+    // down; Standard and Performance tile down to fit the memory ceiling and
+    // return a scoped error if even a single-row tile exceeds the policy.
+    let mut chosen_strip = if policy.mode.is_yolo() {
+        height
+    } else {
+        let budget = available_host_budget(policy);
+        let min_plan = plan_for(1)?;
+        if min_plan.bytes > budget {
+            // Let `reserve_dispatch` produce the canonical policy refusal so
+            // ledger accounting and error text stay authoritative.
+            let _ = crate::memory_budget::reserve_dispatch(policy, min_plan.bytes, None).map_err(
+                |err| {
+                    format!(
+                        "Chroma key spatial matte buffers require at least {} bytes under the {} memory policy: {err}",
+                        min_plan.bytes,
+                        policy.mode.label()
+                    )
+                },
+            )?;
+            // If headroom raced upward just before reservation, still proceed
+            // safely with strip height 1.
+            1
+        } else {
+            let mut low = 1usize;
+            let mut high = height;
+            let mut best = 1usize;
+            while low <= high {
+                let mid = low + (high - low) / 2;
+                let candidate = plan_for(mid)?;
+                if candidate.bytes <= budget {
+                    best = mid;
+                    low = mid.saturating_add(1);
+                } else {
+                    high = mid.saturating_sub(1);
+                }
+            }
+            best
+        }
+    };
+
+    // Reserve working memory BEFORE allocating any buffer; under concurrent
+    // memory pressure, halve the strip height down to 1 before refusing.
+    let (plan, _lease) = loop {
+        let candidate = plan_for(chosen_strip)?;
+        match crate::memory_budget::reserve_dispatch(policy, candidate.bytes, None) {
+            Ok(lease) => break (candidate, lease),
+            Err(err) => {
+                if chosen_strip > 1 {
+                    chosen_strip = (chosen_strip / 2).max(1);
+                } else {
+                    return Err(format!(
+                        "Chroma key spatial matte buffers require at least {} bytes under the {} memory policy: {err}",
+                        candidate.bytes,
+                        policy.mode.label()
+                    ));
+                }
+            }
+        }
+    };
+
+    let strip_h = plan.strip_h;
+    let hc_cap = plan.hc_cap;
+    let hf_cap = plan.hf_cap;
+
+    let mut hc_ring = if has_choke {
+        try_vec_zeroed(hc_cap * width, 0.0, "choke ring buffer")?
+    } else {
+        Vec::new()
+    };
+    let mut hc_ring_hi = if has_choke && choke_share > 0.0 {
+        try_vec_zeroed(hc_cap * width, 0.0, "fractional choke ring buffer")?
+    } else {
+        Vec::new()
+    };
+    let mut hf_ring = if has_feather {
+        try_vec_zeroed(hf_cap * width, 0.0, "feather ring buffer")?
+    } else {
+        Vec::new()
+    };
+    let mut hf_ring_hi = if has_feather && feather_share > 0.0 {
+        try_vec_zeroed(hf_cap * width, 0.0, "fractional feather ring buffer")?
+    } else {
+        Vec::new()
+    };
+    let mut matte_strip = try_vec_zeroed(strip_h * width, 0.0, "matte strip buffer")?;
+    let mut nearest_strip = if need_nearest {
+        try_vec_zeroed(strip_h * width, 0usize, "nearest key index strip")?
+    } else {
+        Vec::new()
+    };
+    let mut raw_row = try_vec_zeroed(width, 0.0, "raw matte row")?;
+    let mut m1_row = if has_choke && has_feather {
+        try_vec_zeroed(width, 0.0, "choked matte row")?
+    } else {
+        Vec::new()
+    };
+    let mut extremes = if has_choke {
+        Some(ExtremesScratch::try_new(width)?)
+    } else {
+        None
+    };
+    let mut feather_prefix = if has_feather {
+        try_vec_zeroed(width + 1, 0.0, "feather prefix row")?
+    } else {
+        Vec::new()
+    };
+    let mut col_sum = if has_feather {
+        try_vec_zeroed(width, 0.0, "feather column sum")?
+    } else {
+        Vec::new()
+    };
+    let mut col_sum_hi = if has_feather && feather_share > 0.0 {
+        try_vec_zeroed(width, 0.0, "fractional feather column sum")?
+    } else {
+        Vec::new()
+    };
+
+    let mut hc_produced = 0usize;
+    let mut hf_produced = 0usize;
+    let mut total = Measurement::default();
+
+    let mut y0 = 0usize;
+    while y0 < height {
+        let y1 = y0.saturating_add(strip_h).min(height);
+        let rows = y1 - y0;
+        let strip_pixels = rows * width;
+
+        {
+            let src = plane.as_ref();
+            if has_feather {
+                let hf_target = y1.saturating_add(feather_halo).min(height);
+                while hf_produced < hf_target {
+                    let r = hf_produced;
+                    let feather_input: &[f64] = if has_choke {
+                        let hc_target = r.saturating_add(1).saturating_add(choke_halo).min(height);
+                        while hc_produced < hc_target {
+                            let s = hc_produced;
+                            measure_row_into(src, s, width, settings, &mut raw_row);
+                            let slot = (s % hc_cap) * width;
+                            let scratch = extremes.as_mut().expect("choke scratch");
+                            scratch.centred_extremes_into(
+                                &raw_row,
+                                choke_r,
+                                true,
+                                &mut hc_ring[slot..slot + width],
+                            );
+                            if choke_share > 0.0 {
+                                scratch.centred_extremes_into(
+                                    &raw_row,
+                                    choke_r.saturating_add(1),
+                                    true,
+                                    &mut hc_ring_hi[slot..slot + width],
+                                );
+                            }
+                            hc_produced += 1;
+                        }
+                        vertical_choke_row(
+                            r,
+                            width,
+                            height,
+                            choke_r,
+                            choke_share,
+                            hc_cap,
+                            &hc_ring,
+                            &hc_ring_hi,
+                            &mut m1_row,
+                        );
+                        &m1_row
+                    } else {
+                        measure_row_into(src, r, width, settings, &mut raw_row);
+                        &raw_row
+                    };
+                    let slot = (r % hf_cap) * width;
+                    centred_average_into(
+                        feather_input,
+                        feather_r,
+                        &mut feather_prefix,
+                        &mut hf_ring[slot..slot + width],
+                    );
+                    if feather_share > 0.0 {
+                        centred_average_into(
+                            feather_input,
+                            feather_r.saturating_add(1),
+                            &mut feather_prefix,
+                            &mut hf_ring_hi[slot..slot + width],
+                        );
+                    }
+                    hf_produced += 1;
+                }
+                vertical_feather_rows(
+                    y0,
+                    y1,
+                    width,
+                    height,
+                    feather_r,
+                    feather_share,
+                    hf_cap,
+                    &hf_ring,
+                    &hf_ring_hi,
+                    &mut col_sum,
+                    &mut col_sum_hi,
+                    &mut matte_strip[..strip_pixels],
+                );
+            } else {
+                let hc_target = y1.saturating_add(choke_halo).min(height);
+                while hc_produced < hc_target {
+                    let s = hc_produced;
+                    measure_row_into(src, s, width, settings, &mut raw_row);
+                    let slot = (s % hc_cap) * width;
+                    let scratch = extremes.as_mut().expect("choke scratch");
+                    scratch.centred_extremes_into(
+                        &raw_row,
+                        choke_r,
+                        true,
+                        &mut hc_ring[slot..slot + width],
+                    );
+                    if choke_share > 0.0 {
+                        scratch.centred_extremes_into(
+                            &raw_row,
+                            choke_r.saturating_add(1),
+                            true,
+                            &mut hc_ring_hi[slot..slot + width],
+                        );
+                    }
+                    hc_produced += 1;
+                }
+                for (local_y, y) in (y0..y1).enumerate() {
+                    vertical_choke_row(
+                        y,
+                        width,
+                        height,
+                        choke_r,
+                        choke_share,
+                        hc_cap,
+                        &hc_ring,
+                        &hc_ring_hi,
+                        &mut matte_strip[local_y * width..(local_y + 1) * width],
+                    );
+                }
+            }
+
+            if need_nearest {
+                let keys = &settings.keys;
+                let space = settings.space;
+                let base = y0 * width;
+                for i in 0..strip_pixels {
+                    let px = src.read_pixel(base + i);
+                    nearest_strip[i] = nearest_key_index(&px, keys, space);
+                }
+            }
+        }
+
+        let strip_plane = plane.subslice_mut(y0 * width, strip_pixels);
+        let part = apply_strip_bands(
+            strip_plane,
+            &matte_strip[..strip_pixels],
+            if need_nearest {
+                Some(&nearest_strip[..strip_pixels])
+            } else {
+                None
+            },
+            width,
+            rows,
+            bands,
+            settings,
+        );
+        total.merge(&part);
+        y0 = y1;
+    }
+
+    Ok(total)
+}
+
+/// Core memory-budgeted keying entry point over any native pixel plane.
+fn key_plane(
+    plane: PlaneMut<'_>,
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<KeyReport> {
     let started = Instant::now();
-    let count = pixels.len();
+    let count = plane.pixel_len();
     let key = settings.keys.first().copied().unwrap_or(KeyColor {
         r: 0,
         g: 0,
@@ -1255,95 +2269,58 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
         workers: 0,
         elapsed_ms: 0,
     };
-    if count == 0 || width == 0 || height == 0 || width * height != count {
+    if count == 0 || width == 0 || height == 0 || width.checked_mul(height) != Some(count) {
         report.elapsed_ms = started.elapsed().as_millis();
-        return report;
+        return Ok(report);
     }
     if !settings.enabled || settings.keys.is_empty() {
         report.elapsed_ms = started.elapsed().as_millis();
-        return report;
+        return Ok(report);
     }
 
-    let bands = bands_of(height, settings.workers);
+    let bands = effective_workers(height, settings.workers, policy);
     report.workers = bands;
-    let mut matte = vec![0.0; count];
-    let mut nearest = vec![0u16; count];
-    key_bands(
-        pixels,
-        &mut matte,
-        &mut nearest,
-        width,
-        height,
-        bands,
-        settings,
-    );
 
-    if settings.choke > 0.0 || settings.feather > 0.0 {
-        let max_extent = width.max(height);
-        let mut edge = matte.clone();
-        if settings.choke > 0.0 {
-            let (radius, share) = effective_radius(settings.choke, max_extent);
-            let eroded = separable(
-                &edge,
-                width,
-                height,
-                |values, radius| centred_extremes(values, radius, true),
-                radius,
-            );
-            edge = if share > 0.0 {
-                blend(
-                    &eroded,
-                    &separable(
-                        &edge,
-                        width,
-                        height,
-                        |values, radius| centred_extremes(values, radius, true),
-                        radius.saturating_add(1),
-                    ),
-                    share,
-                )
-            } else {
-                eroded
-            };
-        }
-        if settings.feather > 0.0 {
-            let (radius, share) = effective_radius(settings.feather, max_extent);
-            let blurred = separable(
-                &edge,
-                width,
-                height,
-                |values, radius| centred_average(values, radius),
-                radius,
-            );
-            matte = if share > 0.0 {
-                blend(
-                    &blurred,
-                    &separable(
-                        &edge,
-                        width,
-                        height,
-                        |values, radius| centred_average(values, radius),
-                        radius.saturating_add(1),
-                    ),
-                    share,
-                )
-            } else {
-                blurred
-            };
-        } else {
-            matte = edge;
-        }
-    }
+    let max_extent = width.max(height);
+    let (choke_r, choke_share) = if settings.choke > 0.0 {
+        effective_radius(settings.choke, max_extent)
+    } else {
+        (0, 0.0)
+    };
+    let (feather_r, feather_share) = if settings.feather > 0.0 {
+        effective_radius(settings.feather, max_extent)
+    } else {
+        (0, 0.0)
+    };
+    let has_choke = settings.choke > 0.0 && (choke_r > 0 || choke_share > 0.0);
+    let has_feather = settings.feather > 0.0 && (feather_r > 0 || feather_share > 0.0);
 
-    let measurement = apply_bands(
-        pixels,
-        &matte,
-        &nearest,
-        width,
-        height,
-        bands,
-        settings,
-    );
+    let full_span = max_extent.saturating_sub(1);
+    let measurement = if !has_choke && !has_feather {
+        key_direct_bands(plane, width, height, bands, settings)
+    } else if has_choke && choke_r >= full_span && choke_share == 0.0 {
+        let constant = global_matte_min(plane.as_ref(), width, height, bands, settings);
+        key_constant_level_bands(plane, width, height, bands, constant, settings)
+    } else if !has_choke && has_feather && feather_r >= full_span && feather_share == 0.0 {
+        let constant = global_matte_mean(plane.as_ref(), width, height, bands, settings);
+        key_constant_level_bands(plane, width, height, bands, constant, settings)
+    } else {
+        key_spatial_tiled(
+            plane,
+            width,
+            height,
+            bands,
+            settings,
+            policy,
+            has_choke,
+            choke_r,
+            choke_share,
+            has_feather,
+            feather_r,
+            feather_share,
+        )?
+    };
+
     report.keyed = measurement.keyed;
     report.kept = measurement.kept;
     report.partial = measurement.partial;
@@ -1360,7 +2337,99 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
         0.0
     };
     report.elapsed_ms = started.elapsed().as_millis();
-    report
+    Ok(report)
+}
+
+/// Key one picture under an explicit memory `policy`, reserving working
+/// buffers before allocation, streaming or tiling to fit, and returning a
+/// scoped error if the policy cannot accommodate the minimum working set.
+pub fn try_key_with_policy(
+    pixels: &mut [Pixel],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<KeyReport> {
+    key_plane(PlaneMut::Pixels(pixels), width, height, settings, policy)
+}
+
+/// Key one picture under the active process memory policy.
+pub fn try_key(
+    pixels: &mut [Pixel],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) -> R<KeyReport> {
+    let policy = crate::memory_budget::shared_system_policy();
+    try_key_with_policy(pixels, width, height, settings, &policy)
+}
+
+/// Key one picture. `pixels` is edited in place and the measurement of the
+/// run is returned.
+pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Settings) -> KeyReport {
+    try_key(pixels, width, height, settings).unwrap_or_else(|_| KeyReport {
+        pixels: pixels.len(),
+        keyed: 0,
+        kept: 0,
+        partial: 0,
+        spill_corrected: 0,
+        matte_mean: 0.0,
+        matte_minimum: 0.0,
+        matte_maximum: 0.0,
+        key: settings.keys.first().copied().unwrap_or(KeyColor {
+            r: 0,
+            g: 0,
+            b: 0,
+        }),
+        space: settings.space,
+        preview: settings.preview,
+        workers: 0,
+        elapsed_ms: 0,
+    })
+}
+
+/// Key one picture held as eight bit bytes, `width` by `height`, in the
+/// channel order the caller names, streaming directly over the byte slice
+/// without a full-frame `Vec<Pixel>` conversion under `policy`.
+pub fn try_key_bytes_with_policy(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    bgra: bool,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<KeyReport> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Chroma key picture dimensions overflow byte count")?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "Chroma key byte buffer length {} does not match {}x{} RGBA/BGRA ({expected} bytes)",
+            pixels.len(),
+            width,
+            height
+        ));
+    }
+    key_plane(
+        PlaneMut::Bytes { data: pixels, bgra },
+        width,
+        height,
+        settings,
+        policy,
+    )
+}
+
+/// Key one picture held as eight bit bytes under the active process memory policy.
+pub fn try_key_bytes(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    bgra: bool,
+    settings: &Settings,
+) -> R<KeyReport> {
+    let policy = crate::memory_budget::shared_system_policy();
+    try_key_bytes_with_policy(pixels, width, height, bgra, settings, &policy)
 }
 
 /// Key one picture held as eight bit bytes, `width` by `height`, in the
@@ -1372,37 +2441,59 @@ pub fn key_bytes(
     bgra: bool,
     settings: &Settings,
 ) -> KeyReport {
-    let count = width * height;
-    let mut frame: Vec<Pixel> = Vec::with_capacity(count);
-    for index in 0..count {
-        let at = index * 4;
-        let (first, second, third) = if bgra {
-            (pixels[at + 2], pixels[at + 1], pixels[at])
-        } else {
-            (pixels[at], pixels[at + 1], pixels[at + 2])
-        };
-        frame.push(Pixel {
-            r: f64::from(first) / 255.0,
-            g: f64::from(second) / 255.0,
-            b: f64::from(third) / 255.0,
-            a: f64::from(pixels[at + 3]) / 255.0,
-        });
+    try_key_bytes(pixels, width, height, bgra, settings).unwrap_or_else(|_| KeyReport {
+        pixels: width.saturating_mul(height),
+        keyed: 0,
+        kept: 0,
+        partial: 0,
+        spill_corrected: 0,
+        matte_mean: 0.0,
+        matte_minimum: 0.0,
+        matte_maximum: 0.0,
+        key: settings.keys.first().copied().unwrap_or(KeyColor {
+            r: 0,
+            g: 0,
+            b: 0,
+        }),
+        space: settings.space,
+        preview: settings.preview,
+        workers: 0,
+        elapsed_ms: 0,
+    })
+}
+
+/// Key one picture held as sixteen bit samples, streaming directly over the
+/// sample slice without a full-frame `Vec<Pixel>` conversion under `policy`.
+pub fn try_key_samples_with_policy(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<KeyReport> {
+    let expected = width
+        .checked_mul(height)
+        .ok_or("Chroma key picture dimensions overflow sample count")?;
+    if samples.len() != expected {
+        return Err(format!(
+            "Chroma key sample buffer length {} does not match {}x{} ({expected} samples)",
+            samples.len(),
+            width,
+            height
+        ));
     }
-    let report = key(&mut frame, width, height, settings);
-    for index in 0..count {
-        let at = index * 4;
-        let pixel = frame[index];
-        let (first, second, third) = if bgra {
-            (pixel.b, pixel.g, pixel.r)
-        } else {
-            (pixel.r, pixel.g, pixel.b)
-        };
-        pixels[at] = (first * 255.0).round().clamp(0.0, 255.0) as u8;
-        pixels[at + 1] = (second * 255.0).round().clamp(0.0, 255.0) as u8;
-        pixels[at + 2] = (third * 255.0).round().clamp(0.0, 255.0) as u8;
-        pixels[at + 3] = (pixel.a * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-    report
+    key_plane(PlaneMut::Samples(samples), width, height, settings, policy)
+}
+
+/// Key one picture held as sixteen bit samples under the active process memory policy.
+pub fn try_key_samples(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) -> R<KeyReport> {
+    let policy = crate::memory_budget::shared_system_policy();
+    try_key_samples_with_policy(samples, width, height, settings, &policy)
 }
 
 /// Key one picture held as sixteen bit samples, as the offline filter chain
@@ -1413,28 +2504,25 @@ pub fn key_samples(
     height: usize,
     settings: &Settings,
 ) -> KeyReport {
-    let count = width * height;
-    let mut frame: Vec<Pixel> = Vec::with_capacity(count);
-    for index in 0..count {
-        let sample = samples[index];
-        frame.push(Pixel {
-            r: f64::from(sample.r) / 65535.0,
-            g: f64::from(sample.g) / 65535.0,
-            b: f64::from(sample.b) / 65535.0,
-            a: f64::from(sample.a) / 65535.0,
-        });
-    }
-    let report = key(&mut frame, width, height, settings);
-    for index in 0..count {
-        let pixel = frame[index];
-        samples[index] = crate::video_filters::Sample16 {
-            r: (pixel.r * 65535.0).round().clamp(0.0, 65535.0) as u16,
-            g: (pixel.g * 65535.0).round().clamp(0.0, 65535.0) as u16,
-            b: (pixel.b * 65535.0).round().clamp(0.0, 65535.0) as u16,
-            a: (pixel.a * 65535.0).round().clamp(0.0, 65535.0) as u16,
-        };
-    }
-    report
+    try_key_samples(samples, width, height, settings).unwrap_or_else(|_| KeyReport {
+        pixels: width.saturating_mul(height),
+        keyed: 0,
+        kept: 0,
+        partial: 0,
+        spill_corrected: 0,
+        matte_mean: 0.0,
+        matte_minimum: 0.0,
+        matte_maximum: 0.0,
+        key: settings.keys.first().copied().unwrap_or(KeyColor {
+            r: 0,
+            g: 0,
+            b: 0,
+        }),
+        space: settings.space,
+        preview: settings.preview,
+        workers: 0,
+        elapsed_ms: 0,
+    })
 }
 
 fn share(request: &Value, name: &str, default: f32) -> R<f32> {
@@ -1840,5 +2928,243 @@ mod tests {
                 .expect_err(&format!("{label} ({bad}) must be refused"));
             assert!(!err.is_empty(), "{label} error must be non-empty");
         }
+    }
+
+    #[test]
+    fn nearest_key_index_above_u16_max_preserves_auto_spill_channel() {
+        let mut keys = Vec::with_capacity(65_537);
+        keys.push(KeyColor { r: 0, g: 255, b: 0 }); // index 0: green dominant
+        for _ in 1..65_536 {
+            keys.push(KeyColor { r: 1, g: 1, b: 1 });
+        }
+        keys.push(KeyColor { r: 0, g: 0, b: 255 }); // index 65_536: blue dominant
+        let direct_settings = Settings {
+            space: KeySpace::Rgb,
+            keys: keys.clone(),
+            similarity: 0.2,
+            smoothness: 0.6,
+            spill: Spill {
+                mode: SpillMode::Auto,
+                strength: 1.0,
+            },
+            workers: 1,
+            ..Settings::default()
+        };
+
+        // 1. Direct streaming path (choke = 0, feather = 0).
+        let mut pixels = vec![pixel(100, 140, 230)];
+        let report = try_key(&mut pixels, 1, 1, &direct_settings).expect("direct key");
+        assert_eq!(report.spill_corrected, 1, "blue spill at index 65536 must be corrected");
+        assert!(
+            pixels[0].b < 230.0 / 255.0,
+            "blue channel must be suppressed using key index 65536, got b={}",
+            pixels[0].b
+        );
+
+        // 2. Spatial tiled path (choke > 0, feather > 0) exercising `nearest_strip: Vec<usize>`.
+        let spatial_settings = Settings {
+            choke: 1.0,
+            feather: 1.0,
+            ..direct_settings.clone()
+        };
+        let mut grid = vec![pixel(100, 140, 230); 4];
+        let spatial_report = try_key(&mut grid, 2, 2, &spatial_settings).expect("spatial key");
+        assert_eq!(spatial_report.spill_corrected, 4);
+        assert!(grid.iter().all(|p| p.b < 230.0 / 255.0));
+
+        // 3. Zero-copy byte and 16-bit sample paths.
+        let mut rgba = vec![100u8, 140, 230, 255];
+        let bytes_report = try_key_bytes(&mut rgba, 1, 1, false, &direct_settings)
+            .expect("byte key");
+        assert_eq!(bytes_report.spill_corrected, 1);
+        assert!(rgba[2] < 230, "blue byte must drop, got {}", rgba[2]);
+
+        let mut samples = vec![crate::video_filters::Sample16 {
+            r: 100 * 257,
+            g: 140 * 257,
+            b: 230 * 257,
+            a: 65535,
+        }];
+        let samples_report = try_key_samples(&mut samples, 1, 1, &direct_settings)
+            .expect("sample key");
+        assert_eq!(samples_report.spill_corrected, 1);
+        assert!(samples[0].b < 230 * 257);
+    }
+
+    static BUDGET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn tiled_spatial_keying_matches_full_frame_across_choke_and_feather() {
+        let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
+
+        let width = 24usize;
+        let height = 32usize;
+        let mut source = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let p = if (x + y) % 5 == 0 {
+                    pixel(0, 255, 0)
+                } else if x % 4 == 1 {
+                    pixel(110, 210, 115)
+                } else if y % 6 == 2 {
+                    pixel(100, 130, 225)
+                } else {
+                    pixel(200, 160, 140)
+                };
+                source.push(p);
+            }
+        }
+        let settings = Settings {
+            space: KeySpace::Rgb,
+            keys: vec![
+                KeyColor { r: 0, g: 255, b: 0 },
+                KeyColor { r: 0, g: 0, b: 255 },
+            ],
+            similarity: 0.22,
+            smoothness: 0.35,
+            choke: 1.5,
+            feather: 2.5,
+            spill: Spill {
+                mode: SpillMode::Auto,
+                strength: 0.75,
+            },
+            workers: 2,
+            ..Settings::default()
+        };
+
+        let full_plan = spatial_working_bytes(
+            width, height, height, true, 2, 0.5, true, 3, 0.5, true,
+        )
+        .expect("full plan");
+        let strip1_plan = spatial_working_bytes(
+            width, height, 1, true, 2, 0.5, true, 3, 0.5, true,
+        )
+        .expect("strip1 plan");
+        assert!(
+            strip1_plan.bytes < full_plan.bytes,
+            "tiled plan ({}) must require strictly less memory than full-frame ({})",
+            strip1_plan.bytes,
+            full_plan.bytes
+        );
+
+        let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
+        let generous = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let tight_tiled = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            0,
+            Ceiling::Bytes(strip1_plan.bytes + 256),
+        );
+
+        let mut ref_pixels = source.clone();
+        let ref_report =
+            try_key_with_policy(&mut ref_pixels, width, height, &settings, &generous)
+                .expect("generous run");
+
+        let mut tiled_pixels = source;
+        let tiled_report =
+            try_key_with_policy(&mut tiled_pixels, width, height, &settings, &tight_tiled)
+                .expect("tight tiled run must succeed via strip streaming");
+
+        assert_eq!(ref_report.keyed, tiled_report.keyed);
+        assert_eq!(ref_report.kept, tiled_report.kept);
+        assert_eq!(ref_report.partial, tiled_report.partial);
+        assert_eq!(ref_report.spill_corrected, tiled_report.spill_corrected);
+        assert!((ref_report.matte_mean - tiled_report.matte_mean).abs() < 1e-12);
+        for (idx, (a, b)) in ref_pixels.iter().zip(tiled_pixels.iter()).enumerate() {
+            assert!(
+                (a.r - b.r).abs() < 1e-12
+                    && (a.g - b.g).abs() < 1e-12
+                    && (a.b - b.b).abs() < 1e-12
+                    && (a.a - b.a).abs() < 1e-12,
+                "pixel {idx} diverged between full-frame {a:?} and tiled {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_policy_refuses_below_minimum_tile_in_standard_and_performance_but_keeps_yolo_uncapped() {
+        let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
+
+        let width = 64usize;
+        let height = 64usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            if i % 3 == 0 {
+                px.copy_from_slice(&[0, 255, 0, 255]);
+            } else {
+                px.copy_from_slice(&[200, 160, 140, 255]);
+            }
+        }
+        let settings = Settings {
+            choke: 2.0,
+            feather: 2.0,
+            ..Settings::default()
+        };
+
+        let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
+        let too_small_std = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+        let too_small_perf = BudgetPolicy::with_ceiling(
+            ResourceMode::Performance,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+        let yolo_same_ceiling = BudgetPolicy::with_ceiling(
+            ResourceMode::Yolo,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+
+        let before = rgba.clone();
+        let err_std = try_key_bytes_with_policy(
+            &mut rgba,
+            width,
+            height,
+            false,
+            &settings,
+            &too_small_std,
+        )
+        .expect_err("Standard policy below min tile must fail");
+        assert!(
+            err_std.contains("Standard") && err_std.contains("ceiling"),
+            "unexpected Standard error: {err_std}"
+        );
+        assert_eq!(rgba, before, "failed Standard reservation must leave pixels untouched");
+
+        let err_perf = try_key_bytes_with_policy(
+            &mut rgba,
+            width,
+            height,
+            false,
+            &settings,
+            &too_small_perf,
+        )
+        .expect_err("Performance policy below min tile must fail");
+        assert!(
+            err_perf.contains("Performance") && err_perf.contains("ceiling"),
+            "unexpected Performance error: {err_perf}"
+        );
+        assert_eq!(rgba, before, "failed Performance reservation must leave pixels untouched");
+
+        // YOLO lifts the configured 1024-byte ceiling and succeeds uncapped.
+        let yolo_report = try_key_bytes_with_policy(
+            &mut rgba,
+            width,
+            height,
+            false,
+            &settings,
+            &yolo_same_ceiling,
+        )
+        .expect("YOLO must remain uncapped");
+        assert_eq!(yolo_report.pixels, width * height);
     }
 }

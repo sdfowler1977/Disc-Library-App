@@ -232,8 +232,8 @@ impl Frame16 {
     pub fn key_with(
         &mut self,
         settings: &crate::chroma_key::Settings,
-    ) -> crate::chroma_key::KeyReport {
-        crate::chroma_key::key_samples(
+    ) -> R<crate::chroma_key::KeyReport> {
+        crate::chroma_key::try_key_samples(
             &mut self.pixels,
             self.width as usize,
             self.height as usize,
@@ -1321,10 +1321,7 @@ impl Effect {
     /// Runs the filter over the picture.
     pub fn apply(&self, frame: &mut Frame16) -> R<()> {
         match self {
-            Effect::ChromaKey(settings) => {
-                chroma_key(frame, settings);
-                Ok(())
-            }
+            Effect::ChromaKey(settings) => chroma_key(frame, settings),
             Effect::LumaKey(settings) => {
                 luma_key(frame, settings);
                 Ok(())
@@ -1583,12 +1580,18 @@ fn missing(filter: &str, parameter: Parameter) -> String {
 }
 
 /// Drops the colours that sit on the key colour.
-fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings) {
+fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings) -> R<()> {
     if !settings.enabled {
-        return;
+        return Ok(());
     }
     let engine = settings.to_settings();
-    let _ = crate::chroma_key::key_samples(&mut frame.pixels, frame.width as usize, frame.height as usize, &engine);
+    crate::chroma_key::try_key_samples(
+        &mut frame.pixels,
+        frame.width as usize,
+        frame.height as usize,
+        &engine,
+    )?;
+    Ok(())
 }
 
 /// Drops the picture whose brightness falls below the lower bound.

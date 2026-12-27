@@ -3904,40 +3904,7 @@ pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
 /// Encode straight-alpha 8-bit RGBA pixels (`width * height * 4` bytes) as a
 /// standards-compliant 8-bit RGBA PNG (`color_type = 6`) with zero metadata.
 pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8>> {
-    let w = width as usize;
-    let h = height as usize;
-    let count = w
-        .checked_mul(h)
-        .ok_or("PNG picture dimensions overflow")?;
-    let expected = count
-        .checked_mul(4)
-        .ok_or("PNG RGBA byte length overflows")?;
-    if count == 0 || rgba.len() != expected {
-        return Err("PNG RGBA buffer does not match picture geometry".into());
-    }
-    let mut red = Vec::with_capacity(count);
-    let mut green = Vec::with_capacity(count);
-    let mut blue = Vec::with_capacity(count);
-    let mut alpha = Vec::with_capacity(count);
-    for px in rgba.chunks_exact(4) {
-        red.push(u16::from(px[0]) * 257);
-        green.push(u16::from(px[1]) * 257);
-        blue.push(u16::from(px[2]) * 257);
-        alpha.push(u16::from(px[3]) * 257);
-    }
-    let frame = Frame {
-        width: w,
-        height: h,
-        red,
-        green,
-        blue,
-        depth: 8,
-        alpha: Some(alpha),
-        primaries: None,
-        transfer: None,
-        matrix: None,
-    };
-    media::encode_png(&frame)
+    media::encode_rgba8_png_direct(width, height, rgba)
 }
 
 fn stage_cube(path: &Path, table: &CubeLut) -> R<Staged> {

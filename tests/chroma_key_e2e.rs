@@ -2002,3 +2002,325 @@ fn a_studio_scene_refuses_invalid_chroma_key_colour_channels_with_scoped_error()
     let targets: Value = serde_json::from_slice(&ok.stdout).expect("targets JSON");
     assert_eq!(targets["scene_catalog"], json!("loaded"));
 }
+
+/// More than 65,535 key colours preserve full nearest-key indexing through the
+/// real MCP RPC + picture pipeline so auto spill suppression targets the actual
+/// nearest key colour rather than wrapping at u16::MAX.
+#[test]
+fn chroma_key_above_u16_max_keys_suppresses_correct_spill_on_real_still() {
+    let home = ScratchDir::new("keys-above-u16");
+    let source = home.join("spill_multi.ppm");
+    // Pixel 0: bluish edge near #0000ff; Pixel 1: green backdrop; Pixel 2: subject.
+    write_ppm_grid(
+        &source,
+        3,
+        1,
+        &[[100, 140, 230], [0, 255, 0], [255, 255, 255]],
+    );
+    let mut key_colors = Vec::with_capacity(65_537);
+    key_colors.push("#00ff00"); // index 0: green dominant
+    for _ in 1..65_536 {
+        key_colors.push("#010101");
+    }
+    key_colors.push("#0000ff"); // index 65_536: blue dominant
+
+    let harness = ServeHarness::start(&home);
+    let out = home.join("keyed_65537.png");
+    let res = harness.call_ok(json!({
+        "source": source,
+        "output": out,
+        "space": "rgb",
+        "key_colors": key_colors,
+        "similarity": 0.2,
+        "smoothness": 0.6,
+        "spill_mode": "auto",
+        "spill_strength": 1.0,
+        "workers": 1,
+    }));
+    assert_eq!(
+        res["key"]["spill_corrected"],
+        json!(2),
+        "both key index 0 (green backdrop) and key index 65536 (blue edge) must be spill-corrected"
+    );
+    let (w, h, pixels) = decode_rgba_png(&fs::read(&out).expect("keyed PNG written"));
+    assert_eq!((w, h), (3, 1));
+    assert!(
+        pixels[0][2] < 230,
+        "pixel 0 blue spill from key index 65536 must be suppressed, got {:?}",
+        pixels[0]
+    );
+    assert_eq!(pixels[0][1], 140, "green channel must not be wrongly suppressed");
+    assert_eq!(pixels[1][3], 0, "green backdrop must be keyed out");
+    assert_eq!(pixels[2][3], 255, "subject must remain opaque");
+}
+
+/// Real still and video chroma keying honors Standard and Performance memory
+/// ceilings (streaming PPM within tight ceilings, refusing oversized buffers
+/// with scoped errors and zero partial output files) while keeping YOLO mode
+/// uncapped.
+#[test]
+fn chroma_key_honors_standard_performance_memory_policy_and_keeps_yolo_uncapped() {
+    let home = ScratchDir::new("memory-policy");
+    let xdg = home.join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+
+    // 128x128 real P6 PPM still: 49,152 bytes raw RGB, 65,536 bytes RGBA8,
+    // 524,288 bytes if converted to full-frame Vec<Pixel>.
+    let width = 128u32;
+    let height = 128u32;
+    let mut grid = Vec::with_capacity((width * height) as usize);
+    for _y in 0..height {
+        for x in 0..width {
+            if x < 48 {
+                grid.push(KEY);
+            } else if x < 56 {
+                grid.push([90, 210, 95]);
+            } else {
+                grid.push([200, 160, 140]);
+            }
+        }
+    }
+    let source_ppm = home.join("frame_128.ppm");
+    write_ppm_grid(&source_ppm, width, height, &grid);
+
+    // Baseline unconstrained PPM -> PPM reference.
+    let baseline_ppm = home.join("baseline.ppm");
+    let baseline = cli_ok(
+        &home,
+        &json!({
+            "source": source_ppm,
+            "output": baseline_ppm,
+            "key_color": "#00ff00",
+            "similarity": 0.2,
+            "smoothness": 0.15,
+            "spill_mode": "auto",
+            "spill": 0.5,
+        }),
+    );
+    let baseline_bytes = fs::read(&baseline_ppm).unwrap();
+
+    // 1. Streaming PPM -> PPM succeeds under a 16 KiB Standard ceiling (far
+    //    below full-frame 49 KiB RGB / 64 KiB RGBA / 512 KiB Pixel buffers)
+    //    and matches the unconstrained output byte-for-byte.
+    for setting in [
+        "memory_budget.mode=standard",
+        "memory_budget.ceiling_bytes=16384",
+    ] {
+        let s = bin_cmd(&home)
+            .env("XDG_DATA_HOME", &xdg)
+            .args(["--settings-set", setting])
+            .output()
+            .expect("set memory budget setting");
+        assert!(
+            s.status.success(),
+            "failed to set {setting}: {}",
+            String::from_utf8_lossy(&s.stderr)
+        );
+    }
+    let streamed_ppm = home.join("streamed_16k.ppm");
+    let streamed_out = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args([
+            "--chroma-key",
+            &json!({
+                "source": source_ppm,
+                "output": streamed_ppm,
+                "key_color": "#00ff00",
+                "similarity": 0.2,
+                "smoothness": 0.15,
+                "spill_mode": "auto",
+                "spill": 0.5,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run streaming PPM chroma key under 16 KiB Standard ceiling");
+    assert!(
+        streamed_out.status.success(),
+        "streaming PPM -> PPM must succeed under 16 KiB Standard ceiling: {}",
+        String::from_utf8_lossy(&streamed_out.stderr)
+    );
+    let streamed_json: Value = serde_json::from_slice(&streamed_out.stdout).unwrap();
+    assert_eq!(streamed_json["key"]["keyed"], baseline["key"]["keyed"]);
+    assert_eq!(streamed_json["key"]["kept"], baseline["key"]["kept"]);
+    assert_eq!(
+        fs::read(&streamed_ppm).unwrap(),
+        baseline_bytes,
+        "streamed PPM output must match unconstrained output byte-for-byte"
+    );
+
+    // 2. Tight 4 KiB Standard ceiling refuses full-frame PNG output and spatial
+    //    choke/feather with scoped errors and leaves no partial output files.
+    let set_4k = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--settings-set", "memory_budget.ceiling_bytes=4096"])
+        .output()
+        .expect("set 4 KiB ceiling");
+    assert!(set_4k.status.success());
+
+    let refused_png = home.join("refused_std.png");
+    let png_req = json!({
+        "source": source_ppm,
+        "output": refused_png,
+        "key_color": "#00ff00",
+        "choke": 2.0,
+        "feather": 2.0,
+    });
+    let err_std = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--chroma-key", &png_req.to_string()])
+        .output()
+        .expect("run Standard 4 KiB chroma key");
+    assert!(
+        !err_std.status.success(),
+        "Standard 4 KiB ceiling must refuse 128x128 PNG + spatial keying"
+    );
+    let err_std_text = String::from_utf8_lossy(&err_std.stderr);
+    assert!(
+        err_std_text.contains("Standard") && err_std_text.contains("ceiling"),
+        "expected scoped Standard memory ceiling error, got: {err_std_text}"
+    );
+    assert!(
+        !refused_png.exists(),
+        "refused Standard keying must not leave a partial output file"
+    );
+
+    // Performance mode with the same configured 4 KiB ceiling also honors it.
+    let refused_perf_png = home.join("refused_perf.png");
+    let perf_req = json!({
+        "source": source_ppm,
+        "output": refused_perf_png,
+        "key_color": "#00ff00",
+        "choke": 2.0,
+        "feather": 2.0,
+    });
+    let err_perf = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args([
+            "--memory-budget-mode=performance",
+            "--chroma-key",
+            &perf_req.to_string(),
+        ])
+        .output()
+        .expect("run Performance 4 KiB chroma key");
+    assert!(
+        !err_perf.status.success(),
+        "Performance 4 KiB configured ceiling must refuse 128x128 PNG + spatial keying"
+    );
+    let err_perf_text = String::from_utf8_lossy(&err_perf.stderr);
+    assert!(
+        err_perf_text.contains("Performance") && err_perf_text.contains("ceiling"),
+        "expected scoped Performance memory ceiling error, got: {err_perf_text}"
+    );
+    assert!(!refused_perf_png.exists());
+
+    // 3. Scoped failure isolation over MCP RPC: oversized request fails locally
+    //    without breaking the server or a small valid run.
+    let harness = ServeHarness::start(&home);
+    let rpc_refused_png = home.join("rpc_refused.png");
+    let rpc_err = harness.call_err(json!({
+        "source": source_ppm,
+        "output": rpc_refused_png,
+        "key_color": "#00ff00",
+        "choke": 2.0,
+        "feather": 2.0,
+    }));
+    assert!(
+        rpc_err.contains("ceiling"),
+        "RPC refusal must report scoped memory ceiling error, got: {rpc_err}"
+    );
+    assert!(!rpc_refused_png.exists());
+    let tiny_ppm = home.join("tiny.ppm");
+    write_ppm_grid(&tiny_ppm, 4, 2, &[KEY; 8]);
+    let tiny_out = home.join("tiny_out.ppm");
+    let tiny_res = harness.call_ok(json!({
+        "source": tiny_ppm,
+        "output": tiny_out,
+        "key_color": "#00ff00",
+    }));
+    assert_eq!(tiny_res["key"]["keyed"], json!(8));
+    drop(harness);
+
+    // 4. YOLO lifts the persisted 4 KiB software ceiling and succeeds uncapped
+    //    on the exact same 128x128 spatial PNG request.
+    let yolo_png = home.join("yolo_ok.png");
+    let yolo_req = json!({
+        "source": source_ppm,
+        "output": yolo_png,
+        "key_color": "#00ff00",
+        "choke": 2.0,
+        "feather": 2.0,
+    });
+    let yolo_out = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--yolo", "--chroma-key", &yolo_req.to_string()])
+        .output()
+        .expect("run YOLO chroma key");
+    assert!(
+        yolo_out.status.success(),
+        "YOLO must succeed uncapped despite 4 KiB configured ceiling: {}",
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let yolo_json: Value = serde_json::from_slice(&yolo_out.stdout).unwrap();
+    assert_eq!(yolo_json["alpha"], json!(true));
+    let (pw, ph, rgba) = decode_rgba_png(&fs::read(&yolo_png).unwrap());
+    assert_eq!((pw, ph), (width, height));
+    assert_eq!(rgba[0][3], 0, "backdrop must be transparent in YOLO PNG");
+    assert_eq!(
+        rgba[(height as usize / 2) * (width as usize) + (width as usize - 1)][3],
+        255,
+        "subject must stay opaque in YOLO PNG"
+    );
+
+    // 5. Real encoded video honors Standard 4 KiB ceiling with scoped error and
+    //    zero partial file, then succeeds under --yolo.
+    let video_src = home.join("clip.mp4");
+    fs::write(
+        &video_src,
+        build_encoded_picture(64, 48, |x, _| if x < 32 { KEY } else { [200, 160, 140] }),
+    )
+    .unwrap();
+    let refused_mov = home.join("refused_clip.mov");
+    let video_refused = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args([
+            "--chroma-key",
+            &json!({
+                "source": video_src,
+                "output": refused_mov,
+                "key_color": "#00ff00",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run Standard 4 KiB video chroma key");
+    assert!(
+        !video_refused.status.success(),
+        "Standard 4 KiB ceiling must refuse video decode/keying"
+    );
+    assert!(!refused_mov.exists());
+
+    let yolo_mov = home.join("yolo_clip.mov");
+    let video_yolo = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args([
+            "--yolo",
+            "--chroma-key",
+            &json!({
+                "source": video_src,
+                "output": yolo_mov,
+                "key_color": "#00ff00",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run YOLO video chroma key");
+    assert!(
+        video_yolo.status.success(),
+        "YOLO must succeed on video chroma key: {}",
+        String::from_utf8_lossy(&video_yolo.stderr)
+    );
+    let video_json: Value = serde_json::from_slice(&video_yolo.stdout).unwrap();
+    assert_eq!(video_json["alpha"], json!(true));
+    assert!(yolo_mov.exists());
+}

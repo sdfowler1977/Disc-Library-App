@@ -158,17 +158,26 @@ pub fn colour_distance(a: [u8; 4], b: [u8; 4]) -> u32 {
         .max((a[2] as i32 - b[2] as i32).unsigned_abs())
 }
 
-/// Drop the keyed pixels: their alpha becomes the matte the engine measured,
-/// their colour is kept so a later un-key restores it. Pixels outside the key
-/// keep the alpha they carried.
-pub fn apply_chroma_key(frame: &mut Frame, key: &ChromaKey) {
-    let _ = disc_library::chroma_key::key_bytes(
+/// Drop the keyed pixels under the active memory policy, returning a scoped
+/// error if the keyer working buffers cannot be reserved.
+pub fn try_apply_chroma_key(
+    frame: &mut Frame,
+    key: &ChromaKey,
+) -> R<disc_library::chroma_key::KeyReport> {
+    disc_library::chroma_key::try_key_bytes(
         &mut frame.bgra,
         frame.width as usize,
         frame.height as usize,
         true,
         &key.settings(),
-    );
+    )
+}
+
+/// Drop the keyed pixels: their alpha becomes the matte the engine measured,
+/// their colour is kept so a later un-key restores it. Pixels outside the key
+/// keep the alpha they carried.
+pub fn apply_chroma_key(frame: &mut Frame, key: &ChromaKey) {
+    let _ = try_apply_chroma_key(frame, key);
 }
 
 /// Colour correction: brightness, contrast, gamma and saturation, applied in
