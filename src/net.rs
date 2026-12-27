@@ -379,6 +379,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
                 | "disc_mastering"
                 | "whep_studio"
                 | "broadcast_capture"

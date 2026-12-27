@@ -3106,6 +3106,13 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("spectral_audio_editor.") {
+            crate::spectral_editor_defaults::validate_default_field(field, value.to_json())
+                .map_err(|reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                })?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -3422,6 +3429,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("spectral_audio_editor.") {
+                if let Err(reason) =
+                    crate::spectral_editor_defaults::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3467,6 +3484,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("spectral_audio_editor.") {
+                            if let Err(reason) = crate::spectral_editor_defaults::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4219,6 +4247,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "spectral_audio_editor",
+        "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, hardware, output, format, bitrate_kbps)",
+        r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4819,6 +4852,49 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The spectral audio editor: the transform geometry the spectrogram and
+    // the overlap-add renderer work at, and the depth the non-destructive
+    // edit history keeps.
+    entries.push(descriptor(
+        "spectral_audio_editor.fft_size",
+        "Spectral analysis window in samples (a power of two)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2048),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "spectral_audio_editor.hop_size",
+        "Spectral analysis hop in samples",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(512),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "spectral_audio_editor.fade_ms",
+        "Edit boundary fade in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(10.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "spectral_audio_editor.history_limit",
+        "Undo history depth in edits",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::Positive,
         BOTH_MODES,
         1,
     ));

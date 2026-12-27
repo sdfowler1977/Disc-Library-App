@@ -35,6 +35,8 @@ pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod audio_waveform_editor;
+pub mod spectral_editor_defaults;
 pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod broadcast_capture;

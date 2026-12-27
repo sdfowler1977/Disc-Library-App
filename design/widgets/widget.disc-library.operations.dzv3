@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d2091559baaccfdc63ad590f084215f37e07362ca41642dbf5a80658bbac650b",
+  "content_digest": "sha256:83a0a5d4e61863dda4cc08e632db9d79c4358abc44b5e8a6ec86bcc6a41d3f41",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path","bitrate_kbps:uint"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference","bitrate_kbps:uint"]},
@@ -152,6 +152,7 @@
       "label": "Audiobooks",
       "actions": ["status", "analyze_chapters", "split", "package_m4b"],
       "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
-    }
+    },
+    "spectral_audio_editor": {"label":"Spectral Audio Editor","actions":["analyze","select","attenuate","remove","heal","undo","redo","preview","export","status","reset"],"fields":["source:path","track:uint","start_ms:float","end_ms:float","low_hz:float","high_hz:float","channel:uint","gain_db:float","fft_size:uint","hop_size:uint","fade_ms:float","history_limit:uint","hardware:bool","output:path","format:text","bitrate_kbps:uint"]}
   }
 }

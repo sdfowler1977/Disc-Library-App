@@ -2625,6 +2625,271 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn spectral_selection_text(selection: &OperationValue) -> String {
+    let start = selection["start_ms"].as_f64().unwrap_or(0.0);
+    let end = selection["end_ms"].as_f64().unwrap_or(0.0);
+    let low = selection["low_hz"].as_f64().unwrap_or(0.0);
+    let high = match selection["high_hz"].as_f64() {
+        Some(high) => format!("{high:.1} Hz"),
+        None => "Nyquist".to_owned(),
+    };
+    let channel = match selection["channel"].as_u64() {
+        Some(channel) => format!(" · channel {channel}"),
+        None => String::new(),
+    };
+    format!("{start:.1}–{end:.1} ms · {low:.1}–{high}{channel}")
+}
+
+fn spectral_edit_text(edit: &OperationValue) -> String {
+    let selection = spectral_selection_text(&edit["selection"]);
+    match edit["kind"].as_str().unwrap_or("edit") {
+        "attenuate" => {
+            let gain = edit["gain_db"].as_f64().unwrap_or(0.0);
+            format!("attenuate {gain:.1} dB over {selection}")
+        }
+        "remove" => format!("remove over {selection}"),
+        "heal" => format!("heal over {selection}"),
+        other => format!("{other} over {selection}"),
+    }
+}
+
+fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = response["source"].as_str().unwrap_or("");
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            push_wrapped(&mut lines, format!("Analyzed: {source}"));
+            let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} ch  ·  {duration:.2}s",
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    response["channels"].as_u64().unwrap_or(0),
+                ),
+            );
+            let spectrogram = &response["spectrogram"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Spectrogram: {}-point FFT  ·  {} hop  ·  {:.1} Hz/bin  ·  {} frames",
+                    spectrogram["fft_size"].as_u64().unwrap_or(0),
+                    spectrogram["hop_size"].as_u64().unwrap_or(0),
+                    spectrogram["bin_resolution_hz"].as_f64().unwrap_or(0.0),
+                    spectrogram["frame_count"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(reports) = response["channel_reports"].as_array() {
+                for (index, report) in reports.iter().enumerate() {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Channel {}: peak {:.0} Hz  ·  {:.1} dBFS peak  ·  {:.1} dBFS RMS",
+                            report["channel"].as_u64().unwrap_or(index as u64),
+                            report["peak_frequency_hz"].as_f64().unwrap_or(0.0),
+                            report["peak_dbfs"].as_f64().unwrap_or(0.0),
+                            report["rms_dbfs"].as_f64().unwrap_or(0.0),
+                        ),
+                    );
+                }
+            }
+            if let Some(lufs) = response["integrated_lufs"].as_f64() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Integrated: {lufs:.1} LUFS  ·  true peak {:.1} dBFS",
+                        response["true_peak_dbfs"].as_f64().unwrap_or(0.0),
+                    ),
+                );
+            }
+            if let Some(regions) = response["silence_regions"].as_array() {
+                if !regions.is_empty() {
+                    let summary = regions
+                        .iter()
+                        .map(|region| {
+                            format!(
+                                "{:.1}–{:.1} ms",
+                                region["start_ms"].as_f64().unwrap_or(0.0),
+                                region["end_ms"].as_f64().unwrap_or(0.0),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    push_wrapped(&mut lines, format!("Silence regions: {summary}"));
+                }
+            }
+            let edits = response["edits"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Edits on record: {edits}"));
+            if response["selection"].is_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!("Current selection: {}", spectral_selection_text(&response["selection"])),
+                );
+            }
+        }
+        "select" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Selected on {source}: {}",
+                    spectral_selection_text(&response["selection"])
+                ),
+            );
+        }
+        "attenuate" | "remove" | "heal" => {
+            let action = response["action"].as_str().unwrap_or("edit");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{action} applied to {source}: {}",
+                    spectral_edit_text(&response["edit"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Edits on record: {}", response["edits"].as_u64().unwrap_or(0)),
+            );
+        }
+        "undo" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Undid the last edit on {source}: {}",
+                    spectral_edit_text(&response["undone"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Edits: {}  ·  redo stack: {}",
+                    response["edits"].as_u64().unwrap_or(0),
+                    response["redo"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "redo" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Redid the last edit on {source}: {}",
+                    spectral_edit_text(&response["redone"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Edits: {}  ·  redo stack: {}",
+                    response["edits"].as_u64().unwrap_or(0),
+                    response["redo"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "preview" => {
+            let backend = response["backend"].as_str().unwrap_or("audio");
+            let hardware = if response["hardware_active"].as_bool().unwrap_or(false) {
+                "hardware"
+            } else {
+                "headless monitor"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Previewed {source} through {backend} ({hardware})"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.2}s  ·  peak {:.1} dBFS  ·  {} samples written",
+                    response["duration_seconds"].as_f64().unwrap_or(0.0),
+                    response["peak_dbfs"].as_f64().unwrap_or(0.0),
+                    response["samples_written"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "export" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Exported {source} to {}",
+                    response["output"].as_str().unwrap_or("the output file")
+                ),
+            );
+            let streaming = if response["streaming"].as_bool().unwrap_or(false) {
+                "streaming writer"
+            } else {
+                "media writer"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {} ch  ·  {} Hz  ·  {}",
+                    response["format"].as_str().unwrap_or("audio"),
+                    format_byte_count(response["bytes_written"].as_u64().unwrap_or(0)),
+                    response["channels"].as_u64().unwrap_or(0),
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    streaming,
+                ),
+            );
+        }
+        "status" => {
+            let session = &response["session"];
+            if session.is_null() {
+                push_wrapped(&mut lines, format!("No spectral session for {source} yet."));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {} ch  ·  {} frames",
+                        response["sample_rate"].as_u64().unwrap_or(0),
+                        response["channels"].as_u64().unwrap_or(0),
+                        response["frames"].as_u64().unwrap_or(0),
+                    ),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Spectral session for {source}: {} ch  ·  {} frames",
+                        session["channels"].as_u64().unwrap_or(0),
+                        session["frames"].as_u64().unwrap_or(0),
+                    ),
+                );
+                if let Some(edits) = session["edits"].as_array() {
+                    for edit in edits {
+                        push_wrapped(&mut lines, format!("Edit: {}", spectral_edit_text(edit)));
+                    }
+                }
+                if let Some(redo) = session["redo"].as_array() {
+                    for edit in redo {
+                        push_wrapped(&mut lines, format!("Redo: {}", spectral_edit_text(edit)));
+                    }
+                }
+                if session["selection"].is_object() {
+                    push_wrapped(
+                        &mut lines,
+                        format!("Current selection: {}", spectral_selection_text(&session["selection"])),
+                    );
+                }
+                if let Some(file) = response["session_file"].as_str() {
+                    push_wrapped(&mut lines, format!("Session: {file}"));
+                }
+            }
+        }
+        "reset" => {
+            let cleared = response["cleared"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Cleared the spectral session for {source} ({cleared} edit(s) removed)"),
+            );
+        }
+        _ => {
+            lines.push(format!(
+                "Spectral audio editor response  ·  action: {}",
+                response["action"].as_str().unwrap_or("none")
+            ));
+        }
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -4824,6 +5089,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "spectral_audio_editor" {
+            let lines = format_spectral_audio_editor_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -4958,6 +5229,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "spectral_audio_editor"
                 | "disc_mastering"
         ) {
             let mut lines = Vec::new();
@@ -5311,6 +5583,29 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "spectral_audio_editor" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                if matches!(
+                    key,
+                    "source" | "track" | "fft_size" | "hop_size" | "fade_ms" | "history_limit"
+                ) {
+                    return true;
+                }
+                match self.action {
+                    "select" | "remove" | "heal" => matches!(
+                        key,
+                        "start_ms" | "end_ms" | "low_hz" | "high_hz" | "channel"
+                    ),
+                    "attenuate" => matches!(
+                        key,
+                        "start_ms" | "end_ms" | "low_hz" | "high_hz" | "channel" | "gain_db"
+                    ),
+                    "preview" => key == "hardware",
+                    "export" => matches!(key, "output" | "format" | "bitrate_kbps"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -5605,6 +5900,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -6437,6 +6733,8 @@ impl App {
                 || value == "stream_health"
             {
                 "status"
+            } else if value == "spectral_audio_editor" {
+                "analyze"
             } else if value == "dvd_remote" {
                 "inspect"
             } else if value == "color_scopes" {
@@ -6572,6 +6870,30 @@ impl App {
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "spectral_audio_editor" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["hardware"] {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("spectral_audio_editor.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {

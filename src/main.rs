@@ -111,6 +111,7 @@ mod legacy_footage;
 mod captions_operation;
 mod edit;
 mod sound;
+mod spectral_audio_editor;
 mod picture;
 mod render;
 mod playback;
