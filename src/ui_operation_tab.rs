@@ -3006,6 +3006,36 @@ fn format_vhs_calibration_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let format = response["format"].as_str().unwrap_or("unknown");
+    let container = response["container"].as_str().unwrap_or("unknown");
+    let alpha = response["alpha"].as_str().unwrap_or("keep");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {format} in {container}"
+    ));
+    let written = response["alpha_written"].as_bool().unwrap_or(false);
+    let carried = response["source_has_alpha"].as_bool().unwrap_or(false);
+    lines.push(if written {
+        "Alpha channel written".to_owned()
+    } else if carried {
+        "Alpha channel discarded".to_owned()
+    } else {
+        "Source carries no alpha channel".to_owned()
+    });
+    lines.push(format!("Colour against alpha: {alpha}"));
+    if let Some(detected) = response["source_alpha_detected"].as_str() {
+        lines.push(format!("Source association: {detected}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -5337,6 +5367,12 @@ fn operation_result_lines(
                 lines.push(format!("Output   {output}"));
             }
             return Some((lines, "Details"));
+        }
+        if kind == "alpha_channel_export" {
+            let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
@@ -18068,5 +18104,106 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn alpha_channel_export_gui_writes_an_alpha_carrying_export_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("alpha-channel-export-gui");
+        let source = data.path.join("alpha-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:alpha_channel_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the alpha channel export panel exposes the source field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:format:prores_4444"),
+            "the alpha channel export panel exposes the format choice"
+        );
+
+        let output = data.path.join("gui-alpha-export.mov");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:format:prores_4444").unwrap();
+        app.action("op:choice:alpha:keep").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            output.is_file(),
+            "the GUI alpha channel export must write the movie"
+        );
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the alpha channel export response");
+        assert_eq!(response["source_has_alpha"], true);
+        assert_eq!(response["alpha_written"], true);
+        assert_eq!(response["format"], "prores_4444");
+        assert_eq!(response["container"], "mov");
+
+        let (lines, label) =
+            operation_result_lines("alpha_channel_export", Some(response), "")
+                .expect("the alpha channel export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Alpha channel written")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Colour against alpha: keep")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
     }
 }

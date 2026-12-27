@@ -104,6 +104,7 @@ mod vhs_calibration;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod alpha_channel;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
