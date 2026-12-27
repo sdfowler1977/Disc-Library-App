@@ -1031,7 +1031,7 @@ impl ProductDestinationSink {
             if let Ok(replay) = feed.replay.lock() {
                 let retained = replay.retained_audio_packets(64);
                 if !retained.is_empty() {
-                    let mut by_track: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
+                    let mut by_track: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
                     for (track_idx, _pts, bytes) in retained {
                         by_track.entry(track_idx).or_default().push(bytes);
                     }
@@ -1040,7 +1040,7 @@ impl ProductDestinationSink {
                         let mut out = Vec::with_capacity(track_count);
                         for track_idx in 0..track_count {
                             let buf = by_track
-                                .get(&(track_idx as u8))
+                                .get(&(track_idx as u32))
                                 .filter(|list| !list.is_empty())
                                 .map(|list| {
                                     let chosen = &list[(sequence as usize) % list.len()];

@@ -243,9 +243,7 @@ pub struct LiveCaptureControl {
     pub virtual_camera_status: String,
     pub replay_error: Option<String>,
     pub replay_dropped_packets: u64,
-    pub replay_packet_taps: Vec<std::sync::mpsc::Sender<ReplayPacket>>,
-    pub frame_observation_taps:
-        Vec<std::sync::mpsc::Sender<crate::capture_tray_replay::FrameObservation>>,
+    pub replay_taps: Vec<disc_library::capture_tray_replay::ReplayTapChannel>,
 }
 
 pub(crate) fn forward_replay_packet(
@@ -256,29 +254,27 @@ pub(crate) fn forward_replay_packet(
         return;
     };
     if let Ok(mut guard) = control.lock() {
-        if guard.replay_packet_taps.is_empty() {
+        if guard.replay_taps.is_empty() {
             return;
         }
         guard
-            .replay_packet_taps
-            .retain(|tx| tx.send(packet.clone()).is_ok());
+            .replay_taps
+            .retain(|tap| tap.push_packet(packet.clone()));
     }
 }
 
 pub(crate) fn forward_frame_observation(
     control: Option<&Arc<Mutex<LiveCaptureControl>>>,
-    obs: crate::capture_tray_replay::FrameObservation,
+    obs: disc_library::capture_tray_replay::FrameObservation,
 ) {
     let Some(control) = control else {
         return;
     };
     if let Ok(mut guard) = control.lock() {
-        if guard.frame_observation_taps.is_empty() {
+        if guard.replay_taps.is_empty() {
             return;
         }
-        guard
-            .frame_observation_taps
-            .retain(|tx| tx.send(obs).is_ok());
+        guard.replay_taps.retain(|tap| tap.push_observation(obs));
     }
 }
 
@@ -1296,7 +1292,7 @@ fn run(
         let budget_ms = (1000 / u64::from(settings.studio.fps.max(1))).max(1);
         forward_frame_observation(
             control.as_ref(),
-            crate::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
+            disc_library::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
         );
         let replay_audio_pts = aligned_program
             .as_ref()

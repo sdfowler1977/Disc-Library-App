@@ -33,10 +33,10 @@
 //!   never touches the ring, so a step down cannot lose buffered material,
 //!   and it never panics at the ladder ends.
 //!
-//! The retention window is runtime-adjustable with a thirty second floor and
-//! no artificial upper bound: any window above the floor is admitted, the
-//! tray presets are thirty seconds, ten minutes and one hour, and the
-//! product may set any larger window it likes.
+//! The retention window is runtime-adjustable with no artificial floor or
+//! ceiling: any valid positive window (`>= 1 ms`) is admitted, the tray
+//! presets are thirty seconds, ten minutes and one hour, and the product may
+//! set any smaller or larger positive window it likes.
 //!
 //! The module starts no external program, holds no unsafe code and depends
 //! only on the standard library and the tray boundary.
@@ -49,7 +49,12 @@
 use crate::replay_buffer as replay_ring;
 
 use disc_os_ffi::tray_win::{MenuItemSpec, Tray, TrayEvent, TraySpec};
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// The replay vocabulary the controller's surface exposes: the capture
 /// modes, the packet types, the ring, its configuration and errors, the
@@ -80,10 +85,9 @@ pub const MENU_OPEN_WINDOW: u32 = 6;
 /// The menu entry that quits the product.
 pub const MENU_QUIT: u32 = 7;
 
-/// The retention floor: thirty seconds. The window below this is lifted to
-/// the floor; the floor keeps a save from producing an unplayably short
-/// clip. There is no ceiling: any window above the floor is admitted.
-pub const MIN_RETENTION_MS: u64 = 30_000;
+/// The smallest valid retention window: one millisecond. Any valid positive
+/// window (`>= 1 ms`) is honored without an artificial floor or ceiling.
+pub const MIN_RETENTION_MS: u64 = 1;
 
 /// The tray preset: the last thirty seconds.
 pub const KEEP_SHORT_MS: u64 = 30_000;
@@ -99,9 +103,138 @@ pub const KEEP_LONG_MS: u64 = 3_600_000;
 /// The clip file container magic. A clip file opens with these four bytes
 /// and carries nothing else before its first packet record.
 pub const CLIP_MAGIC: [u8; 4] = *b"DLC1";
-/// The clip file extension. Saves are named `replay-NNNNNN.dclip`, the
-/// counter naming every save distinctly.
+/// The clip file extension. Saves use compliant UTC timestamp names
+/// (`Disc-Library__Replay-Clip__YYYY-MM-DD__HH-MM-SSZ.dclip`) without
+/// sequence numbers and never overwrite existing clips.
 pub const CLIP_EXTENSION: &str = ".dclip";
+
+/// Convert Unix seconds since 1970-01-01T00:00:00Z to UTC `(Y, M, D, h, m, s)`.
+fn civil_utc_from_unix_secs(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400) as u32;
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(month <= 2);
+    (year, month, day, hour, minute, second)
+}
+
+/// Generate a six-letter lowercase collision disambiguator containing only
+/// safe letters (no digits, no `a`/`A`, no `v`/`V`) so same-second saves are
+/// globally unique without sequence numbers or prohibited patterns.
+fn non_sequential_disambiguator(salt: u64) -> String {
+    const ALPHABET: &[u8] = b"bcdfghjkmnpqrstwxyz";
+    static ENTROPY_MIX: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let prev = ENTROPY_MIX.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+    let mut state = nanos
+        ^ prev.rotate_left(17)
+        ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut out = String::with_capacity(6);
+    for _ in 0..6 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let idx = (z as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// Build a compliant, unique `.dclip` path inside `directory` without sequence
+/// numbers, never returning a path that already exists on disk.
+fn next_unique_clip_path(directory: &Path, attempt: u64) -> PathBuf {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, second) = civil_utc_from_unix_secs(unix_secs);
+    let base = format!(
+        "Disc-Library__Replay-Clip__{year:04}-{month:02}-{day:02}__{hour:02}-{minute:02}-{second:02}Z"
+    );
+    if attempt == 0 {
+        let candidate = directory.join(format!("{base}{CLIP_EXTENSION}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    for retry in 0..128u64 {
+        let tag = non_sequential_disambiguator(attempt.wrapping_mul(257).wrapping_add(retry + 1));
+        let candidate = directory.join(format!("{base}__{tag}{CLIP_EXTENSION}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let tag_a = non_sequential_disambiguator(attempt ^ 0x5555_5555);
+    let tag_b = non_sequential_disambiguator(attempt ^ 0xAAAA_AAAA);
+    directory.join(format!("{base}__{tag_a}{tag_b}{CLIP_EXTENSION}"))
+}
+
+/// Validate that a tray replay clip filename follows the portable UTC naming
+/// contract (`Disc-Library__Replay-Clip__YYYY-MM-DD__HH-MM-SSZ[__tag].dclip`)
+/// with no sequence numbers and no `A`+digit tokens.
+pub fn is_compliant_clip_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(CLIP_EXTENSION) else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix("Disc-Library__Replay-Clip__") else {
+        return false;
+    };
+    // Enforce the A-plus-digit naming ban across the entire filename.
+    let bytes = name.as_bytes();
+    for pair in bytes.windows(2) {
+        if pair[0].eq_ignore_ascii_case(&b'a') && pair[1].is_ascii_digit() {
+            return false;
+        }
+    }
+    let (timestamp_part, tag_part) = match rest.split_once("__") {
+        Some((date, after_date)) => match after_date.split_once("__") {
+            Some((time, tag)) => (format!("{date}__{time}"), Some(tag)),
+            None => (format!("{date}__{after_date}"), None),
+        },
+        None => return false,
+    };
+    // Expected timestamp format: YYYY-MM-DD__HH-MM-SSZ (21 bytes).
+    let ts = timestamp_part.as_bytes();
+    if ts.len() != 21 {
+        return false;
+    }
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 12, 13, 15, 16, 18, 19];
+    if !digits.iter().all(|&i| ts[i].is_ascii_digit()) {
+        return false;
+    }
+    if ts[4] != b'-'
+        || ts[7] != b'-'
+        || ts[10] != b'_'
+        || ts[11] != b'_'
+        || ts[14] != b'-'
+        || ts[17] != b'-'
+        || ts[20] != b'Z'
+    {
+        return false;
+    }
+    if let Some(tag) = tag_part {
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
 
 // ---------------------------------------------------------------------------
 // The feed state
@@ -399,10 +532,15 @@ impl From<std::io::Error> for ClipError {
 // The clip file: write and read
 // ---------------------------------------------------------------------------
 
-/// Write one clip to a file atomically via a staging sibling file. The file
-/// opens with the clip magic and then carries one record per packet: the kind
-/// code, the presentation timestamp and the byte length, each little endian,
-/// then the packet bytes.
+/// Write one clip to a file atomically via a staging sibling file, streaming
+/// packet bytes directly to disk without duplicating the clip in a second heap
+/// buffer, and never overwriting an existing file at `path`.
+///
+/// The file opens with the clip magic and then carries one record per packet:
+/// the wire kind (1 byte for primary packets and compact auxiliary audio tracks
+/// `1..=126`, or `0xFF` + 4-byte little-endian track index for tracks `>= 127`),
+/// the presentation timestamp (8 bytes LE), the byte length (8 bytes LE), and
+/// the packet bytes.
 pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError> {
     if path.is_dir() {
         return Err(ClipError::Io(std::io::Error::new(
@@ -410,14 +548,15 @@ pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError>
             format!("clip target {} is a directory", path.display()),
         )));
     }
-    let mut buffer: Vec<u8> = Vec::new();
-    buffer.extend_from_slice(&CLIP_MAGIC);
+    if path.try_exists()? {
+        return Err(ClipError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("clip target {} already exists", path.display()),
+        )));
+    }
+    // Validate every packet kind before creating any staging file on disk.
     for packet in &clip.packets {
-        let code = packet.kind.code().map_err(ClipError::from_replay)?;
-        buffer.push(code);
-        buffer.extend_from_slice(&packet.pts_ms.to_le_bytes());
-        buffer.extend_from_slice(&(packet.bytes.len() as u64).to_le_bytes());
-        buffer.extend_from_slice(&packet.bytes);
+        packet.kind.validate().map_err(ClipError::from_replay)?;
     }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -432,24 +571,62 @@ pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError>
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "clip.dclip".to_string());
     let staging = parent.join(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
-    let write_res = (|| -> Result<(), std::io::Error> {
-        std::fs::write(&staging, &buffer)?;
-        if cfg!(windows) && path.exists() {
-            let _ = std::fs::remove_file(path);
+    let write_res = (|| -> Result<(), ClipError> {
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            writer.write_all(&CLIP_MAGIC)?;
+            for packet in &clip.packets {
+                packet
+                    .kind
+                    .encode_wire(&mut writer)
+                    .map_err(ClipError::from_replay)?;
+                writer.write_all(&packet.pts_ms.to_le_bytes())?;
+                writer.write_all(&(packet.bytes.len() as u64).to_le_bytes())?;
+                writer.write_all(&packet.bytes)?;
+            }
+            writer.flush()?;
         }
-        std::fs::rename(&staging, path)?;
-        Ok(())
+        // Publish atomically without overwriting any existing clip.
+        match std::fs::hard_link(&staging, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&staging);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(ClipError::Io(err)),
+            Err(_) => {
+                // Fallback for filesystems without hard links (e.g. FAT32):
+                // atomically create_new at `path` and stream from staging.
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
+                let mut src = std::fs::File::open(&staging)?;
+                if let Err(copy_err) = std::io::copy(&mut src, &mut dst) {
+                    drop(dst);
+                    let _ = std::fs::remove_file(path);
+                    return Err(ClipError::Io(copy_err));
+                }
+                dst.flush()?;
+                let _ = std::fs::remove_file(&staging);
+                Ok(())
+            }
+        }
     })();
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&staging);
-        return Err(ClipError::Io(err));
+        return Err(err);
     }
     Ok(())
 }
 
 /// Read one clip file back. Every record is validated: the magic, the kind
-/// code and the record length. The returned packets carry exactly the bytes
-/// the file holds.
+/// code (both legacy single-byte codes and extended auxiliary audio track
+/// records) and the record length. The returned packets carry exactly the
+/// bytes the file holds.
 pub fn read_clip_file(path: &Path) -> Result<Vec<ReplayPacket>, ClipError> {
     let bytes = std::fs::read(path)?;
     if bytes.len() < CLIP_MAGIC.len() || bytes[..CLIP_MAGIC.len()] != CLIP_MAGIC {
@@ -458,13 +635,15 @@ pub fn read_clip_file(path: &Path) -> Result<Vec<ReplayPacket>, ClipError> {
     let mut offset = CLIP_MAGIC.len();
     let mut packets = Vec::new();
     while offset < bytes.len() {
-        // A record header is the kind, the timestamp and the length: one,
-        // eight and eight bytes.
-        if bytes.len() - offset < 17 {
+        let kind = match PacketKind::decode_wire(&bytes, &mut offset) {
+            Ok(kind) => kind,
+            Err(None) => return Err(ClipError::Truncated),
+            Err(Some(code)) => return Err(ClipError::UnknownKind(code)),
+        };
+        // Remaining fixed record header after kind: timestamp (8) + length (8).
+        if bytes.len() - offset < 16 {
             return Err(ClipError::Truncated);
         }
-        let kind = PacketKind::from_code(bytes[offset]).ok_or(ClipError::UnknownKind(bytes[offset]))?;
-        offset += 1;
         let pts_ms =
             u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"));
         offset += 8;
@@ -965,14 +1144,12 @@ impl TrayReplayController {
 
     // -- the retention window ------------------------------------------------
 
-    /// Set the retention window. A window below the thirty second floor is
-    /// lifted to the floor; there is no ceiling, so any window above the
-    /// floor is admitted. The retained packets survive the change. The
-    /// returned value is the window in force.
+    /// Set the retention window. Any valid positive window (`>= 1 ms`) is
+    /// honored with no artificial floor or ceiling; zero is refused with
+    /// [`ReplayError::ZeroRetention`]. Retained packets survive the change.
     pub fn set_retention(&mut self, requested_ms: u64) -> Result<u64, CaptureError> {
-        let applied = requested_ms.max(MIN_RETENTION_MS);
-        self.adapter.set_retention(applied)?;
-        Ok(applied)
+        self.adapter.set_retention(requested_ms)?;
+        Ok(requested_ms)
     }
 
     /// The retention window in force.
@@ -1016,20 +1193,37 @@ impl TrayReplayController {
     }
 
     /// Save the replay window: snapshot the ring's keyframe-aligned clip ending
-    /// at the newest timestamp seen, publish it to a counter-named clip file in
-    /// the save directory, and remove delivered packets only after publication
-    /// succeeds. Saving without a save directory fails without touching the
-    /// ring; saving an empty ring produces an empty clip file, and says so in
-    /// the receipt.
+    /// at the newest timestamp seen, publish it to a unique compliant UTC
+    /// timestamp clip file in the save directory (never using sequence numbers
+    /// and never overwriting an existing clip), and remove delivered packets
+    /// only after publication succeeds. Saving without a save directory fails
+    /// without touching the ring; saving an empty ring produces an empty clip
+    /// file, and says so in the receipt.
     pub fn save_replay(&mut self) -> Result<SavedClip, CaptureError> {
         let directory = self
             .save_directory
             .clone()
             .ok_or(CaptureError::NoSaveDirectory)?;
-        let path = directory.join(format!("replay-{:06}{}", self.saved_count, CLIP_EXTENSION));
-        let saved = self.adapter.save_to_file(&path)?;
-        self.saved_count += 1;
-        Ok(saved)
+        for attempt in 0..64u64 {
+            let path = next_unique_clip_path(&directory, attempt);
+            match self.adapter.save_to_file(&path) {
+                Ok(saved) => {
+                    self.saved_count += 1;
+                    return Ok(saved);
+                }
+                Err(ClipError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(err) => return Err(CaptureError::Clip(err)),
+            }
+        }
+        Err(CaptureError::Clip(ClipError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate a unique replay clip path in {}",
+                directory.display()
+            ),
+        ))))
     }
 
     /// The last tray save's result, when the most recent tray save
@@ -1062,6 +1256,453 @@ impl TrayReplayController {
             tier_changes: self.overload.changes().len(),
             saves: self.saved_count,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, byte-accounted replay capture tap and continuous drainer
+// ---------------------------------------------------------------------------
+
+const FRAME_OBS_METADATA_BYTES: u64 = std::mem::size_of::<FrameObservation>() as u64;
+
+/// Live accounting snapshot for a replay capture tap queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayTapStats {
+    /// Encoded replay packets currently queued waiting to be ingested.
+    pub queued_packets: usize,
+    /// Frame observations currently queued waiting to be processed.
+    pub queued_observations: usize,
+    /// Total memory bytes accounted across queued packets, queued observations,
+    /// backing `VecDeque` capacity, and any batch currently in flight to the
+    /// controller.
+    pub queued_bytes: u64,
+    /// Active byte budget for this tap (`u64::MAX` in uncapped YOLO mode).
+    pub budget_bytes: u64,
+    /// Packets dropped because the active non-YOLO byte budget was reached.
+    pub dropped_packets: u64,
+    /// Observations dropped because the active non-YOLO byte budget was reached.
+    pub dropped_observations: u64,
+}
+
+struct ReplayTapQueue {
+    packets: VecDeque<ReplayPacket>,
+    packet_bytes: u64,
+    observations: VecDeque<FrameObservation>,
+    budget_bytes: u64,
+    dropped_packets: u64,
+    dropped_observations: u64,
+    closed: bool,
+}
+
+impl ReplayTapQueue {
+    fn new(budget_bytes: u64) -> Self {
+        Self {
+            packets: VecDeque::new(),
+            packet_bytes: 0,
+            observations: VecDeque::new(),
+            budget_bytes: budget_bytes.max(1),
+            dropped_packets: 0,
+            dropped_observations: 0,
+            closed: false,
+        }
+    }
+
+    fn packet_vec_overhead(&self) -> u64 {
+        let cap = self.packets.capacity();
+        if cap == 0 {
+            return 0;
+        }
+        let spare = cap.saturating_sub(self.packets.len()) as u64;
+        spare
+            .saturating_mul(replay_ring::PACKET_METADATA_BYTES)
+            .saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES)
+    }
+
+    fn obs_vec_bytes(&self) -> u64 {
+        let cap = self.observations.capacity();
+        if cap == 0 {
+            return 0;
+        }
+        (cap as u64)
+            .saturating_mul(FRAME_OBS_METADATA_BYTES)
+            .saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES)
+    }
+
+    fn queued_bytes(&self) -> u64 {
+        self.packet_bytes
+            .saturating_add(self.packet_vec_overhead())
+            .saturating_add(self.obs_vec_bytes())
+    }
+
+    fn shrink_if_empty_or_over(&mut self, in_flight: u64) {
+        if self.packets.is_empty() && self.packets.capacity() > 0 {
+            self.packets = VecDeque::new();
+        }
+        if self.observations.is_empty() && self.observations.capacity() > 0 {
+            self.observations = VecDeque::new();
+        }
+        if self.budget_bytes != u64::MAX
+            && self.queued_bytes().saturating_add(in_flight) > self.budget_bytes
+        {
+            if self.packets.capacity() > self.packets.len() {
+                self.packets.shrink_to_fit();
+            }
+            if self.observations.capacity() > self.observations.len() {
+                self.observations.shrink_to_fit();
+            }
+        }
+    }
+
+    fn enforce_budget(&mut self, in_flight: u64) {
+        if self.budget_bytes == u64::MAX {
+            return;
+        }
+        self.shrink_if_empty_or_over(in_flight);
+        while self.queued_bytes().saturating_add(in_flight) > self.budget_bytes {
+            if let Some(old) = self.packets.pop_front() {
+                self.packet_bytes = self.packet_bytes.saturating_sub(old.resident_bytes());
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                self.shrink_if_empty_or_over(in_flight);
+            } else if self.observations.pop_front().is_some() {
+                self.dropped_observations = self.dropped_observations.saturating_add(1);
+                self.shrink_if_empty_or_over(in_flight);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct ReplayTapInner {
+    queue: Mutex<ReplayTapQueue>,
+    wake: Condvar,
+    in_flight_bytes: AtomicU64,
+}
+
+/// Thread-safe, byte-accounted capture tap shared between a live recorder
+/// thread and its continuous replay drainer.
+///
+/// In Standard and Performance modes (`budget_bytes < u64::MAX`), queued
+/// packets and observations are strictly bounded by `budget_bytes` (including
+/// `VecDeque` capacity and in-flight batch bytes) so capture memory can never
+/// grow unboundedly even if the consumer briefly stalls. In YOLO mode
+/// (`budget_bytes == u64::MAX`), no artificial software cap is imposed while
+/// all queued bytes remain accurately accounted.
+#[derive(Clone)]
+pub struct ReplayTapChannel {
+    inner: Arc<ReplayTapInner>,
+}
+
+impl ReplayTapChannel {
+    /// Create a new byte-accounted replay tap under `budget_bytes` (`u64::MAX`
+    /// for uncapped YOLO mode).
+    pub fn new(budget_bytes: u64) -> Self {
+        Self {
+            inner: Arc::new(ReplayTapInner {
+                queue: Mutex::new(ReplayTapQueue::new(budget_bytes)),
+                wake: Condvar::new(),
+                in_flight_bytes: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Update the active byte budget live (for example when switching between
+    /// Standard, Performance, and YOLO modes).
+    pub fn set_budget_bytes(&self, budget_bytes: u64) {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.budget_bytes = budget_bytes.max(1);
+        let in_flight = self.inner.in_flight_bytes.load(Ordering::Acquire);
+        q.enforce_budget(in_flight);
+    }
+
+    /// Push one replay packet into the tap queue. Returns `false` once the tap
+    /// has been closed so the recorder can prune dead taps.
+    pub fn push_packet(&self, packet: ReplayPacket) -> bool {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if q.closed {
+            return false;
+        }
+        let charge = packet.resident_bytes();
+        let budget = q.budget_bytes;
+        if budget != u64::MAX {
+            let min_needed = charge.saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES);
+            if min_needed > budget {
+                q.dropped_packets = q.dropped_packets.saturating_add(1);
+                return true;
+            }
+            let in_flight = self.inner.in_flight_bytes.load(Ordering::Acquire);
+            q.shrink_if_empty_or_over(in_flight);
+            let extra_vec_overhead = if q.packets.capacity() == 0 {
+                replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES
+            } else {
+                0
+            };
+            while q
+                .queued_bytes()
+                .saturating_add(in_flight)
+                .saturating_add(charge)
+                .saturating_add(extra_vec_overhead)
+                > budget
+            {
+                if let Some(old) = q.packets.pop_front() {
+                    q.packet_bytes = q.packet_bytes.saturating_sub(old.resident_bytes());
+                    q.dropped_packets = q.dropped_packets.saturating_add(1);
+                    q.shrink_if_empty_or_over(in_flight);
+                } else if q.observations.pop_front().is_some() {
+                    q.dropped_observations = q.dropped_observations.saturating_add(1);
+                    q.shrink_if_empty_or_over(in_flight);
+                } else {
+                    q.dropped_packets = q.dropped_packets.saturating_add(1);
+                    return true;
+                }
+            }
+            // Avoid amortized over-allocation past budget_bytes on tight budgets.
+            if q.packets.len() == q.packets.capacity() {
+                let natural_cap = q.packets.capacity().saturating_mul(2).max(4);
+                let natural_spare = natural_cap.saturating_sub(q.packets.len() + 1) as u64;
+                let projected = q
+                    .packet_bytes
+                    .saturating_add(charge)
+                    .saturating_add(
+                        natural_spare.saturating_mul(replay_ring::PACKET_METADATA_BYTES),
+                    )
+                    .saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES)
+                    .saturating_add(q.obs_vec_bytes())
+                    .saturating_add(in_flight);
+                if projected > budget {
+                    q.packets.reserve_exact(1);
+                }
+            }
+        }
+        q.packet_bytes = q.packet_bytes.saturating_add(charge);
+        q.packets.push_back(packet);
+        if budget != u64::MAX {
+            let in_flight = self.inner.in_flight_bytes.load(Ordering::Acquire);
+            q.enforce_budget(in_flight);
+        }
+        self.inner.wake.notify_one();
+        true
+    }
+
+    /// Push one frame observation into the tap queue. Returns `false` once the
+    /// tap has been closed.
+    pub fn push_observation(&self, obs: FrameObservation) -> bool {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if q.closed {
+            return false;
+        }
+        let budget = q.budget_bytes;
+        if budget != u64::MAX {
+            let min_needed =
+                FRAME_OBS_METADATA_BYTES.saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES);
+            if min_needed > budget {
+                q.dropped_observations = q.dropped_observations.saturating_add(1);
+                return true;
+            }
+            let in_flight = self.inner.in_flight_bytes.load(Ordering::Acquire);
+            q.shrink_if_empty_or_over(in_flight);
+            let extra_bytes = if q.observations.len() == q.observations.capacity() {
+                FRAME_OBS_METADATA_BYTES.saturating_add(if q.observations.capacity() == 0 {
+                    replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES
+                } else {
+                    0
+                })
+            } else {
+                0
+            };
+            while q
+                .queued_bytes()
+                .saturating_add(in_flight)
+                .saturating_add(extra_bytes)
+                > budget
+            {
+                if q.observations.pop_front().is_some() {
+                    q.dropped_observations = q.dropped_observations.saturating_add(1);
+                    q.shrink_if_empty_or_over(in_flight);
+                } else {
+                    q.dropped_observations = q.dropped_observations.saturating_add(1);
+                    return true;
+                }
+            }
+            if q.observations.len() == q.observations.capacity() {
+                let natural_cap = q.observations.capacity().saturating_mul(2).max(4);
+                let projected = q
+                    .packet_bytes
+                    .saturating_add(q.packet_vec_overhead())
+                    .saturating_add((natural_cap as u64).saturating_mul(FRAME_OBS_METADATA_BYTES))
+                    .saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES)
+                    .saturating_add(in_flight);
+                if projected > budget {
+                    q.observations.reserve_exact(1);
+                }
+            }
+        }
+        q.observations.push_back(obs);
+        self.inner.wake.notify_one();
+        true
+    }
+
+    /// Close the tap and wake any waiting continuous drainer thread.
+    pub fn close(&self) {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.closed = true;
+        self.inner.wake.notify_all();
+    }
+
+    /// Current accounting snapshot for queued and in-flight data.
+    pub fn stats(&self) -> ReplayTapStats {
+        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let in_flight = self.inner.in_flight_bytes.load(Ordering::Acquire);
+        ReplayTapStats {
+            queued_packets: q.packets.len(),
+            queued_observations: q.observations.len(),
+            queued_bytes: q.queued_bytes().saturating_add(in_flight),
+            budget_bytes: q.budget_bytes,
+            dropped_packets: q.dropped_packets,
+            dropped_observations: q.dropped_observations,
+        }
+    }
+
+    /// Wait until at least one item is queued or the tap is closed.
+    fn wait_for_work(&self) -> bool {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        while q.packets.is_empty() && q.observations.is_empty() && !q.closed {
+            q = self
+                .inner
+                .wake
+                .wait(q)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        !q.packets.is_empty() || !q.observations.is_empty() || !q.closed
+    }
+
+    /// Non-blocking batch extraction used under the FIFO drain gate. Moves
+    /// queued data out, releases empty `VecDeque` capacity immediately, and
+    /// accounts the extracted batch in `in_flight_bytes` until ingestion ends.
+    fn try_take_batch(&self) -> (VecDeque<ReplayPacket>, VecDeque<FrameObservation>, u64, bool) {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let batch_bytes = q.queued_bytes();
+        let packets = std::mem::take(&mut q.packets);
+        q.packet_bytes = 0;
+        let observations = std::mem::take(&mut q.observations);
+        let closed = q.closed;
+        if batch_bytes > 0 {
+            self.inner
+                .in_flight_bytes
+                .fetch_add(batch_bytes, Ordering::AcqRel);
+        }
+        (packets, observations, batch_bytes, closed)
+    }
+
+    fn finish_in_flight(&self, batch_bytes: u64) {
+        if batch_bytes > 0 {
+            self.inner
+                .in_flight_bytes
+                .fetch_sub(batch_bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Continuous background drainer that moves capture packets and frame
+/// observations from a [`ReplayTapChannel`] into a shared
+/// [`TrayReplayController`] as soon as they arrive, without waiting for MCP
+/// client calls or desktop UI ticks.
+pub struct ReplayTapDrainer {
+    tap: ReplayTapChannel,
+    controller: Arc<Mutex<TrayReplayController>>,
+    drain_gate: Arc<Mutex<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ReplayTapDrainer {
+    /// Start a continuous drainer thread feeding `controller` under
+    /// `budget_bytes` (`u64::MAX` for uncapped YOLO mode).
+    pub fn start(
+        controller: Arc<Mutex<TrayReplayController>>,
+        budget_bytes: u64,
+    ) -> Result<(Self, ReplayTapChannel), String> {
+        let tap = ReplayTapChannel::new(budget_bytes);
+        let drain_gate = Arc::new(Mutex::new(()));
+        let tap_worker = tap.clone();
+        let ctrl_worker = controller.clone();
+        let gate_worker = drain_gate.clone();
+        let worker = thread::Builder::new()
+            .name("disc-tray-replay-drain".to_string())
+            .spawn(move || {
+                loop {
+                    let keep_going = tap_worker.wait_for_work();
+                    let closed = Self::drain_once(&tap_worker, &ctrl_worker, &gate_worker);
+                    if closed || !keep_going {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to start tray replay drain thread: {e}"))?;
+        Ok((
+            Self {
+                tap: tap.clone(),
+                controller,
+                drain_gate,
+                worker: Some(worker),
+            },
+            tap,
+        ))
+    }
+
+    fn drain_once(
+        tap: &ReplayTapChannel,
+        controller: &Arc<Mutex<TrayReplayController>>,
+        drain_gate: &Arc<Mutex<()>>,
+    ) -> bool {
+        let _gate = drain_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let (packets, observations, batch_bytes, closed) = tap.try_take_batch();
+        if !packets.is_empty() || !observations.is_empty() {
+            let mut ctrl = controller.lock().unwrap_or_else(|p| p.into_inner());
+            for pkt in packets {
+                let _ = ctrl.ingest(pkt);
+            }
+            for obs in observations {
+                let _ = ctrl.observe_frame(obs);
+            }
+        }
+        tap.finish_in_flight(batch_bytes);
+        closed
+    }
+
+    /// Synchronously drain any remaining queued items in strict FIFO order.
+    pub fn drain_now(&self) {
+        let _ = Self::drain_once(&self.tap, &self.controller, &self.drain_gate);
+    }
+
+    /// Update the live tap byte budget (for example when switching resource
+    /// modes or editing `replay.budget_bytes`).
+    pub fn set_budget_bytes(&self, budget_bytes: u64) {
+        self.tap.set_budget_bytes(budget_bytes);
+    }
+
+    /// Live accounting snapshot of queued/in-flight tap data.
+    pub fn stats(&self) -> ReplayTapStats {
+        self.tap.stats()
+    }
+
+    /// Close the tap, join the continuous drain thread, and guarantee all
+    /// previously queued packets and observations have been ingested.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.tap.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.drain_now();
+    }
+}
+
+impl Drop for ReplayTapDrainer {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -1144,21 +1785,26 @@ mod tests {
     }
 
     #[test]
-    fn the_retention_floor_lifts_and_the_window_has_no_ceiling() {
+    fn any_positive_retention_window_is_honored_without_floor_or_ceiling() {
         let mut controller = TrayReplayController::new(CaptureMode::Basic);
-        // Below the floor: lifted to it.
-        let applied = controller
-            .set_retention(1)
-            .expect("the floor lift succeeds");
-        assert_eq!(applied, MIN_RETENTION_MS);
-        assert_eq!(controller.retention_ms(), MIN_RETENTION_MS);
-        // At the floor: kept.
-        let applied = controller
-            .set_retention(MIN_RETENTION_MS)
-            .expect("the floor window succeeds");
-        assert_eq!(applied, MIN_RETENTION_MS);
-        // Above any artificial cap: admitted. The tray presets and far
-        // beyond them.
+        // Zero is refused cleanly without touching the current window.
+        let before = controller.retention_ms();
+        assert!(matches!(
+            controller.set_retention(0),
+            Err(CaptureError::Replay(ReplayError::ZeroRetention))
+        ));
+        assert_eq!(controller.retention_ms(), before);
+
+        // Short positive windows below 30 seconds are honored verbatim.
+        for window in [1u64, 250, 1_000, 5_000, 15_000, 29_999] {
+            let applied = controller
+                .set_retention(window)
+                .expect("any positive retention window succeeds");
+            assert_eq!(applied, window);
+            assert_eq!(controller.retention_ms(), window);
+        }
+
+        // Tray presets and arbitrarily large windows have no artificial ceiling.
         for window in [
             KEEP_SHORT_MS,
             KEEP_MEDIUM_MS,
@@ -1168,7 +1814,7 @@ mod tests {
         ] {
             let applied = controller
                 .set_retention(window)
-                .expect("any window above the floor succeeds");
+                .expect("any positive retention window succeeds");
             assert_eq!(applied, window);
             assert_eq!(controller.retention_ms(), window);
         }
@@ -1277,28 +1923,67 @@ mod tests {
         // The file round-trips: every delivered packet comes back exactly.
         let read_back = read_clip_file(&saved.path).expect("the clip reads back");
         assert_eq!(read_back, saved.clip.packets);
-        assert_eq!(
-            saved.path.file_name().unwrap().to_string_lossy(),
-            "replay-000000.dclip"
+        let file_name = saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&file_name),
+            "save name must be compliant and non-sequential: {file_name}"
         );
         assert_eq!(controller.saved_count(), 1);
     }
 
     #[test]
-    fn saves_are_counter_named() {
-        let directory = scratch_directory("counter-named");
+    fn saves_use_unique_compliant_names_and_never_overwrite_across_sessions() {
+        let directory = scratch_directory("unique-compliant-named");
         let mut controller = running_controller();
         controller.set_save_directory(directory.path().to_path_buf());
         controller
             .ingest(packet(PacketKind::KeyFrame, 0, 32))
             .expect("the key frame admits");
         let first = controller.save_replay().expect("the first save");
+        controller
+            .ingest(packet(PacketKind::KeyFrame, 1_000, 48))
+            .expect("the second key frame admits");
         let second = controller.save_replay().expect("the second save");
         assert_ne!(first.path, second.path);
-        assert_eq!(
-            second.path.file_name().unwrap().to_string_lossy(),
-            "replay-000001.dclip"
+        for saved in [&first, &second] {
+            let name = saved.path.file_name().unwrap().to_string_lossy();
+            assert!(
+                is_compliant_clip_filename(&name),
+                "save name must be compliant without sequence numbers: {name}"
+            );
+        }
+
+        // Restarting a fresh TrayReplayController (saved_count reset to 0) in
+        // the same directory MUST NOT overwrite earlier clips from prior sessions.
+        let mut restarted = running_controller();
+        restarted.set_save_directory(directory.path().to_path_buf());
+        assert_eq!(restarted.saved_count(), 0);
+        restarted
+            .ingest(packet(PacketKind::KeyFrame, 2_000, 64))
+            .expect("restarted session key frame admits");
+        let third = restarted.save_replay().expect("restarted session save succeeds");
+        assert_ne!(third.path, first.path);
+        assert_ne!(third.path, second.path);
+        let third_name = third.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&third_name),
+            "restarted save name must be compliant: {third_name}"
         );
+        // Earlier clips remain intact with their exact original packet payloads.
+        assert_eq!(read_clip_file(&first.path).unwrap(), first.clip.packets);
+        assert_eq!(read_clip_file(&second.path).unwrap(), second.clip.packets);
+        assert_eq!(read_clip_file(&third.path).unwrap(), third.clip.packets);
+
+        // Direct write_clip_file refuses to overwrite an existing clip.
+        let overwrite_err = write_clip_file(&first.path, &third.clip).unwrap_err();
+        assert!(
+            matches!(
+                overwrite_err,
+                ClipError::Io(ref err) if err.kind() == std::io::ErrorKind::AlreadyExists
+            ),
+            "expected AlreadyExists, got {overwrite_err:?}"
+        );
+        assert_eq!(read_clip_file(&first.path).unwrap(), first.clip.packets);
     }
 
     #[test]
@@ -1408,6 +2093,7 @@ mod tests {
         assert_eq!(
             controller.adapter.ring().resident_bytes(),
             (before as u64) * packet(PacketKind::KeyFrame, 0, 48).resident_bytes()
+                + controller.adapter.ring().retained_capacity_overhead_bytes()
         );
         // And the feed keeps running: the stream continues.
         controller
@@ -1583,7 +2269,7 @@ mod tests {
         assert_eq!(status.mode, CaptureMode::Professional);
         assert_eq!(status.feed, FeedState::Running);
         assert_eq!(status.tier, EncodeTier::Reduced);
-        assert_eq!(status.retention_ms, MIN_RETENTION_MS);
+        assert_eq!(status.retention_ms, replay_ring::DEFAULT_RETENTION_MS);
         assert_eq!(status.window.packet_count, 1);
         assert_eq!(status.tier_changes, 1);
         assert_eq!(status.saves, 0);
@@ -1674,12 +2360,100 @@ mod tests {
         assert_eq!(controller.saved_count(), 1);
         let tray_saved = controller.last_save().expect("tray retry succeeded");
         assert_eq!(tray_saved.clip.packet_count, 3);
-        assert_eq!(
-            tray_saved.path.file_name().unwrap().to_string_lossy(),
-            "replay-000000.dclip"
+        let file_name = tray_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&file_name),
+            "tray save name must be compliant: {file_name}"
         );
         assert_eq!(read_clip_file(&tray_saved.path).unwrap(), tray_saved.clip.packets);
         assert_eq!(controller.status().window.packet_count, 0);
+    }
+
+    #[test]
+    fn extended_multitrack_dclip_preserves_legacy_and_high_track_ids() {
+        let directory = scratch_directory("extended-multitrack-dclip");
+        let path = directory.path().join("multitrack.dclip");
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 1 << 20).unwrap();
+        adapter.ingest(packet(PacketKind::Config, 0, 12)).unwrap();
+        adapter.ingest(packet(PacketKind::KeyFrame, 0, 48)).unwrap();
+        adapter.ingest(packet(PacketKind::Audio, 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(1), 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(5), 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(6), 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(126), 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(127), 10, 32)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(512), 10, 32)).unwrap();
+        let saved = adapter.save_to_file(&path).expect("save extended multitrack clip");
+        let read_back = read_clip_file(&path).expect("read extended multitrack clip");
+        assert_eq!(read_back, saved.clip.packets);
+        assert_eq!(
+            saved.clip.audio_track_indices(),
+            vec![0, 1, 5, 6, 126, 127, 512]
+        );
+    }
+
+    #[test]
+    fn replay_tap_drains_continuously_accounts_bytes_and_preserves_yolo_uncapped() {
+        // 1. Bounded mode enforces byte budget on queued packets and accounts all bytes.
+        let pkt_charge = packet(PacketKind::KeyFrame, 0, 128).resident_bytes();
+        let tight_budget = pkt_charge * 2 + replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES;
+        let bounded_tap = ReplayTapChannel::new(tight_budget);
+        for i in 0..10u64 {
+            assert!(bounded_tap.push_packet(packet(PacketKind::KeyFrame, i * 33, 128)));
+            let st = bounded_tap.stats();
+            assert!(
+                st.queued_bytes <= tight_budget,
+                "queued_bytes {} exceeded tight_budget {}",
+                st.queued_bytes,
+                tight_budget
+            );
+        }
+        let st = bounded_tap.stats();
+        assert!(st.dropped_packets >= 8, "excess packets must be evicted under tight budget: {st:?}");
+        assert!(st.queued_packets <= 2);
+
+        // 2. YOLO mode (u64::MAX) imposes no artificial cap while accounting every queued byte.
+        let yolo_tap = ReplayTapChannel::new(u64::MAX);
+        for i in 0..200u64 {
+            assert!(yolo_tap.push_packet(packet(PacketKind::KeyFrame, i * 10, 64)));
+        }
+        let yolo_st = yolo_tap.stats();
+        assert_eq!(yolo_st.queued_packets, 200);
+        assert_eq!(yolo_st.dropped_packets, 0);
+        assert!(yolo_st.queued_bytes >= 200 * packet(PacketKind::KeyFrame, 0, 64).resident_bytes());
+
+        // 3. Continuous ReplayTapDrainer drains packets and frame observations
+        //    in the background without any caller poll/RPC invocation.
+        let controller = Arc::new(Mutex::new(running_controller()));
+        let (drainer, tap) = ReplayTapDrainer::start(controller.clone(), 1 << 20)
+            .expect("start continuous drainer");
+        assert!(tap.push_packet(packet(PacketKind::Config, 0, 16)));
+        assert!(tap.push_packet(packet(PacketKind::KeyFrame, 0, 64)));
+        assert!(tap.push_packet(packet(PacketKind::AudioAux(9), 10, 32)));
+        for i in 0..3u64 {
+            assert!(tap.push_observation(FrameObservation::new(i * 33, 120, 33, false)));
+        }
+        // Wait for the background thread alone (no drain_now() called!) to ingest everything.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let done = {
+                let guard = controller.lock().unwrap();
+                guard.accounting().total_packets() == 3 && guard.tier() == EncodeTier::Reduced
+            };
+            if done || std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let guard = controller.lock().unwrap();
+            assert_eq!(guard.accounting().total_packets(), 3);
+            assert_eq!(guard.tier(), EncodeTier::Reduced);
+            assert_eq!(guard.status().window.packet_count, 3);
+        }
+        drainer.stop();
+        // Pushing after stop returns false so LiveCaptureControl prunes the tap.
+        assert!(!tap.push_packet(packet(PacketKind::KeyFrame, 100, 32)));
     }
 
     /// A unique scratch directory inside the project work tree, under the

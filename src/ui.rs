@@ -229,13 +229,14 @@ struct App {
     /// Production background scheduler for persisted stream recordings and podcasts.
     stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
     /// Headless system tray replay controller: tray icon/menu, feed lifecycle,
-    /// overload monitor, and `.dclip` save adapter fed by real capture packets.
-    tray_replay: crate::capture_tray_replay::TrayReplayController,
-    tray_packet_rx: Option<Receiver<crate::replay_buffer::ReplayPacket>>,
-    tray_obs_rx: Option<Receiver<crate::capture_tray_replay::FrameObservation>>,
+    /// overload monitor, and `.dclip` save adapter fed continuously by real
+    /// capture packets through a byte-accounted tap drainer.
+    tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
+    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
     tray_last_feed: crate::capture_tray_replay::FeedState,
     tray_last_save_count: u64,
     tray_last_retention_ms: u64,
+    tray_last_total_packets: u64,
     tray_reported_error: Option<String>,
     tray_quit_requested: bool,
     tray_open_window_count: u64,
@@ -485,12 +486,12 @@ impl App {
             pro_collections_synced: None,
             remote_window: None,
             stream_scheduler,
-            tray_replay,
-            tray_packet_rx: None,
-            tray_obs_rx: None,
+            tray_replay: std::sync::Arc::new(std::sync::Mutex::new(tray_replay)),
+            tray_drainer: None,
             tray_last_feed,
             tray_last_save_count: 0,
             tray_last_retention_ms,
+            tray_last_total_packets: 0,
             tray_reported_error: None,
             tray_quit_requested: false,
             tray_open_window_count: 0,
@@ -819,67 +820,74 @@ impl App {
                 crate::replay_buffer::CaptureMode::Professional
             }
         };
-        let _ = self.tray_replay.set_mode(mode);
-        if let Ok(ms) = self.studio_settings.get_int("replay.retention_ms") {
-            if ms > 0 {
-                let _ = self.tray_replay.set_retention(ms as u64);
-            }
-        }
-        if let Ok(budget) = self.studio_settings.get_int("replay.budget_bytes") {
-            if budget > 0 {
-                let bounded = crate::memory_budget::capture_ring_budget(
-                    &crate::memory_budget::shared_system_policy(),
-                    budget as u64,
-                );
-                let _ = self.tray_replay.set_budget_bytes(bounded);
-            }
-        }
+        let save_dir = self.replay_save_dir();
         let configured_dir = self
             .studio_settings
             .get_text("output.replay_directory")
             .unwrap_or_default();
-        if !configured_dir.trim().is_empty() || self.tray_replay.save_directory().is_none() {
-            self.tray_replay.set_save_directory(self.replay_save_dir());
-        }
-        self.tray_last_retention_ms = self.tray_replay.retention_ms();
-        if self.win != 0 {
-            let enabled = self
-                .studio_settings
-                .get_bool("output.tray_replay_enabled")
-                .unwrap_or(true);
-            if enabled && !self.tray_replay.tray_shown() {
-                let _ = self.tray_replay.show_tray();
-            } else if !enabled && self.tray_replay.tray_shown() {
-                self.tray_replay.hide_tray();
+        let bounded_budget = self
+            .studio_settings
+            .get_int("replay.budget_bytes")
+            .ok()
+            .filter(|&b| b > 0)
+            .map(|b| {
+                crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    b as u64,
+                )
+            });
+        let retention_ms = self
+            .studio_settings
+            .get_int("replay.retention_ms")
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms as u64);
+        let enabled = self
+            .studio_settings
+            .get_bool("output.tray_replay_enabled")
+            .unwrap_or(true);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(mode);
+            if let Some(ms) = retention_ms {
+                let _ = tray.set_retention(ms);
             }
+            if let Some(bounded) = bounded_budget {
+                let _ = tray.set_budget_bytes(bounded);
+            }
+            if !configured_dir.trim().is_empty() || tray.save_directory().is_none() {
+                tray.set_save_directory(save_dir);
+            }
+            self.tray_last_retention_ms = tray.retention_ms();
+            if self.win != 0 {
+                if enabled && !tray.tray_shown() {
+                    let _ = tray.show_tray();
+                } else if !enabled && tray.tray_shown() {
+                    tray.hide_tray();
+                }
+            }
+        }
+        if let (Some(drainer), Some(bounded)) = (self.tray_drainer.as_ref(), bounded_budget) {
+            drainer.set_budget_bytes(bounded);
         }
     }
 
     fn drain_tray_capture_packets(&mut self) -> bool {
-        let mut received = false;
-        if let Some(rx) = self.tray_packet_rx.as_ref() {
-            let mut batch = Vec::new();
-            while let Ok(pkt) = rx.try_recv() {
-                batch.push(pkt);
-            }
-            for pkt in batch {
-                if self.tray_replay.ingest(pkt).is_ok() {
-                    received = true;
-                }
-            }
+        if let Some(drainer) = self.tray_drainer.as_ref() {
+            drainer.drain_now();
         }
-        if let Some(rx) = self.tray_obs_rx.as_ref() {
-            let mut batch = Vec::new();
-            while let Ok(obs) = rx.try_recv() {
-                batch.push(obs);
-            }
-            for obs in batch {
-                if self.tray_replay.observe_frame(obs).is_some() {
-                    received = true;
-                }
-            }
+        let total = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounting()
+            .total_packets();
+        if total != self.tray_last_total_packets {
+            self.tray_last_total_packets = total;
+            true
+        } else {
+            false
         }
-        received
     }
 
     fn reconcile_tray_replay_state(&mut self) -> bool {
@@ -887,14 +895,21 @@ impl App {
         let mut changed = false;
 
         // 1. Feed lifecycle toggled from tray menu (`MENU_START_STOP`).
-        let feed_now = self.tray_replay.feed_state();
+        let feed_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .feed_state();
         if feed_now != self.tray_last_feed {
             changed = true;
             match feed_now {
                 FeedState::Running => {
                     if self.capture.is_none() {
                         if let Err(e) = self.start_real_studio_capture() {
-                            self.tray_replay.stop_feed();
+                            self.tray_replay
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stop_feed();
                             self.status = format!("Tray capture start failed: {e}");
                         }
                     }
@@ -905,11 +920,19 @@ impl App {
                     }
                 }
             }
-            self.tray_last_feed = self.tray_replay.feed_state();
+            self.tray_last_feed = self
+                .tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .feed_state();
         }
 
         // 2. Retention preset changed from tray menu (`MENU_KEEP_SHORT/MEDIUM/LONG`).
-        let ret_now = self.tray_replay.retention_ms();
+        let ret_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retention_ms();
         if ret_now != self.tray_last_retention_ms {
             changed = true;
             self.tray_last_retention_ms = ret_now;
@@ -925,12 +948,20 @@ impl App {
         }
 
         // 3. Save adapter outcome from tray menu (`MENU_SAVE_REPLAY`).
-        let saves_now = self.tray_replay.saved_count();
+        let (saves_now, last_save, last_error_msg, owner_actions) = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                tray.saved_count(),
+                tray.last_save().cloned(),
+                tray.last_error().map(|e| e.to_string()),
+                tray.drain_owner_actions(),
+            )
+        };
         if saves_now > self.tray_last_save_count {
             changed = true;
             self.tray_last_save_count = saves_now;
             self.tray_reported_error = None;
-            if let Some(saved) = self.tray_replay.last_save().cloned() {
+            if let Some(saved) = last_save {
                 self.status = format!(
                     "Tray replay saved: {} ({} packets, {} bytes).",
                     saved.path.display(),
@@ -938,8 +969,7 @@ impl App {
                     saved.clip.byte_count
                 );
             }
-        } else if let Some(err) = self.tray_replay.last_error() {
-            let msg = err.to_string();
+        } else if let Some(msg) = last_error_msg {
             if self.tray_reported_error.as_deref() != Some(msg.as_str()) {
                 self.tray_reported_error = Some(msg.clone());
                 self.status = format!("Tray replay save failed: {msg}");
@@ -948,7 +978,7 @@ impl App {
         }
 
         // 4. Owner actions queued by tray (`OpenWindow`, `Quit`).
-        for action in self.tray_replay.drain_owner_actions() {
+        for action in owner_actions {
             changed = true;
             match action {
                 OwnerAction::OpenWindow => {
@@ -970,24 +1000,30 @@ impl App {
     fn poll_tray_replay(&mut self) -> bool {
         let mut changed = self.drain_tray_capture_packets();
         let fallback_dir = home().join("replay-clips");
-        if self.tray_replay.save_directory() == Some(fallback_dir.as_path()) {
-            let _ = fs::create_dir_all(&fallback_dir);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory() == Some(fallback_dir.as_path()) {
+                let _ = fs::create_dir_all(&fallback_dir);
+            }
+            tray.poll_tray();
         }
-        self.tray_replay.poll_tray();
         changed |= self.reconcile_tray_replay_state();
         changed
     }
 
     fn dispatch_tray_replay_event(&mut self, event: disc_os_ffi::tray_win::TrayEvent) -> bool {
         let mut changed = self.drain_tray_capture_packets();
-        if event == disc_os_ffi::tray_win::TrayEvent::Menu(crate::capture_tray_replay::MENU_SAVE_REPLAY) {
-            let fallback_dir = home().join("replay-clips");
-            if self.tray_replay.save_directory() == Some(fallback_dir.as_path()) {
-                let _ = fs::create_dir_all(&fallback_dir);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if event == disc_os_ffi::tray_win::TrayEvent::Menu(crate::capture_tray_replay::MENU_SAVE_REPLAY) {
+                let fallback_dir = home().join("replay-clips");
+                if tray.save_directory() == Some(fallback_dir.as_path()) {
+                    let _ = fs::create_dir_all(&fallback_dir);
+                }
+                self.tray_reported_error = None;
             }
-            self.tray_reported_error = None;
+            tray.dispatch_tray_event(event);
         }
-        self.tray_replay.dispatch_tray_event(event);
         changed |= self.reconcile_tray_replay_state();
         changed
     }
@@ -3440,8 +3476,8 @@ mod ui_tests {
     #[test]
     fn tray_replay_controller_runs_in_product_event_loop_with_real_capture_and_preserves_instant_clip() {
         use crate::capture_tray_replay::{
-            read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS, MENU_KEEP_MEDIUM,
-            MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
+            is_compliant_clip_filename, read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS,
+            MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
         };
         use disc_os_ffi::tray_win::TrayEvent;
 
@@ -3461,13 +3497,16 @@ mod ui_tests {
         while app.capture_studio.selected_source().name != "Color" {
             app.action("cs_src_next").unwrap();
         }
-        app.tray_replay.set_save_directory(save_dir.clone());
-        assert_eq!(app.tray_replay.feed_state(), FeedState::Stopped);
+        {
+            let mut tray = app.tray_replay.lock().unwrap();
+            tray.set_save_directory(save_dir.clone());
+            assert_eq!(tray.feed_state(), FeedState::Stopped);
+        }
         assert!(app.capture.is_none());
 
         // 1. Start real capture through the tray menu (`MENU_START_STOP`).
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
-        assert_eq!(app.tray_replay.feed_state(), FeedState::Running);
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
         assert!(
             app.capture.is_some(),
             "tray MENU_START_STOP must start real capture: {}",
@@ -3475,15 +3514,18 @@ mod ui_tests {
         );
         assert!(app.capture_studio.recording());
 
-        // 2. Drive the product event loop poll until REAL encoded capture packets
-        //    arrive in TrayReplayController's save adapter and track accounting.
+        // 2. Verify continuous background draining feeds REAL encoded capture
+        //    packets into TrayReplayController EVEN WITHOUT calling app.poll().
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            app.poll();
-            let acct = app.tray_replay.accounting();
-            if acct.config_packets >= 1
-                && acct.key_frames >= 1
-                && app.tray_replay.status().window.packet_count >= 2
+            let ready = {
+                let tray = app.tray_replay.lock().unwrap();
+                let acct = tray.accounting();
+                acct.config_packets >= 1
+                    && acct.key_frames >= 1
+                    && tray.status().window.packet_count >= 2
+            };
+            if ready
                 && app
                     .mcp
                     .replay_stats()
@@ -3493,23 +3535,27 @@ mod ui_tests {
             }
             thread::sleep(Duration::from_millis(30));
         }
-        let acct = *app.tray_replay.accounting();
+        let (acct, retained_before_resize) = {
+            let tray = app.tray_replay.lock().unwrap();
+            (*tray.accounting(), tray.status().window.packet_count)
+        };
         assert!(
             acct.config_packets >= 1 && acct.key_frames >= 1 && acct.total_bytes() > 0,
-            "real capture packets must feed TrayReplayController: {acct:?}"
+            "real capture packets must feed TrayReplayController continuously: {acct:?}"
         );
-        let retained_before_resize = app.tray_replay.status().window.packet_count;
         assert!(retained_before_resize >= 2);
 
         // 3. Tray retention preset updates controller + persisted settings while
         //    preserving retained packets.
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_KEEP_MEDIUM)));
-        assert_eq!(app.tray_replay.retention_ms(), KEEP_MEDIUM_MS);
+        assert_eq!(app.tray_replay.lock().unwrap().retention_ms(), KEEP_MEDIUM_MS);
         assert_eq!(
             app.studio_settings.get_int("replay.retention_ms").ok(),
             Some(KEEP_MEDIUM_MS as i64)
         );
-        assert!(app.tray_replay.status().window.packet_count >= retained_before_resize);
+        assert!(
+            app.tray_replay.lock().unwrap().status().window.packet_count >= retained_before_resize
+        );
 
         // 4. Existing Instant clip action (`pad_instant_clip`) remains fully preserved
         //    and produces a real decodable media file alongside tray replay.
@@ -3523,19 +3569,19 @@ mod ui_tests {
             .expect("Instant clip must decode as valid media");
         assert!(!instant_decoded.frames.is_empty());
 
-        // 5. Tray Save replay (`MENU_SAVE_REPLAY`) writes a real counter-named
-        //    `.dclip` through ReplaySaveAdapter and round-trips real packets.
+        // 5. Tray Save replay (`MENU_SAVE_REPLAY`) writes a compliant unique
+        //    `.dclip` without sequence numbers and round-trips real packets.
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
-        assert_eq!(app.tray_replay.saved_count(), 1);
-        assert!(app.tray_replay.last_error().is_none());
-        let first_saved = app
-            .tray_replay
-            .last_save()
-            .expect("tray save produced SavedClip")
-            .clone();
-        assert_eq!(
-            first_saved.path.file_name().unwrap().to_string_lossy(),
-            "replay-000000.dclip"
+        let first_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.last_error().is_none());
+            tray.last_save().expect("tray save produced SavedClip").clone()
+        };
+        let first_name = first_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&first_name),
+            "first tray clip must use compliant unique name: {first_name}"
         );
         assert!(first_saved.clip.starts_at_keyframe);
         assert!(first_saved
@@ -3556,46 +3602,55 @@ mod ui_tests {
         //    live capture + Instant clip running.
         let wait_more = Instant::now() + Duration::from_secs(4);
         while Instant::now() < wait_more {
-            app.poll();
-            if app.tray_replay.status().window.packet_count >= 1 {
+            if app.tray_replay.lock().unwrap().status().window.packet_count >= 1 {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
         }
-        let retained_before_fail = app.tray_replay.status().window.packet_count;
+        let retained_before_fail = app.tray_replay.lock().unwrap().status().window.packet_count;
         assert!(retained_before_fail >= 1);
         app.tray_replay
+            .lock()
+            .unwrap()
             .set_save_directory(data.path.join("missing-tray-dir"));
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
-        assert!(app.tray_replay.last_error().is_some());
+        {
+            let tray = app.tray_replay.lock().unwrap();
+            assert!(tray.last_error().is_some());
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.status().window.packet_count >= retained_before_fail);
+        }
         assert!(
             app.status.contains("Tray replay save failed"),
             "unexpected status: {}",
             app.status
         );
-        assert_eq!(app.tray_replay.saved_count(), 1);
-        assert!(app.tray_replay.status().window.packet_count >= retained_before_fail);
         assert!(app.capture.is_some(), "scoped tray error must not stop capture");
 
         // 7. Restore save directory and stop real capture through tray menu
-        //    (`MENU_START_STOP`); retained packets survive stop and save as
-        //    counter-named `replay-000001.dclip`.
-        app.tray_replay.set_save_directory(save_dir.clone());
+        //    (`MENU_START_STOP`); retained packets survive stop and save under
+        //    a distinct compliant unique name without overwriting the first clip.
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(save_dir.clone());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
-        assert_eq!(app.tray_replay.feed_state(), FeedState::Stopped);
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
         assert!(app.capture.is_none());
         assert!(!app.capture_studio.recording());
         assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
-        assert_eq!(app.tray_replay.saved_count(), 2);
-        let second_saved = app
-            .tray_replay
-            .last_save()
-            .expect("post-stop tray save succeeded")
-            .clone();
-        assert_eq!(
-            second_saved.path.file_name().unwrap().to_string_lossy(),
-            "replay-000001.dclip"
+        let second_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 2);
+            tray.last_save().expect("post-stop tray save succeeded").clone()
+        };
+        assert_ne!(second_saved.path, first_saved.path);
+        let second_name = second_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&second_name),
+            "second tray clip must use compliant unique name: {second_name}"
         );
+        assert_eq!(read_clip_file(&first_saved.path).unwrap(), first_saved.clip.packets);
         assert_eq!(
             read_clip_file(&second_saved.path).expect("read second .dclip"),
             second_saved.clip.packets

@@ -225,9 +225,8 @@ struct StudioState {
     configured_replay_budget_bytes: (u64, crate::settings_registry::Origin),
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
-    tray_replay: crate::capture_tray_replay::TrayReplayController,
-    tray_packet_rx: Option<mpsc::Receiver<ReplayPacket>>,
-    tray_obs_rx: Option<mpsc::Receiver<crate::capture_tray_replay::FrameObservation>>,
+    tray_replay: Arc<Mutex<crate::capture_tray_replay::TrayReplayController>>,
+    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
     hotkeys: Option<crate::hotkey_macros::Engine>,
     hotkey_profile_path: Option<PathBuf>,
@@ -392,6 +391,13 @@ impl StudioState {
         }
     }
 
+    fn tray_tap_stats(&self) -> crate::capture_tray_replay::ReplayTapStats {
+        self.tray_drainer
+            .as_ref()
+            .map(crate::capture_tray_replay::ReplayTapDrainer::stats)
+            .unwrap_or_default()
+    }
+
     fn sync_replay_budget(&mut self) {
         // The ring's byte budget starts from the user's saved
         // replay.budget_bytes and is then bounded by the memory budget policy.
@@ -405,18 +411,20 @@ impl StudioState {
                 self.replay_config.retention_ms(),
                 target_budget,
             ) {
-                let drained = self
-                    .replay
+                // Reconfigure in place so retained packets, timeline anchor,
+                // and any waiting decoder configuration (`pending_config`) are preserved.
+                self.replay
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .flush_all();
-                let mut ring = ReplayBuffer::new(config);
-                for packet in drained.packets {
-                    let _ = ring.push(packet);
-                }
-                *self.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+                    .reconfigure(config);
                 self.replay_config = config;
             }
+        }
+        if let Ok(mut tray) = self.tray_replay.lock() {
+            let _ = tray.set_budget_bytes(self.replay_config.budget_bytes());
+        }
+        if let Some(drainer) = self.tray_drainer.as_ref() {
+            drainer.set_budget_bytes(self.replay_config.budget_bytes());
         }
     }
 
@@ -551,9 +559,8 @@ impl StudioState {
             configured_replay_budget_bytes,
             replay_config,
             replay: Arc::new(Mutex::new(ReplayBuffer::new(replay_config))),
-            tray_replay,
-            tray_packet_rx: None,
-            tray_obs_rx: None,
+            tray_replay: Arc::new(Mutex::new(tray_replay)),
+            tray_drainer: None,
             control,
             hotkeys,
             hotkey_profile_path,
@@ -689,16 +696,39 @@ fn format_replay_clip_name(
 }
 
 /// Choose the first free file name for one replay clip: the plain name while
-/// it is free, then `-2`, `-3` and so on, so a repeated save never replaces
-/// or refuses an existing clip.
+/// it is free, then a non-sequential collision tag so a repeated save never
+/// replaces or refuses an existing clip and never appends sequence numbers.
 fn unique_replay_output(dir: &Path, stem: &str, extension: &str) -> R<PathBuf> {
-    let mut candidate = dir.join(format!("{stem}.{extension}"));
-    let mut suffix = 2u32;
-    while candidate.try_exists().s()? {
-        candidate = dir.join(format!("{stem}-{suffix}.{extension}"));
-        suffix += 1;
+    let candidate = dir.join(format!("{stem}.{extension}"));
+    if !candidate.try_exists().s()? {
+        return Ok(candidate);
     }
-    Ok(candidate)
+    const ALPHABET: &[u8] = b"bcdfghjkmnpqrstwxyz";
+    static MIX: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    for attempt in 0..128u64 {
+        let prev = MIX.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+        let mut state = now_ms()
+            ^ prev.rotate_left(19)
+            ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ attempt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let mut tag = String::with_capacity(6);
+        for _ in 0..6 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            tag.push(ALPHABET[(z as usize) % ALPHABET.len()] as char);
+        }
+        let next = dir.join(format!("{stem}-{tag}.{extension}"));
+        if !next.try_exists().s()? {
+            return Ok(next);
+        }
+    }
+    Err(format!(
+        "Could not allocate a unique replay clip path for '{stem}.{extension}'"
+    ))
 }
 
 /// One encoded replay video sample with its capture timestamp.
@@ -730,7 +760,7 @@ fn replay_audio_track_start_ms(track: &ReplayAudioTrack, video_fallback_pts: u64
 
 fn replay_origin_ms(
     video: &[ReplayVideoSample],
-    audio: &std::collections::BTreeMap<u8, ReplayAudioTrack>,
+    audio: &std::collections::BTreeMap<u32, ReplayAudioTrack>,
 ) -> u64 {
     let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(0);
     let min_video_pts = video.iter().map(|sample| sample.pts_ms).min();
@@ -750,7 +780,8 @@ fn replay_origin_ms(
 /// epoch origin 0 by subtracting the earliest presentation timestamp across
 /// all selected video and audio tracks (preserving A/V sync offset), and every
 /// packet receives an accurate per-frame duration derived from consecutive
-/// presentation timestamps.
+/// presentation timestamps. Takes ownership of sample vectors to avoid
+/// duplicating encoded payload buffers during save.
 fn write_replay_mkv(
     path: &Path,
     width: u32,
@@ -758,26 +789,27 @@ fn write_replay_mkv(
     fps: u32,
     nominal_frame_ms: u64,
     video_config: &[u8],
-    video: &[ReplayVideoSample],
-    audio: &std::collections::BTreeMap<u8, ReplayAudioTrack>,
+    video: Vec<ReplayVideoSample>,
+    audio: std::collections::BTreeMap<u32, ReplayAudioTrack>,
 ) -> R<()> {
     use crate::media_pipeline::mkv::{MkvAudioTrack, MkvPacket, MkvVideoTrack, write_mkv};
     let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(0);
-    let origin_ms = replay_origin_ms(video, audio);
+    let origin_ms = replay_origin_ms(&video, &audio);
     let tail_video_dur = nominal_frame_ms.max(1);
+    let video_pts: Vec<u64> = video.iter().map(|s| s.pts_ms).collect();
     let video_packets: Vec<MkvPacket> = video
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(idx, sample)| {
-            let duration_ms = match video.get(idx + 1) {
-                Some(next) => next.pts_ms.saturating_sub(sample.pts_ms).max(1),
+            let duration_ms = match video_pts.get(idx + 1) {
+                Some(&next) => next.saturating_sub(sample.pts_ms).max(1),
                 None => tail_video_dur,
             };
             MkvPacket {
                 timestamp_ms: sample.pts_ms.saturating_sub(origin_ms),
                 duration_ms,
                 keyframe: sample.keyframe,
-                data: sample.bytes.clone(),
+                data: sample.bytes,
             }
         })
         .collect();
@@ -790,7 +822,7 @@ fn write_replay_mkv(
         packets: video_packets,
     };
     let audio_tracks: Vec<MkvAudioTrack> = audio
-        .values()
+        .into_values()
         .enumerate()
         .map(|(track_idx, track)| {
             let rate = track.sample_rate.max(1);
@@ -803,7 +835,7 @@ fn write_replay_mkv(
                 .collect();
             let packets = track
                 .frames
-                .iter()
+                .into_iter()
                 .enumerate()
                 .map(|(idx, (_, data))| {
                     let abs_ts = abs_times[idx];
@@ -815,7 +847,7 @@ fn write_replay_mkv(
                         timestamp_ms: abs_ts.saturating_sub(origin_ms),
                         duration_ms,
                         keyframe: true,
-                        data: data.clone(),
+                        data,
                     }
                 })
                 .collect();
@@ -826,7 +858,7 @@ fn write_replay_mkv(
                 channels: track.channels as usize,
                 bit_depth: 16,
                 language: track.language,
-                name: track.label.clone(),
+                name: track.label,
                 default_track: track_idx == 0,
                 codec_delay_ns: 0,
                 packets,
@@ -852,7 +884,7 @@ fn write_replay_mp4(
     nominal_ms: u32,
     video_config: &[u8],
     video: &[ReplayVideoSample],
-    audio: &std::collections::BTreeMap<u8, ReplayAudioTrack>,
+    audio: &std::collections::BTreeMap<u32, ReplayAudioTrack>,
 ) -> R<()> {
     use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
     let origin_ms = replay_origin_ms(video, audio);
@@ -868,7 +900,7 @@ fn write_replay_mp4(
         writer.set_video_delay_ms(video_delay_ms)?;
     }
 
-    let mut track_of: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+    let mut track_of: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
     for (tid, track) in audio.iter() {
         let index = writer.add_audio(AudioTrackSpec::aac(
             &track.label,
@@ -987,29 +1019,16 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
 }
 
 fn drain_tray_replay(st: &mut StudioState) {
-    if let Some(rx) = st.tray_packet_rx.as_ref() {
-        let mut drained = Vec::new();
-        while let Ok(pkt) = rx.try_recv() {
-            drained.push(pkt);
-        }
-        for pkt in drained {
-            let _ = st.tray_replay.ingest(pkt);
-        }
-    }
-    if let Some(rx) = st.tray_obs_rx.as_ref() {
-        let mut drained = Vec::new();
-        while let Ok(obs) = rx.try_recv() {
-            drained.push(obs);
-        }
-        for obs in drained {
-            let _ = st.tray_replay.observe_frame(obs);
-        }
+    if let Some(drainer) = st.tray_drainer.as_ref() {
+        drainer.drain_now();
     }
 }
 
 fn tray_replay_json(st: &StudioState) -> V {
-    let status = st.tray_replay.status();
-    let acct = st.tray_replay.accounting();
+    let tap = st.tray_tap_stats();
+    let tray = st.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+    let status = tray.status();
+    let acct = *tray.accounting();
     let feed = match status.feed {
         crate::capture_tray_replay::FeedState::Running => "running",
         crate::capture_tray_replay::FeedState::Stopped => "stopped",
@@ -1021,17 +1040,24 @@ fn tray_replay_json(st: &StudioState) -> V {
     };
     json!({
         "available": crate::capture_tray_replay::tray_available(),
-        "shown": st.tray_replay.tray_shown(),
+        "shown": tray.tray_shown(),
         "mode": status.mode.label(),
         "feed": feed,
         "tier": tier,
         "retention_ms": status.retention_ms,
-        "tooltip": st.tray_replay.tooltip(),
-        "save_directory": st.tray_replay.save_directory().map(|p| p.display().to_string()),
+        "budget_bytes": status.window.budget_bytes,
+        "tooltip": tray.tooltip(),
+        "save_directory": tray.save_directory().map(|p| p.display().to_string()),
         "saves": status.saves,
         "tier_changes": status.tier_changes,
         "packet_count": status.window.packet_count,
         "resident_bytes": status.window.resident_bytes,
+        "queued_packets": tap.queued_packets,
+        "queued_observations": tap.queued_observations,
+        "queued_bytes": tap.queued_bytes,
+        "tap_budget_bytes": tap.budget_bytes,
+        "tap_dropped_packets": tap.dropped_packets,
+        "tap_dropped_observations": tap.dropped_observations,
         "span_ms": status.window.span_ms,
         "oldest_pts_ms": status.window.oldest_pts_ms,
         "newest_pts_ms": status.window.newest_pts_ms,
@@ -1047,7 +1073,7 @@ fn tray_replay_json(st: &StudioState) -> V {
             "total_packets": acct.total_packets(),
             "total_bytes": acct.total_bytes(),
         },
-        "last_save": st.tray_replay.last_save().map(|saved| json!({
+        "last_save": tray.last_save().map(|saved| json!({
             "path": saved.path.display().to_string(),
             "packet_count": saved.clip.packet_count,
             "byte_count": saved.clip.byte_count,
@@ -1056,7 +1082,7 @@ fn tray_replay_json(st: &StudioState) -> V {
             "starts_at_keyframe": saved.clip.starts_at_keyframe,
             "front_trimmed": saved.clip.front_trimmed,
         })),
-        "last_error": st.tray_replay.last_error().map(|e| e.to_string()),
+        "last_error": tray.last_error().map(|e| e.to_string()),
     })
 }
 
@@ -1579,11 +1605,11 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
             pts_ms: first_in_pts,
             bytes: gov_config.bytes,
         });
-        for packet in &clip.packets[first_in_idx..] {
+        for packet in clip.packets.into_iter().skip(first_in_idx) {
             if packet.kind.is_audio() && packet.pts_ms < first_in_pts {
                 continue;
             }
-            out.push(packet.clone());
+            out.push(packet);
         }
         return Ok(rebuild_flushed_clip(
             clip.mode,
@@ -1673,51 +1699,47 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     } else {
         clip.packets.len()
     };
-    let mut kept_audio: Vec<ReplayPacket> = clip.packets[..audio_end]
-        .iter()
+    let mut all_packets = clip.packets;
+    let tail_packets = if stream_copy_tail {
+        all_packets.split_off(boundary)
+    } else {
+        Vec::new()
+    };
+    let mut kept_audio: Vec<ReplayPacket> = all_packets
+        .into_iter()
+        .take(audio_end)
         .filter(|p| p.kind.is_audio() && p.pts_ms >= first_in_pts)
-        .cloned()
         .collect();
     kept_audio.sort_by_key(|p| p.pts_ms);
 
     let mut out = Vec::with_capacity(
-        1 + reencoded_video.len()
-            + kept_audio.len()
-            + if stream_copy_tail {
-                clip.packets.len().saturating_sub(boundary)
-            } else {
-                0
-            },
+        1 + reencoded_video.len() + kept_audio.len() + tail_packets.len(),
     );
     out.push(ReplayPacket {
         kind: PacketKind::Config,
         pts_ms: first_in_pts,
         bytes: encoder_avcc,
     });
-    let mut vi = 0usize;
-    let mut ai = 0usize;
-    while vi < reencoded_video.len() || ai < kept_audio.len() {
-        let take_video = match (reencoded_video.get(vi), kept_audio.get(ai)) {
+    let mut v_iter = reencoded_video.into_iter().peekable();
+    let mut a_iter = kept_audio.into_iter().peekable();
+    while v_iter.peek().is_some() || a_iter.peek().is_some() {
+        let take_video = match (v_iter.peek(), a_iter.peek()) {
             (Some(v), Some(a)) => v.pts_ms <= a.pts_ms,
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => break,
         };
         if take_video {
-            out.push(reencoded_video[vi].clone());
-            vi += 1;
+            out.push(v_iter.next().unwrap());
         } else {
-            out.push(kept_audio[ai].clone());
-            ai += 1;
+            out.push(a_iter.next().unwrap());
         }
     }
-    if stream_copy_tail {
-        for packet in &clip.packets[boundary..] {
-            if packet.kind.is_audio() && packet.pts_ms < first_in_pts {
-                continue;
-            }
-            out.push(packet.clone());
+    for packet in tail_packets {
+        if packet.kind.is_audio() && packet.pts_ms < first_in_pts {
+            continue;
         }
+        out.push(packet);
     }
     Ok(rebuild_flushed_clip(
         clip.mode,
@@ -2011,19 +2033,21 @@ impl Studio {
         }
         st.limits = limits;
         st.sync_replay_budget();
-        let _ = st.tray_replay.set_mode(st.replay_config.mode());
-        let _ = st.tray_replay.set_retention(st.replay_config.retention_ms());
-        let _ = st.tray_replay.set_budget_bytes(st.replay_config.budget_bytes());
         let configured_dir = st
             .limits
             .get_text("output.replay_directory")
             .unwrap_or_default();
-        if !configured_dir.trim().is_empty() || st.tray_replay.save_directory().is_none() {
-            st.tray_replay.set_save_directory(replay_output_directory(
-                None,
-                &configured_dir,
-                &home().join("replay-clips"),
-            ));
+        if let Ok(mut tray) = st.tray_replay.lock() {
+            let _ = tray.set_mode(st.replay_config.mode());
+            let _ = tray.set_retention(st.replay_config.retention_ms());
+            let _ = tray.set_budget_bytes(st.replay_config.budget_bytes());
+            if !configured_dir.trim().is_empty() || tray.save_directory().is_none() {
+                tray.set_save_directory(replay_output_directory(
+                    None,
+                    &configured_dir,
+                    &home().join("replay-clips"),
+                ));
+            }
         }
         Ok(())
     }
@@ -2042,6 +2066,9 @@ impl Studio {
                 .unwrap_or_else(|p| p.into_inner())
                 .reconfigure(config);
             st.replay_config = config;
+        }
+        if let Ok(mut tray) = st.tray_replay.lock() {
+            let _ = tray.set_retention(retention_ms);
         }
         Ok(())
     }
@@ -2062,6 +2089,12 @@ impl Studio {
                 .unwrap_or_else(|p| p.into_inner())
                 .reconfigure(config);
             st.replay_config = config;
+        }
+        if let Ok(mut tray) = st.tray_replay.lock() {
+            let _ = tray.set_budget_bytes(target_budget);
+        }
+        if let Some(drainer) = st.tray_drainer.as_ref() {
+            drainer.set_budget_bytes(target_budget);
         }
         Ok(())
     }
@@ -2654,24 +2687,40 @@ impl Studio {
                 .get_bool("output.replay_buffer_enabled")
                 .unwrap_or(true);
             let replay_handle = replay_enabled.then(|| st.replay.clone());
-            let (pkt_tx, pkt_rx) = mpsc::channel();
-            let (obs_tx, obs_rx) = mpsc::channel();
+            // Start the continuous byte-accounted replay tap drainer before
+            // starting the recorder so every packet and observation is drained
+            // immediately without waiting for client calls.
+            st.tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .start_feed();
+            let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+                st.tray_replay.clone(),
+                st.replay_config.budget_bytes(),
+            )?;
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.replay_packet_taps.push(pkt_tx);
-                ctrl.frame_observation_taps.push(obs_tx);
+                ctrl.replay_taps.push(tap);
             }
-            let handle = capture_engine::start_capture_with_replay(
+            let handle = match capture_engine::start_capture_with_replay(
                 EngineMode::Studio,
                 &settings,
                 &out_dir,
                 &name,
                 replay_handle,
                 Some(st.control.clone()),
-            )?;
-            st.tray_packet_rx = Some(pkt_rx);
-            st.tray_obs_rx = Some(obs_rx);
-            st.tray_replay.start_feed();
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    drainer.stop();
+                    st.tray_replay
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stop_feed();
+                    return Err(err);
+                }
+            };
+            st.tray_drainer = Some(drainer);
             let audio_source_count = st.source_count();
             st.capture = Some(RunningCapture {
                 handle,
@@ -2778,10 +2827,13 @@ impl Studio {
             let mut st = self.lock();
             let running = st.capture.take().ok_or("No capture is running")?;
             let stopped_res = running.handle.stop();
-            drain_tray_replay(&mut st);
-            st.tray_packet_rx = None;
-            st.tray_obs_rx = None;
-            st.tray_replay.stop_feed();
+            if let Some(drainer) = st.tray_drainer.take() {
+                drainer.stop();
+            }
+            st.tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_feed();
             match stopped_res {
                 Ok(summary) => {
                     let started_at_ms = st
@@ -3519,25 +3571,57 @@ impl Studio {
             self.evaluate_event_playbooks(&event);
             return Ok(receipt);
         }
-        // Saving snapshots the ring so an output failure cannot destroy a live replay.
-        let mut ring = st.replay.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if ring.is_empty() { return Err("The replay buffer contains no media packets".into()); }
-        let end_ms = ring.newest_pts_ms();
-        let clip = ring.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
-        drop(ring);
+        // Snapshot ONLY the requested window directly (avoiding cloning the
+        // entire ring) and account for the transient snapshot copy against the
+        // active memory budget policy (YOLO lifts the software ceiling).
+        let (clip, snapshot_copy_bytes) = {
+            let ring = st.replay.lock().unwrap_or_else(|p| p.into_inner());
+            if ring.is_empty() {
+                return Err("The replay buffer contains no media packets".into());
+            }
+            let end_ms = ring.newest_pts_ms();
+            let copy_bytes = ring
+                .snapshot_copy_bytes(end_ms, window_ms)
+                .map_err(|e| e.to_string())?;
+            if copy_bytes > 0 && policy.bounded() {
+                let ring_resident = ring.resident_bytes();
+                let tap_queued = st.tray_tap_stats().queued_bytes;
+                let required = ring_resident
+                    .saturating_add(tap_queued)
+                    .saturating_add(copy_bytes);
+                let ceiling = policy.system_ceiling();
+                if required > ceiling {
+                    return Err(format!(
+                        "Replay save snapshot requires {required} bytes ({ring_resident} resident + {tap_queued} queued + {copy_bytes} snapshot copy), exceeding the active memory ceiling ({ceiling} allowed)"
+                    ));
+                }
+            }
+            let clip = ring.snapshot(end_ms, window_ms).map_err(|e| e.to_string())?;
+            (clip, copy_bytes)
+        };
         let clip = trim_clip_to_window(
             clip,
             st.settings.studio.fps,
             st.settings.studio.video_bitrate_kbps,
         )?;
         if clip.packets.is_empty() { return Err("The replay window contains no media packets".into()); }
-        let config = clip.packets.iter().find(|p|p.kind == PacketKind::Config)
-            .ok_or("Waiting for a video configuration and keyframe")?;
-        let first = clip.packets.iter().find(|p|p.kind == PacketKind::KeyFrame)
-            .ok_or("Waiting for a video keyframe")?;
-        let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&config.bytes)?;
-        let picture = decoder.decode_avcc_sample(&first.bytes)?;
-        let measured = (picture.width as u64, picture.height as u64);
+        let config_bytes = clip
+            .packets
+            .iter()
+            .find(|p| p.kind == PacketKind::Config)
+            .ok_or("Waiting for a video configuration and keyframe")?
+            .bytes
+            .clone();
+        let measured = {
+            let first = clip
+                .packets
+                .iter()
+                .find(|p| p.kind == PacketKind::KeyFrame)
+                .ok_or("Waiting for a video keyframe")?;
+            let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&config_bytes)?;
+            let picture = decoder.decode_avcc_sample(&first.bytes)?;
+            (picture.width as u64, picture.height as u64)
+        };
         if canvas.is_some_and(|requested| requested != measured) {
             return Err("Replay canvas does not match the recorded program".into());
         }
@@ -3546,13 +3630,27 @@ impl Studio {
         let nominal_ms = (1000.0 / f64::from(st.settings.studio.fps)).round().max(1.0) as u32;
         let audio_track_ids = clip.audio_track_indices();
         let has_audio = !audio_track_ids.is_empty();
+        // Build the receipt metadata before consuming `clip.packets` by value
+        // so video payloads move straight into mux samples without cloning.
+        let clip_start_ms = clip.start_ms;
+        let clip_duration_ms = clip.duration_ms;
+        let mut receipt = clip_receipt(
+            &clip,
+            duration_seconds,
+            Some(measured),
+            grown,
+            None,
+            &extension,
+            &dir,
+        );
+        receipt["snapshot_copy_bytes"] = json!(snapshot_copy_bytes);
         use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
         // The program is encoded once; the selected container then packages
         // the same samples, capture timestamps and keyframe flags.
         let mut video_samples: Vec<ReplayVideoSample> = Vec::new();
-        let mut audio_tracks: std::collections::BTreeMap<u8, ReplayAudioTrack> =
+        let mut audio_tracks: std::collections::BTreeMap<u32, ReplayAudioTrack> =
             std::collections::BTreeMap::new();
-        let mut audio_streams: std::collections::BTreeMap<u8, AacPcmStream> =
+        let mut audio_streams: std::collections::BTreeMap<u32, AacPcmStream> =
             std::collections::BTreeMap::new();
         // Pre-create every declared audio track entry before processing
         // packets so short audio (< 1 AAC frame, emitted only on finish())
@@ -3562,7 +3660,7 @@ impl Studio {
             let label = if audio_track_ids.len() == 1 && tid == 0 {
                 "Sound".to_owned()
             } else {
-                PacketKind::audio_track_label(tid).to_owned()
+                PacketKind::audio_track_label(tid).into_owned()
             };
             let configuration = encoder.audio_specific_config();
             audio_streams.insert(tid, AacPcmStream::new(encoder));
@@ -3579,13 +3677,13 @@ impl Studio {
                 },
             );
         }
-        for packet in &clip.packets {
+        for packet in clip.packets {
             match packet.kind {
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => {
                     video_samples.push(ReplayVideoSample {
                         pts_ms: packet.pts_ms,
                         keyframe: packet.kind == PacketKind::KeyFrame,
-                        bytes: packet.bytes.clone(),
+                        bytes: packet.bytes,
                     });
                 }
                 PacketKind::Audio | PacketKind::AudioAux(_) => {
@@ -3604,7 +3702,7 @@ impl Studio {
                         let label = if audio_track_ids.len() == 1 && tid == 0 {
                             "Sound".to_owned()
                         } else {
-                            PacketKind::audio_track_label(tid).to_owned()
+                            PacketKind::audio_track_label(tid).into_owned()
                         };
                         ReplayAudioTrack {
                             label,
@@ -3639,21 +3737,21 @@ impl Studio {
                         }
                     }
                 }
-                PacketKind::Config if packet.bytes != config.bytes => return Err("Video format changed inside the replay".into()),
+                PacketKind::Config if packet.bytes != config_bytes => return Err("Video format changed inside the replay".into()),
                 PacketKind::Config => {}
             }
         }
         let fallback_audio_pts_ms = video_samples
             .first()
             .map(|s| s.pts_ms)
-            .unwrap_or(clip.start_ms);
+            .unwrap_or(clip_start_ms);
         for (tid, mut stream) in audio_streams {
             let track = audio_tracks.entry(tid).or_insert_with(|| {
                 let configuration = stream.audio_specific_config();
                 let label = if audio_track_ids.len() == 1 && tid == 0 {
                     "Sound".to_owned()
                 } else {
-                    PacketKind::audio_track_label(tid).to_owned()
+                    PacketKind::audio_track_label(tid).into_owned()
                 };
                 ReplayAudioTrack {
                     label,
@@ -3684,35 +3782,26 @@ impl Studio {
         if extension == "mkv" {
             write_replay_mkv(
                 &path,
-                picture.width as u32,
-                picture.height as u32,
+                measured.0 as u32,
+                measured.1 as u32,
                 st.settings.studio.fps,
                 u64::from(nominal_ms),
-                &config.bytes,
-                &video_samples,
-                &audio_tracks,
+                &config_bytes,
+                video_samples,
+                audio_tracks,
             )?;
         } else {
             write_replay_mp4(
                 &path,
-                picture.width as u32,
-                picture.height as u32,
+                measured.0 as u32,
+                measured.1 as u32,
                 st.settings.studio.fps,
                 nominal_ms,
-                &config.bytes,
+                &config_bytes,
                 &video_samples,
                 &audio_tracks,
             )?;
         }
-        let mut receipt = clip_receipt(
-            &clip,
-            duration_seconds,
-            Some(measured),
-            grown,
-            None,
-            &extension,
-            &dir,
-        );
         if has_audio {
             receipt["audio_encoding"] = json!("aac");
             receipt["audio_sample_rate"] = json!(48_000);
@@ -3724,7 +3813,7 @@ impl Studio {
             path.display(),
             receipt["packet_count"],
             receipt["byte_count"],
-            clip.duration_ms
+            clip_duration_ms
         );
         let event = self.log(&mut st, "replay_saved", &detail);
         drop(st);
@@ -3741,81 +3830,81 @@ impl Studio {
     ) -> R<V> {
         let mut st = self.lock();
         drain_tray_replay(&mut st);
-        if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            st.tray_replay.set_save_directory(PathBuf::from(dir));
-        }
         let mut saved_receipt: Option<V> = None;
         let mut owner_actions: Vec<&'static str> = Vec::new();
-        match action.trim().to_ascii_lowercase().as_str() {
-            "" | "status" => {}
-            "start_feed" => st.tray_replay.start_feed(),
-            "stop_feed" => st.tray_replay.stop_feed(),
-            "toggle_feed" => st.tray_replay.toggle_feed(),
-            "set_save_directory" => {
-                let dir = output_dir
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Provide output_dir for set_save_directory")?;
-                st.tray_replay.set_save_directory(PathBuf::from(dir));
+        {
+            let mut tray = st.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                tray.set_save_directory(PathBuf::from(dir));
             }
-            "set_retention" => {
-                let requested = retention_ms.ok_or("Provide retention_ms for set_retention")?;
-                st.tray_replay
-                    .set_retention(requested)
-                    .map_err(|e| e.to_string())?;
-            }
-            "save" => {
-                if let Some(dir) = st.tray_replay.save_directory().map(Path::to_path_buf) {
-                    if output_dir.is_none() {
-                        let _ = fs::create_dir_all(&dir);
-                    }
+            match action.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => {}
+                "start_feed" => tray.start_feed(),
+                "stop_feed" => tray.stop_feed(),
+                "toggle_feed" => tray.toggle_feed(),
+                "set_save_directory" => {
+                    let dir = output_dir
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Provide output_dir for set_save_directory")?;
+                    tray.set_save_directory(PathBuf::from(dir));
                 }
-                let saved = st.tray_replay.save_replay().map_err(|e| e.to_string())?;
-                saved_receipt = Some(json!({
-                    "path": saved.path.display().to_string(),
-                    "packet_count": saved.clip.packet_count,
-                    "byte_count": saved.clip.byte_count,
-                    "video_packet_count": saved.clip.video_packet_count,
-                    "audio_packet_count": saved.clip.audio_packet_count,
-                    "starts_at_keyframe": saved.clip.starts_at_keyframe,
-                    "front_trimmed": saved.clip.front_trimmed,
-                }));
-            }
-            "dispatch_menu" => {
-                let id = menu_id.ok_or("Provide menu_id for dispatch_menu")?;
-                if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
-                    if let Some(dir) = st.tray_replay.save_directory().map(Path::to_path_buf) {
+                "set_retention" => {
+                    let requested = retention_ms.ok_or("Provide retention_ms for set_retention")?;
+                    tray.set_retention(requested).map_err(|e| e.to_string())?;
+                }
+                "save" => {
+                    if let Some(dir) = tray.save_directory().map(Path::to_path_buf) {
                         if output_dir.is_none() {
                             let _ = fs::create_dir_all(&dir);
                         }
                     }
+                    let saved = tray.save_replay().map_err(|e| e.to_string())?;
+                    saved_receipt = Some(json!({
+                        "path": saved.path.display().to_string(),
+                        "packet_count": saved.clip.packet_count,
+                        "byte_count": saved.clip.byte_count,
+                        "video_packet_count": saved.clip.video_packet_count,
+                        "audio_packet_count": saved.clip.audio_packet_count,
+                        "starts_at_keyframe": saved.clip.starts_at_keyframe,
+                        "front_trimmed": saved.clip.front_trimmed,
+                    }));
                 }
-                st.tray_replay
-                    .dispatch_tray_event(disc_os_ffi::tray_win::TrayEvent::Menu(id));
-                for act in st.tray_replay.drain_owner_actions() {
-                    owner_actions.push(match act {
-                        crate::capture_tray_replay::OwnerAction::OpenWindow => "open_window",
-                        crate::capture_tray_replay::OwnerAction::Quit => "quit",
-                    });
-                }
-                if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
-                    if let Some(err) = st.tray_replay.last_error() {
-                        return Err(err.to_string());
+                "dispatch_menu" => {
+                    let id = menu_id.ok_or("Provide menu_id for dispatch_menu")?;
+                    if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
+                        if let Some(dir) = tray.save_directory().map(Path::to_path_buf) {
+                            if output_dir.is_none() {
+                                let _ = fs::create_dir_all(&dir);
+                            }
+                        }
                     }
-                    if let Some(saved) = st.tray_replay.last_save() {
-                        saved_receipt = Some(json!({
-                            "path": saved.path.display().to_string(),
-                            "packet_count": saved.clip.packet_count,
-                            "byte_count": saved.clip.byte_count,
-                            "video_packet_count": saved.clip.video_packet_count,
-                            "audio_packet_count": saved.clip.audio_packet_count,
-                            "starts_at_keyframe": saved.clip.starts_at_keyframe,
-                            "front_trimmed": saved.clip.front_trimmed,
-                        }));
+                    tray.dispatch_tray_event(disc_os_ffi::tray_win::TrayEvent::Menu(id));
+                    for act in tray.drain_owner_actions() {
+                        owner_actions.push(match act {
+                            crate::capture_tray_replay::OwnerAction::OpenWindow => "open_window",
+                            crate::capture_tray_replay::OwnerAction::Quit => "quit",
+                        });
+                    }
+                    if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
+                        if let Some(err) = tray.last_error() {
+                            return Err(err.to_string());
+                        }
+                        if let Some(saved) = tray.last_save() {
+                            saved_receipt = Some(json!({
+                                "path": saved.path.display().to_string(),
+                                "packet_count": saved.clip.packet_count,
+                                "byte_count": saved.clip.byte_count,
+                                "video_packet_count": saved.clip.video_packet_count,
+                                "audio_packet_count": saved.clip.audio_packet_count,
+                                "starts_at_keyframe": saved.clip.starts_at_keyframe,
+                                "front_trimmed": saved.clip.front_trimmed,
+                            }));
+                        }
                     }
                 }
+                other => return Err(format!("Unknown tray_replay action '{other}'")),
             }
-            other => return Err(format!("Unknown tray_replay action '{other}'")),
         }
         let mut out = tray_replay_json(&st);
         if let Some(saved) = saved_receipt {
@@ -9649,7 +9738,7 @@ mod tests {
             .collect();
         let mut audio_tracks = std::collections::BTreeMap::new();
         audio_tracks.insert(
-            0u8,
+            0u32,
             ReplayAudioTrack {
                 label: "Sound".to_owned(),
                 language: *b"und",
@@ -9668,8 +9757,8 @@ mod tests {
             fps,
             33,
             &avcc,
-            &video_samples,
-            &audio_tracks,
+            video_samples,
+            audio_tracks,
         )
         .expect("write audio-leading MKV");
         let demuxed = crate::media_pipeline::mkv::read_mkv_media(&saved).expect("demux MKV");
@@ -9889,8 +9978,8 @@ mod tests {
             }
         };
         let mut audio_tracks = std::collections::BTreeMap::new();
-        audio_tracks.insert(0u8, make_aac_track("Program Mix", video_base - 15));
-        audio_tracks.insert(1u8, make_aac_track("Microphone", video_base - 5));
+        audio_tracks.insert(0u32, make_aac_track("Program Mix", video_base - 15));
+        audio_tracks.insert(1u32, make_aac_track("Microphone", video_base - 5));
 
         for ext in ["mp4", "mov"] {
             let saved = out.join(format!("audio-leads.{ext}"));
@@ -10140,6 +10229,237 @@ mod tests {
             }
         }
 
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn sync_replay_budget_preserves_pending_config_across_budget_changes() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sync-replay-budget-pending-cfg");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let avcc = vec![0x01, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0x00, 0x1E];
+        {
+            let mut st = studio.lock();
+            {
+                let mut ring = st.replay.lock().unwrap();
+                ring.push(ReplayPacket {
+                    kind: PacketKind::Config,
+                    pts_ms: 42,
+                    bytes: avcc.clone(),
+                })
+                .unwrap();
+                assert!(ring.inspect().pending_configuration);
+            }
+            // Trigger sync_replay_budget across resource mode transitions
+            // (Standard -> YOLO -> Standard).
+            st.replay_resource_mode = Some(crate::memory_budget::ResourceMode::Yolo);
+            st.sync_replay_budget();
+            {
+                let ring = st.replay.lock().unwrap();
+                assert_eq!(ring.config().budget_bytes(), crate::memory_budget::UNBOUNDED_CEILING);
+                assert!(
+                    ring.inspect().pending_configuration,
+                    "sync_replay_budget to YOLO must preserve pending_config"
+                );
+            }
+            st.replay_resource_mode = Some(crate::memory_budget::ResourceMode::Standard);
+            st.sync_replay_budget();
+            {
+                let mut ring = st.replay.lock().unwrap();
+                assert!(
+                    ring.inspect().pending_configuration,
+                    "sync_replay_budget back to Standard must preserve pending_config"
+                );
+                // The next KeyFrame pairs with the preserved pending Config.
+                ring.push(ReplayPacket {
+                    kind: PacketKind::KeyFrame,
+                    pts_ms: 100,
+                    bytes: vec![0, 0, 0, 2, 0x65, 0x88],
+                })
+                .unwrap();
+                let clip = ring.snapshot(100, 5_000).unwrap();
+                assert_eq!(clip.packets.len(), 2);
+                assert_eq!(clip.packets[0].kind, PacketKind::Config);
+                assert_eq!(clip.packets[0].bytes, avcc);
+                assert_eq!(clip.packets[1].kind, PacketKind::KeyFrame);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_save_supports_more_than_six_audio_tracks_on_real_media() {
+        use crate::media_pipeline::{compute::ComputeTopology, h264::RealH264Encoder};
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("replay-save-multitrack-unbounded");
+        let out = replay_test_dir("multitrack-8");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+
+        let (w, h) = (64usize, 64usize);
+        let mut enc = RealH264Encoder::new(w, h, 30, 800);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tone_pcm = |hz: f64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(2048 * 4);
+            for i in 0..2048usize {
+                let s = ((i as f64 / 48_000.0) * hz * std::f64::consts::TAU).sin();
+                let sample = (s * 12_000.0) as i16;
+                out.extend_from_slice(&sample.to_le_bytes());
+                out.extend_from_slice(&sample.to_le_bytes());
+            }
+            out
+        };
+
+        {
+            let st = studio.lock();
+            let mut ring = st.replay.lock().unwrap();
+            *ring = ReplayBuffer::new(
+                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
+            );
+            ring.push(ReplayPacket {
+                kind: PacketKind::Config,
+                pts_ms: 0,
+                bytes: avcc,
+            })
+            .unwrap();
+            for i in 0..4u64 {
+                let pts_ms = i * 33;
+                let y = vec![(60 + i * 35) as u8; w * h];
+                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
+                ring.push(ReplayPacket {
+                    kind: if frame.keyframe {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: frame.avcc_sample,
+                })
+                .unwrap();
+            }
+            // Push 8 distinct audio tracks (tracks 0..=7, exceeding the old cap of 6).
+            for track_idx in 0..8u32 {
+                let kind = PacketKind::audio_for_track(track_idx).unwrap();
+                ring.push(ReplayPacket {
+                    kind,
+                    pts_ms: 0,
+                    bytes: tone_pcm(220.0 + f64::from(track_idx) * 110.0),
+                })
+                .unwrap();
+            }
+        }
+
+        for container in ["mp4", "mov", "mkv"] {
+            let receipt = studio
+                .replay_save(
+                    5,
+                    None,
+                    None,
+                    Some(&format!("eight-tracks-{container}")),
+                    None,
+                    None,
+                    Some(container),
+                    Some(out.to_str().unwrap()),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("8-track {container} replay_save failed: {e}"));
+            assert_eq!(receipt["audio_track_count"], json!(8));
+            assert!(receipt["snapshot_copy_bytes"].as_u64().unwrap_or(0) > 0);
+            let saved = PathBuf::from(receipt["saved"].as_str().unwrap());
+            assert!(saved.is_file());
+            if container == "mkv" {
+                let demuxed = crate::media_pipeline::mkv::read_mkv_media(&saved).unwrap();
+                let audio_count = demuxed.tracks.iter().filter(|t| t.track_type == 2).count();
+                assert_eq!(audio_count, 8, "MKV carries all 8 audio tracks");
+            } else {
+                let tracks = crate::media_pipeline::mp4::read_tracks(&saved).unwrap();
+                let audio_count = tracks.iter().filter(|t| t.is_audio()).count();
+                assert_eq!(audio_count, 8, "{container} carries all 8 audio tracks");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
+        let out = replay_test_dir("copy-accounting");
+        let studio = filled_replay_studio();
+
+        let (ring_resident, copy_bytes) = {
+            let st = studio.lock();
+            let ring = st.replay.lock().unwrap();
+            let end_ms = ring.newest_pts_ms();
+            (
+                ring.resident_bytes(),
+                ring.snapshot_copy_bytes(end_ms, 5_000).unwrap(),
+            )
+        };
+        assert!(ring_resident > 0 && copy_bytes > 0);
+
+        // Set a memory ceiling that holds the ring itself, but NOT ring + snapshot copy.
+        let tight_ceiling = ring_resident + (copy_bytes / 2).max(1);
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "memory_budget.mode=standard".to_owned(),
+        ])
+        .unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("memory_budget.ceiling_bytes={tight_ceiling}"),
+        ])
+        .unwrap();
+        studio.refresh_settings().unwrap();
+
+        let blocked = studio
+            .replay_save(
+                5,
+                None,
+                None,
+                Some("blocked-copy"),
+                None,
+                Some("standard"),
+                Some("mp4"),
+                Some(out.to_str().unwrap()),
+                None,
+            )
+            .expect_err("snapshot copy exceeding bounded ceiling must be refused");
+        assert!(
+            blocked.contains("snapshot copy") && blocked.contains("allowed"),
+            "unexpected budget refusal: {blocked}"
+        );
+
+        // YOLO mode lifts the software ceiling and saves cleanly on real media.
+        let yolo = studio
+            .replay_save(
+                5,
+                None,
+                None,
+                Some("yolo-copy"),
+                None,
+                Some("yolo"),
+                Some("mp4"),
+                Some(out.to_str().unwrap()),
+                None,
+            )
+            .expect("YOLO mode lifts snapshot copy ceiling");
+        assert_eq!(yolo["snapshot_copy_bytes"], json!(copy_bytes));
+        assert!(PathBuf::from(yolo["saved"].as_str().unwrap()).is_file());
+
+        // Restore default automatic ceiling for subsequent in-process tests.
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "memory_budget.ceiling_bytes=0".to_owned(),
+        ]);
+        let _ = crate::engine_cli::sync_memory_budget_settings();
         let _ = fs::remove_dir_all(&out);
     }
 

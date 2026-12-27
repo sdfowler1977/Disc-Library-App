@@ -3621,29 +3621,42 @@ impl App {
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
         let (replay, control) = self.mcp.capture_bindings()?;
-        let (pkt_tx, pkt_rx) = mpsc::channel();
-        let (obs_tx, obs_rx) = mpsc::channel();
+        let tap_budget = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory().is_none() {
+                let dir = self.replay_save_dir();
+                let _ = fs::create_dir_all(&dir);
+                tray.set_save_directory(dir);
+            }
+            tray.start_feed();
+            self.tray_last_feed = tray.feed_state();
+            tray.status().window.budget_bytes
+        };
+        let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+            self.tray_replay.clone(),
+            tap_budget,
+        )?;
         if let Ok(mut ctrl) = control.lock() {
-            ctrl.replay_packet_taps.push(pkt_tx);
-            ctrl.frame_observation_taps.push(obs_tx);
+            ctrl.replay_taps.push(tap);
         }
-        let handle = crate::screen_capture::engine::start_capture_with_replay(
+        let handle = match crate::screen_capture::engine::start_capture_with_replay(
             engine_mode,
             &settings,
             &out_dir,
             &base_name,
             Some(replay),
             Some(control),
-        )?;
-        self.tray_packet_rx = Some(pkt_rx);
-        self.tray_obs_rx = Some(obs_rx);
-        if self.tray_replay.save_directory().is_none() {
-            let dir = self.replay_save_dir();
-            let _ = fs::create_dir_all(&dir);
-            self.tray_replay.set_save_directory(dir);
-        }
-        self.tray_replay.start_feed();
-        self.tray_last_feed = self.tray_replay.feed_state();
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drainer.stop();
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+                return Err(err);
+            }
+        };
+        self.tray_drainer = Some(drainer);
         self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
@@ -3689,11 +3702,14 @@ impl App {
                         .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
-            self.drain_tray_capture_packets();
-            self.tray_packet_rx = None;
-            self.tray_obs_rx = None;
-            self.tray_replay.stop_feed();
-            self.tray_last_feed = self.tray_replay.feed_state();
+            if let Some(drainer) = self.tray_drainer.take() {
+                drainer.stop();
+            }
+            {
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+            }
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);

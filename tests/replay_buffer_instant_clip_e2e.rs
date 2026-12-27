@@ -987,7 +987,8 @@ fn replay_buffer_error_isolates_while_recording_and_srt_stream_continue_e2e() {
 #[test]
 fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
     use disc_library::capture_tray_replay::{
-        read_clip_file, PacketKind, KEEP_MEDIUM_MS, MENU_KEEP_MEDIUM, MENU_SAVE_REPLAY,
+        is_compliant_clip_filename, read_clip_file, PacketKind, KEEP_MEDIUM_MS, MENU_KEEP_MEDIUM,
+        MENU_SAVE_REPLAY,
     };
 
     let root = scratch_root("tray-replay-mcp-e2e");
@@ -1064,6 +1065,9 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
         false
     );
 
+    // Allow capture to run briefly with ZERO client calls to verify continuous
+    // background tap draining keeps packets moving without waiting for RPC polls.
+    thread::sleep(Duration::from_millis(600));
     let mut tray_ready = false;
     for _ in 0..120 {
         let status = call("studio_status", json!({}))["structuredContent"].clone();
@@ -1072,6 +1076,7 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
             && tray["packet_count"].as_u64().unwrap_or(0) >= 2
             && tray["accounting"]["config_packets"].as_u64().unwrap_or(0) >= 1
             && tray["accounting"]["key_frames"].as_u64().unwrap_or(0) >= 1
+            && tray.get("queued_bytes").and_then(Value::as_u64).is_some()
         {
             tray_ready = true;
             break;
@@ -1080,7 +1085,20 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
     }
     assert!(tray_ready, "TrayReplayController must receive real capture packets over MCP");
 
-    // 3. Retention preset via tray menu dispatch (`MENU_KEEP_MEDIUM`).
+    // 3. Any valid positive retention window (including < 30s) is honored verbatim;
+    //    zero retention is refused cleanly; tray presets continue working.
+    let short_ret = call(
+        "tray_replay",
+        json!({"action": "set_retention", "retention_ms": 2500}),
+    );
+    assert_eq!(short_ret["isError"], false, "short positive retention failed: {short_ret}");
+    assert_eq!(short_ret["structuredContent"]["retention_ms"], json!(2500));
+    let zero_ret = call(
+        "tray_replay",
+        json!({"action": "set_retention", "retention_ms": 0}),
+    );
+    assert_eq!(zero_ret["isError"], true, "zero retention must be refused: {zero_ret}");
+
     let keep = call(
         "tray_replay",
         json!({"action": "dispatch_menu", "menu_id": MENU_KEEP_MEDIUM}),
@@ -1088,7 +1106,8 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
     assert_eq!(keep["isError"], false, "tray retention preset failed: {keep}");
     assert_eq!(keep["structuredContent"]["retention_ms"], json!(KEEP_MEDIUM_MS));
 
-    // 4. Existing replay_save (MP4 & MOV) continues working alongside tray replay.
+    // 4. Existing replay_save (MP4 & MOV) continues working alongside tray replay
+    //    and reports accounted snapshot_copy_bytes.
     let out_dir = root.join("clips");
     fs::create_dir_all(&out_dir).unwrap();
     for container in ["mp4", "mov"] {
@@ -1102,12 +1121,19 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
             }),
         );
         assert_eq!(saved["isError"], false, "replay_save {container} failed: {saved}");
+        assert!(
+            saved["structuredContent"]["snapshot_copy_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
         let path = PathBuf::from(saved["structuredContent"]["saved"].as_str().unwrap());
         assert!(path.is_file());
     }
 
     // 5. Save real captured packets through TrayReplayController's save adapter
-    //    (`MENU_SAVE_REPLAY`) and round-trip the `.dclip` file.
+    //    (`MENU_SAVE_REPLAY`) using compliant unique names without sequence numbers,
+    //    and round-trip the `.dclip` file.
     let dclip_dir = root.join("tray-dclips");
     fs::create_dir_all(&dclip_dir).unwrap();
     let tray_saved = call(
@@ -1122,9 +1148,10 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
     let saved_info = &tray_saved["structuredContent"]["saved"];
     assert_eq!(saved_info["starts_at_keyframe"], json!(true));
     let dclip_path = PathBuf::from(saved_info["path"].as_str().expect("dclip path"));
-    assert_eq!(
-        dclip_path.file_name().unwrap().to_string_lossy(),
-        "replay-000000.dclip"
+    let first_name = dclip_path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        is_compliant_clip_filename(&first_name),
+        "tray clip must use compliant unique name without sequence numbers: {first_name}"
     );
     let packets = read_clip_file(&dclip_path).expect("round-trip real captured .dclip");
     assert!(packets.iter().any(|p| p.kind == PacketKind::Config));
@@ -1147,6 +1174,88 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
     let after = call("studio_status", json!({}))["structuredContent"]["tray_replay"].clone();
     assert_eq!(after["feed"], json!("stopped"));
     assert_eq!(after["saves"], json!(1));
+
+    // 8. Restart a fresh server session pointing at the same `dclip_dir` and
+    //    save again: the earlier clip from session 1 MUST NOT be overwritten.
+    drop(server);
+    let port2 = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server2 = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port2.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line2 = String::new();
+    BufReader::new(server2.0.stdout.take().unwrap())
+        .read_line(&mut line2)
+        .unwrap();
+    let key2 = fs::read_to_string(root.join("server.key")).unwrap();
+    let call2 = |name: &str, arguments: Value| -> Value {
+        let body = json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"tools/call",
+            "params":{"name": name, "arguments": arguments}
+        })
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key2.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+    assert_eq!(
+        call2("capture_start", json!({"name":"tray-e2e-capture-session-two"}))["isError"],
+        false
+    );
+    thread::sleep(Duration::from_millis(600));
+    let tray_saved2 = call2(
+        "tray_replay",
+        json!({
+            "action": "save",
+            "output_dir": dclip_dir.display().to_string()
+        }),
+    );
+    assert_eq!(tray_saved2["isError"], false, "session 2 tray save failed: {tray_saved2}");
+    let dclip_path2 = PathBuf::from(
+        tray_saved2["structuredContent"]["saved"]["path"]
+            .as_str()
+            .expect("session 2 dclip path"),
+    );
+    assert_ne!(dclip_path2, dclip_path, "restarted session must not overwrite earlier clip");
+    let second_name = dclip_path2.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        is_compliant_clip_filename(&second_name),
+        "session 2 clip must use compliant unique name: {second_name}"
+    );
+    assert_eq!(
+        read_clip_file(&dclip_path).expect("session 1 clip still intact"),
+        packets
+    );
+    assert!(read_clip_file(&dclip_path2)
+        .expect("session 2 clip readable")
+        .iter()
+        .any(|p| p.kind == PacketKind::KeyFrame));
+    assert_eq!(call2("capture_stop", json!({}))["isError"], false);
+    drop(server2);
 
     fs::remove_dir_all(&root).ok();
 }
