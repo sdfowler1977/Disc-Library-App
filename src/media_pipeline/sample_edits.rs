@@ -500,7 +500,7 @@ fn track_body(
     let mut tables = sanitize_stsd(stsd, t.is_video())?;
     tables.extend(timing(b"stts", 0, durations.iter().copied()));
     if has_ctts {
-        let ctts_vals: Vec<i32> = edit
+        let ctts_vals: Vec<i64> = edit
             .samples
             .iter()
             .map(|entry| match *entry {
@@ -508,11 +508,26 @@ fn track_body(
                 SampleEntry::Synthetic { .. } => 0,
             })
             .collect();
-        tables.extend(timing(
-            b"ctts",
-            u8::from(ctts_vals.iter().any(|&v| v < 0)),
-            ctts_vals.into_iter().map(|v| v as u32),
-        ));
+        let has_negative = ctts_vals.iter().any(|&v| v < 0);
+        let raw_vals: Vec<u32> = if has_negative {
+            ctts_vals
+                .into_iter()
+                .map(|v| {
+                    i32::try_from(v)
+                        .map(|s| s as u32)
+                        .map_err(|_| "Composition offset exceeds MP4 ctts signed 32-bit range".to_string())
+                })
+                .collect::<R<Vec<u32>>>()?
+        } else {
+            ctts_vals
+                .into_iter()
+                .map(|v| {
+                    u32::try_from(v)
+                        .map_err(|_| "Composition offset exceeds MP4 ctts unsigned 32-bit range".to_string())
+                })
+                .collect::<R<Vec<u32>>>()?
+        };
+        tables.extend(timing(b"ctts", u8::from(has_negative), raw_vals.into_iter()));
     }
     if !t.sync_samples.is_empty() {
         let mut sync = vec![0u8; 4];

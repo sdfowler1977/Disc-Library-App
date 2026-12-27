@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:04edcaace4da64c367fbb46ff582959debd50e1a76aa74993938e82a83122464",
+  "content_digest": "sha256:9a751497400bfeb5403fb9c503ecab8bb80aa62136822a03d7afad3e33fb2dd7",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -526,6 +526,48 @@
         "frames_sent:uint",
         "bytes_sent:uint",
         "recorded_at_ms:uint"
+      ]
+    },
+    "jpeg2000": {
+      "label": "Wavelet codec",
+      "actions": [
+        "status",
+        "probe",
+        "encode_image",
+        "decode_image",
+        "encode_video",
+        "decode_video",
+        "transcode",
+        "verify"
+      ],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_dir:path",
+        "reference:path",
+        "mode:choice:lossless|lossy",
+        "container:choice:j2k|jp2|mp4|mov|mj2",
+        "decomposition_levels:uint",
+        "codeblock_width:uint",
+        "codeblock_height:uint",
+        "tile_width:uint",
+        "tile_height:uint",
+        "progression_order:choice:lrcp|rlcp|rpcl|pcrl|cprl",
+        "quality_layers:uint",
+        "quantization_step:float",
+        "compression_ratio:float",
+        "color_transform:choice:auto|rct|ict|none",
+        "guard_bits:uint",
+        "workers:uint",
+        "yolo:bool",
+        "fps_num:uint",
+        "fps_den:uint",
+        "bit_depth:uint",
+        "signed_components:bool",
+        "frame_start:uint",
+        "frame_count:uint",
+        "output_format:choice:pam|png|ppm|pgm"
       ]
     },
     "motion_graphics": {
@@ -1543,6 +1585,35 @@
         "enabled:bool"
       ],
       "label": "Radio and podcasts"
+    },
+    "premiere_ingest": {
+      "label": "Premiere ingest",
+      "actions": [
+        "status",
+        "analyze",
+        "plan",
+        "render",
+        "split",
+        "proxy"
+      ],
+      "fields": [
+        "input:path",
+        "output:path",
+        "proxy_output:path",
+        "output_dir:path",
+        "frame_rate:text",
+        "codec:choice:prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq|dnxhr_hqx|h264",
+        "preset:choice:prores_422_master|prores_hq_master|prores_proxy_edit|dnxhr_lb_master|dnxhr_hq_master|dnxhr_sq_master|dnxhr_hqx_master|h264_vbr_1pass_1080p|h264_vbr_2pass_1080p|h264_vbr_1pass_4k|h264_vbr_2pass_4k|h264_crf_18",
+        "rate_control:choice:vbr_1pass|vbr_2pass|crf|cqp",
+        "target_bitrate:uint",
+        "max_bitrate:uint",
+        "crf:uint",
+        "stem_layout:choice:track|channel",
+        "proxy_scale:choice:half|quarter|eighth",
+        "resource_mode:choice:standard|performance|yolo",
+        "workers:uint",
+        "mkv_metadata_limit_bytes:uint"
+      ]
     }
   }
 }

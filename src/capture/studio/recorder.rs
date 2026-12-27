@@ -10289,21 +10289,36 @@ mod tests {
             frame
         }
         fn ad_frame(toggle: bool, pts_ms: u64) -> Frame {
+            // Both alternating BGRA colours must be bright (Rec. 601 mean luma > 90)
+            // and highly saturated (chroma > 125) with high inter-frame delta so every
+            // frame in an alternating commercial sequence classifies as CommercialAd.
+            //   toggle=true:  [60, 200, 255, 255] -> luma 200, chroma 195
+            //   toggle=false: [255, 190, 50, 255] -> luma 155, chroma 205
             let px = if toggle {
-                [255, 60, 60, 255]
-            } else {
                 [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
             };
             Frame::solid(px, 64, 64, pts_ms)
         }
 
-        // Verify real frame analysis produces ActiveVideo and CommercialAd on these frames.
+        // Verify real frame analysis produces ActiveVideo and CommercialAd on these frames,
+        // including the dim-to-bright commercial pair where the current frame has mean luma > 90.
         let p0 = active_frame(1, 0);
         let p1 = active_frame(2, 33);
         assert_eq!(analyze_frame(&p1, Some(&p0), None).visual, VisualKind::ActiveVideo);
+        let dim_prev = Frame::solid([255, 60, 60, 255], 64, 64, 33);
         let a0 = ad_frame(false, 66);
         let a1 = ad_frame(true, 100);
-        assert_eq!(analyze_frame(&a1, Some(&a0), None).visual, VisualKind::CommercialAd);
+        let dim_to_bright = analyze_frame(&a1, Some(&dim_prev), None);
+        assert_eq!(dim_to_bright.visual, VisualKind::CommercialAd);
+        assert!(dim_to_bright.mean_luma > 90);
+        let pair_ab = analyze_frame(&a1, Some(&a0), None);
+        assert_eq!(pair_ab.visual, VisualKind::CommercialAd);
+        assert!(pair_ab.mean_luma > 90);
+        let pair_ba = analyze_frame(&a0, Some(&a1), None);
+        assert_eq!(pair_ba.visual, VisualKind::CommercialAd);
+        assert!(pair_ba.mean_luma > 90);
 
         // 1. Default debounce remains 6 enter / 4 resume.
         let mut default_tracker =
@@ -10323,6 +10338,7 @@ mod tests {
         }
         let cur6 = ad_frame(false, 6 * 33);
         let analysis6 = analyze_frame(&cur6, Some(&prev), None);
+        assert_eq!(analysis6.visual, VisualKind::CommercialAd);
         assert_eq!(
             default_tracker.observe(analysis6.visual, 6 * 33, &mut default_markers),
             Some(true)
@@ -10342,6 +10358,7 @@ mod tests {
         }
         let cur_res = active_frame(99, 10 * 33);
         let analysis_res = analyze_frame(&cur_res, Some(&prev), None);
+        assert_eq!(analysis_res.visual, VisualKind::ActiveVideo);
         assert_eq!(
             default_tracker.observe(analysis_res.visual, 10 * 33, &mut default_markers),
             Some(false)
@@ -10354,14 +10371,17 @@ mod tests {
         let prev = active_frame(100, 0);
         let ad1 = ad_frame(false, 33);
         let a1_an = analyze_frame(&ad1, Some(&prev), None);
+        assert_eq!(a1_an.visual, VisualKind::CommercialAd);
         assert_eq!(fast.observe(a1_an.visual, 33, &mut fast_markers), None);
         let ad2 = ad_frame(true, 66);
         let a2_an = analyze_frame(&ad2, Some(&ad1), None);
+        assert_eq!(a2_an.visual, VisualKind::CommercialAd);
         assert_eq!(fast.observe(a2_an.visual, 66, &mut fast_markers), Some(true));
         assert!(fast.in_ad_break());
         assert_eq!(fast.ads_skipped_frames(), 1);
         let prog1 = active_frame(101, 100);
         let p1_an = analyze_frame(&prog1, Some(&ad2), None);
+        assert_eq!(p1_an.visual, VisualKind::ActiveVideo);
         assert_eq!(fast.observe(p1_an.visual, 100, &mut fast_markers), Some(false));
         assert!(!fast.in_ad_break());
         assert_eq!(fast_markers.len(), 2);
@@ -10371,26 +10391,51 @@ mod tests {
         // 3. High / uncapped counts (enter=12, resume=8; and 100_000 / 50_000) never trigger at 6/4.
         let mut slow = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(12, 8), true, true);
         let mut slow_markers = Vec::new();
+        let mut slow_prev = active_frame(200, 0);
         for i in 1..=11u64 {
-            assert_eq!(slow.observe(VisualKind::CommercialAd, i * 33, &mut slow_markers), None);
+            let cur = ad_frame(i % 2 == 1, i * 33);
+            let analysis = analyze_frame(&cur, Some(&slow_prev), None);
+            assert_eq!(analysis.visual, VisualKind::CommercialAd);
+            assert_eq!(slow.observe(analysis.visual, i * 33, &mut slow_markers), None);
+            slow_prev = cur;
         }
         assert!(!slow.in_ad_break());
-        assert_eq!(slow.observe(VisualKind::CommercialAd, 12 * 33, &mut slow_markers), Some(true));
+        let slow_ad12 = ad_frame(false, 12 * 33);
+        let slow_ad12_an = analyze_frame(&slow_ad12, Some(&slow_prev), None);
+        assert_eq!(slow_ad12_an.visual, VisualKind::CommercialAd);
+        assert_eq!(slow.observe(slow_ad12_an.visual, 12 * 33, &mut slow_markers), Some(true));
+        slow_prev = slow_ad12;
         for i in 1..=7u64 {
-            assert_eq!(slow.observe(VisualKind::ActiveVideo, (12 + i) * 33, &mut slow_markers), None);
+            let cur = active_frame(220 + i as u32, (12 + i) * 33);
+            let analysis = analyze_frame(&cur, Some(&slow_prev), None);
+            assert_eq!(analysis.visual, VisualKind::ActiveVideo);
+            assert_eq!(slow.observe(analysis.visual, (12 + i) * 33, &mut slow_markers), None);
+            slow_prev = cur;
         }
         assert!(slow.in_ad_break());
-        assert_eq!(slow.observe(VisualKind::ActiveVideo, 20 * 33, &mut slow_markers), Some(false));
+        let slow_res8 = active_frame(299, 20 * 33);
+        let slow_res8_an = analyze_frame(&slow_res8, Some(&slow_prev), None);
+        assert_eq!(slow_res8_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(slow_res8_an.visual, 20 * 33, &mut slow_markers), Some(false));
 
         let uncapped = AdSkipDebounceConfig::new(100_000, 50_000);
         assert_eq!(uncapped.enter_frames, 100_000);
         assert_eq!(uncapped.resume_frames, 50_000);
 
-        // 4. Runtime live update mid-session changes thresholds on subsequent frames.
+        // 4. Runtime live update mid-session changes thresholds on subsequent real frames.
         slow.set_config(AdSkipDebounceConfig::new(1, 2));
-        assert_eq!(slow.observe(VisualKind::CommercialAd, 700, &mut slow_markers), Some(true));
-        assert_eq!(slow.observe(VisualKind::ActiveVideo, 733, &mut slow_markers), None);
-        assert_eq!(slow.observe(VisualKind::ActiveVideo, 766, &mut slow_markers), Some(false));
+        let dyn_ad = ad_frame(true, 700);
+        let dyn_ad_an = analyze_frame(&dyn_ad, Some(&slow_res8), None);
+        assert_eq!(dyn_ad_an.visual, VisualKind::CommercialAd);
+        assert_eq!(slow.observe(dyn_ad_an.visual, 700, &mut slow_markers), Some(true));
+        let dyn_p1 = active_frame(301, 733);
+        let dyn_p1_an = analyze_frame(&dyn_p1, Some(&dyn_ad), None);
+        assert_eq!(dyn_p1_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(dyn_p1_an.visual, 733, &mut slow_markers), None);
+        let dyn_p2 = active_frame(302, 766);
+        let dyn_p2_an = analyze_frame(&dyn_p2, Some(&dyn_p1), None);
+        assert_eq!(dyn_p2_an.visual, VisualKind::ActiveVideo);
+        assert_eq!(slow.observe(dyn_p2_an.visual, 766, &mut slow_markers), Some(false));
     }
 
     #[test]

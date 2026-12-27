@@ -13,6 +13,7 @@ pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod stream_health;
+pub mod jpeg2000;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -52,6 +53,7 @@ pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
+pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
@@ -67,6 +69,12 @@ pub mod media_pipeline {
     pub mod analysis;
     #[path = "audio_sync.rs"]
     pub mod audio_sync;
+    #[path = "av1.rs"]
+    pub mod av1;
+    #[path = "av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[path = "av1_dsp.rs"]
+    pub mod av1_dsp;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -77,6 +85,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dv.rs"]
+    pub mod dv;
     #[path = "ffv1.rs"]
     pub mod ffv1;
     #[path = "flv1.rs"]
@@ -87,6 +97,8 @@ pub mod media_pipeline {
     pub mod h264_cabac;
     #[path = "h264_deblock.rs"]
     pub mod h264_deblock;
+    #[path = "hardware_decode.rs"]
+    pub mod hardware_decode;
     pub use crate::hevc_root::hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
@@ -120,6 +132,8 @@ pub mod media_pipeline {
     pub mod scale;
     #[path = "source.rs"]
     pub mod source;
+    #[path = "topology.rs"]
+    pub mod topology;
     #[path = "transport.rs"]
     pub mod transport;
     #[path = "types.rs"]
@@ -130,16 +144,11 @@ pub mod media_pipeline {
     pub mod vp8;
     #[path = "vp9.rs"]
     pub mod vp9;
-    #[path = "av1.rs"]
-    pub mod av1;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};
-    pub use types::{MarkerSpan, MediaTags};
-
-    #[path = "topology.rs"]
-    mod topology;
     pub use topology::{active_memory_policy, active_topology};
+    pub use types::{MarkerSpan, MediaTags};
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
