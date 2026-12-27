@@ -28,8 +28,10 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-        let dir = root.join(format!("rist-e2e-{tag}-{}-{id}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-rist-e2e-{tag}-{}-{id}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create scratch dir");
         Self(dir)
@@ -494,7 +496,46 @@ fn stream_ingest_captures_mpegts_over_rist_with_rtcp_nack_recovery() {
 
     thread::sleep(Duration::from_millis(80));
 
-    // Stream 12 real 188-byte unscrambled MPEG-TS packets with 2 dropped on initial send.
+    // Test-only UDP middlebox proxy drops the 4th and 5th MPEG-TS data packets on the real wire
+    // (payload is 188 B MPEG-TS + 12 B RTP + 8 B VSF/UDP + 12 B GRE = 220 B, > keepalive/RTCP).
+    let proxy_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    proxy_sock.set_nonblocking(true).unwrap();
+    let proxy_addr = proxy_sock.local_addr().unwrap();
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+    let proxy_stop_bg = proxy_stop.clone();
+    let proxy_thread = thread::spawn(move || {
+        let mut drops = std::collections::BTreeSet::from([4usize, 5usize]);
+        let mut client = None;
+        let mut data_seen = 0usize;
+        let mut buf = [0u8; 65_535];
+        while !proxy_stop_bg.load(Ordering::Relaxed) {
+            let mut active = false;
+            while let Ok((n, from)) = proxy_sock.recv_from(&mut buf) {
+                active = true;
+                if from == addr {
+                    if let Some(c) = client {
+                        let _ = proxy_sock.send_to(&buf[..n], c);
+                    }
+                } else {
+                    client = Some(from);
+                    let drop_it = if n >= 200 {
+                        data_seen += 1;
+                        drops.remove(&data_seen)
+                    } else {
+                        false
+                    };
+                    if !drop_it {
+                        let _ = proxy_sock.send_to(&buf[..n], addr);
+                    }
+                }
+            }
+            if !active {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+
+    // Stream 12 real 188-byte unscrambled MPEG-TS packets with 2 dropped on the real wire.
     let mut tx_cfg = RistConfig::default();
     tx_cfg.profile = RistProfile::Main;
     tx_cfg.encryption = RistEncryption::Aes128;
@@ -504,11 +545,10 @@ fn stream_ingest_captures_mpegts_over_rist_with_rtcp_nack_recovery() {
     let mut sender = RistSender::open(
         RistRole::Caller,
         "127.0.0.1:0".parse().unwrap(),
-        Some(addr),
+        Some(proxy_addr),
         tx_cfg,
     )
     .unwrap();
-    sender.set_simulated_initial_drops([4, 5]);
 
     let mut expected_ts = Vec::new();
     for i in 1..=12u8 {
@@ -531,6 +571,8 @@ fn stream_ingest_captures_mpegts_over_rist_with_rtcp_nack_recovery() {
         .join()
         .expect("ingest thread")
         .expect("RIST stream ingest succeeded");
+    proxy_stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
     assert_eq!(summary.protocol, stream_ingest::StreamProtocol::Rist);
     assert_eq!(summary.output_files.len(), 1);
     let captured = fs::read(&summary.output_files[0]).expect("read captured .ts");
@@ -609,11 +651,62 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         json!({"action": "inspect", "profile": "simple", "encryption": "aes256", "passphrase": "abc"}),
     );
     assert!(err.contains("Main profile"), "unexpected error: {err}");
-    let still_ok = srv.call(
+    // Unknown field is rejected by strict MCP operation schema.
+    let typo_err = srv.fails(
         "transport_rist",
-        json!({"action": "probe", "profile": "simple", "encryption": "none"}),
+        json!({"action": "inspect", "bogus_rist_field": 1}),
     );
-    assert_eq!(still_ok["config"]["profile"], json!("simple"));
+    assert!(typo_err.contains("bogus_rist_field"), "unexpected typo error: {typo_err}");
+
+    // Truthful stats before any transport session has run: observations="none", quality_percent=null.
+    let empty_stats = srv.call("transport_rist", json!({"action": "stats"}));
+    assert_eq!(empty_stats["observations"], json!("none"));
+    assert!(empty_stats["stats"]["quality_percent"].is_null());
+    assert_eq!(empty_stats["stats"]["quality_status"], json!("unknown"));
+
+    // Real live UDP probe via MCP against an encrypted Main Profile listener!
+    let mut probe_rx_cfg = RistConfig::default();
+    probe_rx_cfg.profile = RistProfile::Main;
+    probe_rx_cfg.encryption = RistEncryption::Aes128;
+    probe_rx_cfg.passphrase = secret.to_string();
+    probe_rx_cfg.pbkdf2_iterations = 64;
+    let mut probe_listener = RistReceiver::open(
+        RistRole::Listener,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        probe_rx_cfg,
+    )
+    .unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let probe_stop = Arc::new(AtomicBool::new(false));
+    let probe_stop_bg = probe_stop.clone();
+    let probe_thread = thread::spawn(move || {
+        while !probe_stop_bg.load(Ordering::Relaxed) {
+            let _ = probe_listener.receive_rtp(Duration::from_millis(15));
+        }
+    });
+    let probed = srv.call(
+        "transport_rist",
+        json!({
+            "action": "probe",
+            "profile": "main",
+            "peer": probe_addr.to_string(),
+            "encryption": "aes128",
+            "passphrase": secret,
+            "pbkdf2_iterations": 64,
+            "timeout_ms": 2000
+        }),
+    );
+    probe_stop.store(true, Ordering::Relaxed);
+    probe_thread.join().unwrap();
+    assert_eq!(probed["reachable"], json!(true), "MCP probe must reach live peer: {probed}");
+    assert!(probed["rtt_ms"].as_f64().is_some());
+    assert!(!probed.to_string().contains(secret));
+
+    // After the live probe, MCP stats reflects real measured session telemetry!
+    let live_stats = srv.call("transport_rist", json!({"action": "stats"}));
+    assert_eq!(live_stats["observations"], json!("measured"));
+    assert!(live_stats["completed_sessions"].as_u64().unwrap_or(0) >= 1);
 
     // 5. Switch Studio scene source to a RIST capture input via MCP source_switch.
     let switched = srv.call(
@@ -629,9 +722,24 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     assert_eq!(rist_layer["kind"], json!("rist"));
     assert_eq!(rist_layer["source"], json!("rist://127.0.0.1:1968?profile=main"));
 
-    // 6. Verify operations widget declaration includes transport_rist and rist choices.
+    // 6. Verify operations widget declaration includes transport_rist, rist choices, and valid canonical digest.
     let ops_src = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(ops_src).expect("parse operations dzv3");
+    {
+        use sha2::{Digest, Sha256};
+        let declared = ops["content_digest"].as_str().expect("content_digest");
+        let mut body = ops.clone();
+        body.as_object_mut().unwrap().remove("content_digest");
+        let canon = serde_json::to_string(&body).unwrap();
+        let computed = format!(
+            "sha256:{}",
+            Sha256::digest(canon.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    }
     assert!(ops["controls"]["transport_rist"].is_object());
     assert!(ops["controls"]["streaming_outputs"]["fields"]
         .as_array()

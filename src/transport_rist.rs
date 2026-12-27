@@ -14,13 +14,15 @@
 //!    Description (SDES CNAME), BYE, RFC 4585 Bitmask NACK (PT=205, FMT=1),
 //!    VSF TR-06-1 Range NACK (PT=204, subtype=0, name `RIST`), and TR-06-2
 //!    Echo Request / Response (PT=204, subtype=2/3, name `RIST`).
-//! 3. **GRE Tunneling & Main Profile Encryption (VSF TR-06-2 §5.1–§5.2)** —
-//!    single-port bidirectional GRE tunneling (Reduced-Overhead `0x88B5` with
-//!    virtual source/destination ports and full IPv4/UDP-in-GRE `0x0800`),
-//!    dynamic peer learning for NAT traversal, keepalives, PBKDF2-HMAC-SHA256
-//!    pre-shared key derivation, FIPS-197 AES-128-CTR and AES-256-CTR payload
-//!    encryption with per-packet GRE Key + Sequence IV, key parity rotation,
-//!    and optional constant-time HMAC-SHA256 packet authentication.
+//! 3. **GRE Tunneling & Main Profile Encryption (VSF TR-06-2:2026 §5, §7)** —
+//!    single-port bidirectional GRE tunneling using the IEEE VSF EtherType
+//!    (`0xCCE0`) with the 4-byte VSF Packet Header (`0x0000`/`0x0000` Reduced
+//!    Overhead, `0x0000`/`0x8000` Keep-Alive, `0x0000`/`0x8001` Future Nonce),
+//!    full IPv4/UDP-in-GRE (`0x0800`), backward-compatible reception of legacy
+//!    TR-06-2:2021 EtherTypes (`0x88B6`/`0x88B5`), GRE header `RV` and `H`
+//!    flags, random non-zero 32-bit Key/Nonce, PBKDF2-HMAC-SHA256 (default
+//!    1,024 iterations) with raw 4-byte Key/Nonce salt, and FIPS-197
+//!    AES-128-CTR / AES-256-CTR with 128-bit IV (`gre_seq_be || 0x00*12`).
 //! 4. **Retransmission Buffer & Jitter Buffer** — sender packet history indexed
 //!    in 32-bit extended sequence space with immediate NACK-triggered
 //!    retransmission and configurable retry limits; receiver reordering jitter
@@ -35,17 +37,18 @@
 //!    `probe`, and `stats`, with every operational parameter runtime-configurable
 //!    and zero passphrase leakage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::transport_srt::{hmac_sha256, pbkdf2_hmac_sha256, Aes};
+use crate::transport_srt::{pbkdf2_hmac_sha256, Aes};
 
 /// Result alias for RIST transport operations.
 pub type R<T> = Result<T, String>;
@@ -63,10 +66,36 @@ pub const RTP_PT_LIVE_FRAME: u8 = 96;
 /// Dynamic RTP payload type for framed byte stream / file transfer messages.
 pub const RTP_PT_STREAM_MESSAGE: u8 = 97;
 
-/// GRE protocol type for VSF TR-06-2 Reduced-Overhead tunneling.
-pub const GRE_PROTO_RIST_REDUCED: u16 = 0x88B5;
-/// GRE protocol type for IPv4-in-GRE tunneling (RFC 2784).
+/// Official IEEE VSF EtherType for VSF TR-06-2:2022–2026 GRE encapsulation (§5.2).
+pub const GRE_PROTO_VSF: u16 = 0xCCE0;
+/// Recommended GRE protocol type for VSF TR-06-2 Reduced-Overhead tunneling (`0xCCE0`).
+pub const GRE_PROTO_RIST_REDUCED: u16 = GRE_PROTO_VSF;
+/// Deprecated legacy GRE protocol type for TR-06-2:2020/2021 Reduced-Overhead (§5.3.2).
+pub const GRE_PROTO_RIST_REDUCED_LEGACY: u16 = 0x88B6;
+/// Deprecated legacy GRE protocol type for TR-06-2:2020/2021 Keep-Alive (§5.6.3).
+pub const GRE_PROTO_RIST_KEEPALIVE_LEGACY: u16 = 0x88B5;
+/// GRE protocol type for Full Datagram IPv4-in-GRE tunneling (§5.3.1, RFC 2784).
 pub const GRE_PROTO_IPV4: u16 = 0x0800;
+
+/// VSF Packet Header Protocol Type for RIST packets (§5.2).
+pub const VSF_PROTO_RIST: u16 = 0x0000;
+/// VSF Packet Header Subtype for RIST Main Profile Reduced-Overhead packets (§5.2, §5.3.2).
+pub const VSF_SUBTYPE_REDUCED_OVERHEAD: u16 = 0x0000;
+/// VSF Packet Header Subtype for RIST Main Profile Keep-Alive packets (§5.2, §5.6.3).
+pub const VSF_SUBTYPE_KEEPALIVE: u16 = 0x8000;
+/// VSF Packet Header Subtype for RIST Main Profile Future PSK Nonce Announcement (§5.2, §7.6).
+pub const VSF_SUBTYPE_FUTURE_NONCE: u16 = 0x8001;
+
+/// GRE header RIST Version (RV) value for TR-06-2:2022–2026 (`0b010`, §5.1).
+pub const RIST_GRE_VERSION_2022: u8 = 0b010;
+/// Default PBKDF2-HMAC-SHA256 iteration count mandated by VSF TR-06-2 §7.3.
+pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 1024;
+
+/// VSF TR-06-2 §5.6.3 Keep-Alive capability flags (Figure 8, network byte order).
+pub const KEEPALIVE_FLAG_DISCONNECT: u16 = 0x0080; // D bit (bit 8)
+pub const KEEPALIVE_FLAG_RECONNECT: u16 = 0x0040; // T bit (bit 9)
+pub const KEEPALIVE_FLAG_REDUCED_OVERHEAD: u16 = 0x0020; // V bit (bit 10)
+pub const KEEPALIVE_FLAG_JSON: u16 = 0x0010; // J bit (bit 11)
 
 /// RTCP packet types.
 pub const RTCP_PT_SR: u8 = 200;
@@ -85,8 +114,6 @@ pub const RIST_APP_SUBTYPE_ECHO_REQ: u8 = 2;
 /// VSF TR-06-2 Echo Response APP subtype.
 pub const RIST_APP_SUBTYPE_ECHO_RESP: u8 = 3;
 
-/// Authentication tag length in bytes when packet authentication is active.
-const AUTH_TAG_LEN: usize = 16;
 /// Fragment header length for multi-packet message framing (`msg_id:u32, frag_idx:u16, frag_count:u16`).
 const FRAG_HEADER_LEN: usize = 8;
 
@@ -192,12 +219,9 @@ impl RistEncryption {
         }
     }
 
-    pub fn gre_key_size_bits(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Aes128 => 1,
-            Self::Aes256 => 2,
-        }
+    /// VSF TR-06-2 §5.1 GRE header H bit (`false` = AES-128, `true` = AES-256).
+    pub fn gre_h_bit(self) -> bool {
+        matches!(self, Self::Aes256)
     }
 
     pub fn parse(text: &str) -> R<Self> {
@@ -244,12 +268,12 @@ impl NackMode {
     }
 }
 
-/// Main Profile GRE tunnel encapsulation format (VSF TR-06-2 §5.1).
+/// Main Profile GRE tunnel encapsulation format (VSF TR-06-2 §5.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TunnelMode {
-    /// Reduced-Overhead GRE (`0x88B5`) with 4-byte virtual src/dst ports.
+    /// Reduced-Overhead GRE (`0xCCE0` + VSF Packet Header + 4-byte virtual src/dst ports).
     ReducedOverhead,
-    /// Full IPv4/UDP-in-GRE (`0x0800`) encapsulation.
+    /// Full Datagram IPv4/UDP-in-GRE (`0x0800`) encapsulation.
     Ipv4Udp,
 }
 
@@ -297,11 +321,9 @@ pub struct RistConfig {
     pub encryption: RistEncryption,
     /// Pre-shared passphrase (never serialized to logs or responses).
     pub passphrase: String,
-    /// PBKDF2-HMAC-SHA256 iteration count for key derivation (default 2048 per TR-06-2).
+    /// PBKDF2-HMAC-SHA256 iteration count for key derivation (default 1024 per TR-06-2 §7.3).
     pub pbkdf2_iterations: u32,
-    /// Append and verify 16-byte HMAC-SHA256 authentication tag on encrypted Main Profile packets.
-    pub authenticate_packets: bool,
-    /// Rotate encryption key parity every N packets (0 = disabled).
+    /// Rotate encryption key nonce every N packets (0 = only on 32-bit GRE sequence wrap).
     pub key_rotation_packets: u64,
     /// Main Profile GRE encapsulation format.
     pub tunnel_mode: TunnelMode,
@@ -333,8 +355,7 @@ impl Default for RistConfig {
             timeout_ms: 15_000,
             encryption: RistEncryption::None,
             passphrase: String::new(),
-            pbkdf2_iterations: 2048,
-            authenticate_packets: true,
+            pbkdf2_iterations: DEFAULT_PBKDF2_ITERATIONS,
             key_rotation_packets: 0,
             tunnel_mode: TunnelMode::ReducedOverhead,
             virt_src_port: DEFAULT_RIST_PORT,
@@ -412,7 +433,6 @@ impl RistConfig {
             "encrypted": self.encryption != RistEncryption::None,
             "passphrase_configured": !self.passphrase.is_empty(),
             "pbkdf2_iterations": self.pbkdf2_iterations,
-            "authenticate_packets": self.authenticate_packets,
             "key_rotation_packets": self.key_rotation_packets,
             "tunnel_mode": self.tunnel_mode.id(),
             "virt_src_port": self.virt_src_port,
@@ -630,17 +650,26 @@ pub struct RistStats {
 }
 
 impl RistStats {
-    /// Link quality percentage (0.0..=100.0) computed from delivered vs. lost packets.
-    pub fn quality_percent(&self) -> f64 {
+    /// Link quality percentage (`0.0..=100.0`) computed from delivered vs. lost packets.
+    /// Returns `None` when no packets have been observed (truthful unknown state).
+    pub fn quality_percent(&self) -> Option<f64> {
         let total = self.packets_received.saturating_add(self.late_dropped_packets);
         if total == 0 {
-            return 100.0;
+            return None;
         }
         let delivered = self.packets_received.saturating_sub(self.duplicate_packets);
-        ((delivered as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+        Some(((delivered as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
     }
 
     pub fn to_json(&self) -> Value {
+        let quality = self
+            .quality_percent()
+            .map(|q| (q * 100.0).round() / 100.0);
+        let quality_status = if quality.is_some() {
+            "measured"
+        } else {
+            "unknown"
+        };
         json!({
             "packets_sent": self.packets_sent,
             "bytes_sent": self.bytes_sent,
@@ -662,9 +691,164 @@ impl RistStats {
             "key_rotations": self.key_rotations,
             "rtt_ms": (self.rtt_ms * 1000.0).round() / 1000.0,
             "jitter_ms": (self.jitter_ms * 1000.0).round() / 1000.0,
-            "quality_percent": (self.quality_percent() * 100.0).round() / 100.0,
+            "quality_percent": quality,
+            "quality_status": quality_status,
         })
     }
+}
+
+/// Live in-process RIST session telemetry registry so `action="stats"` reports
+/// real active and completed transport measurements rather than static config echoes.
+#[derive(Clone, Debug)]
+struct RistSessionRecord {
+    id: u64,
+    direction: &'static str,
+    profile: RistProfile,
+    role: RistRole,
+    encryption: RistEncryption,
+    tunnel_mode: TunnelMode,
+    local_addr: String,
+    peer_addr: Option<String>,
+    active: bool,
+    stats: RistStats,
+}
+
+impl RistSessionRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "session_id": self.id,
+            "direction": self.direction,
+            "profile": self.profile.id(),
+            "role": self.role.id(),
+            "encryption": self.encryption.id(),
+            "tunnel_mode": self.tunnel_mode.id(),
+            "local_addr": self.local_addr,
+            "peer_addr": self.peer_addr,
+            "active": self.active,
+            "stats": self.stats.to_json(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct RistSessionRegistry {
+    next_id: u64,
+    sessions: Vec<RistSessionRecord>,
+}
+
+const MAX_COMPLETED_SESSION_HISTORY: usize = 64;
+
+fn session_registry() -> &'static Mutex<RistSessionRegistry> {
+    static REGISTRY: OnceLock<Mutex<RistSessionRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(RistSessionRegistry::default()))
+}
+
+fn register_rist_session(
+    direction: &'static str,
+    cfg: &RistConfig,
+    role: RistRole,
+    local_addr: SocketAddr,
+    peer_addr: Option<SocketAddr>,
+) -> u64 {
+    let Ok(mut reg) = session_registry().lock() else {
+        return 0;
+    };
+    reg.next_id = reg.next_id.saturating_add(1);
+    let id = reg.next_id;
+    reg.sessions.push(RistSessionRecord {
+        id,
+        direction,
+        profile: cfg.profile,
+        role,
+        encryption: cfg.encryption,
+        tunnel_mode: cfg.tunnel_mode,
+        local_addr: local_addr.to_string(),
+        peer_addr: peer_addr.map(|p| p.to_string()),
+        active: true,
+        stats: RistStats::default(),
+    });
+    id
+}
+
+fn update_rist_session(id: u64, peer_addr: Option<SocketAddr>, stats: RistStats, active: bool) {
+    if id == 0 {
+        return;
+    }
+    let Ok(mut reg) = session_registry().lock() else {
+        return;
+    };
+    if let Some(rec) = reg.sessions.iter_mut().find(|r| r.id == id) {
+        if let Some(p) = peer_addr {
+            rec.peer_addr = Some(p.to_string());
+        }
+        rec.stats = stats;
+        rec.active = active;
+    }
+    // Bound completed session history while retaining all active sessions.
+    let completed = reg.sessions.iter().filter(|r| !r.active).count();
+    if completed > MAX_COMPLETED_SESSION_HISTORY {
+        let mut to_drop = completed - MAX_COMPLETED_SESSION_HISTORY;
+        reg.sessions.retain(|r| {
+            if !r.active && to_drop > 0 {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn aggregate_stats(records: &[&RistSessionRecord]) -> RistStats {
+    let mut total = RistStats::default();
+    let mut rtt_sum = 0.0;
+    let mut rtt_count = 0u64;
+    let mut jitter_sum = 0.0;
+    let mut jitter_count = 0u64;
+    for rec in records {
+        let s = &rec.stats;
+        total.packets_sent = total.packets_sent.saturating_add(s.packets_sent);
+        total.bytes_sent = total.bytes_sent.saturating_add(s.bytes_sent);
+        total.packets_received = total.packets_received.saturating_add(s.packets_received);
+        total.bytes_received = total.bytes_received.saturating_add(s.bytes_received);
+        total.retransmitted_packets = total
+            .retransmitted_packets
+            .saturating_add(s.retransmitted_packets);
+        total.recovered_packets = total.recovered_packets.saturating_add(s.recovered_packets);
+        total.nacks_sent = total.nacks_sent.saturating_add(s.nacks_sent);
+        total.nacks_received = total.nacks_received.saturating_add(s.nacks_received);
+        total.rtx_not_found = total.rtx_not_found.saturating_add(s.rtx_not_found);
+        total.late_dropped_packets = total
+            .late_dropped_packets
+            .saturating_add(s.late_dropped_packets);
+        total.duplicate_packets = total.duplicate_packets.saturating_add(s.duplicate_packets);
+        total.out_of_order_packets = total
+            .out_of_order_packets
+            .saturating_add(s.out_of_order_packets);
+        total.rtcp_sent = total.rtcp_sent.saturating_add(s.rtcp_sent);
+        total.rtcp_received = total.rtcp_received.saturating_add(s.rtcp_received);
+        total.keepalives_sent = total.keepalives_sent.saturating_add(s.keepalives_sent);
+        total.keepalives_received = total
+            .keepalives_received
+            .saturating_add(s.keepalives_received);
+        total.auth_failures = total.auth_failures.saturating_add(s.auth_failures);
+        total.key_rotations = total.key_rotations.saturating_add(s.key_rotations);
+        if s.rtt_ms > 0.0 {
+            rtt_sum += s.rtt_ms;
+            rtt_count += 1;
+        }
+        if s.jitter_ms > 0.0 {
+            jitter_sum += s.jitter_ms;
+            jitter_count += 1;
+        }
+    }
+    if rtt_count > 0 {
+        total.rtt_ms = rtt_sum / rtt_count as f64;
+    }
+    if jitter_count > 0 {
+        total.jitter_ms = jitter_sum / jitter_count as f64;
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -707,15 +891,21 @@ fn rtp_timestamp_90khz(elapsed_us: u64) -> u32 {
     ((elapsed_us as u128 * 90_000) / 1_000_000) as u32
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn random_nonzero_u32() -> R<u32> {
+    loop {
+        let v = random_u32()?;
+        if v != 0 {
+            return Ok(v);
+        }
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+}
+
+fn random_local_mac() -> R<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    getrandom::fill(&mut mac).map_err(|e| format!("random bytes: {e}"))?;
+    // Locally administered unicast MAC (RFC 7042 / TR-06-2 §5.6.3); never leaks host MAC.
+    mac[0] = (mac[0] & 0xFE) | 0x02;
+    Ok(mac)
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,15 +1735,75 @@ pub fn decode_compound_rtcp(bytes: &[u8]) -> R<Vec<RtcpPacket>> {
 }
 
 // ---------------------------------------------------------------------------
-// 3. GRE Tunneling & Main Profile Encryption (VSF TR-06-2 §5.1–§5.2)
+// 3. GRE Tunneling & Main Profile Encryption (VSF TR-06-2:2026 §5, §7)
 // ---------------------------------------------------------------------------
 
-/// RFC 2784 / RFC 2890 / VSF TR-06-2 GRE header.
+/// Derive a VSF TR-06-2 §7.3 PSK AES-128 or AES-256 key via PBKDF2-HMAC-SHA256
+/// using the 32-bit big-endian GRE Key/Nonce as the 4-byte salt (default 1,024 iterations).
+pub fn derive_psk_key(
+    passphrase: &[u8],
+    nonce: u32,
+    iterations: u32,
+    mode: RistEncryption,
+) -> R<Vec<u8>> {
+    if mode == RistEncryption::None {
+        return Err("cannot derive PSK key when encryption mode is none".into());
+    }
+    if passphrase.is_empty() {
+        return Err("RIST PSK key derivation requires a non-empty passphrase".into());
+    }
+    if nonce == 0 {
+        return Err("RIST PSK Key/Nonce must be non-zero per VSF TR-06-2 §7.2".into());
+    }
+    if iterations == 0 {
+        return Err("RIST PBKDF2 iterations must be greater than zero".into());
+    }
+    pbkdf2_hmac_sha256(passphrase, &nonce.to_be_bytes(), iterations, mode.key_len())
+}
+
+/// Encrypt or decrypt bytes with VSF TR-06-2 §7.2 / §7.3 AES-CTR using a
+/// 128-bit IV consisting of the 32-bit big-endian GRE Sequence Number in the
+/// most significant 4 bytes followed by 12 zero bytes (incremented as a
+/// 128-bit big-endian counter per 16-byte block).
+pub fn aes_ctr_transform(key: &[u8], gre_seq: u32, input: &[u8]) -> R<Vec<u8>> {
+    let aes = Aes::new(key)?;
+    Ok(aes_ctr_xor_with_aes(&aes, gre_seq, input))
+}
+
+fn aes_ctr_xor_with_aes(aes: &Aes, gre_seq: u32, input: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; input.len()];
+    let initial_counter: u128 = u128::from(gre_seq) << 96;
+    let mut block_index: u128 = 0;
+    let mut offset = 0usize;
+    while offset < input.len() {
+        let mut block = initial_counter.wrapping_add(block_index).to_be_bytes();
+        aes.encrypt_block(&mut block);
+        let n = (input.len() - offset).min(16);
+        for i in 0..n {
+            out[offset + i] = input[offset + i] ^ block[i];
+        }
+        offset += n;
+        block_index = block_index.wrapping_add(1);
+    }
+    out
+}
+
+/// RFC 2784 / RFC 2890 / VSF TR-06-2:2026 §5.1 GRE header.
+///
+/// Flags word (16 bits, network byte order, MSB = bit 0):
+/// - bit 0 (`0x8000`): C (Checksum Present)
+/// - bit 2 (`0x2000`): K (Key/Nonce Present)
+/// - bit 3 (`0x1000`): S (Sequence Number Present)
+/// - bit 9 (`0x0040`): H (AES key size when RV >= 1 and PSK active: 0=AES-128, 1=AES-256)
+/// - bits 10..12 (`0x0038`): RV (RIST Version: 0=2020, 1=2021, 2=2022–2026)
+/// - bits 13..15 (`0x0007`): Ver (0)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GreHeader {
     pub checksum: Option<u16>,
     pub key: Option<u32>,
     pub sequence: Option<u32>,
+    pub key_size_256: bool,
+    pub rist_version: u8,
     pub protocol_type: u16,
 }
 
@@ -1569,6 +1819,10 @@ impl GreHeader {
         if self.sequence.is_some() {
             flags |= 0x1000;
         }
+        if self.key_size_256 && self.key.is_some() && self.rist_version >= 1 {
+            flags |= 0x0040;
+        }
+        flags |= (u16::from(self.rist_version) & 0x07) << 3;
         let mut out = Vec::with_capacity(16);
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(&self.protocol_type.to_be_bytes());
@@ -1594,7 +1848,21 @@ impl GreHeader {
         if version != 0 {
             return Err(format!("unsupported GRE version {version} (expected 0)"));
         }
+        let rist_version = ((flags >> 3) & 0x07) as u8;
+        // VSF TR-06-2 §5.1: RV=101, 110, 111 are unknown formats and shall be discarded.
+        if rist_version >= 5 {
+            return Err(format!(
+                "unsupported RIST GRE version RV={rist_version} (must be 0..=4)"
+            ));
+        }
         let protocol_type = be_u16(&bytes[2..4]);
+        // VSF TR-06-2 §5.2: Senders shall not set RV=000 or RV=001 when Protocol Type=0xCCE0.
+        if protocol_type == GRE_PROTO_VSF && rist_version < 2 {
+            return Err(format!(
+                "invalid RIST GRE version RV={rist_version} for VSF EtherType 0xCCE0"
+            ));
+        }
+        let key_size_256 = ((flags & 0x0040) != 0) && rist_version >= 1;
         let mut offset = 4;
         let checksum = if (flags & 0x8000) != 0 {
             if bytes.len() < offset + 4 {
@@ -1631,6 +1899,8 @@ impl GreHeader {
                 checksum,
                 key,
                 sequence,
+                key_size_256,
+                rist_version,
                 protocol_type,
             },
             offset,
@@ -1638,56 +1908,43 @@ impl GreHeader {
     }
 }
 
-/// Pure-Rust Main Profile PSK AES-128-CTR / AES-256-CTR cipher with PBKDF2-HMAC-SHA256
-/// key derivation, key parity rotation, and optional HMAC-SHA256 packet authentication.
+/// Pure-Rust VSF TR-06-2:2026 §7 Main Profile PSK AES-128-CTR / AES-256-CTR cipher
+/// using PBKDF2-HMAC-SHA256 (default 1,024 iterations, 4-byte Key/Nonce salt),
+/// GRE header H-bit key-size signaling, and 128-bit IV (`gre_seq_be || 0x00*12`).
 pub struct RistTunnelCipher {
     mode: RistEncryption,
     passphrase: String,
     iterations: u32,
-    authenticate: bool,
-    current_key_id: u32,
-    current_parity: u8,
+    current_nonce: u32,
     current_aes: Option<Aes>,
-    current_mac_key: [u8; 32],
-    cached_peer_keys: BTreeMap<u32, (Aes, [u8; 32])>,
+    cached_peer_keys: BTreeMap<u32, Aes>,
 }
 
 impl RistTunnelCipher {
-    pub fn new(
-        mode: RistEncryption,
-        passphrase: &str,
-        iterations: u32,
-        authenticate: bool,
-    ) -> R<Self> {
+    pub fn new(mode: RistEncryption, passphrase: &str, iterations: u32) -> R<Self> {
         if mode == RistEncryption::None {
             return Ok(Self {
                 mode,
                 passphrase: String::new(),
                 iterations,
-                authenticate: false,
-                current_key_id: 0,
-                current_parity: 0,
+                current_nonce: 0,
                 current_aes: None,
-                current_mac_key: [0u8; 32],
                 cached_peer_keys: BTreeMap::new(),
             });
         }
         if passphrase.is_empty() {
             return Err("RIST tunnel cipher requires a non-empty passphrase".into());
         }
-        let salt_24 = random_u32()? & 0x00FF_FFFF;
+        let nonce = random_nonzero_u32()?;
         let mut cipher = Self {
             mode,
             passphrase: passphrase.to_string(),
             iterations: iterations.max(1),
-            authenticate,
-            current_key_id: 0,
-            current_parity: 0,
+            current_nonce: 0,
             current_aes: None,
-            current_mac_key: [0u8; 32],
             cached_peer_keys: BTreeMap::new(),
         };
-        cipher.set_send_key(salt_24, 0)?;
+        cipher.set_send_nonce(nonce)?;
         Ok(cipher)
     }
 
@@ -1695,159 +1952,111 @@ impl RistTunnelCipher {
         self.mode != RistEncryption::None
     }
 
+    pub fn mode(&self) -> RistEncryption {
+        self.mode
+    }
+
     pub fn current_gre_key(&self) -> u32 {
-        self.current_key_id
+        self.current_nonce
     }
 
-    /// Encode the 32-bit VSF TR-06-2 GRE Key word:
-    /// bits 31..29 = key size code (1=AES128, 2=AES256),
-    /// bit 28 = auth tag flag,
-    /// bit 27 = key rotation parity (0=even, 1=odd),
-    /// bits 23..0 = 24-bit per-key salt / nonce seed.
-    fn build_gre_key_word(&self, salt_24: u32, parity: u8) -> u32 {
-        ((self.mode.gre_key_size_bits() & 0x7) << 29)
-            | ((self.authenticate as u32) << 28)
-            | (((parity as u32) & 1) << 27)
-            | (salt_24 & 0x00FF_FFFF)
-    }
-
-    fn derive_material(&self, gre_key: u32) -> R<(Aes, [u8; 32])> {
-        let mut salt = Vec::with_capacity(12);
-        salt.extend_from_slice(b"RIST-PSK");
-        salt.extend_from_slice(&gre_key.to_be_bytes());
-        let enc_len = self.mode.key_len();
-        let total = enc_len + 32;
-        let derived = pbkdf2_hmac_sha256(
+    fn derive_aes(&self, gre_nonce: u32) -> R<Aes> {
+        let key_bytes = derive_psk_key(
             self.passphrase.as_bytes(),
-            &salt,
+            gre_nonce,
             self.iterations,
-            total,
+            self.mode,
         )?;
-        let aes = Aes::new(&derived[..enc_len])?;
-        let mut mac_key = [0u8; 32];
-        mac_key.copy_from_slice(&derived[enc_len..enc_len + 32]);
-        Ok((aes, mac_key))
+        Aes::new(&key_bytes)
     }
 
-    fn set_send_key(&mut self, salt_24: u32, parity: u8) -> R<()> {
-        let gre_key = self.build_gre_key_word(salt_24, parity);
-        let (aes, mac_key) = self.derive_material(gre_key)?;
-        self.current_key_id = gre_key;
-        self.current_parity = parity & 1;
+    fn set_send_nonce(&mut self, nonce: u32) -> R<()> {
+        if nonce == 0 {
+            return Err("RIST PSK Key/Nonce must be non-zero".into());
+        }
+        let aes = self.derive_aes(nonce)?;
+        self.current_nonce = nonce;
         self.current_aes = Some(aes);
-        self.current_mac_key = mac_key;
         Ok(())
     }
 
-    /// Rotate the sending key to a fresh salt with toggled parity bit.
+    /// Pre-derive and cache an AES key for an announced future PSK nonce (§7.6).
+    pub fn precache_nonce(&mut self, future_nonce: u32) -> R<()> {
+        if !self.is_encrypted() || future_nonce == 0 || self.cached_peer_keys.contains_key(&future_nonce) {
+            return Ok(());
+        }
+        if self.cached_peer_keys.len() >= 8 {
+            if let Some(&oldest) = self.cached_peer_keys.keys().next() {
+                self.cached_peer_keys.remove(&oldest);
+            }
+        }
+        let aes = self.derive_aes(future_nonce)?;
+        self.cached_peer_keys.insert(future_nonce, aes);
+        Ok(())
+    }
+
+    /// Rotate the sending key to a fresh random non-zero 32-bit Key/Nonce (§7.2).
     pub fn rotate_key(&mut self) -> R<()> {
         if !self.is_encrypted() {
             return Ok(());
         }
-        let next_salt = random_u32()? & 0x00FF_FFFF;
-        let next_parity = self.current_parity ^ 1;
-        self.set_send_key(next_salt, next_parity)
-    }
-
-    fn aes_ctr_xor(aes: &Aes, gre_key: u32, gre_seq: u32, input: &[u8]) -> Vec<u8> {
-        let mut out = vec![0u8; input.len()];
-        let mut block_counter: u64 = 0;
-        let mut offset = 0usize;
-        while offset < input.len() {
-            let mut iv = [0u8; 16];
-            iv[0..4].copy_from_slice(&gre_key.to_be_bytes());
-            iv[4..8].copy_from_slice(&gre_seq.to_be_bytes());
-            iv[8..16].copy_from_slice(&block_counter.to_be_bytes());
-            aes.encrypt_block(&mut iv);
-            let n = (input.len() - offset).min(16);
-            for i in 0..n {
-                out[offset + i] = input[offset + i] ^ iv[i];
-            }
-            offset += n;
-            block_counter = block_counter.wrapping_add(1);
+        let mut next_nonce = random_nonzero_u32()?;
+        if next_nonce == self.current_nonce {
+            next_nonce = next_nonce.wrapping_add(1).max(1);
         }
-        out
+        self.set_send_nonce(next_nonce)
     }
 
-    fn compute_mac(mac_key: &[u8; 32], gre_header: &[u8], ciphertext: &[u8]) -> [u8; AUTH_TAG_LEN] {
-        let mut msg = Vec::with_capacity(gre_header.len() + ciphertext.len());
-        msg.extend_from_slice(gre_header);
-        msg.extend_from_slice(ciphertext);
-        let full = hmac_sha256(mac_key, &msg);
-        let mut tag = [0u8; AUTH_TAG_LEN];
-        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
-        tag
-    }
-
-    /// Encrypt a Main Profile tunnel payload under `(current_gre_key, gre_seq)`.
-    pub fn encrypt(&self, gre_header: &[u8], gre_seq: u32, plaintext: &[u8]) -> R<Vec<u8>> {
+    /// Encrypt a Main Profile GRE payload under `(current_nonce, gre_seq)`.
+    pub fn encrypt(&self, gre_seq: u32, plaintext: &[u8]) -> R<Vec<u8>> {
         let Some(ref aes) = self.current_aes else {
             return Ok(plaintext.to_vec());
         };
-        let mut ciphertext = Self::aes_ctr_xor(aes, self.current_key_id, gre_seq, plaintext);
-        if self.authenticate {
-            let tag = Self::compute_mac(&self.current_mac_key, gre_header, &ciphertext);
-            ciphertext.extend_from_slice(&tag);
-        }
-        Ok(ciphertext)
+        Ok(aes_ctr_xor_with_aes(aes, gre_seq, plaintext))
     }
 
-    /// Decrypt and (when enabled) authenticate a received Main Profile tunnel payload.
+    /// Decrypt a received Main Profile GRE payload per VSF TR-06-2:2026 §7.2–§7.3.
     pub fn decrypt(
         &mut self,
-        gre_header: &[u8],
-        gre_key: u32,
+        rist_version: u8,
+        key_size_256: bool,
+        gre_nonce: u32,
         gre_seq: u32,
         payload: &[u8],
     ) -> R<Vec<u8>> {
         if !self.is_encrypted() {
             return Err("received encrypted RIST tunnel packet on unencrypted receiver".into());
         }
-        let wire_key_size = (gre_key >> 29) & 0x7;
-        if wire_key_size != self.mode.gre_key_size_bits() {
+        if gre_nonce == 0 {
+            return Err("RIST PSK packet has zero Key/Nonce".into());
+        }
+        // VSF TR-06-2 §7.2: RV=000 uses insecure TR-06-2:2020 LSB IV and must be rejected by default.
+        if rist_version == 0 {
+            return Err(
+                "rejected legacy TR-06-2:2020 (RV=0) PSK packet with insecure LSB IV".into(),
+            );
+        }
+        if key_size_256 != self.mode.gre_h_bit() {
             return Err(format!(
-                "RIST encryption cipher mismatch (local {}, peer code {})",
+                "RIST encryption key size mismatch (local {}, peer H={})",
                 self.mode.id(),
-                wire_key_size
+                u8::from(key_size_256)
             ));
         }
-        let wire_auth = ((gre_key >> 28) & 1) != 0;
-        if self.authenticate && !wire_auth {
-            return Err("RIST tunnel packet missing required authentication tag".into());
-        }
-        if !self.cached_peer_keys.contains_key(&gre_key) {
-            // Keep cache bounded to recent rotated keys.
+        if !self.cached_peer_keys.contains_key(&gre_nonce) {
             if self.cached_peer_keys.len() >= 8 {
                 if let Some(&oldest) = self.cached_peer_keys.keys().next() {
                     self.cached_peer_keys.remove(&oldest);
                 }
             }
-            let mat = self.derive_material(gre_key)?;
-            self.cached_peer_keys.insert(gre_key, mat);
+            let aes = self.derive_aes(gre_nonce)?;
+            self.cached_peer_keys.insert(gre_nonce, aes);
         }
-        let (aes, mac_key) = self
+        let aes = self
             .cached_peer_keys
-            .get(&gre_key)
+            .get(&gre_nonce)
             .ok_or("RIST tunnel key cache missing")?;
-
-        let ciphertext = if wire_auth {
-            if payload.len() < AUTH_TAG_LEN {
-                return Err("RIST authenticated tunnel packet too short".into());
-            }
-            let (ct, tag) = payload.split_at(payload.len() - AUTH_TAG_LEN);
-            let expected = Self::compute_mac(mac_key, gre_header, ct);
-            if !constant_time_eq(tag, &expected) {
-                return Err(
-                    "RIST tunnel authentication failed (wrong passphrase or corrupted datagram)"
-                        .into(),
-                );
-            }
-            ct
-        } else {
-            payload
-        };
-
-        Ok(Self::aes_ctr_xor(aes, gre_key, gre_seq, ciphertext))
+        Ok(aes_ctr_xor_with_aes(aes, gre_seq, payload))
     }
 }
 
@@ -1865,7 +2074,12 @@ pub enum TunnelPayload {
         data: Vec<u8>,
     },
     Keepalive {
+        mac: [u8; 6],
+        flags: u16,
         payload: Vec<u8>,
+    },
+    FutureNonce {
+        nonce: u32,
     },
 }
 
@@ -1881,11 +2095,14 @@ fn ipv4_header_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// VSF TR-06-2 Main Profile GRE tunnel codec (Reduced-Overhead `0x88B5` and IPv4/UDP `0x0800`).
+/// VSF TR-06-2:2026 Main Profile GRE tunnel codec (`0xCCE0` + VSF Packet Header
+/// Reduced-Overhead / Keep-Alive / Future Nonce, Full Datagram IPv4/UDP `0x0800`,
+/// and backward-compatible reception of legacy `0x88B6` / `0x88B5`).
 pub struct GreTunnel {
     mode: TunnelMode,
     virt_src_port: u16,
     virt_dst_port: u16,
+    device_mac: [u8; 6],
     cipher: RistTunnelCipher,
     next_gre_seq: u32,
     key_rotation_packets: u64,
@@ -1899,12 +2116,13 @@ impl GreTunnel {
             config.encryption,
             &config.passphrase,
             config.pbkdf2_iterations,
-            config.authenticate_packets,
         )?;
+        let device_mac = random_local_mac()?;
         Ok(Self {
             mode: config.tunnel_mode,
             virt_src_port: config.virt_src_port,
             virt_dst_port: config.virt_dst_port,
+            device_mac,
             cipher,
             next_gre_seq: 1,
             key_rotation_packets: config.key_rotation_packets,
@@ -1917,26 +2135,71 @@ impl GreTunnel {
         self.rotations
     }
 
-    /// Wrap an RTP packet, RTCP packet, or tunnel keepalive in a GRE Main Profile datagram.
-    pub fn wrap(&mut self, virt_src_port: u16, virt_dst_port: u16, inner: &[u8]) -> R<Vec<u8>> {
-        if self.cipher.is_encrypted() && self.key_rotation_packets > 0 {
-            self.packets_since_rotation += 1;
-            if self.packets_since_rotation >= self.key_rotation_packets {
+    pub fn device_mac(&self) -> [u8; 6] {
+        self.device_mac
+    }
+
+    fn next_sequence_and_maybe_rotate(&mut self) -> R<u32> {
+        let gre_seq = self.next_gre_seq;
+        self.next_gre_seq = self.next_gre_seq.wrapping_add(1);
+        if self.cipher.is_encrypted() {
+            // VSF TR-06-2 §7.2: generate a fresh nonce at least every time GRE seq wraps to 0.
+            let wrapped = gre_seq == 0;
+            let count_triggered = if self.key_rotation_packets > 0 {
+                self.packets_since_rotation += 1;
+                if self.packets_since_rotation >= self.key_rotation_packets {
+                    self.packets_since_rotation = 0;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if wrapped || count_triggered {
                 self.cipher.rotate_key()?;
-                self.packets_since_rotation = 0;
                 self.rotations += 1;
             }
         }
-        let gre_seq = self.next_gre_seq;
-        self.next_gre_seq = self.next_gre_seq.wrapping_add(1);
+        Ok(gre_seq)
+    }
 
+    fn finish_gre_packet(&mut self, proto_type: u16, plain_body: Vec<u8>) -> R<Vec<u8>> {
+        let gre_seq = self.next_sequence_and_maybe_rotate()?;
+        let encrypted = self.cipher.is_encrypted();
+        let header = GreHeader {
+            checksum: None,
+            key: encrypted.then_some(self.cipher.current_gre_key()),
+            sequence: Some(gre_seq),
+            key_size_256: self.cipher.mode().gre_h_bit(),
+            rist_version: RIST_GRE_VERSION_2022,
+            protocol_type: proto_type,
+        };
+        let hdr_bytes = header.encode();
+        let payload_bytes = if encrypted {
+            self.cipher.encrypt(gre_seq, &plain_body)?
+        } else {
+            plain_body
+        };
+        let mut out = Vec::with_capacity(hdr_bytes.len() + payload_bytes.len());
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(&payload_bytes);
+        Ok(out)
+    }
+
+    /// Wrap an RTP or RTCP packet in a VSF TR-06-2:2026 Main Profile GRE datagram.
+    pub fn wrap(&mut self, virt_src_port: u16, virt_dst_port: u16, inner: &[u8]) -> R<Vec<u8>> {
         let (proto_type, plain_body) = match self.mode {
             TunnelMode::ReducedOverhead => {
-                let mut body = Vec::with_capacity(4 + inner.len());
+                // VSF TR-06-2 §5.2 & §5.3.2: EtherType 0xCCE0 + 4-byte VSF Packet Header
+                // (VSF Protocol Type=0x0000, Subtype=0x0000) + 4-byte Reduced UDP Header + payload.
+                let mut body = Vec::with_capacity(8 + inner.len());
+                body.extend_from_slice(&VSF_PROTO_RIST.to_be_bytes());
+                body.extend_from_slice(&VSF_SUBTYPE_REDUCED_OVERHEAD.to_be_bytes());
                 body.extend_from_slice(&virt_src_port.to_be_bytes());
                 body.extend_from_slice(&virt_dst_port.to_be_bytes());
                 body.extend_from_slice(inner);
-                (GRE_PROTO_RIST_REDUCED, body)
+                (GRE_PROTO_VSF, body)
             }
             TunnelMode::Ipv4Udp => {
                 let udp_len = (8 + inner.len())
@@ -1967,27 +2230,7 @@ impl GreTunnel {
                 (GRE_PROTO_IPV4, body)
             }
         };
-
-        let header = GreHeader {
-            checksum: None,
-            key: self
-                .cipher
-                .is_encrypted()
-                .then_some(self.cipher.current_gre_key()),
-            sequence: Some(gre_seq),
-            protocol_type: proto_type,
-        };
-        let hdr_bytes = header.encode();
-        let payload_bytes = if self.cipher.is_encrypted() {
-            self.cipher.encrypt(&hdr_bytes, gre_seq, &plain_body)?
-        } else {
-            plain_body
-        };
-
-        let mut out = Vec::with_capacity(hdr_bytes.len() + payload_bytes.len());
-        out.extend_from_slice(&hdr_bytes);
-        out.extend_from_slice(&payload_bytes);
-        Ok(out)
+        self.finish_gre_packet(proto_type, plain_body)
     }
 
     pub fn wrap_rtp(&mut self, rtp_bytes: &[u8]) -> R<Vec<u8>> {
@@ -2002,44 +2245,163 @@ impl GreTunnel {
         )
     }
 
-    pub fn wrap_keepalive(&mut self, payload: &[u8]) -> R<Vec<u8>> {
-        // Virtual destination port 0 marks a Main Profile tunnel keepalive / control probe.
-        self.wrap(0, 0, payload)
+    /// Wrap a VSF TR-06-2 §5.6.3 Keep-Alive packet using EtherType `0xCCE0`,
+    /// VSF Packet Header (`0x0000` / `0x8000`), 48-bit MAC, 16-bit capability flags,
+    /// and optional JSON payload.
+    pub fn wrap_keepalive(&mut self, json_payload: &[u8]) -> R<Vec<u8>> {
+        let mut flags = KEEPALIVE_FLAG_REDUCED_OVERHEAD;
+        if !json_payload.is_empty() {
+            flags |= KEEPALIVE_FLAG_JSON;
+        }
+        let mut body = Vec::with_capacity(12 + json_payload.len());
+        body.extend_from_slice(&VSF_PROTO_RIST.to_be_bytes());
+        body.extend_from_slice(&VSF_SUBTYPE_KEEPALIVE.to_be_bytes());
+        body.extend_from_slice(&self.device_mac);
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(json_payload);
+        self.finish_gre_packet(GRE_PROTO_VSF, body)
     }
 
-    /// Unwrap a received Main Profile GRE datagram, decrypting & authenticating if configured.
+    /// Wrap a VSF TR-06-2 §7.6 Future PSK Nonce Announcement packet (`0xCCE0`, subtype `0x8001`).
+    pub fn wrap_future_nonce(&mut self, future_nonce: u32) -> R<Vec<u8>> {
+        if future_nonce == 0 {
+            return Err("future PSK nonce must be non-zero".into());
+        }
+        let mut body = Vec::with_capacity(8);
+        body.extend_from_slice(&VSF_PROTO_RIST.to_be_bytes());
+        body.extend_from_slice(&VSF_SUBTYPE_FUTURE_NONCE.to_be_bytes());
+        body.extend_from_slice(&future_nonce.to_be_bytes());
+        self.finish_gre_packet(GRE_PROTO_VSF, body)
+    }
+
+    /// Unwrap a received Main Profile GRE datagram, decrypting if PSK is active.
     pub fn unwrap(&mut self, datagram: &[u8]) -> R<TunnelPayload> {
         let (header, hdr_len) = GreHeader::decode(datagram)?;
         let raw_payload = &datagram[hdr_len..];
-        let plain = match (header.key, self.cipher.is_encrypted()) {
-            (Some(gre_key), true) => {
-                let seq = header.sequence.ok_or("encrypted GRE packet missing sequence number")?;
-                self.cipher
-                    .decrypt(&datagram[..hdr_len], gre_key, seq, raw_payload)?
+        let has_nonzero_key = header.key.is_some_and(|k| k != 0);
+        let plain = match (has_nonzero_key, self.cipher.is_encrypted()) {
+            (true, true) => {
+                let gre_nonce = header.key.expect("checked non-zero key");
+                let seq = header
+                    .sequence
+                    .ok_or("encrypted GRE packet missing sequence number")?;
+                self.cipher.decrypt(
+                    header.rist_version,
+                    header.key_size_256,
+                    gre_nonce,
+                    seq,
+                    raw_payload,
+                )?
             }
-            (None, true) => {
+            (false, true) => {
                 return Err("unencrypted GRE packet received on encrypted RIST receiver".into());
             }
-            (Some(_), false) => {
+            (true, false) => {
                 return Err("encrypted GRE packet received on unencrypted RIST receiver".into());
             }
-            (None, false) => raw_payload.to_vec(),
+            (false, false) => raw_payload.to_vec(),
         };
 
         let (v_src, v_dst, inner) = match header.protocol_type {
-            GRE_PROTO_RIST_REDUCED => {
+            GRE_PROTO_VSF => {
                 if plain.len() < 4 {
-                    return Err("Reduced-Overhead GRE payload shorter than 4-byte port header".into());
+                    return Err("VSF GRE payload shorter than 4-byte VSF Packet Header".into());
+                }
+                let vsf_proto = be_u16(&plain[0..2]);
+                let vsf_subtype = be_u16(&plain[2..4]);
+                if vsf_proto != VSF_PROTO_RIST {
+                    return Err(format!(
+                        "unsupported VSF Protocol Type 0x{vsf_proto:04X} (expected 0x0000)"
+                    ));
+                }
+                match vsf_subtype {
+                    VSF_SUBTYPE_REDUCED_OVERHEAD => {
+                        if plain.len() < 8 {
+                            return Err(
+                                "VSF Reduced-Overhead payload shorter than VSF + Reduced UDP headers"
+                                    .into(),
+                            );
+                        }
+                        (be_u16(&plain[4..6]), be_u16(&plain[6..8]), plain[8..].to_vec())
+                    }
+                    VSF_SUBTYPE_KEEPALIVE => {
+                        if plain.len() < 12 {
+                            return Err("VSF Keep-Alive payload shorter than 12 bytes".into());
+                        }
+                        let mut mac = [0u8; 6];
+                        mac.copy_from_slice(&plain[4..10]);
+                        let flags = be_u16(&plain[10..12]);
+                        let payload = plain[12..].to_vec();
+                        if (flags & KEEPALIVE_FLAG_JSON) != 0 && !payload.is_empty() {
+                            serde_json::from_slice::<Value>(&payload)
+                                .map_err(|_| "VSF Keep-Alive JSON payload invalid")?;
+                        }
+                        return Ok(TunnelPayload::Keepalive {
+                            mac,
+                            flags,
+                            payload,
+                        });
+                    }
+                    VSF_SUBTYPE_FUTURE_NONCE => {
+                        if plain.len() < 8 {
+                            return Err("VSF Future Nonce payload shorter than 8 bytes".into());
+                        }
+                        let nonce = be_u32(&plain[4..8]);
+                        if nonce == 0 {
+                            return Err("VSF Future Nonce value must be non-zero".into());
+                        }
+                        self.cipher.precache_nonce(nonce)?;
+                        return Ok(TunnelPayload::FutureNonce { nonce });
+                    }
+                    other => {
+                        return Err(format!("unsupported VSF RIST subtype 0x{other:04X}"));
+                    }
+                }
+            }
+            GRE_PROTO_RIST_REDUCED_LEGACY => {
+                // Backward-compatible reception of TR-06-2:2020/2021 Reduced Overhead (0x88B6).
+                if plain.len() < 4 {
+                    return Err("legacy Reduced-Overhead GRE payload shorter than 4 bytes".into());
                 }
                 (be_u16(&plain[0..2]), be_u16(&plain[2..4]), plain[4..].to_vec())
+            }
+            GRE_PROTO_RIST_KEEPALIVE_LEGACY => {
+                // Backward-compatible reception of TR-06-2:2020/2021 Keep-Alive (0x88B5).
+                if plain.len() < 8 {
+                    return Err("legacy Keep-Alive GRE payload shorter than 8 bytes".into());
+                }
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&plain[0..6]);
+                let flags = be_u16(&plain[6..8]);
+                let payload = plain[8..].to_vec();
+                if (flags & KEEPALIVE_FLAG_JSON) != 0 && !payload.is_empty() {
+                    serde_json::from_slice::<Value>(&payload)
+                        .map_err(|_| "legacy Keep-Alive JSON payload invalid")?;
+                }
+                return Ok(TunnelPayload::Keepalive {
+                    mac,
+                    flags,
+                    payload,
+                });
             }
             GRE_PROTO_IPV4 => {
                 if plain.len() < 28 {
                     return Err("IPv4-in-GRE payload shorter than IPv4+UDP headers".into());
                 }
+                let version = plain[0] >> 4;
+                if version != 4 {
+                    return Err(format!("IPv4-in-GRE invalid IP version {version}"));
+                }
                 let ihl = ((plain[0] & 0x0F) as usize) * 4;
                 if ihl < 20 || plain.len() < ihl + 8 {
                     return Err("IPv4-in-GRE invalid IHL or truncated UDP header".into());
+                }
+                if ipv4_header_checksum(&plain[..ihl]) != 0 {
+                    return Err("IPv4-in-GRE header checksum failed".into());
+                }
+                let ip_total_len = be_u16(&plain[2..4]) as usize;
+                if ip_total_len < ihl + 8 || ip_total_len > plain.len() {
+                    return Err("IPv4-in-GRE invalid IP total length".into());
                 }
                 if plain[9] != 17 {
                     return Err(format!("IPv4-in-GRE unsupported IP protocol {}", plain[9]));
@@ -2048,7 +2410,7 @@ impl GreTunnel {
                 let v_src = be_u16(&plain[udp_off..udp_off + 2]);
                 let v_dst = be_u16(&plain[udp_off + 2..udp_off + 4]);
                 let udp_len = be_u16(&plain[udp_off + 4..udp_off + 6]) as usize;
-                if udp_len < 8 || udp_off + udp_len > plain.len() {
+                if udp_len < 8 || udp_off + udp_len > ip_total_len {
                     return Err("IPv4-in-GRE invalid UDP length".into());
                 }
                 (v_src, v_dst, plain[udp_off + 8..udp_off + udp_len].to_vec())
@@ -2058,9 +2420,6 @@ impl GreTunnel {
             }
         };
 
-        if v_dst == 0 {
-            return Ok(TunnelPayload::Keepalive { payload: inner });
-        }
         // Distinguish RTCP vs RTP by virtual port parity (even = RTP, odd = RTCP)
         // with fallback inspection of RTCP packet types (200..=205) when ports match custom overrides.
         let is_rtcp = (v_dst == self.virt_dst_port.wrapping_add(1))
@@ -2588,6 +2947,7 @@ fn bind_rist_simple_pair(addr: SocketAddr) -> R<(UdpSocket, UdpSocket)> {
 /// RIST Sender supporting Simple Profile (dual-port RTP+RTCP) and Main Profile
 /// (single-port GRE tunneling with encryption, keepalives, and RTCP NACK ARQ).
 pub struct RistSender {
+    session_id: u64,
     config: RistConfig,
     role: RistRole,
     rtp_socket: UdpSocket,
@@ -2604,9 +2964,12 @@ pub struct RistSender {
     last_keepalive_us: u64,
     last_peer_activity_us: u64,
     stats: RistStats,
-    /// Optional deterministic test hook: drop packet sequence numbers in this set on initial send
-    /// (retransmissions are still sent so loss recovery can be tested deterministically over real UDP).
-    drop_initial_seqs: BTreeSet<u16>,
+}
+
+impl Drop for RistSender {
+    fn drop(&mut self) {
+        update_rist_session(self.session_id, self.peer_rtp, self.stats(), false);
+    }
 }
 
 impl RistSender {
@@ -2639,10 +3002,15 @@ impl RistSender {
             }
         };
 
+        let local = rtp_socket
+            .local_addr()
+            .map_err(|e| format!("local addr: {e}"))?;
+        let session_id = register_rist_session("send", &config, role, local, peer);
         let ssrc = random_u32()? & !1; // Even SSRC for original packets (TR-06-1)
         let origin = Instant::now();
         let history_cap = config.reorder_window_packets.saturating_mul(2);
         let mut sender = Self {
+            session_id,
             config,
             role,
             rtp_socket,
@@ -2659,7 +3027,6 @@ impl RistSender {
             last_keepalive_us: 0,
             last_peer_activity_us: 0,
             stats: RistStats::default(),
-            drop_initial_seqs: BTreeSet::new(),
         };
         if sender.peer_rtp.is_some() {
             match sender.config.profile {
@@ -2671,7 +3038,12 @@ impl RistSender {
                 }
             }
         }
+        sender.sync_session_telemetry();
         Ok(sender)
+    }
+
+    fn sync_session_telemetry(&self) {
+        update_rist_session(self.session_id, self.peer_rtp, self.stats(), true);
     }
 
     pub fn local_addr(&self) -> R<SocketAddr> {
@@ -2706,12 +3078,6 @@ impl RistSender {
             s.key_rotations = t.rotations();
         }
         s
-    }
-
-    /// Configure specific initial sequence numbers to simulate network packet loss
-    /// (only the first transmission is omitted; NACK retransmissions go out on the wire).
-    pub fn set_simulated_initial_drops(&mut self, seqs: impl IntoIterator<Item = u16>) {
-        self.drop_initial_seqs = seqs.into_iter().collect();
     }
 
     /// Wait for a Listener-mode sender to discover its remote peer via incoming RTCP/keepalive.
@@ -2756,16 +3122,12 @@ impl RistSender {
         let retention_us = (u64::from(self.config.buffer_ms) * 3_000).max(2_000_000);
         self.history.prune_older_than(now_us, retention_us);
 
-        let simulated_drop = self.drop_initial_seqs.remove(&seq);
-        let written = if simulated_drop {
-            0
-        } else {
-            self.transmit_rtp(&rtp)?
-        };
+        let written = self.transmit_rtp(&rtp)?;
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += written as u64;
 
         self.maybe_send_periodic_rtcp(now_us, timestamp_90khz)?;
+        self.sync_session_telemetry();
         Ok(written)
     }
 
@@ -2825,7 +3187,7 @@ impl RistSender {
         Ok(written)
     }
 
-    /// Send a Main Profile GRE tunnel keepalive / echo probe.
+    /// Send a VSF TR-06-2 §5.6.3 Main Profile GRE tunnel Keep-Alive message.
     pub fn send_keepalive(&mut self) -> R<usize> {
         if self.config.profile != RistProfile::Main {
             return Ok(0);
@@ -2833,20 +3195,44 @@ impl RistSender {
         let Some(peer) = self.peer_rtp else {
             return Ok(0);
         };
-        let (ntp_sec, ntp_frac) = ntp_now();
-        let mut body = Vec::with_capacity(12);
-        body.extend_from_slice(&self.ssrc.to_be_bytes());
-        body.extend_from_slice(&ntp_sec.to_be_bytes());
-        body.extend_from_slice(&ntp_frac.to_be_bytes());
         let wire = self
             .tunnel
             .as_mut()
             .ok_or("Main profile tunnel missing")?
-            .wrap_keepalive(&body)?;
+            .wrap_keepalive(br#"{"routing":false}"#)?;
         let n = send_udp_nonblocking(&self.rtp_socket, &wire, peer)?;
         self.stats.keepalives_sent += 1;
         self.last_keepalive_us = monotonic_us(self.origin);
+        self.sync_session_telemetry();
         Ok(n)
+    }
+
+    /// Send a compound RTCP Echo Request (`[SR, SDES, EchoRequest]`) to measure
+    /// live peer reachability and round-trip latency.
+    pub fn send_echo_request(&mut self) -> R<usize> {
+        let (ntp_sec, ntp_frac) = ntp_now();
+        let compound = vec![
+            RtcpPacket::SenderReport {
+                ssrc: self.ssrc,
+                ntp_sec,
+                ntp_frac,
+                rtp_timestamp: rtp_timestamp_90khz(monotonic_us(self.origin)),
+                packet_count: self.stats.packets_sent as u32,
+                octet_count: self.stats.bytes_sent as u32,
+                reports: Vec::new(),
+            },
+            RtcpPacket::Sdes {
+                chunks: vec![(self.ssrc, self.config.cname.clone())],
+            },
+            RtcpPacket::EchoRequest {
+                sender_ssrc: self.ssrc,
+                ntp_sec,
+                ntp_frac,
+            },
+        ];
+        let written = self.transmit_rtcp(&compound)?;
+        self.sync_session_telemetry();
+        Ok(written)
     }
 
     fn maybe_send_periodic_rtcp(&mut self, now_us: u64, rtp_ts: u32) -> R<()> {
@@ -2905,12 +3291,23 @@ impl RistSender {
                                 self.handle_rtcp_bytes(&data)?;
                             }
                             Ok(TunnelPayload::Keepalive { .. }) => {
-                                if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                let learned = self.role == RistRole::Listener || self.peer_rtp.is_none();
+                                if learned {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = now_us;
                                 self.stats.keepalives_received += 1;
+                                if learned || self.stats.keepalives_sent == 0 {
+                                    let _ = self.send_keepalive();
+                                }
+                            }
+                            Ok(TunnelPayload::FutureNonce { .. }) => {
+                                if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                    self.peer_rtp = Some(from);
+                                    self.peer_rtcp = Some(from);
+                                }
+                                self.last_peer_activity_us = now_us;
                             }
                             Ok(TunnelPayload::Rtp { .. }) => {
                                 if self.role == RistRole::Listener || self.peer_rtp.is_none() {
@@ -2953,6 +3350,7 @@ impl RistSender {
                 }
             }
         }
+        self.sync_session_telemetry();
         Ok(())
     }
 
@@ -3063,6 +3461,7 @@ impl RistSender {
 /// RIST Receiver supporting Simple Profile (dual-port RTP+RTCP) and Main Profile
 /// (single-port GRE tunneling with decryption, jitter buffering, and RTCP NACK ARQ).
 pub struct RistReceiver {
+    session_id: u64,
     config: RistConfig,
     role: RistRole,
     rtp_socket: UdpSocket,
@@ -3081,6 +3480,12 @@ pub struct RistReceiver {
     last_sr_received_us: u64,
     peer_sent_bye: bool,
     stats: RistStats,
+}
+
+impl Drop for RistReceiver {
+    fn drop(&mut self) {
+        update_rist_session(self.session_id, self.peer_rtp, self.stats(), false);
+    }
 }
 
 impl RistReceiver {
@@ -3108,8 +3513,13 @@ impl RistReceiver {
             }
         };
 
+        let local = rtp_socket
+            .local_addr()
+            .map_err(|e| format!("local addr: {e}"))?;
+        let session_id = register_rist_session("receive", &config, role, local, peer);
         let local_ssrc = random_u32()? & !1;
         let mut receiver = Self {
+            session_id,
             jitter: JitterBuffer::new(config.reorder_window_packets),
             reassembler: MessageReassembler::new(256),
             config,
@@ -3132,7 +3542,12 @@ impl RistReceiver {
         if receiver.peer_rtp.is_some() && receiver.config.profile == RistProfile::Main {
             let _ = receiver.send_keepalive();
         }
+        receiver.sync_session_telemetry();
         Ok(receiver)
+    }
+
+    fn sync_session_telemetry(&self) {
+        update_rist_session(self.session_id, self.peer_rtp, self.stats(), true);
     }
 
     pub fn local_addr(&self) -> R<SocketAddr> {
@@ -3171,7 +3586,7 @@ impl RistReceiver {
         s
     }
 
-    /// Send a Main Profile GRE keepalive to initiate/maintain NAT traversal.
+    /// Send a VSF TR-06-2 §5.6.3 Main Profile GRE Keep-Alive message.
     pub fn send_keepalive(&mut self) -> R<usize> {
         if self.config.profile != RistProfile::Main {
             return Ok(0);
@@ -3179,20 +3594,35 @@ impl RistReceiver {
         let Some(peer) = self.peer_rtp else {
             return Ok(0);
         };
-        let (ntp_sec, ntp_frac) = ntp_now();
-        let mut body = Vec::with_capacity(12);
-        body.extend_from_slice(&self.local_ssrc.to_be_bytes());
-        body.extend_from_slice(&ntp_sec.to_be_bytes());
-        body.extend_from_slice(&ntp_frac.to_be_bytes());
         let wire = self
             .tunnel
             .as_mut()
             .ok_or("Main profile tunnel missing")?
-            .wrap_keepalive(&body)?;
+            .wrap_keepalive(br#"{"routing":false}"#)?;
         let n = send_udp_nonblocking(&self.rtp_socket, &wire, peer)?;
         self.stats.keepalives_sent += 1;
         self.last_keepalive_us = monotonic_us(self.origin);
+        self.sync_session_telemetry();
         Ok(n)
+    }
+
+    /// Send a compound RTCP Echo Request (`[RR, SDES, EchoRequest]`) to measure
+    /// live peer reachability and round-trip latency.
+    pub fn send_echo_request(&mut self) -> R<usize> {
+        let now_us = monotonic_us(self.origin);
+        let (ntp_sec, ntp_frac) = ntp_now();
+        let compound = vec![
+            self.build_rr(now_us),
+            self.build_sdes(),
+            RtcpPacket::EchoRequest {
+                sender_ssrc: self.local_ssrc,
+                ntp_sec,
+                ntp_frac,
+            },
+        ];
+        let written = self.transmit_rtcp(&compound)?;
+        self.sync_session_telemetry();
+        Ok(written)
     }
 
     fn transmit_rtcp(&mut self, packets: &[RtcpPacket]) -> R<usize> {
@@ -3275,15 +3705,17 @@ impl RistReceiver {
                         };
                         match unwrapped {
                             Ok(TunnelPayload::Rtp { data, .. }) => {
-                                if self.role == RistRole::Listener || self.peer_rtp.is_none() {
-                                    self.peer_rtp = Some(from);
-                                    self.peer_rtcp = Some(from);
-                                }
                                 if let Ok(rtp) = RtpPacket::decode(&data) {
+                                    if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                        self.peer_rtp = Some(from);
+                                        self.peer_rtcp = Some(from);
+                                    }
                                     self.remote_ssrc = rtp.original_ssrc();
                                     self.stats.packets_received += 1;
                                     self.stats.bytes_received += n as u64;
                                     self.jitter.push(rtp, now_us);
+                                } else {
+                                    self.stats.auth_failures += 1;
                                 }
                             }
                             Ok(TunnelPayload::Rtcp { data, .. }) => {
@@ -3294,11 +3726,23 @@ impl RistReceiver {
                                 self.handle_rtcp_bytes(&data, now_us)?;
                             }
                             Ok(TunnelPayload::Keepalive { .. }) => {
-                                if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                let learned =
+                                    self.role == RistRole::Listener || self.peer_rtp.is_none();
+                                if learned {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.stats.keepalives_received += 1;
+                                // VSF TR-06-2 §5.6.2: server begins sending keep-alives on first client keep-alive.
+                                if learned || self.stats.keepalives_sent == 0 {
+                                    let _ = self.send_keepalive();
+                                }
+                            }
+                            Ok(TunnelPayload::FutureNonce { .. }) => {
+                                if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                    self.peer_rtp = Some(from);
+                                    self.peer_rtcp = Some(from);
+                                }
                             }
                             Err(_) => {
                                 self.stats.auth_failures += 1;
@@ -3347,14 +3791,17 @@ impl RistReceiver {
                 }
             }
         }
+        self.sync_session_telemetry();
         Ok(())
     }
 
     fn handle_rtcp_bytes(&mut self, data: &[u8], now_us: u64) -> R<()> {
         let Ok(packets) = decode_compound_rtcp(data) else {
+            self.stats.auth_failures += 1;
             return Ok(());
         };
         self.stats.rtcp_received += 1;
+        let mut echo_replies = Vec::new();
         for pkt in packets {
             match pkt {
                 RtcpPacket::SenderReport {
@@ -3370,6 +3817,16 @@ impl RistReceiver {
                 RtcpPacket::Bye { .. } => {
                     self.peer_sent_bye = true;
                 }
+                RtcpPacket::EchoRequest {
+                    ntp_sec, ntp_frac, ..
+                } => {
+                    echo_replies.push(RtcpPacket::EchoResponse {
+                        sender_ssrc: self.local_ssrc,
+                        ntp_sec,
+                        ntp_frac,
+                        delay_ticks: 0,
+                    });
+                }
                 RtcpPacket::EchoResponse {
                     ntp_sec, ntp_frac, ..
                 } => {
@@ -3384,6 +3841,12 @@ impl RistReceiver {
                 _ => {}
             }
         }
+        if !echo_replies.is_empty() && self.peer_rtcp.is_some() {
+            let mut compound = vec![self.build_rr(now_us), self.build_sdes()];
+            compound.extend(echo_replies);
+            let _ = self.transmit_rtcp(&compound);
+        }
+        self.sync_session_telemetry();
         Ok(())
     }
 
@@ -3585,7 +4048,7 @@ fn parse_socket_addr(raw: &str, label: &str) -> R<SocketAddr> {
         .ok_or_else(|| format!("invalid {label} address '{raw}': resolved to no addresses"))
 }
 
-fn config_from_json(x: &Value) -> R<(RistConfig, Option<RistUrl>)> {
+fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Option<RistUrl>)> {
     let mut cfg = RistConfig::default();
     let parsed_url = if let Some(url_str) = x.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         let u = RistUrl::parse(url_str)?;
@@ -3641,9 +4104,6 @@ fn config_from_json(x: &Value) -> R<(RistConfig, Option<RistUrl>)> {
     if let Some(v) = x.get("pbkdf2_iterations").and_then(Value::as_u64) {
         cfg.pbkdf2_iterations = u32::try_from(v).map_err(|_| "pbkdf2_iterations out of range")?;
     }
-    if let Some(v) = x.get("authenticate_packets").and_then(Value::as_bool) {
-        cfg.authenticate_packets = v;
-    }
     if let Some(v) = x.get("key_rotation_packets").and_then(Value::as_u64) {
         cfg.key_rotation_packets = v;
     }
@@ -3669,7 +4129,15 @@ fn config_from_json(x: &Value) -> R<(RistConfig, Option<RistUrl>)> {
         cfg.payload_type = u8::try_from(v).map_err(|_| "payload_type out of range")?;
     }
 
-    cfg.validate()?;
+    if require_passphrase {
+        cfg.validate()?;
+    } else if cfg.encryption != RistEncryption::None && cfg.passphrase.is_empty() {
+        let mut check = cfg.clone();
+        check.encryption = RistEncryption::None;
+        check.validate()?;
+    } else {
+        cfg.validate()?;
+    }
     Ok((cfg, parsed_url))
 }
 
@@ -3823,6 +4291,207 @@ fn operation_send_file(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>)
     }))
 }
 
+struct StagingFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_staging_file(output_path: &Path) -> R<(File, PathBuf)> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+    let stem = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rist-output");
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let nonce = random_u32().unwrap_or(attempt);
+        let candidate = parent.join(format!(".{stem}.rist-{pid}-{nonce:08x}.part"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create RIST staging file {}: {e}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Err("could not allocate unique RIST staging file".into())
+}
+
+struct StreamedFileSink {
+    file: File,
+    declared_len: Option<u64>,
+    received_end: bool,
+    end_seen_at: Option<Instant>,
+    next_seq: u64,
+    written_bytes: u64,
+    written_chunks: u64,
+    pending: BTreeMap<u64, Vec<u8>>,
+    pending_bytes: u64,
+    max_pending_chunks: usize,
+}
+
+impl StreamedFileSink {
+    fn new(file: File, reorder_window_packets: usize) -> Self {
+        Self {
+            file,
+            declared_len: None,
+            received_end: false,
+            end_seen_at: None,
+            next_seq: 1,
+            written_bytes: 0,
+            written_chunks: 0,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            max_pending_chunks: if reorder_window_packets == 0 {
+                0
+            } else {
+                reorder_window_packets.max(256)
+            },
+        }
+    }
+
+    fn ingest(&mut self, data: &[u8]) -> R<()> {
+        if data.len() < 9 {
+            return Ok(());
+        }
+        let val = u64::from_be_bytes(data[1..9].try_into().unwrap());
+        match data[0] {
+            FILE_TAG_START => {
+                if let Some(prev) = self.declared_len {
+                    if prev != val {
+                        return Err(format!(
+                            "RIST file start length {val} conflicts with prior length {prev}"
+                        ));
+                    }
+                }
+                let received_so_far = self.written_bytes.saturating_add(self.pending_bytes);
+                if received_so_far > val {
+                    return Err(format!(
+                        "RIST received {received_so_far} bytes, exceeding declared start length {val}"
+                    ));
+                }
+                self.declared_len = Some(val);
+            }
+            FILE_TAG_DATA => {
+                if val == 0 {
+                    return Err("RIST file chunk sequence number must be >= 1".into());
+                }
+                if val < self.next_seq || self.pending.contains_key(&val) {
+                    return Ok(());
+                }
+                let payload = &data[9..];
+                let projected = self
+                    .written_bytes
+                    .checked_add(self.pending_bytes)
+                    .and_then(|n| n.checked_add(payload.len() as u64))
+                    .ok_or("RIST received byte count overflow")?;
+                if let Some(expected) = self.declared_len {
+                    if projected > expected {
+                        return Err(format!(
+                            "RIST received {projected} bytes, exceeding declared length {expected}"
+                        ));
+                    }
+                }
+                if val == self.next_seq {
+                    self.file
+                        .write_all(payload)
+                        .map_err(|e| format!("write RIST streamed chunk: {e}"))?;
+                    self.written_bytes += payload.len() as u64;
+                    self.written_chunks += 1;
+                    self.next_seq = self.next_seq.saturating_add(1);
+                    self.flush_contiguous()?;
+                } else {
+                    if self.max_pending_chunks > 0 && self.pending.len() >= self.max_pending_chunks
+                    {
+                        return Err(format!(
+                            "RIST file reorder buffer exceeded ({} out-of-order chunks pending)",
+                            self.pending.len()
+                        ));
+                    }
+                    self.pending_bytes += payload.len() as u64;
+                    self.pending.insert(val, payload.to_vec());
+                }
+            }
+            FILE_TAG_END => {
+                if let Some(prev) = self.declared_len {
+                    if prev != val {
+                        return Err(format!(
+                            "RIST file end length {val} conflicts with start length {prev}"
+                        ));
+                    }
+                }
+                let received_so_far = self.written_bytes.saturating_add(self.pending_bytes);
+                if received_so_far > val {
+                    return Err(format!(
+                        "RIST received {received_so_far} bytes, exceeding declared end length {val}"
+                    ));
+                }
+                self.declared_len = Some(val);
+                self.received_end = true;
+                if self.end_seen_at.is_none() {
+                    self.end_seen_at = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn flush_contiguous(&mut self) -> R<()> {
+        while let Some(chunk) = self.pending.remove(&self.next_seq) {
+            self.pending_bytes = self.pending_bytes.saturating_sub(chunk.len() as u64);
+            self.file
+                .write_all(&chunk)
+                .map_err(|e| format!("write RIST streamed chunk: {e}"))?;
+            self.written_bytes += chunk.len() as u64;
+            self.written_chunks += 1;
+            self.next_seq = self.next_seq.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received_end
+            && self.pending.is_empty()
+            && self
+                .declared_len
+                .is_some_and(|expected| self.written_bytes == expected)
+    }
+}
+
 fn operation_receive_file(
     x: &Value,
     action: &str,
@@ -3836,6 +4505,9 @@ fn operation_receive_file(
         .ok_or("RIST receive/listen requires 'output' file path")?;
     let output_path = Path::new(output);
     validate_safe_file_path(output_path, "output")?;
+    if output_path.exists() {
+        return Err(format!("output path already exists: {output}"));
+    }
 
     let default_role = if action == "listen" {
         RistRole::Listener
@@ -3846,94 +4518,55 @@ fn operation_receive_file(
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let mut receiver = RistReceiver::open(role, bind, peer, cfg.clone())?;
 
-    let deadline = Instant::now() + timeout;
-    let mut declared_len: Option<u64> = None;
-    let mut chunks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    let mut received_end = false;
-    let mut end_seen_at: Option<Instant> = None;
+    let (staging_file, staging_path) = create_staging_file(output_path)?;
+    let mut guard = StagingFileGuard::new(staging_path.clone());
+    let mut sink = StreamedFileSink::new(staging_file, cfg.reorder_window_packets);
 
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let msgs = receiver.receive_messages(Duration::from_millis(10))?;
         for (_msg_id, _ts, data) in msgs {
-            if data.len() < 9 {
-                continue;
-            }
-            let val = u64::from_be_bytes(data[1..9].try_into().unwrap());
-            match data[0] {
-                FILE_TAG_START => {
-                    declared_len = Some(val);
-                }
-                FILE_TAG_DATA => {
-                    chunks.insert(val, data[9..].to_vec());
-                }
-                FILE_TAG_END => {
-                    declared_len = Some(val);
-                    received_end = true;
-                    if end_seen_at.is_none() {
-                        end_seen_at = Some(Instant::now());
-                    }
-                }
-                _ => {}
-            }
+            sink.ingest(&data)?;
         }
-        if let Some(expected) = declared_len {
-            let have_bytes: u64 = chunks.values().map(|v| v.len() as u64).sum();
-            if received_end && have_bytes >= expected {
-                break;
-            }
+        if sink.is_complete() {
+            break;
         }
         if receiver.peer_sent_bye() {
             for pkt in receiver.flush_rtp() {
                 if let Ok(Some((_, data))) = receiver.reassembler.push(&pkt.payload) {
-                    if data.len() >= 9 {
-                        let val = u64::from_be_bytes(data[1..9].try_into().unwrap());
-                        match data[0] {
-                            FILE_TAG_START => declared_len = Some(val),
-                            FILE_TAG_DATA => {
-                                chunks.insert(val, data[9..].to_vec());
-                            }
-                            FILE_TAG_END => {
-                                declared_len = Some(val);
-                            }
-                            _ => {}
-                        }
-                    }
+                    sink.ingest(&data)?;
                 }
             }
             break;
         }
-        if let Some(at) = end_seen_at {
+        if let Some(at) = sink.end_seen_at {
             if at.elapsed() > Duration::from_millis((u64::from(cfg.buffer_ms) * 2).max(300)) {
                 break;
             }
         }
     }
 
-    let expected_len = declared_len.ok_or("RIST receive timed out before stream start arrived")?;
-    let mut assembled = Vec::with_capacity(expected_len as usize);
-    for data in chunks.values() {
-        assembled.extend_from_slice(data);
-    }
-    if assembled.len() as u64 != expected_len {
+    let expected_len = sink
+        .declared_len
+        .ok_or("RIST receive timed out before stream start arrived")?;
+    if !sink.pending.is_empty() || sink.written_bytes != expected_len {
+        let total_seen = sink.written_bytes.saturating_add(sink.pending_bytes);
         return Err(format!(
-            "RIST file transfer incomplete: received {} of {} bytes",
-            assembled.len(),
-            expected_len
+            "RIST file transfer incomplete: received {total_seen} of {expected_len} bytes ({} out-of-order chunks unmerged)",
+            sink.pending.len()
         ));
     }
 
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+    sink.file
+        .sync_all()
+        .map_err(|e| format!("sync output {output}: {e}"))?;
+    drop(sink.file);
+    if output_path.exists() {
+        return Err(format!("output path already exists: {output}"));
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)
-        .map_err(|e| format!("create output {output}: {e}"))?;
-    file.write_all(&assembled)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("write output {output}: {e}"))?;
+    std::fs::rename(&staging_path, output_path)
+        .map_err(|e| format!("commit output {output}: {e}"))?;
+    guard.commit();
 
     let stats = receiver.stats();
     Ok(json!({
@@ -3943,8 +4576,8 @@ fn operation_receive_file(
         "encryption": cfg.encryption.id(),
         "tunnel_mode": cfg.tunnel_mode.id(),
         "output": output,
-        "bytes": assembled.len(),
-        "chunk_count": chunks.len(),
+        "bytes": sink.written_bytes,
+        "chunk_count": sink.written_chunks,
         "packet_count": stats.packets_received,
         "stats": stats.to_json(),
     }))
@@ -4018,7 +4651,7 @@ fn operation_live_receive(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUr
     let mut receiver = RistReceiver::open(role, bind, peer, cfg.clone())?;
 
     let deadline = Instant::now() + timeout;
-    let mut packets_out = Vec::with_capacity(expected_count);
+    let mut packets_out = Vec::with_capacity(expected_count.min(4096));
     while packets_out.len() < expected_count && Instant::now() < deadline {
         for (_id, _ts, msg) in receiver.receive_messages(Duration::from_millis(10))? {
             if let Ok(live) = RistLivePacket::decode(&msg) {
@@ -4073,6 +4706,161 @@ fn operation_live_receive(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUr
     }))
 }
 
+fn operation_probe(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>) -> R<Value> {
+    let (role, bind, peer) = resolve_endpoints(x, RistRole::Caller, parsed_url)?;
+    let probe_timeout_ms = if x.get("timeout_ms").and_then(Value::as_u64).is_some() {
+        cfg.timeout_ms
+    } else {
+        cfg.timeout_ms.min(1_500)
+    };
+    let timeout = Duration::from_millis(probe_timeout_ms.max(50));
+    let started = Instant::now();
+    let deadline = started + timeout;
+
+    let (local_addr, observed_peer, stats, measured_rtt_ms) = match role {
+        RistRole::Caller | RistRole::Rendezvous => {
+            let mut sender = RistSender::open(role, bind, peer, cfg.clone())?;
+            let local = sender.local_addr()?;
+            let mut echo_sent_at = Instant::now();
+            let _ = sender.send_echo_request();
+            let mut last_probe_at = echo_sent_at;
+            let mut first_response_at: Option<Instant> = None;
+            let mut measured_rtt: Option<f64> = None;
+
+            while Instant::now() < deadline {
+                sender.pump()?;
+                let s = sender.stats();
+                if s.rtcp_received > 0 {
+                    measured_rtt = Some(if s.rtt_ms > 0.0 {
+                        s.rtt_ms
+                    } else {
+                        echo_sent_at.elapsed().as_secs_f64() * 1000.0
+                    });
+                    break;
+                }
+                if s.keepalives_received > 0 {
+                    let at = *first_response_at.get_or_insert_with(Instant::now);
+                    // Wait briefly for EchoResponse RTT after receiving Keep-Alive.
+                    if at.elapsed() >= Duration::from_millis(80) {
+                        measured_rtt = Some(echo_sent_at.elapsed().as_secs_f64() * 1000.0);
+                        break;
+                    }
+                }
+                if last_probe_at.elapsed() >= Duration::from_millis(120) {
+                    if cfg.profile == RistProfile::Main {
+                        let _ = sender.send_keepalive();
+                    }
+                    echo_sent_at = Instant::now();
+                    let _ = sender.send_echo_request();
+                    last_probe_at = echo_sent_at;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let stats = sender.stats();
+            let peer_seen = sender.peer_addr().or(peer);
+            (local, peer_seen, stats, measured_rtt)
+        }
+        RistRole::Listener => {
+            let mut receiver = RistReceiver::open(role, bind, peer, cfg.clone())?;
+            let local = receiver.local_addr()?;
+            let mut measured_rtt: Option<f64> = None;
+            while Instant::now() < deadline {
+                let _ = receiver.receive_rtp(Duration::from_millis(10))?;
+                let s = receiver.stats();
+                if s.packets_received > 0 || s.rtcp_received > 0 || s.keepalives_received > 0 {
+                    if s.rtt_ms > 0.0 {
+                        measured_rtt = Some(s.rtt_ms);
+                    }
+                    break;
+                }
+            }
+            let stats = receiver.stats();
+            let peer_seen = receiver.peer_addr().or(peer);
+            (local, peer_seen, stats, measured_rtt)
+        }
+    };
+
+    let responses_received = stats
+        .rtcp_received
+        .saturating_add(stats.keepalives_received)
+        .saturating_add(stats.packets_received);
+    let reachable = responses_received > 0;
+    let rtt_ms = measured_rtt_ms.map(|v| (v * 1000.0).round() / 1000.0);
+    let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+
+    Ok(json!({
+        "action": "probe",
+        "protocol": "rist",
+        "role": role.id(),
+        "profile": cfg.profile.id(),
+        "encryption": cfg.encryption.id(),
+        "tunnel_mode": cfg.tunnel_mode.id(),
+        "local_addr": local_addr.to_string(),
+        "peer_addr": observed_peer.map(|p| p.to_string()),
+        "reachable": reachable,
+        "responses_received": responses_received,
+        "rtt_ms": rtt_ms,
+        "elapsed_ms": elapsed_ms,
+        "stats": stats.to_json(),
+        "config": cfg.to_redacted_json(),
+    }))
+}
+
+fn operation_stats(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>) -> R<Value> {
+    let filter_addr = x
+        .get("peer")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            x.get("bind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| parsed_url.map(|u| format!("{}:{}", u.host, u.port)));
+
+    let reg = session_registry()
+        .lock()
+        .map_err(|_| "RIST session telemetry lock poisoned")?;
+    let matching: Vec<&RistSessionRecord> = reg
+        .sessions
+        .iter()
+        .filter(|rec| match &filter_addr {
+            Some(target) => {
+                rec.local_addr == *target || rec.peer_addr.as_deref() == Some(target.as_str())
+            }
+            None => true,
+        })
+        .collect();
+    let active_sessions = matching.iter().filter(|r| r.active).count();
+    let completed_sessions = matching.iter().filter(|r| !r.active).count();
+    let totals = aggregate_stats(&matching);
+    let has_observations = totals.packets_sent > 0
+        || totals.packets_received > 0
+        || totals.rtcp_sent > 0
+        || totals.rtcp_received > 0
+        || totals.keepalives_sent > 0
+        || totals.keepalives_received > 0
+        || totals.auth_failures > 0;
+    let observations = if has_observations { "measured" } else { "none" };
+    let last_session = matching.last().map(|r| r.to_json());
+    let sessions_json: Vec<Value> = matching.iter().rev().take(16).map(|r| r.to_json()).collect();
+
+    Ok(json!({
+        "action": "stats",
+        "protocol": "rist",
+        "observations": observations,
+        "active_sessions": active_sessions,
+        "completed_sessions": completed_sessions,
+        "filter_endpoint": filter_addr,
+        "stats": totals.to_json(),
+        "last_session": last_session,
+        "sessions": sessions_json,
+        "config": cfg.to_redacted_json(),
+    }))
+}
+
 /// Unified CLI, RPC/MCP, and UI operation entrypoint for `transport_rist`.
 pub fn operation(x: &Value) -> R<Value> {
     let action = x
@@ -4081,14 +4869,16 @@ pub fn operation(x: &Value) -> R<Value> {
         .unwrap_or("inspect")
         .trim()
         .to_ascii_lowercase();
-    let (cfg, parsed_url) = config_from_json(x)?;
+    let (cfg, parsed_url) = config_from_json(x, action != "stats")?;
 
     match action.as_str() {
         "send" => operation_send_file(x, cfg, parsed_url.as_ref()),
         "receive" | "listen" => operation_receive_file(x, &action, cfg, parsed_url.as_ref()),
         "live-send" => operation_live_send(x, cfg, parsed_url.as_ref()),
         "live-receive" => operation_live_receive(x, cfg, parsed_url.as_ref()),
-        "inspect" | "probe" | "stats" => {
+        "probe" => operation_probe(x, cfg, parsed_url.as_ref()),
+        "stats" => operation_stats(x, cfg, parsed_url.as_ref()),
+        "inspect" => {
             let endpoint = parsed_url.as_ref().map(|u| {
                 json!({
                     "host": u.host,
@@ -4098,8 +4888,10 @@ pub fn operation(x: &Value) -> R<Value> {
                 })
             });
             Ok(json!({
-                "action": action,
+                "action": "inspect",
                 "protocol": "rist",
+                "standard": "VSF TR-06-1 / TR-06-2:2026",
+                "gre_vsf_ethertype": format!("0x{GRE_PROTO_VSF:04X}"),
                 "profiles_supported": ["simple", "main"],
                 "encryptions_supported": ["none", "aes128", "aes256"],
                 "tunnel_modes_supported": ["reduced_overhead", "ipv4_udp"],

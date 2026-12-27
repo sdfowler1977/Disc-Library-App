@@ -4468,6 +4468,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             0,
             Rule::NonNegative,
         ),
+        (
+            "rist.pbkdf2_iterations",
+            "RIST Main profile PBKDF2-HMAC-SHA256 iterations (VSF TR-06-2 default 1024)",
+            1024,
+            Rule::Positive,
+        ),
+        (
+            "rist.key_rotation_packets",
+            "RIST Main profile PSK nonce rotation interval in packets (zero for sequence-wrap rotation)",
+            0,
+            Rule::NonNegative,
+        ),
     ] {
         entries.push(descriptor(
             key,

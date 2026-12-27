@@ -2480,6 +2480,13 @@ pub fn configured_rist_transport(
         if let Some(v) = get_u64("rist.bandwidth_kbps") {
             cfg.bandwidth_kbps = u32::try_from(v).map_err(|_| "invalid rist.bandwidth_kbps")?;
         }
+        if let Some(v) = get_u64("rist.pbkdf2_iterations") {
+            cfg.pbkdf2_iterations =
+                u32::try_from(v).map_err(|_| "invalid rist.pbkdf2_iterations")?;
+        }
+        if let Some(v) = get_u64("rist.key_rotation_packets") {
+            cfg.key_rotation_packets = v;
+        }
         if let Some(c) = get_text("rist.cname").filter(|s| !s.is_empty()) {
             cfg.cname = c;
         }
