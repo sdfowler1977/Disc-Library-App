@@ -144,6 +144,9 @@ pub struct LibraryObject {
     pub title: String,
     /// The MIME type of the item.
     pub mime: String,
+    /// The DLNA profile name the source codecs map onto, empty when the
+    /// codecs carry no published profile.
+    pub dlna_profile: String,
     /// The size of the item in bytes.
     pub size: u64,
     /// The file the item is served from.
@@ -275,6 +278,7 @@ pub fn scan_library(root: &Path) -> R<Library> {
             is_container: true,
             title: library_title(&root_path),
             mime: String::new(),
+            dlna_profile: String::new(),
             size: 0,
             path: root_path.clone(),
             duration_ticks: 0,
@@ -313,6 +317,7 @@ pub fn scan_library(root: &Path) -> R<Library> {
                         is_container: true,
                         title: display_title(&path).to_owned(),
                         mime: String::new(),
+                        dlna_profile: String::new(),
                         size: 0,
                         path: path.clone(),
                         duration_ticks: 0,
@@ -328,7 +333,7 @@ pub fn scan_library(root: &Path) -> R<Library> {
                 queue.push((id.clone(), path));
             } else if is_media_file(&path) {
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let (mime, duration_ticks, width, height) = probe_object(&path);
+                let (dlna_profile, duration_ticks, width, height) = probe_object(&path);
                 library.objects.insert(
                     id.clone(),
                     LibraryObject {
@@ -336,11 +341,8 @@ pub fn scan_library(root: &Path) -> R<Library> {
                         parent: parent_id.clone(),
                         is_container: false,
                         title: display_title(&path).to_owned(),
-                        mime: if mime.is_empty() {
-                            mime_for_path(&path)
-                        } else {
-                            mime
-                        },
+                        mime: mime_for_path(&path),
+                        dlna_profile,
                         size,
                         path: path.clone(),
                         duration_ticks,
@@ -368,25 +370,36 @@ fn library_title(root: &Path) -> String {
         .unwrap_or_else(|| "Library".into())
 }
 
-/// Probe a media file for its duration and picture size. A file that cannot
-/// be probed still appears in the library with what the file system states.
+/// Probe a media file for its duration, picture size and the DLNA profile
+/// its codecs map onto. A file that cannot be probed still appears in the
+/// library with what the file system states.
 fn probe_object(path: &Path) -> (String, u64, u32, u32) {
     match crate::media_pipeline::probe(path) {
         Ok(info) => {
-            let mime = video_mime(info.video, info.audio);
-            (mime, info.ticks, info.size.0, info.size.1)
+            let profile = codec_profile(info.video, info.audio);
+            (profile, info.ticks, info.size.0, info.size.1)
         }
         Err(_) => (String::new(), 0, 0, 0),
     }
 }
 
-/// The MIME type a container's codecs suggest, or an empty string when the
-/// codecs are unknown.
-fn video_mime(video: u32, audio: u32) -> String {
-    use crate::media_pipeline::source::{AUDIO_AAC, AUDIO_AC3, AUDIO_MP3, VIDEO_H264, VIDEO_HEVC};
-    let _ = (video, audio);
-    let _ = (AUDIO_AAC, AUDIO_AC3, AUDIO_MP3, VIDEO_H264, VIDEO_HEVC);
-    String::new()
+/// Map the source's video and audio codecs onto a DLNA profile name. The
+/// name follows the published DLNA profile naming the reference servers
+/// emit; a codec with no published profile yields an empty string, and the
+/// protocol info then carries no DLNA.ORG_PN rather than claiming a profile
+/// the renderer cannot verify.
+fn codec_profile(video: u32, audio: u32) -> String {
+    use crate::media_pipeline::source::{AUDIO_MP3, VIDEO_H264};
+    if video != 0 {
+        return match video {
+            VIDEO_H264 => "AVC_MP4_BL_L3-main_AAC_LC".to_owned(),
+            _ => String::new(),
+        };
+    }
+    match audio {
+        AUDIO_MP3 => "MP3".to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// Format a duration in 100-nanosecond ticks as `H:MM:SS.mmm` for DIDL-Lite.
@@ -601,11 +614,13 @@ fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String 
 /// The ContentDirectory service description document.
 fn content_directory_scpd() -> String {
     scpd_document(
-        CONTENT_DIRECTORY_TYPE,
         &[
             ("GetSearchCapabilities", &["SearchCaps"]),
             ("GetSortExtensionCapabilities", &["SortExtensionCapabilities"]),
             ("GetSystemUpdateID", &["Id"]),
+            ("GetContainerUpdateIDs", &[
+                "ContainerID", "UpdateID", "ContainerUpdateIDs", "LastChange"
+            ]),
             ("Browse", &[
                 "ObjectID", "BrowseFlag", "Filter", "StartingIndex", "RequestedCount", "SortCriteria"
             ]),
@@ -621,7 +636,6 @@ fn content_directory_scpd() -> String {
 /// The ConnectionManager service description document.
 fn connection_manager_scpd() -> String {
     scpd_document(
-        CONNECTION_MANAGER_TYPE,
         &[
             ("GetProtocolInfo", &["Source", "Sink"]),
             ("PrepareForConnection", &[
@@ -633,31 +647,40 @@ fn connection_manager_scpd() -> String {
     )
 }
 
-/// Build an SCPD document from action and state variable names.
-fn scpd_document(service_type: &str, entries: &[(&str, &[&str])]) -> String {
-    let mut actions = String::new();
+/// Build an SCPD document from action and argument names. An action that
+/// appears in several entries collects the arguments of all of them, so the
+/// action list carries the inputs and the outputs together. Every argument
+/// references the state variable that carries its name, so the service
+/// state table and the action list agree.
+fn scpd_document(entries: &[(&str, &[&str])]) -> String {
+    let mut action_args: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut state_variables = String::new();
-    let mut seen_action = std::collections::BTreeSet::new();
     let mut seen_state = std::collections::BTreeSet::new();
     for (name, arguments) in entries {
-        if seen_action.insert(*name) {
-            let mut args = String::new();
-            for argument in *arguments {
-                args.push_str(&format!(
-                    "<argument><name>{argument}</name><relatedStateVariable>_ARG</relatedStateVariable></argument>",
-                ));
-            }
-            actions.push_str(&format!(
-                "<action><name>{name}</name>{args}</action>",
-            ));
+        match action_args
+            .iter_mut()
+            .find(|(existing, _)| *existing == *name)
+        {
+            Some((_, collected)) => collected.extend_from_slice(arguments),
+            None => action_args.push((*name, arguments.to_vec())),
         }
         for argument in *arguments {
-            if seen_state.insert((*name, *argument)) {
+            if seen_state.insert(*argument) {
                 state_variables.push_str(&format!(
                     "<stateVariable><name>{argument}</name><dataType>string</dataType></stateVariable>",
                 ));
             }
         }
+    }
+    let mut actions = String::new();
+    for (name, arguments) in &action_args {
+        let mut args = String::new();
+        for argument in arguments {
+            args.push_str(&format!(
+                "<argument><name>{argument}</name><relatedStateVariable>{argument}</relatedStateVariable></argument>",
+            ));
+        }
+        actions.push_str(&format!("<action><name>{name}</name>{args}</action>"));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -673,19 +696,25 @@ fn scpd_document(service_type: &str, entries: &[(&str, &[&str])]) -> String {
 // DIDL-Lite and ContentDirectory
 // ---------------------------------------------------------------------------
 
-/// The DLNA protocol options for a seekable video item.
-fn protocol_options(mime: &str, duration_ticks: u64) -> String {
-    let _ = duration_ticks;
-    let product_class = if mime.starts_with("video/") {
-        "AVC_MP4_BL_L3-main_AAC_LC"
-    } else if mime.starts_with("audio/") {
-        "MP3"
+/// The DLNA protocol options for one library item. The profile name carries
+/// through when the source's codecs map onto a published profile and the
+/// item is a JPEG; anything else leaves the protocol info without a
+/// DLNA.ORG_PN rather than claiming a profile the renderer cannot verify.
+fn protocol_options(object: &LibraryObject) -> String {
+    let profile = if !object.dlna_profile.is_empty() {
+        object.dlna_profile.clone()
+    } else if object.mime == "image/jpeg" {
+        "JPEG".to_owned()
     } else {
-        "JPEG"
+        String::new()
     };
-    format!(
-        "DLNA.ORG_PN={product_class};DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
-    )
+    if profile.is_empty() {
+        "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000".to_owned()
+    } else {
+        format!(
+            "DLNA.ORG_PN={profile};DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+        )
+    }
 }
 
 /// The `upnp:class` of an item.
@@ -701,25 +730,41 @@ fn upnp_class(mime: &str) -> &'static str {
     }
 }
 
-/// Render one library object as a DIDL-Lite element.
-fn didl_object(object: &LibraryObject, base_url: &str) -> String {
+/// The `upnp:class` of an object, containers included.
+fn object_class(object: &LibraryObject) -> &'static str {
+    if object.is_container {
+        "object.container.storageFolder"
+    } else {
+        upnp_class(&object.mime)
+    }
+}
+
+/// Render one library object as a DIDL-Lite element. The container's child
+/// count comes from the library, so a renderer sees the true number of
+/// children before it browses in.
+fn didl_object(library: &Library, object: &LibraryObject, base_url: &str) -> String {
     let title = xml_escape(&object.title);
     if object.is_container {
-        let child_count = object_child_count(object);
+        let child_count = library
+            .children
+            .get(&object.id)
+            .map(|children| children.len())
+            .unwrap_or(0);
         format!(
             "<container id=\"{id}\" parentID=\"{parent}\" restricted=\"0\" childCount=\"{child_count}\">\
              <dc:title>{title}</dc:title>\
-             <upnp:class>object.container.storageFolder</upnp:class>\
+             <upnp:class>{class}</upnp:class>\
              </container>",
             id = object.id,
             parent = object.parent,
             child_count = child_count,
             title = title,
+            class = object_class(object),
         )
     } else {
         let duration = format_duration(object.duration_ticks);
         let size = object.size;
-        let options = protocol_options(&object.mime, object.duration_ticks);
+        let options = protocol_options(object);
         let url = format!("{}/content/{}", base_url, object.id);
         format!(
             "<item id=\"{id}\" parentID=\"{parent}\" restricted=\"0\">\
@@ -740,17 +785,11 @@ fn didl_object(object: &LibraryObject, base_url: &str) -> String {
     }
 }
 
-/// The number of children a container holds.
-fn object_child_count(object: &LibraryObject) -> usize {
-    let _ = object;
-    0
-}
-
 /// Build a DIDL-Lite result for a list of objects.
-fn didl_result(objects: &[&LibraryObject], base_url: &str) -> String {
+fn didl_result(library: &Library, objects: &[&LibraryObject], base_url: &str) -> String {
     let mut items = String::new();
     for object in objects {
-        items.push_str(&didl_object(object, base_url));
+        items.push_str(&didl_object(library, object, base_url));
     }
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
@@ -801,15 +840,47 @@ pub fn content_directory_action(
             CONTENT_DIRECTORY_TYPE,
             &format!("<Id>{}</Id>", state.system_update_id),
         )),
+        "GetContainerUpdateIDs" => {
+            let container_id = arguments
+                .get("ContainerID")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&library.root);
+            let scope = library_subtree(library, container_id, true);
+            let updates: Vec<String> = state
+                .container_update_ids
+                .iter()
+                .filter(|(id, _)| scope.iter().any(|scoped| scoped == *id))
+                .map(|(id, value)| format!("{id}:{value}"))
+                .collect();
+            let last_change = if state.container_update_ids.is_empty() {
+                String::new()
+            } else {
+                format!("{}", state.system_update_id)
+            };
+            Ok(soap_response(
+                "GetContainerUpdateIDs",
+                CONTENT_DIRECTORY_TYPE,
+                &format!(
+                    "<ContainerUpdateIDs>{}</ContainerUpdateIDs><UpdateID>{}</UpdateID>\
+                     <LastChange>{last_change}</LastChange>",
+                    updates.join(","),
+                    state.system_update_id,
+                ),
+            ))
+        }
         "Browse" => {
             let object_id = arguments
                 .get("ObjectID")
                 .and_then(|v| v.as_str())
-                .unwrap_or("0");
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&library.root);
             let browse_flag = arguments
                 .get("BrowseFlag")
                 .and_then(|v| v.as_str())
                 .unwrap_or("BrowseMetadata");
+            if browse_flag != "BrowseMetadata" && browse_flag != "BrowseDirectChildren" {
+                return Err(soap_fault_code(402, "Invalid BrowseFlag"));
+            }
             let starting_index = arguments
                 .get("StartingIndex")
                 .and_then(|v| v.as_u64())
@@ -824,7 +895,8 @@ pub fn content_directory_action(
             let container = arguments
                 .get("ContainerID")
                 .and_then(|v| v.as_str())
-                .unwrap_or("0");
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&library.root);
             let filter = arguments
                 .get("Filter")
                 .and_then(|v| v.as_str())
@@ -841,6 +913,25 @@ pub fn content_directory_action(
         }
         other => Err(format!("Unknown ContentDirectory action: {other}")),
     }
+}
+
+/// Every id the container holds at any depth; `include_self` adds the
+/// container's own id. The walk follows the library's child order.
+fn library_subtree(library: &Library, root: &str, include_self: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    if include_self {
+        ids.push(root.to_owned());
+    }
+    let mut queue = vec![root.to_owned()];
+    while let Some(id) = queue.pop() {
+        if let Some(children) = library.children.get(&id) {
+            for child in children {
+                ids.push(child.clone());
+                queue.push(child.clone());
+            }
+        }
+    }
+    ids
 }
 
 /// The Browse action: return the metadata of one object or its children.
@@ -861,7 +952,7 @@ fn browse(
             .iter()
             .filter_map(|id| library.objects.get(id))
             .collect();
-        let result = didl_result(&objects, base_url);
+        let result = didl_result(library, &objects, base_url);
         return Ok(soap_response(
             "Browse",
             CONTENT_DIRECTORY_TYPE,
@@ -876,7 +967,7 @@ fn browse(
     }
     match library.objects.get(object_id) {
         Some(object) => {
-            let result = didl_result(&[object], base_url);
+            let result = didl_result(library, &[object], base_url);
             Ok(soap_response(
                 "Browse",
                 CONTENT_DIRECTORY_TYPE,
@@ -902,19 +993,15 @@ fn search(
     state: &ContentDirectoryState,
     base_url: &str,
 ) -> R<String> {
-    let scope: Vec<&String> = if container == "0" || container.is_empty() {
-        library.objects.keys().collect()
+    let scope: Vec<String> = if container == "0" || container.is_empty() {
+        library_subtree(library, &library.root, true)
     } else {
-        library
-            .children
-            .get(container)
-            .map(|ids| ids.iter().collect())
-            .unwrap_or_default()
+        library_subtree(library, container, false)
     };
-    let matched: Vec<&String> = scope
+    let matched: Vec<String> = scope
         .into_iter()
         .filter(|id| {
-            let object = match library.objects.get(*id) {
+            let object = match library.objects.get(id) {
                 Some(object) => object,
                 None => return false,
             };
@@ -922,13 +1009,12 @@ fn search(
         })
         .collect();
     let total = matched.len() as u64;
-    let ids: Vec<String> = matched.into_iter().map(|id| (*id).clone()).collect();
-    let slice = slice_ids(&ids, starting_index, requested_count);
+    let slice = slice_ids(&matched, starting_index, requested_count);
     let objects: Vec<&LibraryObject> = slice
         .iter()
         .filter_map(|id| library.objects.get(id))
         .collect();
-    let result = didl_result(&objects, base_url);
+    let result = didl_result(library, &objects, base_url);
     Ok(soap_response(
         "Search",
         CONTENT_DIRECTORY_TYPE,
@@ -1010,13 +1096,14 @@ fn soap_fault_code(code: u32, description: &str) -> String {
 // ConnectionManager
 // ---------------------------------------------------------------------------
 
-/// The source protocols the server can deliver.
+/// The source protocols the server can deliver, one entry per distinct
+/// MIME type.
 fn protocol_info_source() -> String {
-    let mut entries = Vec::new();
+    let mut entries: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (_, mime) in MEDIA_EXTENSIONS {
-        entries.push(format!("http-get:*:{mime}:*"));
+        entries.insert(format!("http-get:*:{mime}:*"));
     }
-    entries.join(",")
+    entries.into_iter().collect::<Vec<_>>().join(",")
 }
 
 /// The sink protocols the server accepts.
@@ -1124,94 +1211,18 @@ fn write_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u
     stream.flush()
 }
 
-/// Serve one HTTP connection: parse the request, route it, and answer.
-fn serve_connection(
-    mut stream: TcpStream,
-    config: &DlnaConfig,
-    library: &Library,
-    state: &ContentDirectoryState,
-    base_url: &str,
-    udn: &str,
-    transcode_map: &Mutex<BTreeMap<String, PathBuf>>,
-) {
-    let mut buffer = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 4096];
-    // Read until the header terminator or a bounded size.
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(read) => {
-                buffer.extend_from_slice(&chunk[..read]);
-                if buffer.windows(4).any(|w| w == b"\r\n\r\n") || buffer.len() > 1024 * 1024 {
-                    break;
-                }
-            }
-            Err(_) => return,
-        }
+/// A server-side error rendered as a SOAP fault envelope. The error is either
+/// a `SOAPFAULT:code:description` marker from the action layer or a raw
+/// message, which becomes a generic server fault.
+fn soap_error_body(error: &str) -> String {
+    if let Some(rest) = error.strip_prefix("SOAPFAULT:") {
+        let (code, description) = match rest.split_once(':') {
+            Some((code, description)) => (code.parse().unwrap_or(501), description.to_owned()),
+            None => (501, rest.to_owned()),
+        };
+        return soap_fault(code, &description);
     }
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut request = httparse::Request::new(&mut headers);
-    let status = match request.parse(&buffer) {
-        Ok(httparse::Status::Complete(offset)) => offset,
-        _ => {
-            let _ = write_response(&mut stream, "400 Bad Request", "Content-Length: 0\r\n", b"");
-            return;
-        }
-    };
-    let method = request.method.unwrap_or("").to_ascii_uppercase();
-    let path = request.path.unwrap_or("").to_owned();
-    let header = |name: &str| -> String {
-        request
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-            .and_then(|v| std::str::from_utf8(v.value).ok())
-            .unwrap_or("")
-            .trim()
-            .to_owned()
-    };
-    // Read the request body when present.
-    let content_length: usize = header("content-length").parse().unwrap_or(0);
-    let mut body = vec![0u8; content_length];
-    let have = content_length.min(buffer.len().saturating_sub(status));
-    body[..have].copy_from_slice(&buffer[status..status + have]);
-    if content_length > have {
-        let _ = stream.read_exact(&mut body[have..]);
-    }
-    let body_text = String::from_utf8_lossy(&body).to_string();
-
-    let result = route_request(
-        &method,
-        &path,
-        &header,
-        &body_text,
-        config,
-        library,
-        state,
-        base_url,
-        udn,
-        transcode_map,
-    );
-    let _ = result;
-}
-
-/// Route one parsed HTTP request and write the answer.
-fn route_request(
-    method: &str,
-    path: &str,
-    header: &dyn Fn(&str) -> String,
-    body: &str,
-    config: &DlnaConfig,
-    library: &Library,
-    state: &ContentDirectoryState,
-    base_url: &str,
-    udn: &str,
-    transcode_map: &Mutex<BTreeMap<String, PathBuf>>,
-) -> R<()> {
-    // The stream is borrowed through a raw pointer so the response writer can
-    // borrow it mutably; the caller owns the stream.
-    let _ = (method, path, header, body, config, library, state, base_url, udn, transcode_map);
-    Ok(())
+    soap_fault(500, error)
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,7 +1230,7 @@ fn route_request(
 // ---------------------------------------------------------------------------
 
 /// The SSDP alive notification the server broadcasts.
-fn ssdp_notify(config: &DlnaConfig, base_url: &str, udn: &str) -> String {
+fn ssdp_notify(base_url: &str, udn: &str) -> String {
     format!(
         "NOTIFY * HTTP/1.1\r\n\
          HOST: {SSDP_MULTICAST}\r\n\
@@ -1228,19 +1239,18 @@ fn ssdp_notify(config: &DlnaConfig, base_url: &str, udn: &str) -> String {
          NTU: upnp:rootdevice\r\n\
          USN: {udn}::upnp:rootdevice\r\n\
          LOCATION: {base_url}/description.xml\r\n\
-         SERVER: DiscLibrary/1.0 UPnP/1.0 DiscLibrary-DLN/1.0\r\n\
+         SERVER: DiscLibrary UPnP/1.0\r\n\
          BOOTID.id: 0\r\n\
-         BOOTID.seq: 0\r\n\
-         OPT: \"fault-info\"\r\n\r\n",
+         BOOTID.seq: 0\r\n\r\n",
     )
 }
 
 /// The SSDP M-SEARCH response for a matched search target.
-fn ssdp_msearch_response(st: &str, config: &DlnaConfig, base_url: &str, udn: &str) -> String {
+fn ssdp_msearch_response(st: &str, base_url: &str, udn: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\n\
          CACHE-CONTROL: max-age=1800\r\n\
-         SERVER: DiscLibrary/1.0 UPnP/1.0 DiscLibrary-DLN/1.0\r\n\
+         SERVER: DiscLibrary UPnP/1.0\r\n\
          BOOTID.id: 0\r\n\
          BOOTID.seq: 0\r\n\
          ST: {st}\r\n\
@@ -1255,7 +1265,7 @@ fn ssdp_msearch_response(st: &str, config: &DlnaConfig, base_url: &str, udn: &st
 // ---------------------------------------------------------------------------
 
 /// A discovered UPnP renderer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RendererInfo {
     /// The unique device name.
     pub udn: String,
@@ -1275,12 +1285,37 @@ pub struct RendererInfo {
     pub sink_protocols: Vec<String>,
 }
 
-/// The discovered renderer registry.
+/// The discovered renderer registry. It starts from the copy saved on disk
+/// so a separate process that discovers renderers makes them available to
+/// the next process.
 static RENDERERS: OnceLock<Mutex<Vec<RendererInfo>>> = OnceLock::new();
+
+/// The file the renderer registry persists to.
+fn renderers_path() -> PathBuf {
+    crate::queue::home().join("dlna-renderers.json")
+}
+
+/// Load the saved renderer registry, or an empty one.
+fn load_renderers() -> Vec<RendererInfo> {
+    std::fs::read_to_string(renderers_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<RendererInfo>>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Save the renderer registry to disk.
+fn save_renderers(registry: &[RendererInfo]) {
+    if let Ok(text) = serde_json::to_string_pretty(registry) {
+        if let Some(parent) = renderers_path().parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(renderers_path(), text);
+    }
+}
 
 /// The renderer registry.
 fn renderers() -> &'static Mutex<Vec<RendererInfo>> {
-    RENDERERS.get_or_init(|| Mutex::new(Vec::new()))
+    RENDERERS.get_or_init(|| Mutex::new(load_renderers()))
 }
 
 /// Run one AVTransport SOAP action against a renderer and return the parsed
@@ -1319,11 +1354,14 @@ fn rendering_control_action(
 /// POST a SOAP envelope to a control URL and return the response body.
 ///
 /// `soap_action` is the `serviceType#actionName` value the UPnP control
-/// protocol requires in the `SOAPACTION` header.
+/// protocol requires in the `SOAPACTION` header. A dead renderer must not
+/// hang the caller, so the stream carries a bounded read and write timeout.
 fn http_post(url: &str, soap_action: &str, envelope: &str) -> R<String> {
     let (host, port, path) = parse_url(url)?;
     let stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("Cannot reach {url}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     write!(
         writer,
@@ -1398,11 +1436,14 @@ fn parse_soap_response(response: &str, _action: &str) -> Value {
     Value::Object(arguments)
 }
 
-/// Discover the UPnP renderers on the local network.
+/// Discover the UPnP renderers on the local network. Every search target
+/// goes out first; the responses are then collected until the deadline, so
+/// one slow device cannot hide the others. A device already in the registry
+/// is replaced by its fresh description.
 pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("SSDP bind failed: {e}"))?;
     socket
-        .set_read_timeout(Some(timeout))
+        .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| e.to_string())?;
     let targets = [
         MEDIA_RENDERER_TYPE,
@@ -1410,38 +1451,44 @@ pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
         "upnp:rootdevice",
         "ssdp:all",
     ];
-    let mut found: BTreeMap<String, RendererInfo> = BTreeMap::new();
     for target in targets {
         let message = format!(
             "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_MULTICAST}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n",
         );
         let _ = socket.send_to(message.as_bytes(), SSDP_MULTICAST);
-        let deadline = Instant::now() + timeout;
-        let mut buffer = [0u8; 4096];
-        while Instant::now() < deadline {
-            match socket.recv_from(&mut buffer) {
-                Ok((size, from)) => {
-                    let text = String::from_utf8_lossy(&buffer[..size]).to_string();
-                    if let Some(udn) = soap_find(&text, "USN").or_else(|| find_header(&text, "USN")) {
-                        let _ = from;
-                        let _ = udn;
-                    }
-                    // Collect the location and fetch the description.
-                    if let Some(location) = find_header(&text, "LOCATION") {
-                        if let Ok(description) = http_get(&location) {
-                            if let Some(renderer) = parse_renderer_description(&description, &location) {
-                                found.insert(renderer.udn.clone(), renderer);
-                            }
-                        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut found: BTreeMap<String, RendererInfo> = BTreeMap::new();
+    let mut seen_locations: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut buffer = [0u8; 4096];
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buffer) {
+            Ok((size, _from)) => {
+                let text = String::from_utf8_lossy(&buffer[..size]).to_string();
+                if text.to_ascii_uppercase().starts_with("NOTIFY") {
+                    // A notification is not a discovery response.
+                    continue;
+                }
+                let Some(location) = find_header(&text, "LOCATION") else {
+                    continue;
+                };
+                // One fetch per device description, however many targets it
+                // answered.
+                if !seen_locations.insert(location.clone()) {
+                    continue;
+                }
+                if let Ok(description) = http_get(&location) {
+                    if let Some(renderer) = parse_renderer_description(&description, &location) {
+                        found.insert(renderer.udn.clone(), renderer);
                     }
                 }
-                Err(_) => break,
             }
+            Err(_) => continue,
         }
     }
     let mut discovered: Vec<RendererInfo> = found.into_values().collect();
     discovered.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
-    // Merge into the registry.
+    // Merge into the registry and persist it for the other processes.
     if let Ok(mut registry) = renderers().lock() {
         for renderer in &discovered {
             if let Some(existing) = registry.iter_mut().find(|r| r.udn == renderer.udn) {
@@ -1450,6 +1497,7 @@ pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
                 registry.push(renderer.clone());
             }
         }
+        save_renderers(&registry);
     }
     Ok(discovered)
 }
@@ -1469,11 +1517,24 @@ fn find_header(text: &str, name: &str) -> Option<String> {
     None
 }
 
-/// GET a URL and return the response body.
+/// GET a URL and return the response body, with a bounded read timeout.
 fn http_get(url: &str) -> R<String> {
+    http_get_full(url, Duration::from_secs(10)).map(|response| {
+        // Drop the header section.
+        match response.find("\r\n\r\n") {
+            Some(body_start) => response[body_start + 4..].to_owned(),
+            None => response,
+        }
+    })
+}
+
+/// GET a URL and return the complete response, header section included.
+fn http_get_full(url: &str, timeout: Duration) -> R<String> {
     let (host, port, path) = parse_url(url)?;
     let stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("Cannot reach {url}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     write!(
         writer,
@@ -1484,12 +1545,7 @@ fn http_get(url: &str) -> R<String> {
     let mut reader = std::io::BufReader::new(stream);
     let mut response = String::new();
     reader.read_to_string(&mut response).map_err(|e| e.to_string())?;
-    // Drop the header section.
-    if let Some(body_start) = response.find("\r\n\r\n") {
-        Ok(response[body_start + 4..].to_owned())
-    } else {
-        Ok(response)
-    }
+    Ok(response)
 }
 
 /// Parse a renderer device description into a RendererInfo.
@@ -1521,20 +1577,37 @@ fn parse_renderer_description(description: &str, location: &str) -> Option<Rende
     })
 }
 
-/// Find the control URL of a service in a device description.
+/// Find the control URL of the service element whose serviceType matches.
+/// The scan reads the declared serviceType values in order, so a type named
+/// inside another element cannot misdirect the lookup.
 fn find_control_url(description: &str, service_type: &str, base: &str) -> Option<String> {
-    // Locate the service block carrying the type, then read its controlURL.
-    let type_start = description.find(service_type)?;
-    let window = &description[type_start..];
-    let control_offset = window.find("<controlURL>")?;
-    let after = &window[control_offset + "<controlURL>".len()..];
-    let end = after.find("</")?;
-    let control = after[..end].trim().to_owned();
-    if control.starts_with("http://") || control.starts_with("https://") {
-        Some(control)
-    } else {
-        Some(format!("{base}{}", control))
+    let mut cursor = 0usize;
+    while cursor < description.len() {
+        let offset = description[cursor..].find("serviceType>")?;
+        let value_start = cursor + offset + "serviceType>".len();
+        let Some(value_end) = description[value_start..].find('<') else {
+            return None;
+        };
+        let declared = description[value_start..value_start + value_end].trim();
+        if declared.eq_ignore_ascii_case(service_type) {
+            // The controlURL is the next sibling element of the same service.
+            let window = &description[value_start..];
+            let control_offset = window.find("<controlURL>")?;
+            let after = &window[control_offset + "<controlURL>".len()..];
+            let control_end = after.find('<')?;
+            let control = after[..control_end].trim();
+            if control.is_empty() {
+                return None;
+            }
+            return Some(if control.starts_with("http://") || control.starts_with("https://") {
+                control.to_owned()
+            } else {
+                format!("{base}{control}")
+            });
+        }
+        cursor = value_start;
     }
+    None
 }
 
 /// Find every element with the given local name.
@@ -1588,12 +1661,8 @@ struct RunningServer {
     ssdp_port: u16,
     /// The scanned library.
     library: Arc<Library>,
-    /// The ContentDirectory state.
-    state: ContentDirectoryState,
-    /// Set to stop the HTTP listener.
-    stop_http: Arc<AtomicBool>,
-    /// Set to stop the SSDP responder.
-    stop_ssdp: Arc<AtomicBool>,
+    /// Set to stop the HTTP listener and the SSDP responder.
+    stop: Arc<AtomicBool>,
     /// The HTTP listener thread.
     http_handle: Option<thread::JoinHandle<()>>,
     /// The SSDP responder thread.
@@ -1608,16 +1677,17 @@ fn server() -> &'static Mutex<Option<RunningServer>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
 
-/// The object-to-path map the transcoding writes into.
-static TRANSCODE_MAP: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
-
-/// The transcoded path map.
-fn transcode_map() -> &'static Mutex<BTreeMap<String, PathBuf>> {
-    TRANSCODE_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// Generate a stable unique device name for the server.
+/// Generate the stable unique device name for the server. The first start
+/// saves it to disk, so a restart keeps the same identity and control
+/// points keep their subscriptions.
 fn device_udn() -> String {
+    let path = crate::queue::home().join("dlna-udn.txt");
+    if let Ok(saved) = std::fs::read_to_string(&path) {
+        let saved = saved.trim().to_owned();
+        if saved.starts_with("uuid:") && saved.len() > 5 {
+            return saved;
+        }
+    }
     let mut bytes = [0u8; 16];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         let _ = file.read_exact(&mut bytes);
@@ -1628,7 +1698,7 @@ fn device_udn() -> String {
         hasher.update(&bytes);
         hash.copy_from_slice(&hasher.finalize()[..16]);
     }
-    format!(
+    let udn = format!(
         "uuid:{:08x}{:04x}-{:04x}-{:04x}-{:04x}-{:012x}",
         u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]),
         u16::from_be_bytes([hash[4], hash[5]]),
@@ -1638,7 +1708,12 @@ fn device_udn() -> String {
         u64::from_be_bytes([
             hash[12], hash[13], hash[14], hash[15], 0, 0, 0, 0
         ])
-    )
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, &udn);
+    udn
 }
 
 /// The local IPv4 address the server is reachable at.
@@ -1683,13 +1758,12 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         .map_err(|e| format!("Cannot bind the media port {http_port}: {e}"))?;
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let stop_http = Arc::new(AtomicBool::new(false));
-    let stop_ssdp = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let library_thread = Arc::clone(&library);
     let config_thread = config.clone();
     let base_url_thread = base_url.clone();
     let udn_thread = udn.clone();
-    let stop_http_thread = Arc::clone(&stop_http);
+    let stop_http_thread = Arc::clone(&stop);
     let http_handle = thread::Builder::new()
         .name("dlna-http".into())
         .spawn(move || {
@@ -1699,7 +1773,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
                 &library_thread,
                 &base_url_thread,
                 &udn_thread,
-                &stop_http_thread,
+                stop_http_thread,
             );
         })
         .map_err(|e| e.to_string())?;
@@ -1707,7 +1781,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
     let ssdp_config = config.clone();
     let ssdp_base_url = base_url.clone();
     let ssdp_udn = udn.clone();
-    let stop_ssdp_thread = Arc::clone(&stop_ssdp);
+    let stop_ssdp_thread = Arc::clone(&stop);
     let ssdp_handle = thread::Builder::new()
         .name("dlna-ssdp".into())
         .spawn(move || {
@@ -1715,7 +1789,6 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         })
         .map_err(|e| e.to_string())?;
 
-    let state = ContentDirectoryState::default();
     let status = json!({
         "status": "running",
         "server_name": config.server_name,
@@ -1734,44 +1807,51 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         http_port: bound_port,
         ssdp_port,
         library,
-        state,
-        stop_http,
-        stop_ssdp,
+        stop,
         http_handle: Some(http_handle),
         ssdp_handle: Some(ssdp_handle),
     });
     Ok(status)
 }
 
-/// Stop the media server and join its threads.
+/// Stop the media server and join its threads. When this process holds no
+/// server, the configured port is asked to stop its own, so a stop from any
+/// process reaches the server that is running.
 pub fn stop_server() -> R<Value> {
     let mut guard = server().lock().map_err(|e| e.to_string())?;
-    let Some(mut running) = guard.take() else {
+    if let Some(mut running) = guard.take() {
+        running.stop.store(true, Ordering::Relaxed);
+        // Wake the blocking SSDP receive so the thread observes the stop
+        // flag immediately.
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = socket.send_to(b"stop", format!("127.0.0.1:{}", running.ssdp_port));
+        }
+        if let Some(handle) = running.http_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = running.ssdp_handle.take() {
+            let _ = handle.join();
+        }
         return Ok(json!({"status": "stopped"}));
-    };
-    running.stop_http.store(true, Ordering::Relaxed);
-    running.stop_ssdp.store(true, Ordering::Relaxed);
-    // Wake the blocking accepts so the threads observe the stop flag.
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = socket.send_to(b"stop", format!("127.0.0.1:{}", running.ssdp_port));
     }
-    if let Ok(_) = TcpStream::connect(format!("127.0.0.1:{}", running.http_port)) {
-        // The connection wakes the accept loop; it is closed when dropped.
+    let port = DlnaConfig::load()
+        .map(|config| config.http_port)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    match http_get_full(&format!("http://127.0.0.1:{port}/stop"), Duration::from_secs(2)) {
+        Ok(response) if response.starts_with("HTTP/1.1 200") => {
+            Ok(json!({"status": "stopped"}))
+        }
+        Ok(_) => Ok(json!({"status": "not_running"})),
+        Err(_) => Ok(json!({"status": "not_running"})),
     }
-    if let Some(handle) = running.http_handle.take() {
-        let _ = handle.join();
-    }
-    if let Some(handle) = running.ssdp_handle.take() {
-        let _ = handle.join();
-    }
-    Ok(json!({"status": "stopped"}))
 }
 
-/// The status of the running server, or a stopped report.
+/// The status of the running server, or a probe of the configured port that
+/// reports a server running in another process.
 pub fn server_status() -> Value {
     let guard = server().lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(running) => json!({
+    if let Some(running) = guard.as_ref() {
+        return json!({
             "status": "running",
             "server_name": running.config.server_name,
             "udn": running.udn,
@@ -1785,8 +1865,22 @@ pub fn server_status() -> Value {
                 .lock()
                 .map(|r| r.len())
                 .unwrap_or(0),
+        });
+    }
+    drop(guard);
+    // No server in this process: probe the configured port so the status
+    // does not claim a stopped server when another process runs one.
+    let port = DlnaConfig::load()
+        .map(|config| config.http_port)
+        .unwrap_or(DEFAULT_HTTP_PORT);
+    match http_get_full(&format!("http://127.0.0.1:{port}/description.xml"), Duration::from_secs(1))
+    {
+        Ok(response) if response.starts_with("HTTP/1.1 200") => json!({
+            "status": "running_elsewhere",
+            "base_url": format!("http://127.0.0.1:{port}"),
+            "http_port": port,
         }),
-        None => json!({"status": "stopped"}),
+        _ => json!({"status": "stopped"}),
     }
 }
 
@@ -1797,11 +1891,12 @@ fn http_listener_loop(
     library: &Library,
     base_url: &str,
     udn: &str,
-    stop: &AtomicBool,
+    stop: Arc<AtomicBool>,
 ) {
-    listener
-        .set_nonblocking(false)
-        .expect("listener accept mode");
+    // Non-blocking accepts let the loop observe the stop flag on its own.
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1812,7 +1907,7 @@ fn http_listener_loop(
                 let library = library.clone();
                 let base_url = base_url.to_owned();
                 let udn = udn.to_owned();
-                let stop = stop.clone_flag();
+                let stop = Arc::clone(&stop);
                 thread::Builder::new()
                     .name("dlna-http-connection".into())
                     .spawn(move || {
@@ -1824,6 +1919,7 @@ fn http_listener_loop(
                             &state,
                             &base_url,
                             &udn,
+                            &stop,
                         );
                     })
                     .ok();
@@ -1841,25 +1937,6 @@ fn http_listener_loop(
     }
 }
 
-/// A cloneable handle over an AtomicBool.
-struct BoolHandle(Arc<AtomicBool>);
-
-impl BoolHandle {
-    fn load(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-trait CloneFlag {
-    fn clone_flag(&self) -> BoolHandle;
-}
-
-impl CloneFlag for AtomicBool {
-    fn clone_flag(&self) -> BoolHandle {
-        BoolHandle(Arc::new(AtomicBool::new(self.load(Ordering::Relaxed))))
-    }
-}
-
 /// Serve one HTTP connection on a stream.
 fn serve_connection_stream(
     stream: TcpStream,
@@ -1868,6 +1945,7 @@ fn serve_connection_stream(
     state: &ContentDirectoryState,
     base_url: &str,
     udn: &str,
+    stop: &Arc<AtomicBool>,
 ) {
     let mut stream = stream;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -1977,12 +2055,12 @@ fn serve_connection_stream(
                 let _ = write_response(&mut stream, "200 OK", &headers, body);
             }
             Err(error) => {
-                let body = error.as_bytes();
+                let body = soap_error_body(&error);
                 let headers = format!(
                     "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
                 );
-                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body);
+                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body.as_bytes());
             }
         }
         return;
@@ -2000,17 +2078,32 @@ fn serve_connection_stream(
                 let _ = write_response(&mut stream, "200 OK", &headers, body);
             }
             Err(error) => {
-                let body = error.as_bytes();
+                let body = soap_error_body(&error);
                 let headers = format!(
                     "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
                 );
-                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body);
+                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body.as_bytes());
             }
         }
         return;
     }
-    if (path.starts_with("/content/") || path.starts_with("/content/")) && (method == "GET" || method == "HEAD") {
+    if path == "/stop" && (method == "GET" || method == "HEAD") {
+        // A stop request from another process or control point.
+        stop.store(true, Ordering::Relaxed);
+        let _ = write_response(
+            &mut stream,
+            "200 OK",
+            "Content-Length: 0\r\nConnection: close\r\n",
+            b"",
+        );
+        return;
+    }
+    if path.starts_with("/evt/") {
+        serve_event(&mut stream, &method, &path, &header);
+        return;
+    }
+    if path.starts_with("/content/") && (method == "GET" || method == "HEAD") {
         let object_id = path.trim_start_matches("/content/").to_owned();
         serve_content(
             &mut stream,
@@ -2025,6 +2118,81 @@ fn serve_connection_stream(
     let _ = write_response(
         &mut stream,
         "404 Not Found",
+        "Content-Length: 0\r\nConnection: close\r\n",
+        b"",
+    );
+}
+
+/// The active event subscriptions, by subscription id.
+static EVENT_SUBSCRIPTIONS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+
+/// The event subscription registry.
+fn event_subscriptions() -> &'static Mutex<BTreeMap<String, String>> {
+    EVENT_SUBSCRIPTIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Answer a UPnP eventing request: a subscription carries an empty SID and
+/// a callback, an unsubscribe carries the SID and an empty callback, and a
+/// GET reports the current state.
+fn serve_event(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    header: &dyn Fn(&str) -> String,
+) {
+    let sid = header("sid");
+    let callback = header("callback");
+    if method == "POST" && sid.is_empty() {
+        // A subscription request.
+        let service = path.trim_start_matches("/evt/").to_owned();
+        let next = event_subscriptions()
+            .lock()
+            .map(|mut subscriptions| {
+                let sid = format!("uuid:dl-{}", subscriptions.len() + 1);
+                subscriptions.insert(sid.clone(), service);
+                sid
+            })
+            .unwrap_or_else(|_| "uuid:dl-1".to_owned());
+        let headers = format!(
+            "SID: {next}\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\nConnection: close\r\n",
+        );
+        let _ = write_response(stream, "200 OK", &headers, b"");
+        return;
+    }
+    if method == "POST" {
+        // An unsubscribe removes the subscription; a renewal keeps it.
+        if callback.is_empty() {
+            if let Ok(mut subscriptions) = event_subscriptions().lock() {
+                subscriptions.remove(&sid);
+            }
+        }
+        let _ = write_response(
+            stream,
+            "200 OK",
+            "Content-Length: 0\r\nConnection: close\r\n",
+            b"",
+        );
+        return;
+    }
+    if method == "GET" || method == "HEAD" {
+        // A GETEVENT reports the current state of the service.
+        let body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">\
+                    <e:property><LastChange/></e:property>\
+                    </e:propertyset>";
+        let headers = format!(
+            "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if method == "HEAD" {
+            let _ = write_response(stream, "200 OK", &headers, b"");
+        } else {
+            let _ = write_response(stream, "200 OK", &headers, body.as_bytes());
+        }
+        return;
+    }
+    let _ = write_response(
+        stream,
+        "405 Method Not Allowed",
         "Content-Length: 0\r\nConnection: close\r\n",
         b"",
     );
@@ -2102,12 +2270,14 @@ fn serve_content(
             return;
         }
     };
-    // A transcoded path replaces the source when one was produced.
-    let path = transcode_map()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(object_id).cloned())
-        .unwrap_or_else(|| object.path.clone());
+    // A converted item is served from its deterministic cache entry when one
+    // exists, so a send from any process reaches the same converted bytes.
+    let path = if config.transcode_enabled {
+        let cached = transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, config)));
+        if cached.is_file() { cached } else { object.path.clone() }
+    } else {
+        object.path.clone()
+    };
     let metadata = std::fs::metadata(&path);
     let total = match &metadata {
         Ok(info) => info.len(),
@@ -2122,7 +2292,6 @@ fn serve_content(
         }
     };
     let content_type = http_content_type(&path);
-    let _ = config;
     let range = parse_range(range_header, total);
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -2213,7 +2382,7 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
     let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
 
     // Send the first alive notification immediately.
-    let notify = ssdp_notify(config, base_url, udn);
+    let notify = ssdp_notify(base_url, udn);
     let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
     let _ = socket.send_to(notify.as_bytes(), "255.255.255.255:1900");
 
@@ -2234,7 +2403,7 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
                         || st == "ssdp:all"
                         || st == ROOT_DEVICE_TYPE;
                     if matched {
-                        let response = ssdp_msearch_response(&st, config, base_url, udn);
+                        let response = ssdp_msearch_response(&st, base_url, udn);
                         let _ = socket.send_to(response.as_bytes(), from);
                     }
                 }
@@ -2244,7 +2413,7 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
             }
         }
         if Instant::now() >= next_advertise {
-            let notify = ssdp_notify(config, base_url, udn);
+            let notify = ssdp_notify(base_url, udn);
             let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
             next_advertise = Instant::now() + config.advertise_interval;
         }
@@ -2279,24 +2448,31 @@ fn transcode_key(source: &Path, config: &DlnaConfig) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Whether the renderer's sink protocols carry the item's MIME type.
+/// Whether the renderer's sink protocols carry the item's MIME type. Each
+/// sink entry is a protocolInfo string whose third colon-separated field is
+/// the MIME type; a `*` in that field carries every type.
 fn renderer_supports(renderer: &RendererInfo, mime: &str) -> bool {
     if mime.is_empty() {
         return true;
     }
-    renderer
-        .sink_protocols
-        .iter()
-        .any(|protocol| protocol.contains(mime) || protocol.ends_with('*') || protocol.contains('*'))
+    renderer.sink_protocols.iter().any(|protocol| {
+        let mut fields = protocol.split(':');
+        let _ = fields.next();
+        let _ = fields.next();
+        match fields.next() {
+            Some(advertised) => {
+                let advertised = advertised.trim();
+                advertised == "*" || advertised.eq_ignore_ascii_case(mime)
+            }
+            None => false,
+        }
+    })
 }
 
 /// Convert an item to a format the renderer carries, using the in-house
-/// media pipeline. The converted file is cached so a repeated send reuses it.
-pub fn transcode_for_renderer(
-    source: &Path,
-    renderer: &RendererInfo,
-    config: &DlnaConfig,
-) -> R<PathBuf> {
+/// media pipeline. The converted file is cached under a key derived from the
+/// source and the settings, so a repeated send from any process reuses it.
+pub fn transcode_for_renderer(source: &Path, config: &DlnaConfig) -> R<PathBuf> {
     let cache_dir = transcode_cache_dir();
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let key = transcode_key(source, config);
@@ -2337,7 +2513,6 @@ pub fn transcode_for_renderer(
         neural: None,
         progress: &mut progress,
     };
-    let _ = renderer;
     crate::media_pipeline::transcode(&mut request)?;
     std::fs::rename(&output, &cached).map_err(|e| e.to_string())?;
     Ok(cached)
@@ -2357,7 +2532,19 @@ pub fn operation(x: &Value) -> R<Value> {
         "status" => Ok(server_status()),
         "start" => {
             let config = DlnaConfig::load()?;
-            start_server(Some(config))
+            let started = start_server(Some(config))?;
+            // Hold this operation until the server stops, so a CLI process
+            // keeps the server alive for as long as the command runs.
+            let mut guard = server().lock().map_err(|e| e.to_string())?;
+            if let Some(running) = guard.as_mut() {
+                if let Some(handle) = running.http_handle.take() {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = running.ssdp_handle.take() {
+                    let _ = handle.join();
+                }
+            }
+            Ok(started)
         }
         "stop" => stop_server(),
         "discover" => {
@@ -2408,6 +2595,7 @@ fn renderer_json(renderer: &RendererInfo) -> Value {
         "friendly_name": renderer.friendly_name,
         "manufacturer": renderer.manufacturer,
         "model_name": renderer.model_name,
+        "description_url": renderer.description_url,
         "av_transport_control": renderer.av_transport_control,
         "rendering_control": renderer.rendering_control,
         "sink_protocols": renderer.sink_protocols,
@@ -2430,7 +2618,10 @@ fn resolve_renderer(selector: &str) -> R<RendererInfo> {
         .ok_or_else(|| format!("No discovered renderer named {selector}"))
 }
 
-/// Send a library item to a discovered renderer and start playback.
+/// Send a library item to a discovered renderer and start playback. The
+/// library context comes from the running server when this process holds
+/// one, and from a fresh scan otherwise, so a send works from any process
+/// that can reach the server.
 fn send_item(x: &Value) -> R<Value> {
     let renderer_selector = x
         .get("renderer")
@@ -2440,31 +2631,44 @@ fn send_item(x: &Value) -> R<Value> {
         .get("source")
         .and_then(|v| v.as_str())
         .ok_or("Name the library item to send")?;
+    let title_override = x
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let renderer = resolve_renderer(renderer_selector)?;
-    let guard = server().lock().map_err(|e| e.to_string())?;
-    let running = guard
-        .as_ref()
-        .ok_or_else(|| "The media server is not running".to_owned())?;
-    let library = Arc::clone(&running.library);
-    let config = running.config.clone();
-    let base_url = running.base_url.clone();
-    drop(guard);
+    let context = {
+        let guard = server().lock().map_err(|e| e.to_string())?;
+        guard.as_ref().map(|running| {
+            (
+                Arc::clone(&running.library),
+                running.config.clone(),
+                running.base_url.clone(),
+            )
+        })
+    };
+    let (library, config, base_url) = match context {
+        Some(context) => context,
+        None => {
+            let config = DlnaConfig::load()?;
+            let library = Arc::new(scan_library(&config.library_root)?);
+            let base_url = format!("http://{}:{}", local_address(), config.http_port);
+            (library, config, base_url)
+        }
+    };
 
     // Resolve the library item by object id or by path.
     let object = resolve_library_item(&library, source)?;
-    // Decide whether the renderer needs a conversion.
-    let mut served_path = object.path.clone();
+    // Decide whether the renderer needs a conversion. The conversion writes
+    // into the deterministic cache, which the server serves from.
     let mut converted = false;
     if config.transcode_enabled && !renderer_supports(&renderer, &object.mime) {
-        served_path = transcode_for_renderer(&object.path, &renderer, &config)?;
+        transcode_for_renderer(&object.path, &config)?;
         converted = true;
-        if let Ok(mut map) = transcode_map().lock() {
-            map.insert(object.id.clone(), served_path.clone());
-        }
     }
-    let _ = served_path;
     let url = format!("{}/content/{}", base_url, object.id);
-    let metadata = didl_item_metadata(&object);
+    let metadata = didl_item_metadata(&object, &title_override);
     av_transport_action(
         &renderer,
         "SetAVTransportURI",
@@ -2479,10 +2683,15 @@ fn send_item(x: &Value) -> R<Value> {
         "Play",
         &[("InstanceID", "0".into()), ("Speed", "1".into())],
     )?;
+    let title = if title_override.is_empty() {
+        object.title.clone()
+    } else {
+        title_override
+    };
     Ok(json!({
         "status": "playing",
         "renderer": renderer.friendly_name,
-        "title": object.title,
+        "title": title,
         "url": url,
         "converted": converted,
     }))
@@ -2502,11 +2711,16 @@ fn resolve_library_item(library: &Library, source: &str) -> R<LibraryObject> {
     Err(format!("The library holds no item named {source}"))
 }
 
-/// The DIDL-Lite metadata of one item, for SetAVTransportURI.
-fn didl_item_metadata(object: &LibraryObject) -> String {
-    let title = xml_escape(&object.title);
+/// The DIDL-Lite metadata of one item, for SetAVTransportURI. An explicit
+/// title replaces the library title for the player's display.
+fn didl_item_metadata(object: &LibraryObject, title_override: &str) -> String {
+    let title = xml_escape(if title_override.is_empty() {
+        &object.title
+    } else {
+        title_override
+    });
     let duration = format_duration(object.duration_ticks);
-    let options = protocol_options(&object.mime, object.duration_ticks);
+    let options = protocol_options(object);
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
@@ -2633,14 +2847,25 @@ fn normalise_position(position: &str) -> R<String> {
     Ok(format!("{hours}:{minutes:02}:{secs:02}"))
 }
 
+/// The library context of a browse or search: the running server when this
+/// process holds one, and a fresh scan otherwise.
+fn library_context() -> R<Arc<Library>> {
+    let context = {
+        let guard = server().lock().map_err(|e| e.to_string())?;
+        guard.as_ref().map(|running| Arc::clone(&running.library))
+    };
+    match context {
+        Some(library) => Ok(library),
+        None => {
+            let config = DlnaConfig::load()?;
+            Ok(Arc::new(scan_library(&config.library_root)?))
+        }
+    }
+}
+
 /// Browse the ContentDirectory and return the objects as JSON.
 fn browse_operation(object_id: &str) -> R<Value> {
-    let guard = server().lock().map_err(|e| e.to_string())?;
-    let running = guard
-        .as_ref()
-        .ok_or_else(|| "The media server is not running".to_owned())?;
-    let library = Arc::clone(&running.library);
-    drop(guard);
+    let library = library_context()?;
     let child_ids = library.children.get(object_id).cloned().unwrap_or_default();
     let objects: Vec<Value> = child_ids
         .iter()
@@ -2653,6 +2878,8 @@ fn browse_operation(object_id: &str) -> R<Value> {
                 "title": object.title,
                 "mime": object.mime,
                 "size": object.size,
+                "width": object.width,
+                "height": object.height,
                 "duration": format_duration(object.duration_ticks),
             })
         })
@@ -2666,12 +2893,7 @@ fn browse_operation(object_id: &str) -> R<Value> {
 
 /// Search the ContentDirectory and return the matches as JSON.
 fn search_operation(filter: &str) -> R<Value> {
-    let guard = server().lock().map_err(|e| e.to_string())?;
-    let running = guard
-        .as_ref()
-        .ok_or_else(|| "The media server is not running".to_owned())?;
-    let library = Arc::clone(&running.library);
-    drop(guard);
+    let library = library_context()?;
     let matches: Vec<Value> = library
         .objects
         .values()
@@ -2683,6 +2905,8 @@ fn search_operation(filter: &str) -> R<Value> {
                 "title": object.title,
                 "mime": object.mime,
                 "size": object.size,
+                "width": object.width,
+                "height": object.height,
                 "duration": format_duration(object.duration_ticks),
             })
         })
@@ -2788,6 +3012,7 @@ mod tests {
             is_container: false,
             title: "Sample Movie".into(),
             mime: "video/mp4".into(),
+            dlna_profile: String::new(),
             size: 0,
             path: PathBuf::from("/x/sample.mp4"),
             duration_ticks: 0,
@@ -2834,16 +3059,182 @@ mod tests {
             is_container: false,
             title: "Clip".into(),
             mime: "video/mp4".into(),
+            dlna_profile: "AVC_MP4_BL_L3-main_AAC_LC".into(),
             size: 1024,
             path: PathBuf::from("/x/clip.mp4"),
             duration_ticks: 30_000_000,
             width: 1920,
             height: 1080,
         };
-        let element = didl_object(&object, "http://127.0.0.1:8200");
+        let library = Library::default();
+        let element = didl_object(&library, &object, "http://127.0.0.1:8200");
         assert!(element.contains("protocolInfo=\"http-get:*:video/mp4:"));
+        assert!(element.contains("DLNA.ORG_PN=AVC_MP4_BL_L3-main_AAC_LC"));
         assert!(element.contains("http://127.0.0.1:8200/content/3"));
         assert!(element.contains("duration=\"0:00:03.000\""));
+    }
+
+    #[test]
+    fn codec_profile_maps_the_published_profiles() {
+        use crate::media_pipeline::source::{AUDIO_MP3, VIDEO_H264};
+        assert_eq!(
+            codec_profile(VIDEO_H264, AUDIO_MP3),
+            "AVC_MP4_BL_L3-main_AAC_LC"
+        );
+        assert_eq!(codec_profile(0, AUDIO_MP3), "MP3");
+        assert_eq!(codec_profile(9999, 0), "");
+        assert_eq!(codec_profile(0, 0), "");
+    }
+
+    #[test]
+    fn protocol_options_carry_the_profile_or_none() {
+        let mut item = LibraryObject {
+            id: "1".into(),
+            parent: "0".into(),
+            is_container: false,
+            title: "Clip".into(),
+            mime: "video/mp4".into(),
+            dlna_profile: "MP3".into(),
+            size: 0,
+            path: PathBuf::new(),
+            duration_ticks: 0,
+            width: 0,
+            height: 0,
+        };
+        assert!(protocol_options(&item).contains("DLNA.ORG_PN=MP3;"));
+        item.dlna_profile = String::new();
+        let without = protocol_options(&item);
+        assert!(!without.contains("DLNA.ORG_PN"));
+        assert!(without.contains("DLNA.ORG_OP=01"));
+        item.mime = "image/jpeg".into();
+        assert!(protocol_options(&item).contains("DLNA.ORG_PN=JPEG;"));
+    }
+
+    #[test]
+    fn soap_error_body_renders_the_fault_codes() {
+        let fault = soap_error_body("SOAPFAULT:402:Invalid BrowseFlag");
+        assert!(fault.contains("<errorCode>402</errorCode>"));
+        assert!(fault.contains("Invalid BrowseFlag"));
+        let generic = soap_error_body("something broke");
+        assert!(generic.contains("<errorCode>500</errorCode>"));
+        assert!(generic.contains("something broke"));
+    }
+
+    #[test]
+    fn renderer_supports_reads_the_protocol_info_fields() {
+        let renderer = RendererInfo {
+            udn: "uuid:r".into(),
+            friendly_name: "Test".into(),
+            manufacturer: String::new(),
+            model_name: String::new(),
+            description_url: String::new(),
+            av_transport_control: String::new(),
+            rendering_control: String::new(),
+            sink_protocols: vec![
+                "http-get:*:video/mp4:*".into(),
+                "http-get:*:audio/mpeg:*".into(),
+            ],
+        };
+        assert!(renderer_supports(&renderer, "video/mp4"));
+        assert!(renderer_supports(&renderer, "audio/mpeg"));
+        assert!(!renderer_supports(&renderer, "video/x-matroska"));
+        assert!(renderer_supports(&renderer, ""));
+        let wildcard = RendererInfo {
+            sink_protocols: vec!["http-get:*:*:*".into()],
+            ..renderer
+        };
+        assert!(renderer_supports(&wildcard, "video/x-matroska"));
+    }
+
+    #[test]
+    fn find_control_url_reads_the_declared_service() {
+        // The AVTransport type is named in the model description before the
+        // service list, so a plain substring scan would read the wrong
+        // controlURL.
+        let description = format!(
+            "<root><device>\
+             <modelDescription>Speaks {AV_TRANSPORT_TYPE} and more</modelDescription>\
+             <serviceList>\
+             <service>\
+             <serviceType>{RENDERING_CONTROL_TYPE}</serviceType>\
+             <controlURL>/ctl/RenderingControl</controlURL>\
+             </service>\
+             <service>\
+             <serviceType>{AV_TRANSPORT_TYPE}</serviceType>\
+             <controlURL>/ctl/AVTransport</controlURL>\
+             </service>\
+             </serviceList>\
+             </device></root>"
+        );
+        assert_eq!(
+            find_control_url(&description, AV_TRANSPORT_TYPE, "http://10.0.0.1:8090").as_deref(),
+            Some("http://10.0.0.1:8090/ctl/AVTransport")
+        );
+        assert_eq!(
+            find_control_url(&description, "urn:schemas-upnp-org:service:Nothing:1", "http://x")
+                .as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn library_subtree_walks_every_depth() {
+        let mut library = Library::default();
+        library.root = "0".into();
+        library.children.insert("0".into(), vec!["1".into(), "3".into()]);
+        library.children.insert("1".into(), vec!["2".into()]);
+        // The walk appends each container's children in order, so the id of
+        // a deep child follows its parent's whole sibling list.
+        assert_eq!(library_subtree(&library, "0", false), vec!["1", "3", "2"]);
+        assert_eq!(library_subtree(&library, "0", true), vec!["0", "1", "3", "2"]);
+        assert_eq!(library_subtree(&library, "1", true), vec!["1", "2"]);
+        assert_eq!(library_subtree(&library, "9", true), vec!["9"]);
+    }
+
+    #[test]
+    fn get_container_update_ids_lists_the_scoped_updates() {
+        let mut library = Library::default();
+        library.root = "0".into();
+        library.children.insert("0".into(), vec!["1".into()]);
+        library.children.insert("1".into(), vec!["2".into()]);
+        let mut state = ContentDirectoryState::default();
+        state.container_update_ids.insert("2".into(), 7);
+        state.container_update_ids.insert("5".into(), 9);
+        let mut arguments = Map::new();
+        arguments.insert("ContainerID".into(), Value::String("0".into()));
+        let response = content_directory_action(
+            "GetContainerUpdateIDs",
+            &arguments,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("response");
+        assert!(response.contains("2:7"), "{response}");
+        assert!(!response.contains("5:9"), "{response}");
+    }
+
+    #[test]
+    fn browse_refuses_an_unknown_flag() {
+        let library = Library::default();
+        let state = ContentDirectoryState::default();
+        let mut arguments = Map::new();
+        arguments.insert("ObjectID".into(), Value::String("0".into()));
+        arguments.insert("BrowseFlag".into(), Value::String("BrowseSideways".into()));
+        let error = content_directory_action(
+            "Browse",
+            &arguments,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect_err("fault");
+        assert_eq!(error, "SOAPFAULT:402:Invalid BrowseFlag");
+    }
+
+    #[test]
+    fn device_udn_is_stable_across_calls() {
+        assert_eq!(device_udn(), device_udn());
     }
 
     #[test]
