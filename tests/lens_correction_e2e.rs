@@ -768,3 +768,366 @@ fn destination_guards_refuse_spoofing_traversal_and_existing_files() {
     );
     assert!(rpc_refused.contains("already exists"), "the RPC refusal was: {rpc_refused}");
 }
+
+/// Writes an uncompressed 8-bit RGBA PNG (valid standard PNG with stored zlib
+/// blocks) so E2E tests can exercise alpha transformations on real PNG inputs.
+fn write_rgba_png(path: &Path, width: usize, height: usize, rgba: &[u8]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &byte in data {
+            s1 = (s1 + u32::from(byte)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        (s2 << 16) | s1
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    assert_eq!(rgba.len(), width * height * 4);
+    let mut raw = Vec::with_capacity(height * (1 + width * 4));
+    for y in 0..height {
+        raw.push(0); // Filter None
+        let row = &rgba[y * width * 4..(y + 1) * width * 4];
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65_535).min(raw.len());
+        let len = (end - offset) as u16;
+        let final_flag = if end == raw.len() { 1u8 } else { 0u8 };
+        zlib.push(final_flag);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 8; // 8-bit
+    ihdr[9] = 6; // RGBA
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    fs::write(path, png).unwrap();
+}
+
+#[test]
+fn alpha_channel_is_transformed_with_image_and_not_brightened_by_vignette() {
+    let scratch = ScratchDir::new("alpha-transform");
+    // Constant white RGB with a horizontal alpha gradient (0 at left edge, 255
+    // at right edge). Compositing the corrected PNG onto black yields the exact
+    // transformed alpha value in the RGB channels.
+    let mut rgba = Vec::with_capacity(PICTURE_WIDTH * PICTURE_HEIGHT * 4);
+    for _y in 0..PICTURE_HEIGHT {
+        for x in 0..PICTURE_WIDTH {
+            let a = ((x * 255) / (PICTURE_WIDTH - 1)) as u8;
+            rgba.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    let source = scratch.join("alpha_gradient.png");
+    write_rgba_png(&source, PICTURE_WIDTH, PICTURE_HEIGHT, &rgba);
+
+    let plain_png = scratch.join("plain.png");
+    let zoomed_png = scratch.join("zoomed.png");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": source.to_str().unwrap(),
+            "output": plain_png.to_str().unwrap(),
+            "alpha": "preserve"
+        }),
+    );
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": source.to_str().unwrap(),
+            "output": zoomed_png.to_str().unwrap(),
+            "zoom": 2.0,
+            "alpha": "preserve"
+        }),
+    );
+
+    let plain_ppm = scratch.join("plain_black.ppm");
+    let zoomed_ppm = scratch.join("zoomed_black.ppm");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": plain_png.to_str().unwrap(),
+            "output": plain_ppm.to_str().unwrap(),
+            "alpha": "black"
+        }),
+    );
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": zoomed_png.to_str().unwrap(),
+            "output": zoomed_ppm.to_str().unwrap(),
+            "alpha": "black"
+        }),
+    );
+
+    let plain_alpha = read_ppm_channel(&plain_ppm, 0, 10, 0);
+    let zoomed_alpha = read_ppm_channel(&zoomed_ppm, 0, 10, 0);
+    assert!(
+        plain_alpha < 8,
+        "plain left-edge alpha unexpectedly shifted to {plain_alpha}"
+    );
+    assert!(
+        zoomed_alpha > 40,
+        "zoomed left-edge alpha stayed at {zoomed_alpha}; alpha was not transformed"
+    );
+
+    // Vignette compensation must not brighten alpha on a uniform semi-opaque image.
+    let mut flat_rgba = Vec::with_capacity(PICTURE_WIDTH * PICTURE_HEIGHT * 4);
+    for _ in 0..(PICTURE_WIDTH * PICTURE_HEIGHT) {
+        flat_rgba.extend_from_slice(&[255, 255, 255, 128]);
+    }
+    let flat_src = scratch.join("flat_alpha.png");
+    write_rgba_png(&flat_src, PICTURE_WIDTH, PICTURE_HEIGHT, &flat_rgba);
+    let vig_png = scratch.join("vig.png");
+    let vig_ppm = scratch.join("vig_black.ppm");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": flat_src.to_str().unwrap(),
+            "output": vig_png.to_str().unwrap(),
+            "vignette": 0.5,
+            "vignette_falloff": 2.0,
+            "alpha": "preserve"
+        }),
+    );
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": vig_png.to_str().unwrap(),
+            "output": vig_ppm.to_str().unwrap(),
+            "alpha": "black"
+        }),
+    );
+    let corner_alpha = read_ppm_channel(&vig_ppm, 2, 2, 0);
+    assert!(
+        (corner_alpha as i32 - 128).abs() <= 2,
+        "vignette altered corner alpha from 128 to {corner_alpha}"
+    );
+}
+
+#[test]
+fn preset_preserves_mesh_points_and_keyframe_zeros_and_fields() {
+    let scratch = ScratchDir::new("preset-mesh-kf");
+    let source = scratch.join("gradient.ppm");
+    write_gradient_ppm(&source);
+
+    let preset_path = scratch.join("mesh_preset.json");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "preset",
+            "output": preset_path.to_str().unwrap(),
+            "radial_k1": 0.3,
+            "principal_x": 0.08,
+            "principal_y": -0.05,
+            "vignette": 0.4,
+            "vignette_falloff": 3.0,
+            "mesh_columns": 2,
+            "mesh_rows": 2,
+            "mesh_points": [[0, 0, 0.1, 0.0], [1, 0, 0.1, 0.0], [0, 1, 0.1, 0.0], [1, 1, 0.1, 0.0]],
+            "keyframes": [
+                {
+                    "frame": 0,
+                    "radial_k1": 0.3,
+                    "principal_x": 0.08,
+                    "vignette_falloff": 3.0,
+                    "corner_pins": [[0.2, 0.2], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                },
+                {
+                    "frame": 2,
+                    "radial_k1": 0.0,
+                    "principal_x": 0.0,
+                    "vignette_falloff": 2.0,
+                    "corner_pins": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                }
+            ]
+        }),
+    );
+
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&preset_path).unwrap()).unwrap();
+    assert_eq!(doc["mesh_columns"], json!(2));
+    assert_eq!(doc["mesh_rows"], json!(2));
+    assert_eq!(
+        doc["mesh_points"].as_array().unwrap().len(),
+        4,
+        "preset dropped mesh_points: {doc}"
+    );
+    let kfs = doc["keyframes"].as_array().unwrap();
+    assert_eq!(kfs.len(), 2);
+    assert_eq!(kfs[1]["radial_k1"], json!(0.0));
+    assert_eq!(kfs[1]["principal_x"], json!(0.0));
+    assert_eq!(kfs[1]["vignette_falloff"], json!(2.0));
+    assert!(kfs[1].get("corner_pins").is_some());
+    assert!(
+        kfs[1].get("zoom").is_none(),
+        "omitted keyframe field should not be fabricated as zero: {}",
+        kfs[1]
+    );
+
+    // Loading the mesh-only preset must apply the exact same mesh warp as passing mesh_points directly.
+    let mesh_only_preset = scratch.join("mesh_only.json");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "preset",
+            "output": mesh_only_preset.to_str().unwrap(),
+            "mesh_columns": 2,
+            "mesh_rows": 2,
+            "mesh_points": [[0, 0, 0.1, 0.0], [1, 0, 0.1, 0.0], [0, 1, 0.1, 0.0], [1, 1, 0.1, 0.0]]
+        }),
+    );
+    let from_preset = scratch.join("from_mesh_preset.ppm");
+    let direct = scratch.join("direct_mesh.ppm");
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": source.to_str().unwrap(),
+            "output": from_preset.to_str().unwrap(),
+            "preset": mesh_only_preset.to_str().unwrap()
+        }),
+    );
+    cli_ok(
+        &scratch,
+        &json!({
+            "action": "correct",
+            "source": source.to_str().unwrap(),
+            "output": direct.to_str().unwrap(),
+            "mesh_columns": 2,
+            "mesh_rows": 2,
+            "mesh_points": [[0, 0, 0.1, 0.0], [1, 0, 0.1, 0.0], [0, 1, 0.1, 0.0], [1, 1, 0.1, 0.0]]
+        }),
+    );
+    assert_eq!(
+        fs::read(&from_preset).unwrap(),
+        fs::read(&direct).unwrap(),
+        "mesh preset output did not match direct mesh_points output"
+    );
+    assert!(
+        read_ppm_channel(&from_preset, 0, 10, 0) > read_ppm_channel(&source, 0, 10, 0),
+        "mesh preset did not displace pixels"
+    );
+}
+
+#[test]
+fn analyze_parallel_workers_mesh_budget_and_uncapped_mcp_workers_schema() {
+    let scratch = ScratchDir::new("workers-budget-mcp");
+    let source = scratch.join("gradient.ppm");
+    write_gradient_ppm(&source);
+
+    // Parallel analyze matches single-worker analyze identically.
+    let single = cli_ok(
+        &scratch,
+        &json!({
+            "action": "analyze",
+            "source": source.to_str().unwrap(),
+            "radial_k1": 0.25,
+            "workers": 1
+        }),
+    );
+    let parallel = cli_ok(
+        &scratch,
+        &json!({
+            "action": "analyze",
+            "source": source.to_str().unwrap(),
+            "radial_k1": 0.25,
+            "workers": 4
+        }),
+    );
+    assert_eq!(single["luminance"], parallel["luminance"]);
+    assert_eq!(single["geometry"], parallel["geometry"]);
+    assert_eq!(parallel["workers"], json!(4));
+
+    // Oversized mesh allocation is refused cleanly by the memory budget / fallible reservation.
+    let refused_mesh = cli_err(
+        &scratch,
+        &json!({
+            "action": "analyze",
+            "source": source.to_str().unwrap(),
+            "mesh_columns": 1_000_000_000u64,
+            "mesh_rows": 1_000_000u64
+        }),
+    );
+    assert!(
+        refused_mesh.contains("memory")
+            || refused_mesh.contains("allocate")
+            || refused_mesh.contains("overflow"),
+        "oversized mesh error was unexpected: {refused_mesh}"
+    );
+
+    // MCP schema must not impose a 1024 worker cap and must expose all animated keyframe fields.
+    let serve_dir = scratch.join("serve-data");
+    let serve = ServeHarness::start(&serve_dir);
+    let tools = serve.raw_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let lens_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "lens_correction")
+        .expect("lens_correction tool in MCP tools/list");
+    let workers_schema = &lens_tool["inputSchema"]["properties"]["workers"];
+    assert_eq!(workers_schema["minimum"], json!(0));
+    assert!(
+        workers_schema.get("maximum").is_none(),
+        "MCP workers schema must not carry a hard maximum cap: {workers_schema}"
+    );
+    let kf_props = &lens_tool["inputSchema"]["properties"]["keyframes"]["items"]["properties"];
+    for required_field in ["principal_x", "principal_y", "vignette_falloff", "corner_pins"] {
+        assert!(
+            kf_props.get(required_field).is_some(),
+            "MCP keyframe schema missing {required_field}"
+        );
+    }
+
+    // Requesting > 1024 workers over MCP is accepted without an artificial 1024 cap.
+    let high_workers = serve.call_ok(
+        "lens_correction",
+        json!({
+            "action": "analyze",
+            "source": source.to_str().unwrap(),
+            "workers": 2048
+        }),
+    );
+    assert_eq!(high_workers["workers"], json!(2048));
+}

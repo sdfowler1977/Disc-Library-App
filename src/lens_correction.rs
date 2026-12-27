@@ -14,14 +14,16 @@
 //! picture it is applied to rather than asserted.
 
 use serde_json::{json, Value};
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::color_scopes::{
     frame_resident_bytes, media, path_of, publish_result, read_source, refuse_existing_destination,
     refuse_unknown_keys, report_output_path_of, required_path, required_write_path,
-    require_named_extensions, reserve_budget, validate_video_selection, Frame, MovieWriter, R,
-    Staged, MOVIE_WRITER,
+    require_named_extensions, reserve_budget, validate_video_selection, BudgetLease, Frame,
+    MovieWriter, R, Staged, MOVIE_WRITER,
 };
 
 /// The actions the operation answers.
@@ -186,8 +188,27 @@ const VIGNETTE_DENOMINATOR_FLOOR: f64 = 1.0e-3;
 /// The names a keyframe segment easing carries.
 const EASINGS: [&str; 4] = ["linear", "ease_in", "ease_out", "ease_in_out"];
 
-/// The number of values a keyframe animates.
-const ANIMATED: usize = 12;
+/// The number of scalar values a keyframe can animate.
+const ANIMATED: usize = 15;
+
+/// The scalar fields a keyframe can animate, in slot order.
+const ANIMATED_FIELDS: [&str; ANIMATED] = [
+    "radial_k1",
+    "radial_k2",
+    "radial_k3",
+    "tangential_p1",
+    "tangential_p2",
+    "principal_x",
+    "principal_y",
+    "zoom",
+    "chromatic_red",
+    "chromatic_green",
+    "chromatic_blue",
+    "vignette",
+    "vignette_falloff",
+    "keystone_x",
+    "keystone_y",
+];
 
 // ---------------------------------------------------------------------------
 // The correction
@@ -218,14 +239,59 @@ pub struct LensGeometry {
 }
 
 /// A mesh of control points that displaces a picture.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub struct MeshWarp {
     /// The number of control columns.
     pub columns: usize,
     /// The number of control rows.
     pub rows: usize,
     /// The displacement of every control point, row by row.
-    pub offsets: Vec<[f64; 2]>,
+    pub offsets: Arc<Vec<[f64; 2]>>,
+    /// Resident memory lease held while the mesh buffer is allocated.
+    _lease: Option<Arc<BudgetLease>>,
+}
+
+impl PartialEq for MeshWarp {
+    fn eq(&self, other: &Self) -> bool {
+        self.columns == other.columns
+            && self.rows == other.rows
+            && self.offsets == other.offsets
+    }
+}
+
+impl fmt::Debug for MeshWarp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshWarp")
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .field("offsets", &self.offsets)
+            .finish()
+    }
+}
+
+fn mesh_bytes(columns: usize, rows: usize) -> R<(usize, u64)> {
+    let count = columns
+        .checked_mul(rows)
+        .ok_or_else(|| format!("Mesh dimensions {columns} by {rows} overflow host geometry"))?;
+    let bytes = u64::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<[f64; 2]>() as u64))
+        .ok_or_else(|| format!("Mesh dimensions {columns} by {rows} overflow memory accounting"))?;
+    Ok((count, bytes))
+}
+
+fn allocate_mesh_offsets(columns: usize, rows: usize) -> R<(Vec<[f64; 2]>, Option<Arc<BudgetLease>>)> {
+    let (count, bytes) = mesh_bytes(columns, rows)?;
+    if count == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let lease = reserve_budget(bytes)?;
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(count).map_err(|error| {
+        format!("Could not allocate {count} mesh control points ({bytes} bytes): {error}")
+    })?;
+    offsets.resize(count, [0.0, 0.0]);
+    Ok((offsets, Some(Arc::new(lease))))
 }
 
 impl MeshWarp {
@@ -234,8 +300,26 @@ impl MeshWarp {
         Self {
             columns: 0,
             rows: 0,
-            offsets: Vec::new(),
+            offsets: Arc::new(Vec::new()),
+            _lease: None,
         }
+    }
+
+    /// Serializes the displaced control points as `[column, row, offset_x, offset_y]`.
+    pub fn to_points_json(&self) -> Vec<Value> {
+        let mut points = Vec::new();
+        if self.columns == 0 || self.rows == 0 {
+            return points;
+        }
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                let offset = self.offsets[row * self.columns + column];
+                if offset[0] != 0.0 || offset[1] != 0.0 {
+                    points.push(json!([column, row, offset[0], offset[1]]));
+                }
+            }
+        }
+        points
     }
 
     /// Whether the mesh carries any displacement at all.
@@ -339,6 +423,7 @@ impl Correction {
             "keystone_y": self.perspective.keystone[1],
             "mesh_columns": self.perspective.mesh.columns,
             "mesh_rows": self.perspective.mesh.rows,
+            "mesh_points": self.perspective.mesh.to_points_json(),
             "vignette": self.vignette[0],
             "vignette_falloff": self.vignette[1],
         })
@@ -581,8 +666,10 @@ impl Mapper {
         if let Some(homography) = &self.homography {
             let w = homography[2][0] * u + homography[2][1] * v + homography[2][2];
             if w.abs() > 1.0e-12 {
-                u = (homography[0][0] * u + homography[0][1] * v + homography[0][2]) / w;
-                v = (homography[1][0] * u + homography[1][1] * v + homography[1][2]) / w;
+                let nu = (homography[0][0] * u + homography[0][1] * v + homography[0][2]) / w;
+                let nv = (homography[1][0] * u + homography[1][1] * v + homography[1][2]) / w;
+                u = nu;
+                v = nv;
             }
         }
         let nx = (u - 0.5) * 2.0 * self.aspect;
@@ -651,17 +738,90 @@ fn worker_count(workers: usize) -> usize {
 }
 
 /// Cuts the rows of a picture into bands, at most one per worker.
-fn row_bands(height: usize, workers: usize) -> Vec<(usize, usize)> {
-    let workers = worker_count(workers).min(height.max(1));
-    let band = height.div_ceil(workers);
+fn row_bands(height: usize, workers: usize) -> R<Vec<(usize, usize)>> {
+    if height == 0 {
+        return Ok(Vec::new());
+    }
+    let count = worker_count(workers).min(height);
+    let band = height.div_ceil(count);
     let mut bands = Vec::new();
+    bands
+        .try_reserve_exact(count)
+        .map_err(|error| format!("Could not allocate {count} worker row bands: {error}"))?;
     let mut start = 0usize;
     while start < height {
         let end = start.saturating_add(band).min(height);
         bands.push((start, end));
         start = end;
     }
-    bands
+    Ok(bands)
+}
+
+/// Runs independent work bands across OS worker threads, returning a scoped
+/// error if spawning any worker fails instead of panicking.
+fn run_parallel_bands<T, F>(bands: &[(usize, usize)], work: F) -> R<Vec<T>>
+where
+    T: Send + 'static,
+    F: Fn(usize, usize) -> R<T> + Sync,
+{
+    run_parallel_bands_with_spawn(bands, work, |scope, name, task| {
+        std::thread::Builder::new()
+            .name(name)
+            .spawn_scoped(scope, task)
+    })
+}
+
+fn run_parallel_bands_with_spawn<T, F, S>(
+    bands: &[(usize, usize)],
+    work: F,
+    mut spawn: S,
+) -> R<Vec<T>>
+where
+    T: Send + 'static,
+    F: Fn(usize, usize) -> R<T> + Sync,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        String,
+        Box<dyn FnOnce() -> R<T> + Send + 'scope>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, R<T>>>,
+{
+    if bands.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bands.len() == 1 {
+        let (start, end) = bands[0];
+        return Ok(vec![work(start, end)?]);
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(bands.len())
+            .map_err(|error| format!("Could not allocate worker handles: {error}"))?;
+        for (index, &(start, end)) in bands.iter().enumerate() {
+            let work_ref = &work;
+            let name = format!("lens-worker-{index}");
+            let handle = spawn(scope, name, Box::new(move || work_ref(start, end)))
+                .map_err(|error| {
+                    format!(
+                        "Could not spawn lens correction worker thread {} of {}: {error}",
+                        index + 1,
+                        bands.len()
+                    )
+                })?;
+            handles.push(handle);
+        }
+        let mut results = Vec::new();
+        results
+            .try_reserve_exact(handles.len())
+            .map_err(|error| format!("Could not allocate worker results: {error}"))?;
+        for handle in handles {
+            let band_result = handle
+                .join()
+                .map_err(|_| "A lens correction worker thread failed".to_owned())??;
+            results.push(band_result);
+        }
+        Ok(results)
+    })
 }
 
 /// Carries one picture through a correction.
@@ -671,76 +831,127 @@ fn row_bands(height: usize, workers: usize) -> Vec<(usize, usize)> {
 pub fn apply(frame: &Frame, mapper: &Mapper, workers: usize) -> R<Frame> {
     let width = frame.width;
     let height = frame.height;
+    let samples = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("Picture dimensions {width} by {height} overflow host geometry"))?;
+    if frame.red.len() != samples || frame.green.len() != samples || frame.blue.len() != samples {
+        return Err("The picture planes do not match the picture geometry".into());
+    }
+    if let Some(alpha) = frame.alpha.as_ref() {
+        if alpha.len() != samples {
+            return Err("The alpha plane does not match the picture geometry".into());
+        }
+    }
     let _lease = reserve_budget(frame_resident_bytes(frame).saturating_mul(4))?;
-    let bands = row_bands(height, workers);
-    let samples = width * height;
-    let (red, green, blue, used) = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bands.len());
-        for &(start, end) in &bands {
-            handles.push(scope.spawn(move || {
-                let mut red = Vec::with_capacity((end - start) * width);
-                let mut green = Vec::with_capacity((end - start) * width);
-                let mut blue = Vec::with_capacity((end - start) * width);
-                for y in start..end {
-                    let gain = mapper.vignette_gain(0, y);
-                    let mut row_gain = Vec::with_capacity(width);
-                    for x in 0..width {
-                        row_gain.push(mapper.vignette_gain(x, y));
-                    }
-                    for x in 0..width {
-                        let gain = row_gain[x];
-                        let mut out = [0.0f64; 3];
-                        for channel in 0..3 {
-                            let chromatic = mapper.lens.chromatic[channel];
-                            let (sx, sy) = mapper.source_position(x as f64, y as f64, chromatic);
-                            let plane = match channel {
-                                0 => &frame.red,
-                                1 => &frame.green,
-                                _ => &frame.blue,
-                            };
-                            out[channel] = sample_plane(plane, width, height, sx, sy) * gain;
-                        }
-                        red.push(round_sample(out[0]));
-                        green.push(round_sample(out[1]));
-                        blue.push(round_sample(out[2]));
-                    }
-                    let _ = gain;
+    let bands = row_bands(height, workers)?;
+    let has_alpha = frame.alpha.is_some();
+    let band_outputs = run_parallel_bands(&bands, |start, end| {
+        let band_samples = (end - start)
+            .checked_mul(width)
+            .ok_or_else(|| "Worker band sample count overflow".to_owned())?;
+        let mut red = Vec::new();
+        red.try_reserve_exact(band_samples)
+            .map_err(|e| format!("Could not allocate red band buffer: {e}"))?;
+        let mut green = Vec::new();
+        green
+            .try_reserve_exact(band_samples)
+            .map_err(|e| format!("Could not allocate green band buffer: {e}"))?;
+        let mut blue = Vec::new();
+        blue.try_reserve_exact(band_samples)
+            .map_err(|e| format!("Could not allocate blue band buffer: {e}"))?;
+        let mut alpha = if has_alpha {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(band_samples)
+                .map_err(|e| format!("Could not allocate alpha band buffer: {e}"))?;
+            Some(buf)
+        } else {
+            None
+        };
+        let needs_unit_pos = has_alpha
+            || mapper.lens.chromatic[0] == 1.0
+            || mapper.lens.chromatic[1] == 1.0
+            || mapper.lens.chromatic[2] == 1.0;
+        for y in start..end {
+            for x in 0..width {
+                let gain = mapper.vignette_gain(x, y);
+                let unit_pos = if needs_unit_pos {
+                    Some(mapper.source_position(x as f64, y as f64, 1.0))
+                } else {
+                    None
+                };
+                let mut out = [0.0f64; 3];
+                for channel in 0..3 {
+                    let chromatic = mapper.lens.chromatic[channel];
+                    let (sx, sy) = if chromatic == 1.0 {
+                        unit_pos.unwrap()
+                    } else {
+                        mapper.source_position(x as f64, y as f64, chromatic)
+                    };
+                    let plane = match channel {
+                        0 => &frame.red,
+                        1 => &frame.green,
+                        _ => &frame.blue,
+                    };
+                    out[channel] = sample_plane(plane, width, height, sx, sy) * gain;
                 }
-                (red, green, blue)
-            }));
+                red.push(round_sample(out[0]));
+                green.push(round_sample(out[1]));
+                blue.push(round_sample(out[2]));
+                if let (Some(src_alpha), Some(dst_alpha)) =
+                    (frame.alpha.as_deref(), alpha.as_mut())
+                {
+                    let (ax, ay) = unit_pos.unwrap();
+                    dst_alpha.push(round_sample(sample_plane(src_alpha, width, height, ax, ay)));
+                }
+            }
         }
-        let mut red = Vec::with_capacity(samples);
-        let mut green = Vec::with_capacity(samples);
-        let mut blue = Vec::with_capacity(samples);
-        let mut used = 0usize;
-        for handle in handles {
-            let (band_red, band_green, band_blue) = handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
-            used += 1;
-            red.extend(band_red);
-            green.extend(band_green);
-            blue.extend(band_blue);
+        Ok((red, green, blue, alpha))
+    })?;
+    let mut red = Vec::new();
+    red.try_reserve_exact(samples)
+        .map_err(|e| format!("Could not allocate corrected red plane: {e}"))?;
+    let mut green = Vec::new();
+    green
+        .try_reserve_exact(samples)
+        .map_err(|e| format!("Could not allocate corrected green plane: {e}"))?;
+    let mut blue = Vec::new();
+    blue.try_reserve_exact(samples)
+        .map_err(|e| format!("Could not allocate corrected blue plane: {e}"))?;
+    let mut alpha = if has_alpha {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(samples)
+            .map_err(|e| format!("Could not allocate corrected alpha plane: {e}"))?;
+        Some(buf)
+    } else {
+        None
+    };
+    for (band_red, band_green, band_blue, band_alpha) in band_outputs {
+        red.extend(band_red);
+        green.extend(band_green);
+        blue.extend(band_blue);
+        if let (Some(dst_alpha), Some(src_band)) = (alpha.as_mut(), band_alpha) {
+            dst_alpha.extend(src_band);
         }
-        (red, green, blue, used)
-    });
-    let _ = used;
-    let mut out = Frame {
+    }
+    let out = Frame {
         width,
         height,
         red,
         green,
         blue,
         depth: frame.depth,
-        alpha: frame.alpha.clone(),
+        alpha,
         primaries: frame.primaries,
         transfer: frame.transfer,
         matrix: frame.matrix,
     };
-    if out.red.len() != samples || out.green.len() != samples || out.blue.len() != samples {
+    if out.red.len() != samples
+        || out.green.len() != samples
+        || out.blue.len() != samples
+        || out.alpha.as_ref().is_some_and(|a| a.len() != samples)
+    {
         return Err("The corrected picture did not carry every sample".into());
     }
-    out.depth = frame.depth;
     Ok(out)
 }
 
@@ -763,8 +974,12 @@ pub struct Keyframe {
     pub frame: u64,
     /// The easing of the segment that leaves this keyframe.
     pub easing: String,
-    /// The animated values, in the order the model reads them.
-    pub values: [f64; ANIMATED],
+    /// Explicitly specified scalar values, in `ANIMATED_FIELDS` order.
+    /// `None` means the keyframe omitted the field; `Some(0.0)` means it
+    /// explicitly set the field to zero.
+    pub values: [Option<f64>; ANIMATED],
+    /// Explicitly specified corner pins, if this keyframe animates them.
+    pub corner_pins: Option<[[f64; 2]; 4]>,
 }
 
 /// A track of keyframes that animates the lens and the perspective over a
@@ -783,41 +998,73 @@ impl KeyframeTrack {
         self.keyframes.is_empty()
     }
 
-    /// The animated values the track carries at a frame. A frame before the
-    /// first keyframe takes the first keyframe and a frame after the last
-    /// takes the last, because a correction has no value outside the range it
-    /// was written for.
-    pub fn values_at(&self, frame: u64) -> [f64; ANIMATED] {
-        let first = match self.keyframes.first() {
-            Some(keyframe) => keyframe,
-            None => return [0.0; ANIMATED],
-        };
-        if frame <= first.frame {
-            return first.values;
+    /// The animated values the track carries at a frame. Each field is
+    /// interpolated independently across the keyframes that explicitly name it.
+    /// A frame before the first keyframe that names a field takes that first
+    /// keyframe's value and a frame after the last takes the last; a field no
+    /// keyframe names returns `None` so the base correction keeps its value.
+    pub fn values_at(&self, frame: u64) -> ([Option<f64>; ANIMATED], Option<[[f64; 2]; 4]>) {
+        let mut values = [None; ANIMATED];
+        for (slot, out) in values.iter_mut().enumerate() {
+            let prev = self
+                .keyframes
+                .iter()
+                .rev()
+                .find(|kf| kf.frame <= frame && kf.values[slot].is_some());
+            let next = self
+                .keyframes
+                .iter()
+                .find(|kf| kf.frame > frame && kf.values[slot].is_some());
+            *out = match (prev, next) {
+                (None, None) => None,
+                (Some(p), None) => p.values[slot],
+                (None, Some(n)) => n.values[slot],
+                (Some(p), Some(n)) => {
+                    let from = p.values[slot].unwrap();
+                    let to = n.values[slot].unwrap();
+                    let span = (n.frame - p.frame) as f64;
+                    let weight = if span <= 0.0 {
+                        1.0
+                    } else {
+                        easing_weight(&p.easing, ((frame - p.frame) as f64) / span)
+                    };
+                    Some(from + (to - from) * weight)
+                }
+            };
         }
-        let last = self.keyframes.last().unwrap();
-        if frame >= last.frame {
-            return last.values;
-        }
-        let index = self
+        let prev_pins = self
             .keyframes
             .iter()
-            .position(|keyframe| keyframe.frame > frame)
-            .unwrap_or(self.keyframes.len() - 1);
-        let from = &self.keyframes[index - 1];
-        let to = &self.keyframes[index];
-        let span = (to.frame - from.frame) as f64;
-        let weight = if span <= 0.0 {
-            1.0
-        } else {
-            easing_weight(&from.easing, ((frame - from.frame) as f64) / span)
+            .rev()
+            .find(|kf| kf.frame <= frame && kf.corner_pins.is_some());
+        let next_pins = self
+            .keyframes
+            .iter()
+            .find(|kf| kf.frame > frame && kf.corner_pins.is_some());
+        let corner_pins = match (prev_pins, next_pins) {
+            (None, None) => None,
+            (Some(p), None) => p.corner_pins,
+            (None, Some(n)) => n.corner_pins,
+            (Some(p), Some(n)) => {
+                let from = p.corner_pins.unwrap();
+                let to = n.corner_pins.unwrap();
+                let span = (n.frame - p.frame) as f64;
+                let weight = if span <= 0.0 {
+                    1.0
+                } else {
+                    easing_weight(&p.easing, ((frame - p.frame) as f64) / span)
+                };
+                let mut blended = [[0.0f64; 2]; 4];
+                for corner in 0..4 {
+                    for axis in 0..2 {
+                        blended[corner][axis] =
+                            from[corner][axis] + (to[corner][axis] - from[corner][axis]) * weight;
+                    }
+                }
+                Some(blended)
+            }
         };
-        let mut values = [0.0f64; ANIMATED];
-        for slot in values.iter_mut().enumerate() {
-            let (index, value) = slot;
-            *value = from.values[index] + (to.values[index] - from.values[index]) * weight;
-        }
-        values
+        (values, corner_pins)
     }
 }
 
@@ -860,15 +1107,10 @@ pub struct GeometryMeasurement {
 }
 
 /// Measures the geometry a correction carries over a picture of the given
-/// size, on a lattice that covers the whole picture.
-pub fn measure_geometry(mapper: &Mapper) -> GeometryMeasurement {
+/// size, on a lattice that covers the whole picture, distributed across
+/// parallel worker threads.
+pub fn measure_geometry_with_workers(mapper: &Mapper, workers: usize) -> R<GeometryMeasurement> {
     let steps = MEASURE_LATTICE;
-    let mut maximum = 0.0f64;
-    let mut total = 0.0f64;
-    let mut count = 0usize;
-    let mut sum_r2 = 0.0f64;
-    let mut sum_r2_sq = 0.0f64;
-    let mut sum_r2_dev = 0.0f64;
     let mut corners = [[0.0f64; 2]; 4];
     let corner_at = [[0, 0], [steps - 1, 0], [steps - 1, steps - 1], [0, steps - 1]];
     for (corner, [cx, cy]) in corners.iter_mut().zip(corner_at) {
@@ -877,28 +1119,52 @@ pub fn measure_geometry(mapper: &Mapper) -> GeometryMeasurement {
         let (sx, sy) = mapper.source_position(px, py, 1.0);
         *corner = [(sx - px).abs(), (sy - py).abs()];
     }
-    for j in 0..steps {
-        for i in 0..steps {
-            let ux = i as f64 / (steps - 1) as f64;
+    let bands = row_bands(steps, workers)?;
+    let partials = run_parallel_bands(&bands, |start, end| {
+        let mut maximum = 0.0f64;
+        let mut total = 0.0f64;
+        let mut count = 0usize;
+        let mut sum_r2 = 0.0f64;
+        let mut sum_r2_sq = 0.0f64;
+        let mut sum_r2_dev = 0.0f64;
+        for j in start..end {
             let uy = j as f64 / (steps - 1) as f64;
-            let px = ux * mapper.width as f64 - 0.5;
             let py = uy * mapper.height as f64 - 0.5;
-            let (sx, sy) = mapper.source_position(px, py, 1.0);
-            let dx = sx - px;
-            let dy = sy - py;
-            let distance = (dx * dx + dy * dy).sqrt();
-            maximum = maximum.max(distance);
-            total += distance;
-            count += 1;
-            let radius = (((ux - 0.5) * 2.0 * mapper.aspect).powi(2)
-                + ((uy - 0.5) * 2.0).powi(2))
-                .sqrt()
-                / mapper.corner_radius;
-            let r2 = radius * radius;
-            sum_r2 += r2;
-            sum_r2_sq += r2 * r2;
-            sum_r2_dev += r2 * distance;
+            for i in 0..steps {
+                let ux = i as f64 / (steps - 1) as f64;
+                let px = ux * mapper.width as f64 - 0.5;
+                let (sx, sy) = mapper.source_position(px, py, 1.0);
+                let dx = sx - px;
+                let dy = sy - py;
+                let distance = (dx * dx + dy * dy).sqrt();
+                maximum = maximum.max(distance);
+                total += distance;
+                count += 1;
+                let radius = (((ux - 0.5) * 2.0 * mapper.aspect).powi(2)
+                    + ((uy - 0.5) * 2.0).powi(2))
+                    .sqrt()
+                    / mapper.corner_radius;
+                let r2 = radius * radius;
+                sum_r2 += r2;
+                sum_r2_sq += r2 * r2;
+                sum_r2_dev += r2 * distance;
+            }
         }
+        Ok((maximum, total, count, sum_r2, sum_r2_sq, sum_r2_dev))
+    })?;
+    let mut maximum = 0.0f64;
+    let mut total = 0.0f64;
+    let mut count = 0usize;
+    let mut sum_r2 = 0.0f64;
+    let mut sum_r2_sq = 0.0f64;
+    let mut sum_r2_dev = 0.0f64;
+    for (b_max, b_total, b_count, b_r2, b_r2_sq, b_r2_dev) in partials {
+        maximum = maximum.max(b_max);
+        total += b_total;
+        count += b_count;
+        sum_r2 += b_r2;
+        sum_r2_sq += b_r2_sq;
+        sum_r2_dev += b_r2_dev;
     }
     let variance = sum_r2_sq - sum_r2 * sum_r2 / count as f64;
     let radial_fit = if variance.abs() > 1.0e-12 {
@@ -906,18 +1172,70 @@ pub fn measure_geometry(mapper: &Mapper) -> GeometryMeasurement {
     } else {
         0.0
     };
-    GeometryMeasurement {
+    Ok(GeometryMeasurement {
         maximum_pixels: maximum,
         mean_pixels: total / count as f64,
         corners,
         radial_fit,
-    }
+    })
+}
+
+/// Measures the geometry a correction carries over a picture of the given
+/// size, on a lattice that covers the whole picture.
+#[allow(dead_code)]
+pub fn measure_geometry(mapper: &Mapper) -> GeometryMeasurement {
+    measure_geometry_with_workers(mapper, 0)
+        .unwrap_or_else(|_| measure_geometry_with_workers(mapper, 1).unwrap())
 }
 
 /// The luminance measurements one picture carries, and the ratio between the
-/// light at the centre of the picture and the light at its edge.
-pub fn measure_luminance(frame: &Frame) -> Value {
+/// light at the centre of the picture and the light at its edge, distributed
+/// across parallel worker threads.
+pub fn measure_luminance_with_workers(frame: &Frame, workers: usize) -> R<Value> {
     let weights = frame.weights();
+    let aspect = frame.width as f64 / frame.height as f64;
+    let corner = (aspect * aspect + 1.0).sqrt();
+    let bands = row_bands(frame.height, workers)?;
+    let partials = run_parallel_bands(&bands, |start, end| {
+        let mut minimum = u32::MAX;
+        let mut maximum = 0u32;
+        let mut total = 0u64;
+        let mut centre = 0u64;
+        let mut centre_count = 0u64;
+        let mut edge = 0u64;
+        let mut edge_count = 0u64;
+        for y in start..end {
+            let ny = ((y as f64 + 0.5) / frame.height as f64 - 0.5) * 2.0;
+            for x in 0..frame.width {
+                let sample = frame.sample(x, y);
+                let luma = (weights[0] * sample[0] as f64
+                    + weights[1] * sample[1] as f64
+                    + weights[2] * sample[2] as f64)
+                    .round() as u32;
+                minimum = minimum.min(luma);
+                maximum = maximum.max(luma);
+                total += luma as u64;
+                let nx = ((x as f64 + 0.5) / frame.width as f64 - 0.5) * 2.0 * aspect;
+                let radius = ((nx * nx + ny * ny).sqrt() / corner).clamp(0.0, 1.0);
+                if radius < 0.5 {
+                    centre += luma as u64;
+                    centre_count += 1;
+                } else if radius > 0.9 {
+                    edge += luma as u64;
+                    edge_count += 1;
+                }
+            }
+        }
+        Ok((
+            minimum,
+            maximum,
+            total,
+            centre,
+            centre_count,
+            edge,
+            edge_count,
+        ))
+    })?;
     let mut minimum = u32::MAX;
     let mut maximum = 0u32;
     let mut total = 0u64;
@@ -925,29 +1243,14 @@ pub fn measure_luminance(frame: &Frame) -> Value {
     let mut centre_count = 0u64;
     let mut edge = 0u64;
     let mut edge_count = 0u64;
-    let aspect = frame.width as f64 / frame.height as f64;
-    let corner = (aspect * aspect + 1.0).sqrt();
-    for y in 0..frame.height {
-        for x in 0..frame.width {
-            let sample = frame.sample(x, y);
-            let luma =
-                (weights[0] * sample[0] as f64 + weights[1] * sample[1] as f64
-                    + weights[2] * sample[2] as f64)
-                    .round() as u32;
-            minimum = minimum.min(luma);
-            maximum = maximum.max(luma);
-            total += luma as u64;
-            let nx = ((x as f64 + 0.5) / frame.width as f64 - 0.5) * 2.0 * aspect;
-            let ny = ((y as f64 + 0.5) / frame.height as f64 - 0.5) * 2.0;
-            let radius = ((nx * nx + ny * ny).sqrt() / corner).clamp(0.0, 1.0);
-            if radius < 0.5 {
-                centre += luma as u64;
-                centre_count += 1;
-            } else if radius > 0.9 {
-                edge += luma as u64;
-                edge_count += 1;
-            }
-        }
+    for (b_min, b_max, b_total, b_centre, b_centre_count, b_edge, b_edge_count) in partials {
+        minimum = minimum.min(b_min);
+        maximum = maximum.max(b_max);
+        total += b_total;
+        centre += b_centre;
+        centre_count += b_centre_count;
+        edge += b_edge;
+        edge_count += b_edge_count;
     }
     let samples = (frame.width * frame.height) as u64;
     let centre_mean = if centre_count > 0 {
@@ -960,14 +1263,22 @@ pub fn measure_luminance(frame: &Frame) -> Value {
     } else {
         0.0
     };
-    json!({
+    Ok(json!({
         "minimum": minimum,
         "mean": total as f64 / samples as f64,
         "maximum": maximum,
         "centre": centre_mean,
         "edge": edge_mean,
         "ratio": if edge_mean > 0.0 { centre_mean / edge_mean } else { 1.0 },
-    })
+    }))
+}
+
+/// The luminance measurements one picture carries, and the ratio between the
+/// light at the centre of the picture and the light at its edge.
+#[allow(dead_code)]
+pub fn measure_luminance(frame: &Frame) -> Value {
+    measure_luminance_with_workers(frame, 0)
+        .unwrap_or_else(|_| measure_luminance_with_workers(frame, 1).unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,7 +1315,9 @@ fn integer_of(input: &Value, key: &str) -> R<Option<usize>> {
             let number = value
                 .as_u64()
                 .ok_or_else(|| format!("{key} must be a whole number"))?;
-            Ok(Some(usize::try_from(number).unwrap_or(usize::MAX)))
+            let parsed = usize::try_from(number)
+                .map_err(|_| format!("{key} value {number} exceeds host range"))?;
+            Ok(Some(parsed))
         }
     }
 }
@@ -1047,6 +1360,8 @@ pub fn validate_request(input: &Value) -> R<String> {
             let _ = validate_workers(input)?;
             let _ = validate_alpha(input)?;
             let _ = validate_keyframes(input)?;
+            let _ = validate_mesh(input)?;
+            let _ = validate_pins(input)?;
             Ok(action)
         }
         "correct" => {
@@ -1068,7 +1383,11 @@ pub fn validate_request(input: &Value) -> R<String> {
             let output = required_write_path(input, "output")?;
             let _ = refuse_parent_traversal(&output, "output")?;
             let _ = require_named_extensions(&output, "output", &["json"], "correction presets")?;
+            let _ = validate_mode(input)?;
+            let _ = validate_workers(input)?;
             let _ = validate_keyframes(input)?;
+            let _ = validate_mesh(input)?;
+            let _ = validate_pins(input)?;
             Ok(action)
         }
     }
@@ -1155,6 +1474,8 @@ pub fn validate_saved_defaults(values: &serde_json::Map<String, Value>) -> R<()>
         "chromatic_blue",
         "vignette",
         "vignette_falloff",
+        "keystone_x",
+        "keystone_y",
     ] {
         let _ = number_of(&input, key)?;
     }
@@ -1240,11 +1561,14 @@ fn json_list(value: &Value, field: &str) -> R<Vec<Value>> {
     }
 }
 
-fn validate_pins(input: &Value) -> R<[[f64; 2]; 4]> {
-    let mut pins = [[0.0f64; 2]; 4];
+fn validate_pins(input: &Value) -> R<Option<[[f64; 2]; 4]>> {
     let Some(value) = input.get("corner_pins") else {
-        return Ok(pins);
+        return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mut pins = [[0.0f64; 2]; 4];
     let entries = json_list(value, "corner_pins")?;
     if entries.len() != 4 {
         return Err(format!(
@@ -1255,11 +1579,11 @@ fn validate_pins(input: &Value) -> R<[[f64; 2]; 4]> {
     for (slot, entry) in entries.iter().enumerate() {
         let pair: [f64; 2] = match entry {
             Value::Array(pair) if pair.len() == 2 => {
-                let read = |slot: usize| -> R<f64> {
-                    pair[slot]
+                let read = |axis: usize| -> R<f64> {
+                    pair[axis]
                         .as_f64()
                         .filter(|value| value.is_finite())
-                        .ok_or_else(|| format!("corner pin {slot} axis {slot} is not a number"))
+                        .ok_or_else(|| format!("corner pin {slot} axis {axis} is not a number"))
                 };
                 [read(0)?, read(1)?]
             }
@@ -1276,29 +1600,28 @@ fn validate_pins(input: &Value) -> R<[[f64; 2]; 4]> {
         };
         pins[slot] = pair;
     }
-    Ok(pins)
+    Ok(Some(pins))
 }
 
 fn validate_mesh(input: &Value) -> R<MeshWarp> {
-    let columns = integer_of(input, "mesh_columns")?.unwrap_or(0);
-    let rows = integer_of(input, "mesh_rows")?.unwrap_or(0);
-    let mut mesh = MeshWarp {
-        columns,
-        rows,
-        offsets: vec![[0.0, 0.0]; columns.saturating_mul(rows)],
+    validate_mesh_with_base(input, None)
+}
+
+fn validate_mesh_with_base(input: &Value, base_dims: Option<(usize, usize)>) -> R<MeshWarp> {
+    let columns = integer_of(input, "mesh_columns")?
+        .or_else(|| base_dims.map(|dims| dims.0))
+        .unwrap_or(0);
+    let rows = integer_of(input, "mesh_rows")?
+        .or_else(|| base_dims.map(|dims| dims.1))
+        .unwrap_or(0);
+    let entries = match input.get("mesh_points") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => json_list(value, "mesh_points")?,
     };
-    let Some(value) = input.get("mesh_points") else {
-        return Ok(mesh);
-    };
-    let entries = json_list(value, "mesh_points")?;
-    // An empty point list displaces nothing, so it rides through whatever the
-    // mesh dimensions are; only real points demand real dimensions.
-    if entries.is_empty() {
-        return Ok(mesh);
-    }
-    if columns == 0 || rows == 0 {
+    if !entries.is_empty() && (columns == 0 || rows == 0) {
         return Err("A mesh needs mesh_columns and mesh_rows before its points".into());
     }
+    let (mut offsets, lease) = allocate_mesh_offsets(columns, rows)?;
     for (index, entry) in entries.iter().enumerate() {
         let (column, row, offset_x, offset_y) = match entry {
             Value::Array(items) if items.len() == 4 => {
@@ -1315,8 +1638,10 @@ fn validate_mesh(input: &Value) -> R<MeshWarp> {
                     .as_u64()
                     .ok_or_else(|| format!("mesh point {index} row is not a whole number"))?;
                 (
-                    usize::try_from(column).unwrap_or(usize::MAX),
-                    usize::try_from(row).unwrap_or(usize::MAX),
+                    usize::try_from(column)
+                        .map_err(|_| format!("mesh point {index} column exceeds host range"))?,
+                    usize::try_from(row)
+                        .map_err(|_| format!("mesh point {index} row exceeds host range"))?,
                     read(2, "offset_x")?,
                     read(3, "offset_y")?,
                 )
@@ -1333,7 +1658,8 @@ fn validate_mesh(input: &Value) -> R<MeshWarp> {
                         .get(key)
                         .and_then(Value::as_u64)
                         .ok_or_else(|| format!("mesh point {index} carries no {key}"))?;
-                    Ok(usize::try_from(value).unwrap_or(usize::MAX))
+                    usize::try_from(value)
+                        .map_err(|_| format!("mesh point {index} {key} exceeds host range"))
                 };
                 (
                     whole("column")?,
@@ -1349,41 +1675,50 @@ fn validate_mesh(input: &Value) -> R<MeshWarp> {
                 "mesh point {index} sits at column {column} row {row}, outside a mesh of {columns} by {rows} control points"
             ));
         }
-        mesh.offsets[row * columns + column] = [offset_x, offset_y];
+        offsets[row * columns + column] = [offset_x, offset_y];
     }
-    Ok(mesh)
+    Ok(MeshWarp {
+        columns,
+        rows,
+        offsets: Arc::new(offsets),
+        _lease: lease,
+    })
 }
 
-/// Reads one point of a keyframe list.
-fn keyframe_values(entry: &Value, index: usize) -> R<[f64; ANIMATED]> {
+/// Reads one point of a keyframe list, preserving explicit zeros and
+/// distinguishing omitted fields (`None`) from explicit zero values
+/// (`Some(0.0)`).
+fn keyframe_values(entry: &Value, index: usize) -> R<([Option<f64>; ANIMATED], Option<[[f64; 2]; 4]>)> {
     let map = entry
         .as_object()
         .ok_or_else(|| format!("keyframe {index} is not an object"))?;
-    let names = [
-        "radial_k1",
-        "radial_k2",
-        "radial_k3",
-        "tangential_p1",
-        "tangential_p2",
-        "zoom",
-        "keystone_x",
-        "keystone_y",
-        "vignette",
-        "chromatic_red",
-        "chromatic_green",
-        "chromatic_blue",
-    ];
-    let mut values = [0.0f64; ANIMATED];
-    for (slot, name) in names.iter().enumerate() {
+    for key in map.keys() {
+        if key != "frame"
+            && key != "easing"
+            && key != "corner_pins"
+            && !ANIMATED_FIELDS.contains(&key.as_str())
+        {
+            return Err(format!(
+                "keyframe {index} carries unknown field {key:?}; expected frame, easing, corner_pins, or {}",
+                ANIMATED_FIELDS.join(", ")
+            ));
+        }
+    }
+    let mut values = [None; ANIMATED];
+    for (slot, name) in ANIMATED_FIELDS.iter().enumerate() {
         values[slot] = match map.get(*name) {
-            None | Some(Value::Null) => 0.0,
-            Some(value) => value
-                .as_f64()
-                .filter(|value| value.is_finite())
-                .ok_or_else(|| format!("keyframe {index} carries a non-numeric {name}"))?,
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| format!("keyframe {index} carries a non-numeric {name}"))?,
+            ),
         };
     }
-    Ok(values)
+    let corner_pins = validate_pins(entry)
+        .map_err(|error| format!("keyframe {index} {error}"))?;
+    Ok((values, corner_pins))
 }
 
 fn validate_keyframes(input: &Value) -> R<KeyframeTrack> {
@@ -1403,6 +1738,12 @@ fn validate_keyframes(input: &Value) -> R<KeyframeTrack> {
             easing,
         });
     };
+    if value.is_null() {
+        return Ok(KeyframeTrack {
+            keyframes: Vec::new(),
+            easing,
+        });
+    }
     let entries = json_list(value, "keyframes")?;
     let mut keyframes: Vec<Keyframe> = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
@@ -1423,22 +1764,12 @@ fn validate_keyframes(input: &Value) -> R<KeyframeTrack> {
                 ))
             }
         };
-        let mut values = keyframe_values(entry, index)?;
-        // A keyframe that names no value of an animated parameter carries the
-        // value of the keyframe before it, so a partial keyframe animates only
-        // what it names.
-        if let Some(previous) = keyframes.last() {
-            for slot in values.iter_mut().enumerate() {
-                let (slot, value) = slot;
-                if *value == 0.0 && previous.values[slot] != 0.0 {
-                    *value = previous.values[slot];
-                }
-            }
-        }
+        let (values, corner_pins) = keyframe_values(entry, index)?;
         keyframes.push(Keyframe {
             frame,
             easing: name,
             values,
+            corner_pins,
         });
     }
     keyframes.sort_by_key(|keyframe| keyframe.frame);
@@ -1507,60 +1838,28 @@ fn read_preset(path: &Path) -> R<(Correction, KeyframeTrack)> {
         assign(&mut correction.vignette[1], number("vignette_falloff")?);
         assign(&mut correction.perspective.keystone[0], number("keystone_x")?);
         assign(&mut correction.perspective.keystone[1], number("keystone_y")?);
-        if let Some(pins) = map.get("corner_pins").and_then(Value::as_array) {
-            if pins.len() == 4 {
-                for (slot, pin) in pins.iter().enumerate() {
-                    let pair = pin
-                        .as_array()
-                        .filter(|pair| pair.len() == 2)
-                        .ok_or_else(|| {
-                            format!("The preset at {} carries a malformed corner pin", path.display())
-                        })?;
-                    correction.perspective.pins[slot] = [
-                        pair[0].as_f64().unwrap_or(0.0),
-                        pair[1].as_f64().unwrap_or(0.0),
-                    ];
-                }
-            }
+        if let Some(pins) = validate_pins(&document)
+            .map_err(|error| format!("The preset at {} carries invalid corner pins: {error}", path.display()))?
+        {
+            correction.perspective.pins = pins;
         }
-        if let Some(mesh) = map.get("mesh_points").and_then(Value::as_array) {
-            let columns = map
-                .get("mesh_columns")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let rows = map.get("mesh_rows").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if columns > 0 && rows > 0 {
-                let mut offsets = vec![[0.0, 0.0]; columns * rows];
-                for entry in mesh {
-                    let items = entry
-                        .as_array()
-                        .filter(|items| items.len() == 4)
-                        .ok_or_else(|| {
-                            format!("The preset at {} carries a malformed mesh point", path.display())
-                        })?;
-                    let column = items[0].as_u64().unwrap_or(0) as usize;
-                    let row = items[1].as_u64().unwrap_or(0) as usize;
-                    if column < columns && row < rows {
-                        offsets[row * columns + column] = [
-                            items[2].as_f64().unwrap_or(0.0),
-                            items[3].as_f64().unwrap_or(0.0),
-                        ];
-                    }
-                }
-                correction.perspective.mesh = MeshWarp {
-                    columns,
-                    rows,
-                    offsets,
-                };
-            }
+        if map.contains_key("mesh_points")
+            || map.contains_key("mesh_columns")
+            || map.contains_key("mesh_rows")
+        {
+            correction.perspective.mesh = validate_mesh(&document)
+                .map_err(|error| format!("The preset at {} carries an invalid mesh: {error}", path.display()))?;
         }
-        if let Some(keyframes) = map.get("keyframes").and_then(Value::as_array) {
-            track = validate_keyframes(&json!({ "keyframes": keyframes.clone() }))?;
-        }
-        if let Some(easing) = map.get("easing").and_then(Value::as_str) {
-            if EASINGS.contains(&easing) {
-                track.easing = easing.to_owned();
+        if map.contains_key("keyframes") || map.contains_key("easing") {
+            let mut kf_doc = serde_json::Map::new();
+            if let Some(keyframes) = map.get("keyframes") {
+                kf_doc.insert("keyframes".to_owned(), keyframes.clone());
             }
+            if let Some(easing) = map.get("easing") {
+                kf_doc.insert("easing".to_owned(), easing.clone());
+            }
+            track = validate_keyframes(&Value::Object(kf_doc))
+                .map_err(|error| format!("The preset at {} carries invalid keyframes: {error}", path.display()))?;
         }
     }
     Ok((correction, track))
@@ -1576,9 +1875,16 @@ fn correction_of(input: &Value) -> R<(Correction, KeyframeTrack)> {
     if let Some(name) = text_of(input, "easing") {
         if EASINGS.contains(&name.as_str()) {
             track.easing = name;
+        } else {
+            return Err(format!(
+                "The keyframe easing {name:?} is unknown; expected {}",
+                EASINGS.join(", ")
+            ));
         }
     }
-    correction.mode = validate_mode(input)?;
+    if input.get("mode").is_some_and(|v| !v.is_null()) {
+        correction.mode = validate_mode(input)?;
+    }
     let assign = |slot: &mut f64, key: &str| -> R<()> {
         if let Some(value) = number_of(input, key)? {
             *slot = value;
@@ -1600,21 +1906,46 @@ fn correction_of(input: &Value) -> R<(Correction, KeyframeTrack)> {
     assign(&mut correction.vignette[1], "vignette_falloff")?;
     assign(&mut correction.perspective.keystone[0], "keystone_x")?;
     assign(&mut correction.perspective.keystone[1], "keystone_y")?;
-    if input.get("corner_pins").is_some() {
-        correction.perspective.pins = validate_pins(input)?;
+    if let Some(pins) = validate_pins(input)? {
+        correction.perspective.pins = pins;
     }
-    if input.get("mesh_points").is_some() || input.get("mesh_columns").is_some() {
-        correction.perspective.mesh = validate_mesh(input)?;
+    if input.get("mesh_points").is_some()
+        || input.get("mesh_columns").is_some()
+        || input.get("mesh_rows").is_some()
+    {
+        let base_dims = if correction.perspective.mesh.columns > 0
+            && correction.perspective.mesh.rows > 0
+        {
+            Some((
+                correction.perspective.mesh.columns,
+                correction.perspective.mesh.rows,
+            ))
+        } else {
+            None
+        };
+        correction.perspective.mesh = validate_mesh_with_base(input, base_dims)?;
     }
     if input.get("keyframes").is_some() {
-        track = validate_keyframes(input)?;
+        if input.get("easing").is_none()
+            && !track.easing.is_empty()
+            && EASINGS.contains(&track.easing.as_str())
+        {
+            let mut merged = input.clone();
+            if let Some(map) = merged.as_object_mut() {
+                map.insert("easing".to_owned(), json!(track.easing));
+            }
+            track = validate_keyframes(&merged)?;
+        } else {
+            track = validate_keyframes(input)?;
+        }
     }
     Ok((correction, track))
 }
 
 /// The correction as it stands at a frame of a timeline. A keyframe that
 /// names no value of an animated parameter keeps the value the correction
-/// already carries, so a partial keyframe animates only what it names.
+/// already carries, while an explicit zero value overrides the base correction
+/// with zero.
 fn correction_at_frame(
     correction: &Correction,
     track: &KeyframeTrack,
@@ -1623,44 +1954,55 @@ fn correction_at_frame(
     if track.is_empty() {
         return correction.clone();
     }
-    let values = track.values_at(frame);
+    let (values, corner_pins) = track.values_at(frame);
     let mut animated = correction.clone();
-    let named = |value: f64| value.abs() >= 1.0e-12;
-    if named(values[0]) {
-        animated.lens.radial[0] = values[0];
+    if let Some(v) = values[0] {
+        animated.lens.radial[0] = v;
     }
-    if named(values[1]) {
-        animated.lens.radial[1] = values[1];
+    if let Some(v) = values[1] {
+        animated.lens.radial[1] = v;
     }
-    if named(values[2]) {
-        animated.lens.radial[2] = values[2];
+    if let Some(v) = values[2] {
+        animated.lens.radial[2] = v;
     }
-    if named(values[3]) {
-        animated.lens.tangential[0] = values[3];
+    if let Some(v) = values[3] {
+        animated.lens.tangential[0] = v;
     }
-    if named(values[4]) {
-        animated.lens.tangential[1] = values[4];
+    if let Some(v) = values[4] {
+        animated.lens.tangential[1] = v;
     }
-    if named(values[5]) {
-        animated.lens.zoom = values[5];
+    if let Some(v) = values[5] {
+        animated.lens.principal[0] = v;
     }
-    if named(values[6]) {
-        animated.perspective.keystone[0] = values[6];
+    if let Some(v) = values[6] {
+        animated.lens.principal[1] = v;
     }
-    if named(values[7]) {
-        animated.perspective.keystone[1] = values[7];
+    if let Some(v) = values[7] {
+        animated.lens.zoom = v;
     }
-    if named(values[8]) {
-        animated.vignette[0] = values[8];
+    if let Some(v) = values[8] {
+        animated.lens.chromatic[0] = v;
     }
-    if named(values[9]) {
-        animated.lens.chromatic[0] = values[9];
+    if let Some(v) = values[9] {
+        animated.lens.chromatic[1] = v;
     }
-    if named(values[10]) {
-        animated.lens.chromatic[1] = values[10];
+    if let Some(v) = values[10] {
+        animated.lens.chromatic[2] = v;
     }
-    if named(values[11]) {
-        animated.lens.chromatic[2] = values[11];
+    if let Some(v) = values[11] {
+        animated.vignette[0] = v;
+    }
+    if let Some(v) = values[12] {
+        animated.vignette[1] = v;
+    }
+    if let Some(v) = values[13] {
+        animated.perspective.keystone[0] = v;
+    }
+    if let Some(v) = values[14] {
+        animated.perspective.keystone[1] = v;
+    }
+    if let Some(pins) = corner_pins {
+        animated.perspective.pins = pins;
     }
     animated
 }
@@ -1722,11 +2064,12 @@ fn analyze(input: &Value, workers: usize) -> R<Value> {
     let preserve = validate_alpha(input)?;
     let decoded = read_source(&source, selection, preserve)?;
     let frame = &decoded.frame;
-    let mapper = Mapper::new(frame.width, frame.height, &correction)?;
-    let measurement = measure_geometry(&mapper);
-    let luminance = measure_luminance(frame);
     let _lease = reserve_budget(frame_resident_bytes(frame).saturating_mul(2))?;
-    let _ = worker_count(workers);
+    let active_workers = worker_count(workers);
+    let frame_correction = correction_at_frame(&correction, &track, decoded.selected_frame as u64);
+    let mapper = Mapper::new(frame.width, frame.height, &frame_correction)?;
+    let measurement = measure_geometry_with_workers(&mapper, active_workers)?;
+    let luminance = measure_luminance_with_workers(frame, active_workers)?;
     let mut result = json!({
         "action": "analyze",
         "source": source,
@@ -1745,9 +2088,9 @@ fn analyze(input: &Value, workers: usize) -> R<Value> {
             "corners": measurement.corners,
             "radial_fit": measurement.radial_fit,
         },
-        "correction": correction.to_json(),
+        "correction": frame_correction.to_json(),
         "keyframes": track.keyframes.len(),
-        "workers": worker_count(workers),
+        "workers": active_workers,
     });
     if let Some(report) = report_output_path_of(input)? {
         refuse_existing_destination(&report, "report")?;
@@ -1891,7 +2234,14 @@ fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
 
 fn preset(input: &Value, workers: usize) -> R<Value> {
     let output = required_write_path(input, "output")?;
+    let report = report_output_path_of(input)?;
+    if report.as_deref() == Some(output.as_path()) {
+        return Err("The report and the output are the same file".into());
+    }
     refuse_existing_destination(&output, "output")?;
+    if let Some(ref rep) = report {
+        refuse_existing_destination(rep, "report")?;
+    }
     let (correction, track) = correction_of(input)?;
     let _ = worker_count(workers);
     let mut document = correction.to_json();
@@ -1900,22 +2250,13 @@ fn preset(input: &Value, workers: usize) -> R<Value> {
         let mut entry = serde_json::Map::new();
         entry.insert("frame".to_owned(), json!(keyframe.frame));
         entry.insert("easing".to_owned(), json!(keyframe.easing));
-        let names = [
-            "radial_k1",
-            "radial_k2",
-            "radial_k3",
-            "tangential_p1",
-            "tangential_p2",
-            "zoom",
-            "keystone_x",
-            "keystone_y",
-            "vignette",
-            "chromatic_red",
-            "chromatic_green",
-            "chromatic_blue",
-        ];
-        for (slot, name) in names.iter().enumerate() {
-            entry.insert((*name).to_owned(), json!(keyframe.values[slot]));
+        for (slot, name) in ANIMATED_FIELDS.iter().enumerate() {
+            if let Some(value) = keyframe.values[slot] {
+                entry.insert((*name).to_owned(), json!(value));
+            }
+        }
+        if let Some(pins) = keyframe.corner_pins {
+            entry.insert("corner_pins".to_owned(), json!(pins));
         }
         keyframes.push(Value::Object(entry));
     }
@@ -1934,8 +2275,7 @@ fn preset(input: &Value, workers: usize) -> R<Value> {
         "keyframes": track.keyframes.len(),
         "correction": correction.to_json(),
     });
-    if let Some(report) = report_output_path_of(input)? {
-        refuse_existing_destination(&report, "report")?;
+    if let Some(report) = report {
         let _report = reserve_budget(8192)?;
         Staged::new(&report, "report", |file| {
             let mut writer = std::io::BufWriter::new(file);
@@ -1946,4 +2286,291 @@ fn preset(input: &Value, workers: usize) -> R<Value> {
         result["report"] = json!(report);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct BudgetGuard(crate::memory_budget::BudgetConfig);
+
+    impl BudgetGuard {
+        fn set(config: crate::memory_budget::BudgetConfig) -> Self {
+            let previous = crate::memory_budget::shared_config();
+            crate::memory_budget::apply_shared_config(config);
+            Self(previous)
+        }
+    }
+
+    impl Drop for BudgetGuard {
+        fn drop(&mut self) {
+            crate::memory_budget::apply_shared_config(self.0);
+        }
+    }
+
+    fn rgba_gradient_frame(width: usize, height: usize) -> Frame {
+        let samples = width * height;
+        let mut red = Vec::with_capacity(samples);
+        let mut green = Vec::with_capacity(samples);
+        let mut blue = Vec::with_capacity(samples);
+        let mut alpha = Vec::with_capacity(samples);
+        for _y in 0..height {
+            for x in 0..width {
+                let level = ((x as u64 * u16::MAX as u64) / (width as u64 - 1)) as u16;
+                red.push(level);
+                green.push(0);
+                blue.push(0);
+                alpha.push(level);
+            }
+        }
+        Frame {
+            width,
+            height,
+            red,
+            green,
+            blue,
+            depth: 16,
+            alpha: Some(alpha),
+            primaries: None,
+            transfer: None,
+            matrix: None,
+        }
+    }
+
+    #[test]
+    fn alpha_channel_transforms_with_image_and_ignores_vignette() {
+        let frame = rgba_gradient_frame(64, 48);
+
+        // Zoom pulls interior alpha toward the left edge, matching red.
+        let mut zoomed_corr = Correction::default();
+        zoomed_corr.lens.zoom = 2.0;
+        let mapper = Mapper::new(frame.width, frame.height, &zoomed_corr).unwrap();
+        let zoomed = apply(&frame, &mapper, 4).unwrap();
+        let out_alpha = zoomed.alpha.as_ref().expect("alpha plane preserved");
+        assert_eq!(out_alpha.len(), frame.width * frame.height);
+        let idx = 10 * frame.width;
+        assert_eq!(frame.alpha.as_ref().unwrap()[idx], 0);
+        assert!(
+            out_alpha[idx] > 10_000,
+            "alpha at left edge was not zoomed: {}",
+            out_alpha[idx]
+        );
+        assert_eq!(
+            out_alpha[idx], zoomed.red[idx],
+            "alpha must track the geometric transform identically to red"
+        );
+
+        // Vignetting brightens RGB corners without altering alpha opacity.
+        let mut vig_corr = Correction::default();
+        vig_corr.vignette = [0.5, 2.0];
+        let mut flat = rgba_gradient_frame(64, 48);
+        for sample in &mut flat.red {
+            *sample = 20_000;
+        }
+        for sample in flat.alpha.as_mut().unwrap() {
+            *sample = 32_768;
+        }
+        let vig_mapper = Mapper::new(flat.width, flat.height, &vig_corr).unwrap();
+        let vig = apply(&flat, &vig_mapper, 2).unwrap();
+        let corner = 2 * flat.width + 2;
+        assert!(vig.red[corner] > flat.red[corner]);
+        assert_eq!(vig.alpha.as_ref().unwrap()[corner], 32_768);
+    }
+
+    #[test]
+    fn mesh_allocation_is_fallible_and_charged_to_configured_budget() {
+        let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Geometry overflow returns an error instead of panicking or saturating.
+        let overflow = validate_mesh(&json!({
+            "mesh_columns": usize::MAX,
+            "mesh_rows": 2,
+        }));
+        assert!(overflow.is_err());
+
+        // Under a tight configured budget, oversized meshes are refused while
+        // meshes within budget succeed and release their ledger charge on drop.
+        let ledger_base = crate::memory_budget::shared_ledger()
+            .lock()
+            .map(|l| l.resident_system())
+            .unwrap_or(0);
+        let _guard = BudgetGuard::set(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(ledger_base.saturating_add(1024)),
+            reserve: None,
+        });
+        let too_big = validate_mesh(&json!({
+            "mesh_columns": 32,
+            "mesh_rows": 32,
+        }));
+        assert!(too_big.is_err(), "16 KiB mesh must be refused under 1 KiB headroom");
+        let small = validate_mesh(&json!({
+            "mesh_columns": 4,
+            "mesh_rows": 4,
+            "mesh_points": [[1, 2, 0.05, -0.02]],
+        }))
+        .expect("256-byte mesh fits inside 1 KiB headroom");
+        assert_eq!(small.offsets[2 * 4 + 1], [0.05, -0.02]);
+        let during_resident = crate::memory_budget::shared_ledger()
+            .lock()
+            .map(|l| l.resident_system())
+            .unwrap_or(0);
+        assert!(
+            during_resident >= ledger_base.saturating_add(256),
+            "mesh allocation was not charged to shared memory ledger"
+        );
+        drop(small);
+
+        // Under YOLO mode, there is no fixed artificial cap, while impossible
+        // allocations still fail cleanly via fallible reservation.
+        let _yolo = BudgetGuard::set(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        let large = validate_mesh(&json!({
+            "mesh_columns": 256,
+            "mesh_rows": 256,
+            "mesh_points": [[128, 128, 0.01, -0.01]],
+        }))
+        .expect("YOLO mode allows large meshes with no fixed cap");
+        assert_eq!(large.offsets[128 * 256 + 128], [0.01, -0.01]);
+        let impossible = validate_mesh(&json!({
+            "mesh_columns": 1_000_000_000usize,
+            "mesh_rows": 1_000_000usize,
+        }));
+        assert!(impossible.is_err(), "impossible mesh allocation must fail cleanly");
+    }
+
+    #[test]
+    fn presets_preserve_mesh_points_and_keyframe_zeros_and_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-lens-unit-preset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let preset_path = dir.join("mesh-and-kf.json");
+        let _ = std::fs::remove_file(&preset_path);
+
+        let request = json!({
+            "action": "preset",
+            "output": preset_path.to_str().unwrap(),
+            "mode": "distort",
+            "radial_k1": 0.3,
+            "principal_x": 0.08,
+            "principal_y": -0.04,
+            "vignette": 0.4,
+            "vignette_falloff": 3.0,
+            "mesh_columns": 3,
+            "mesh_rows": 3,
+            "mesh_points": [[1, 1, 0.05, -0.03], [2, 0, -0.02, 0.04]],
+            "easing": "ease_in_out",
+            "keyframes": [
+                {
+                    "frame": 0,
+                    "radial_k1": 0.3,
+                    "principal_x": 0.08,
+                    "principal_y": -0.04,
+                    "vignette": 0.4,
+                    "vignette_falloff": 3.0,
+                    "corner_pins": [[0.2, 0.2], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                },
+                {
+                    "frame": 2,
+                    "radial_k1": 0.0,
+                    "principal_x": 0.0,
+                    "principal_y": 0.0,
+                    "vignette": 0.0,
+                    "vignette_falloff": 2.0,
+                    "corner_pins": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                }
+            ]
+        });
+        let _ = preset(&request, 1).expect("write preset");
+
+        let (loaded, track) = read_preset(&preset_path).expect("reload preset");
+        assert_eq!(loaded.mode, DistortionMode::Distort);
+        assert_eq!(loaded.perspective.mesh.columns, 3);
+        assert_eq!(loaded.perspective.mesh.rows, 3);
+        assert_eq!(loaded.perspective.mesh.offsets[1 * 3 + 1], [0.05, -0.03]);
+        assert_eq!(loaded.perspective.mesh.offsets[0 * 3 + 2], [-0.02, 0.04]);
+        assert_eq!(track.easing, "ease_in_out");
+        assert_eq!(track.keyframes.len(), 2);
+
+        // Keyframe 2 explicit zeros must override the non-zero base correction.
+        let at_end = correction_at_frame(&loaded, &track, 2);
+        assert_eq!(at_end.lens.radial[0], 0.0);
+        assert_eq!(at_end.lens.principal[0], 0.0);
+        assert_eq!(at_end.lens.principal[1], 0.0);
+        assert_eq!(at_end.vignette[0], 0.0);
+        assert_eq!(at_end.vignette[1], 2.0);
+        assert_eq!(at_end.perspective.pins[0], [0.0, 0.0]);
+        // Omitted keyframe field (zoom) must keep the base correction value.
+        assert_eq!(at_end.lens.zoom, 1.0);
+
+        // Midpoint interpolates smoothly across all newly animated fields.
+        let at_mid = correction_at_frame(&loaded, &track, 1);
+        assert!((at_mid.lens.radial[0] - 0.15).abs() < 1.0e-9);
+        assert!((at_mid.lens.principal[0] - 0.04).abs() < 1.0e-9);
+        assert!((at_mid.lens.principal[1] + 0.02).abs() < 1.0e-9);
+        assert!((at_mid.vignette[0] - 0.2).abs() < 1.0e-9);
+        assert!((at_mid.vignette[1] - 2.5).abs() < 1.0e-9);
+        assert!((at_mid.perspective.pins[0][0] - 0.1).abs() < 1.0e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyframes_preserve_zero_crossing_over_nonzero_base() {
+        let mut base = Correction::default();
+        base.lens.radial[0] = 0.5;
+        let track = validate_keyframes(&json!({
+            "keyframes": [
+                {"frame": 0, "radial_k1": -0.2},
+                {"frame": 2, "radial_k1": 0.2}
+            ]
+        }))
+        .unwrap();
+        let mid = correction_at_frame(&base, &track, 1);
+        assert_eq!(mid.lens.radial[0], 0.0);
+    }
+
+    #[test]
+    fn analyze_uses_parallel_workers_and_handles_thread_spawn_error() {
+        let frame = rgba_gradient_frame(64, 48);
+        let mut corr = Correction::default();
+        corr.lens.radial[0] = 0.25;
+        let mapper = Mapper::new(frame.width, frame.height, &corr).unwrap();
+
+        let g1 = measure_geometry_with_workers(&mapper, 1).unwrap();
+        let g4 = measure_geometry_with_workers(&mapper, 4).unwrap();
+        assert!((g1.maximum_pixels - g4.maximum_pixels).abs() < 1.0e-9);
+        assert!((g1.mean_pixels - g4.mean_pixels).abs() < 1.0e-9);
+        assert!((g1.radial_fit - g4.radial_fit).abs() < 1.0e-9);
+
+        let l1 = measure_luminance_with_workers(&frame, 1).unwrap();
+        let l4 = measure_luminance_with_workers(&frame, 4).unwrap();
+        assert_eq!(l1, l4);
+
+        // Verify multiple distinct worker threads are spawned when bands > 1.
+        let bands = row_bands(48, 4).unwrap();
+        assert_eq!(bands.len(), 4);
+        let caller = std::thread::current().id();
+        let ids = run_parallel_bands(&bands, |_, _| Ok(std::thread::current().id())).unwrap();
+        let unique: HashSet<_> = ids.into_iter().collect();
+        assert!(unique.len() >= 2);
+        assert!(!unique.contains(&caller));
+
+        // Verify a thread spawn failure returns a clean scoped error without panicking.
+        let err = run_parallel_bands_with_spawn(
+            &bands,
+            |start, end| Ok(end - start),
+            |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN")),
+        )
+        .expect_err("spawn failure must return a scoped error");
+        assert!(err.contains("Could not spawn lens correction worker thread"));
+        assert!(err.contains("EAGAIN"));
+    }
 }
