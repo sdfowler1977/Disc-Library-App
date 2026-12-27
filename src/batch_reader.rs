@@ -159,7 +159,7 @@ pub(crate) fn direct_program(
     let total = checked["sectors"].as_u64().ok_or("No size")? * 2048;
     // Audio is interleaved and may cross a video chapter boundary.
     // Keep a bounded margin within this same ordered title on each side.
-    let stage_span = |mut skip: u64, total: u64, name: &str| -> R<()> {
+    let stage_span = |mut skip: u64, total: u64, name: &str| -> R<crate::disc::SectorRepair> {
         let mut source = source.clone();
         let mut need = total;
         let mut spans = vec![];
@@ -181,27 +181,129 @@ pub(crate) fn direct_program(
             return Err("Incomplete program span".into());
         }
         source.parts = spans;
-        crate::disc::stage(&source, &job.join(name), |_, _| Ok(()))
+        crate::disc::stage_checked(&source, &job.join(name), |_, _| Ok(()))
     };
     let margin = 2 * 1024 * 1024;
     let prefix = skip.min(margin);
     let suffix = source.len().saturating_sub(skip + total).min(margin);
     if prefix > 0 {
-        stage_span(skip - prefix, prefix, "program-prefix.mpg")?
+        stage_span(skip - prefix, prefix, "program-prefix.mpg")?;
     }
-    stage_span(skip, total, "program.tmp")?;
+    let repair = stage_span(skip, total, "program.tmp")?;
     if suffix > 0 {
-        stage_span(skip + total, suffix, "program-suffix.mpg")?
+        stage_span(skip + total, suffix, "program-suffix.mpg")?;
     }
     let tmp = job.join("program.tmp");
     let hash = crate::net::digest(&tmp)?;
     crate::queue::publish(&tmp, &job.join("feature.mpg"))?;
+    if repair.repaired > 0 || !repair.damaged.is_empty() {
+        eprintln!(
+            "DVD sector check: {} damaged sector(s) re-read cleanly, {} unreadable",
+            repair.repaired,
+            repair.damaged.len()
+        );
+    }
     crate::queue::save(
         &job.join("sectors.json"),
-        &json!({"selection":idx,"bytes":total,"sha256":hash,"missing":[]}).to_string(),
+        &json!({"selection":idx,"bytes":total,"sha256":hash,"missing":[],
+            "repaired_sectors":repair.repaired,"damaged_sectors":repair.damaged}).to_string(),
     )?;
     check_reader(job)?;
     Ok(total)
+}
+
+/// Repair a finished sector-map read in place before it is encoded.
+///
+/// Every DVD-Video sector is an MPEG-2 pack. Drives sometimes return a
+/// zero-filled or garbage block for a marginal area without reporting an
+/// error, and the OS file cache then keeps serving that bad copy. This scan
+/// finds every sector of the staged program that is not a valid pack and
+/// re-reads it uncached from the original disc. Repaired sectors are written
+/// back and the sector receipt is re-sealed with the new digest. Returns
+/// (repaired, still damaged).
+pub(crate) fn repair_program_sectors(root: &Path, job: &Path, key: &str) -> R<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const SECTOR: usize = 2048;
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(job.join("sectors.json")).msg()?)
+        .map_err(|e| e.to_string())?;
+    let idx: serde_json::Value = serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?)
+        .map_err(|e| e.to_string())?;
+    if receipt["selection"] != idx || idx["navigation"] == true {
+        return Ok((0, 0));
+    }
+    let path = job.join("feature.mpg");
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).msg()?;
+    let bytes = file.metadata().msg()?.len();
+    if bytes % SECTOR as u64 != 0 || receipt["bytes"] != bytes {
+        return Ok((0, 0));
+    }
+    // Find the invalid sectors first; a clean read never touches the disc.
+    let mut bad = Vec::new();
+    let mut buf = vec![0u8; 512 * SECTOR];
+    let mut at = 0u64;
+    while at < bytes {
+        let n = (bytes - at).min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).msg()?;
+        for (i, sector) in buf[..n].chunks_exact(SECTOR).enumerate() {
+            if !crate::disc::dvd_pack_valid(sector) {
+                bad.push(at / SECTOR as u64 + i as u64);
+            }
+        }
+        at += n as u64;
+    }
+    if bad.is_empty() {
+        return Ok((0, 0));
+    }
+    let all = titles(root)?;
+    let checked = recheck_batch(&all, &idx, key)?;
+    let mut base = all
+        .into_iter()
+        .find(|x| x["title"] == checked["title"])
+        .ok_or("Missing source title")?;
+    base["identity"] = json!(key);
+    let source = sector_title(root, &base, key)?;
+    let skip = checked["first_sector"]
+        .as_u64()
+        .ok_or("No sector")?
+        .checked_sub(base["first_sector"].as_u64().ok_or("No source sector")?)
+        .ok_or("Invalid sector")?
+        * SECTOR as u64;
+    let locate = |logical: u64| -> Option<(std::path::PathBuf, u64)> {
+        let mut left = logical;
+        for part in &source.parts {
+            if left < part.bytes {
+                return Some((part.path.clone(), part.start + left));
+            }
+            left -= part.bytes;
+        }
+        None
+    };
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut repaired = 0u64;
+    let mut sector = [0u8; SECTOR];
+    for &index in &bad {
+        let offset = index * SECTOR as u64;
+        let attempts = if Instant::now() < deadline { 8 } else { 1 };
+        let Some((file_path, file_offset)) = locate(skip + offset) else {
+            continue;
+        };
+        if crate::disc::reread_dvd_sector(&file_path, file_offset, &mut sector, attempts) {
+            file.seek(SeekFrom::Start(offset)).msg()?;
+            file.write_all(&sector).msg()?;
+            repaired += 1;
+        }
+    }
+    if repaired > 0 {
+        file.sync_all().msg()?;
+        drop(file);
+        let hash = crate::net::digest(&path)?;
+        let mut sealed = receipt.clone();
+        sealed["sha256"] = json!(hash);
+        sealed["repaired_sectors"] =
+            json!(receipt["repaired_sectors"].as_u64().unwrap_or(0) + repaired);
+        crate::queue::save(&job.join("sectors.json"), &sealed.to_string())?;
+    }
+    Ok((repaired, bad.len() as u64 - repaired))
 }
 #[cfg(test)]
 #[test]
