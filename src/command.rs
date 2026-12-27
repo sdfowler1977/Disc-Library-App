@@ -154,6 +154,10 @@ pub fn cli(a: &[String]) -> R<String> {
         } else {
             run()?
         };
+        if name == "per_app_audio" && result["recording"] == true {
+            // A one-shot process must retain the endpoint and writer until interruption.
+            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
@@ -172,8 +176,8 @@ pub fn cli(a: &[String]) -> R<String> {
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes"
-            | "streaming_outputs" | "disc_mastering") {
+            | "legacy_intake" | "restore_presets" | "color_scopes" | "timecode_slate"
+            | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
