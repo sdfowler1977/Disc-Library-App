@@ -1270,7 +1270,10 @@ impl App {
                     ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
                     ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
                     ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
-                    ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
+                        | crate::capture_studio_widgets::SceneTransition::Stinger
+                        | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
                 ],
             );
 

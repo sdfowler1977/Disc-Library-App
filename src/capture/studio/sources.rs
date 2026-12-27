@@ -201,6 +201,11 @@ pub fn list_sources() -> Vec<SourceInfo> {
 /// compositor treats as "skip this layer", never as a failure.
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
+    /// Media sources can skip the time spent off air without emitting a backlog.
+    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.take_audio(end_ms)
+    }
+
     fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
 }
 

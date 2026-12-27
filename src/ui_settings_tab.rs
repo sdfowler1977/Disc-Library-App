@@ -67,7 +67,106 @@ impl App {
         }
     }
 
+    fn sync_transition_selection(&mut self) {
+        use crate::capture_studio_widgets::{ProductMode, SceneTransition};
+        if self.capture_studio.mode() == ProductMode::Professional {
+            if let Ok(kind) = self.studio_settings.get_text("video.transition_kind") {
+                if let Some(kind) = SceneTransition::parse(&kind) {
+                    if let Err(error) = self.capture_studio.set_transition(kind) {
+                        self.status = error.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fn scene_options(&self) -> Option<&(String, serde_json::Value)> {
+        self.transition_scope.as_ref().filter(|_| self.settings_tab == 6 && self.page == Page::Settings)
+    }
+
+    fn editor_value(&self, key: &str) -> R<crate::settings_registry::SettingValue> {
+        if let (Some((_, options)), Some(field)) = (self.scene_options(), key.strip_prefix("video.transition_")) {
+            if let Some(value) = options.get(field) {
+                let descriptor = self.studio_settings.descriptor(key).ok_or("Unknown transition parameter")?;
+                return crate::settings_registry::SettingValue::from_json(value, descriptor.kind).map_err(|e| e.to_string());
+            }
+        }
+        self.studio_settings.get(key).map_err(|e| e.to_string())
+    }
+
+    fn save_scene_options(&mut self, values: serde_json::Value) -> R<()> {
+        let (scene, _) = self.scene_options().ok_or("Choose a destination scene")?;
+        let scene = scene.clone();
+        let options = (values != serde_json::json!({})).then(|| values.clone());
+        self.mcp.studio_transition_override(&scene, options)?;
+        self.status = format!("Transition settings saved for {scene}.");
+        self.transition_scope = Some((scene, values));
+        Ok(())
+    }
+
+    fn transition_controls(&mut self, action: &str) -> R<()> {
+        self.commit_studio_json_edit()?;
+        if action == "cfg:transitions" {
+            self.page = Page::Settings;
+            self.settings_tab = 6;
+            self.settings_page = 0;
+            self.transition_scope = None;
+        } else if action == "cfg:transition_global" {
+            self.transition_scope = None;
+        } else if action == "cfg:transition_scene" {
+            let (scenes, _, _) = self.mcp.studio_scenes_snapshot()?;
+            let name = scenes.get(self.pro_preview_scene).ok_or("Cue a scene in Preview")?.0.clone();
+            let options = self.mcp.studio_transition_options(&name)?.unwrap_or_else(|| serde_json::json!({}));
+            self.transition_scope = Some((name, options));
+        } else if action == "cfg:transition_inherit" {
+            self.save_scene_options(serde_json::json!({}))?;
+        } else if action == "cfg:transition_auto" {
+            let mut updated = self.studio_settings.clone();
+            updated.set_user("video.transition_kind", crate::settings_registry::SettingValue::Text("fade".into()))
+                .map_err(|e| e.to_string())?;
+            updated.clear_user_override("video.transition_duration_ms");
+            crate::engine_cli::save_runtime_settings(&updated)?;
+            self.studio_settings = updated;
+            self.sync_transition_selection();
+            self.status = "Automatic fade restored.".into();
+        } else if let Some(field) = action.strip_prefix("cfg:transition_file:") {
+            let title = if field == "luma_path" { "Choose a luma image" } else { "Choose a stinger video" };
+            if let Some(path) = crate::native::pick(self.win, false, title) {
+                self.apply_studio_json_setting(&format!("video.transition_{field}"), &path.to_string_lossy())?;
+            }
+        }
+        Ok(())
+    }
+
     fn settings_category_keys(&self, tab: usize) -> Vec<crate::settings_registry::SettingView> {
+        if tab == 6 {
+            let mut views = self.studio_settings.describe();
+            views.retain(|view| view.key.starts_with("video.transition_"));
+            // Keep source pickers with the timing controls even on short displays.
+            let order = [
+                "kind", "duration_ms", "direction", "color", "softness_px", "luma_path",
+                "invert", "stinger_path", "matte", "point_ms", "media_fade_in_ms",
+                "media_fade_out_ms", "audio", "audio_shape", "audio_fade_out_ms", "audio_fade_in_ms",
+            ];
+            views.sort_by_key(|view| {
+                let field = view.key.trim_start_matches("video.transition_");
+                order.iter().position(|&name| name == field).unwrap_or(order.len())
+            });
+            for view in &mut views {
+                if let Some((_, options)) = self.scene_options() {
+                    let field = view.key.trim_start_matches("video.transition_");
+                    if let Some(value) = options.get(field) {
+                        if let Ok(parsed) = crate::settings_registry::SettingValue::from_json(value, view.kind) {
+                            view.value = parsed;
+                            view.origin = crate::settings_registry::Origin::UserOverride;
+                        }
+                    } else {
+                        view.origin = crate::settings_registry::Origin::BuiltInDefault;
+                    }
+                }
+            }
+            return views;
+        }
         let filter = self.settings_search.trim().to_ascii_lowercase();
         let cat = match tab {
             1 => Some("broadcast_output"),
@@ -144,6 +243,11 @@ impl App {
         if parsed.as_float().is_some_and(|n| !n.is_finite()) {
             return Err(format!("{key} requires a finite number"));
         }
+        if let (Some((_, options)), Some(field)) = (self.scene_options(), key.strip_prefix("video.transition_")) {
+            let mut updated = options.clone();
+            updated[field] = parsed.to_json();
+            return self.save_scene_options(updated);
+        }
         let changing_encode_device = key == "enc.device";
         if key == crate::settings_registry::MODE_KEY {
             let mode = parsed
@@ -218,6 +322,7 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
+        if key == "video.transition_kind" { self.sync_transition_selection(); }
         if key == "streaming_outputs" {
             if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
                 let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
@@ -898,6 +1003,7 @@ impl App {
             2 => "AUDIO MIXER · FILTERS · VIDEO CANVAS · COLOR",
             3 => "NLE INTERCHANGE · TIMECODE · COLOR · PROXIES",
             4 => "OPTICAL DISC · MULTI-LANGUAGE · VHS/TBC · COMPUTE",
+            6 => "SCENE TRANSITIONS",
             _ => "ALL SETTINGS · STUDIO.JSON",
         };
         let list_w = if is_json_tab { (w * 60) / 100 } else { w };
@@ -914,57 +1020,71 @@ impl App {
         let ix = x + 12;
         let iw = list_w - 24;
 
-        // Filter search input + Clear + Mode info
-        let search_editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == "@search");
-        let shown_search = self
-            .settings_editing
-            .as_ref()
-            .filter(|(k, _)| k == "@search")
-            .map(|(_, d)| d.clone())
-            .unwrap_or_else(|| self.settings_search.clone());
-        let search_w = (iw - 220).max(160);
-        let search_hot = self.hit(c, ix, body + 6, search_w, 26, "cfg:search");
-        c.panel(
-            ix,
-            body + 6,
-            search_w,
-            26,
-            4,
-            FIELD,
-            if search_editing || search_hot { CYAN } else { LINE },
-        );
-        c.txt(
-            ix + 8,
-            body + 12,
-            search_w - 16,
-            if shown_search.is_empty() {
-                "Filter settings by key or label..."
-            } else {
-                &shown_search
-            },
-            12,
-            false,
-            if shown_search.is_empty() { MUTED } else { WHITE },
-        );
-        if search_editing {
-            self.record_text_caret(
-                c,
+        if self.settings_tab == 6 {
+            let local = self.scene_options().map(|(name, _)| name.clone());
+            let label = local.as_ref().map(|s| format!("Scene · {s}")).unwrap_or_else(|| "Cued scene".into());
+            let group = (iw - 300).clamp(260, 480);
+            self.seg_row(c, ix, body + 6, group, 26, &[
+                ("cfg:transition_global", "Global default", local.is_none()),
+                ("cfg:transition_scene", &label, local.is_some()),
+            ]);
+            let (key, text) = if local.is_some() { ("cfg:transition_inherit", "Use global settings") }
+                else { ("cfg:transition_auto", "Automatic fade") };
+            self.btn(c, ix + group + 10, body + 6, 150, 26, key, text, 0);
+            self.btn(c, ix + iw - 110, body + 6, 110, 26, "capture_page", "Studio", 1);
+        } else {
+            // Filter search input + Clear + Mode info
+            let search_editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == "@search");
+            let shown_search = self
+                .settings_editing
+                .as_ref()
+                .filter(|(k, _)| k == "@search")
+                .map(|(_, d)| d.clone())
+                .unwrap_or_else(|| self.settings_search.clone());
+            let search_w = (iw - 220).max(160);
+            let search_hot = self.hit(c, ix, body + 6, search_w, 26, "cfg:search");
+            c.panel(
                 ix,
                 body + 6,
                 search_w,
                 26,
+                4,
+                FIELD,
+                if search_editing || search_hot { CYAN } else { LINE },
+            );
+            c.txt(
                 ix + 8,
                 body + 12,
-                (search_w - 16).max(20),
-                20,
-                &shown_search,
+                search_w - 16,
+                if shown_search.is_empty() {
+                    "Filter settings by key or label..."
+                } else {
+                    &shown_search
+                },
                 12,
                 false,
-                false,
+                if shown_search.is_empty() { MUTED } else { WHITE },
             );
+            if search_editing {
+                self.record_text_caret(
+                    c,
+                    ix,
+                    body + 6,
+                    search_w,
+                    26,
+                    ix + 8,
+                    body + 12,
+                    (search_w - 16).max(20),
+                    20,
+                    &shown_search,
+                    12,
+                    false,
+                    false,
+                );
+            }
+            self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
+            self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
         }
-        self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
-        self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
 
         // Blu-ray AACS KEYDB.cfg & BD+ Manager strip on Tab 4 (Disc, Tape & Compute).
         let mut rows_y = body + 40;
@@ -1063,7 +1183,7 @@ impl App {
                 ix + 8,
                 ry + 17,
                 label_w,
-                &format!("{}  ·  {}", view.key, view.origin.label()),
+                &format!("{}  ·  {}", view.key, if self.scene_options().is_some() && view.origin == crate::settings_registry::Origin::BuiltInDefault { "Global" } else { view.origin.label() }),
                 10,
                 false,
                 origin_col,
@@ -1071,11 +1191,20 @@ impl App {
 
             let ctrl_x = ix + iw - 324;
             let val_text = match &view.value {
+                crate::settings_registry::SettingValue::Int(_) if view.key == "video.transition_duration_ms"
+                    && self.editor_value("video.transition_kind").is_ok_and(|kind| kind.as_text() == Some("stinger"))
+                    && self.scene_options().is_none_or(|(_, opts)| opts.get("duration_ms").is_none())
+                    && self.studio_settings.get_with_origin(view.key).is_ok_and(|(_, origin)|
+                        matches!(origin, crate::settings_registry::Origin::BuiltInDefault | crate::settings_registry::Origin::ModePreset))
+                    => "Clip length".into(),
+                crate::settings_registry::SettingValue::Int(-1) if view.key.starts_with("video.transition_") => "Automatic".into(),
                 crate::settings_registry::SettingValue::Bool(b) => if *b { "On".into() } else { "Off".into() },
                 crate::settings_registry::SettingValue::Int(n) => n.to_string(),
                 crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
                 crate::settings_registry::SettingValue::Text(s) => {
-                    if s.is_empty() { "(empty)".into() } else { s.chars().take(24).collect() }
+                    if s.is_empty() { "(empty)".into() }
+                    else if view.key.starts_with("video.transition_") && !view.key.ends_with("_path") { s.replace('_', " ") }
+                    else { s.chars().take(24).collect() }
                 }
             };
 
@@ -1224,6 +1353,13 @@ impl App {
                         }
                         self.btn(c, ctrl_x + 190, ry + 3, 28, 26, &format!("cfg:dec:{}", view.key), "−", 0);
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
+                    }
+                    crate::settings_registry::Rule::Text if matches!(view.key, "video.transition_stinger_path" | "video.transition_luma_path") => {
+                        let field = view.key.trim_start_matches("video.transition_");
+                        let file = view.value.as_text().filter(|p| !p.is_empty())
+                            .and_then(|s| std::path::Path::new(s).file_name()).and_then(|s| s.to_str())
+                            .unwrap_or(if field == "luma_path" { "Gradient · Choose image…" } else { "Choose video…" });
+                        self.btn(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:transition_file:{field}"), file, 2);
                     }
                     crate::settings_registry::Rule::Text
                     | crate::settings_registry::Rule::OutputFolder
@@ -1401,6 +1537,9 @@ impl App {
     }
 
     fn handle_settings_studio_json_action(&mut self, key: &str) -> Option<R<()>> {
+        if key == "cfg:transitions" || key.starts_with("cfg:transition_") {
+            return Some(self.transition_controls(key));
+        }
         if let Some(tab_str) = key.strip_prefix("cfg:tab:") {
             if let Ok(tab) = tab_str.parse::<usize>() {
                 let _ = self.commit_studio_json_edit();
@@ -1563,7 +1702,7 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, setting_val));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:toggle:") {
-            let cur = self.studio_settings.get_bool(setting_key).unwrap_or(false);
+            let cur = self.editor_value(setting_key).ok().and_then(|v| v.as_bool()).unwrap_or(false);
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
@@ -1571,7 +1710,7 @@ impl App {
                 Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
                 _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
             };
-            let cur = self.studio_settings.get_text(setting_key).unwrap_or_default();
+            let cur = self.editor_value(setting_key).ok().and_then(|v| v.as_text().map(str::to_owned)).unwrap_or_default();
             let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
             let next = choices[(pos + 1) % choices.len()];
             return Some(self.apply_studio_json_setting(setting_key, next));
@@ -1581,7 +1720,7 @@ impl App {
             let Some(desc) = self.studio_settings.descriptor(setting_key).cloned() else {
                 return Some(Err(format!("Unknown setting {setting_key}")));
             };
-            let val = self.studio_settings.get(setting_key).ok()?;
+            let val = self.editor_value(setting_key).ok()?;
             let next_str = match (desc.kind, desc.rule, val) {
                 (
                     crate::settings_registry::ValueType::Int,
@@ -1740,7 +1879,7 @@ impl App {
             if let Err(e) = self.commit_studio_json_edit() {
                 return Some(Err(e));
             }
-            let cur = match self.studio_settings.get(setting_key) {
+            let cur = match self.editor_value(setting_key) {
                 Ok(crate::settings_registry::SettingValue::Int(n)) => n.to_string(),
                 Ok(crate::settings_registry::SettingValue::Float(f)) => format!("{f}"),
                 Ok(crate::settings_registry::SettingValue::Text(s)) => s,
@@ -1756,7 +1895,13 @@ impl App {
             if self.locked("apply") {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));
             }
+            if let (Some((_, options)), Some(field)) = (self.scene_options(), setting_key.strip_prefix("video.transition_")) {
+                let mut updated = options.clone();
+                if let Some(obj) = updated.as_object_mut() { obj.remove(field); }
+                return Some(self.save_scene_options(updated));
+            }
             self.studio_settings.clear_user_override(setting_key);
+            if setting_key == "video.transition_kind" { self.sync_transition_selection(); }
             if crate::capture_select::is_capture_setting_key(setting_key) {
                 self.studio_settings
                     .clear_layer(crate::settings_registry::Origin::Profile, setting_key);
