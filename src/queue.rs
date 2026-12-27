@@ -113,11 +113,7 @@ impl Config {
             // that rewrites a saved device.
             device: {
                 let raw = next();
-                if raw.trim().is_empty() {
-                    "cpu".to_owned()
-                } else {
-                    raw.trim().to_owned()
-                }
+                crate::queue_device::saved_device(&raw).to_owned()
             },
             queen: next() == "true",
             quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
@@ -800,9 +796,14 @@ impl Job {
         self.check_destination(tx,cfg)?;
         self.persist()?;
         let dir = self.local();
-        let steps = crate::planner::pipeline_steps(None)?;
+        let guided = self.trigger == "guided_digitize";
+        let steps = if guided {
+            serde_json::Value::Null
+        } else {
+            crate::planner::pipeline_steps(None)?
+        };
         let editing = steps.as_array().is_some_and(|s| !s.is_empty());
-        if !editing && self.preserve_source(tx,cfg,&dir)? {
+        if !guided && !editing && self.preserve_source(tx,cfg,&dir)? {
             self.clean_recovery();
             if self.source!=self.ready && self.ready.parent()==Some(&dir) &&
                 self.ready.file_name().is_some_and(|n|n.to_string_lossy().starts_with("source-")){
@@ -899,7 +900,7 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
-            let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
+            let in_process = guided || cfg!(not(windows)) || cfg.quality.cleanup();
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -919,7 +920,12 @@ impl Job {
                     }
                     Ok(())
                 };
-                let result = if !cfg.remote && cfg.quality.cleanup() {
+                let result = if guided {
+                    crate::quality::encode_using(
+                        &input, &local, &info, effective_height, cfg.quality, cfg.detail,
+                        None, &mut notify, crate::guided::encode_dvd,
+                    )
+                } else if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
                         &input,
                         &local,
@@ -1832,7 +1838,7 @@ fn parallel_encode_slots() -> usize {
     if resolved.source == crate::overrides::OverrideSource::Default
         && crate::memory_budget::shared_config().mode.is_yolo()
     {
-        return crate::memory_budget::shared_policy()
+        return crate::memory_budget::shared_system_policy()
             .runtime_limits()
             .parallel_encodes
             .max(1);

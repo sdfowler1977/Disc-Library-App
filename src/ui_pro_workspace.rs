@@ -194,14 +194,15 @@ impl App {
             .cloned()
             .unwrap_or_else(|| program_scene.clone());
 
-        let body_top = 86;
+        self.draw_automation(c, left, 85, full_w, 6);
+        let body_top = 118;
         let body_bottom = h - 32;
         let gap = 8;
 
         // ===================================================================
         // UPPER STAGE: Dual Program / Preview Canvas + Signal & Studio Inspector
         // ===================================================================
-        let stage_h = if layout == "compact" { 206 } else { 232 };
+        let stage_h = if layout == "compact" { 174 } else { 200 };
         let inspector_w = 336;
         let monitors_w = full_w - inspector_w - gap;
 
@@ -352,8 +353,8 @@ impl App {
             half,
             24,
             "capautorec",
-            if self.edit.extra.capture_auto_record { "Auto-rec: On" } else { "Auto-rec: Off" },
-            if self.edit.extra.capture_auto_record { 2 } else { 0 },
+            "Record on stream",
+            if self.studio_settings.get_bool("studio.auto_record_when_streaming").unwrap_or(false) { 2 } else { 0 },
         );
         self.btn(
             c,
@@ -1166,7 +1167,9 @@ impl App {
             format!("Add Chapter Marker · {markers}")
         };
         let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
-        let rec_label = if recording { "Stop Recording" } else { "Start Recording" };
+        let rec_label = if self.capture.as_ref().is_some_and(|h| h.frames() == 0) {
+            "Cancel wait"
+        } else if recording { "Stop Recording" } else { "Start Recording" };
         let pause_label = if paused { "Resume" } else { "Pause" };
         let replay_label = if replay_armed { "Replay Buffer: On" } else { "Replay Buffer: Off" };
 
