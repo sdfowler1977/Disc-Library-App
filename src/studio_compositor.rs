@@ -262,13 +262,25 @@ impl PixelFormat {
 }
 
 /// A picture buffer: the pixels of one image, in one layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
     pub data: Vec<u8>,
+    memory: Option<crate::memory_budget::WorkingSetLease>,
 }
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.format == other.format
+            && self.data == other.data
+    }
+}
+
+impl Eq for Frame {}
 
 impl Frame {
     /// A frame of the given size and layout, filled with zeroes.
@@ -278,6 +290,7 @@ impl Frame {
             height,
             format,
             data: vec![0u8; format.byte_len(width, height)],
+            memory: None,
         }
     }
 
@@ -339,7 +352,37 @@ impl Frame {
             height,
             format: PixelFormat::Rgba8,
             data: pixels,
+            memory: None,
         })
+    }
+
+    /// A frame carrying an RGBA buffer together with its live `WorkingSet`
+    /// reservation so the resident budget stays held until the frame drops.
+    pub fn from_reserved_rgba(
+        width: u32,
+        height: u32,
+        pixels: surface::ReservedBuffer<u8>,
+    ) -> R<Frame> {
+        let wanted = width as usize * height as usize * 4;
+        if pixels.len() != wanted {
+            return Err(format!(
+                "a {width} by {height} frame needs {wanted} bytes, {} were given",
+                pixels.len()
+            ));
+        }
+        let (data, memory) = pixels.into_parts();
+        Ok(Frame {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            data,
+            memory: Some(crate::memory_budget::WorkingSetLease::new(memory)),
+        })
+    }
+
+    /// Bytes currently held in the shared working-set ledger by this frame.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.memory.as_ref().map_or(0, |lease| lease.bytes())
     }
 
     /// A frame carrying the given bytes in the given layout.
@@ -356,6 +399,7 @@ impl Frame {
             height,
             format,
             data: bytes,
+            memory: None,
         })
     }
 
@@ -1748,7 +1792,7 @@ impl Compositor {
             &work, &self.scenes, index, self.width, self.height, false,
             |source| provider.surface_for(&work, source),
         )?;
-        Frame::from_rgba(self.width, self.height, canvas.bytes(&work, false)?)
+        Frame::from_reserved_rgba(self.width, self.height, canvas.bytes(&work, false)?)
     }
 
     /// The picture shown in the preview.

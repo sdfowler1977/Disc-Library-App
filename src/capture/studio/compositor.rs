@@ -45,7 +45,7 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
     })?;
     let rgba16 = canvas.rgba16(&work)?;
     let bgra = canvas.bytes(&work, true)?;
-    Frame::from_bgra(scene.width, scene.height, pts_ms, bgra)?.with_rgba16(rgba16)
+    Frame::from_reserved_bgra(scene.width, scene.height, pts_ms, bgra)?.with_reserved_rgba16(rgba16)
 }
 
 fn live_surface(
@@ -766,7 +766,7 @@ fn compose_layout_canvas(
         if row >= rows {
             break;
         }
-        let mut tile = Surface::from_pixels(work, panel.width, panel.height, panel.pixels.clone())?;
+        let mut tile = panel.try_clone(work)?;
         tile.resize(work, cell_w, cell_h)?;
         canvas.blend(
             work,
@@ -1143,13 +1143,8 @@ fn render(object: &Object) -> R<Value> {
     } else if layout == "studio_mode" {
         let preview = secondary_image.as_ref().unwrap_or(&primary_image);
         let panels = [
-            Surface::from_pixels(&work, preview.width, preview.height, preview.pixels.clone())?,
-            Surface::from_pixels(
-                &work,
-                primary_image.width,
-                primary_image.height,
-                primary_image.pixels.clone(),
-            )?,
+            preview.try_clone(&work)?,
+            primary_image.try_clone(&work)?,
         ];
         let sm = compose_layout_canvas(&work, "studio_mode", &panels, width, height)?;
         rendered_frames.push(sm);
@@ -1386,26 +1381,47 @@ fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str)
 fn load_source_image(work: &Render, path: &Path) -> R<Surface> {
     work.check()?;
     let registry = crate::engine_cli::runtime_settings().ok();
-    let limit = |key: &str| registry.as_ref().and_then(|settings| settings.get_int(key).ok())
-        .filter(|value| *value > 0)
-        .map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+    let limit = |key: &str| {
+        registry
+            .as_ref()
+            .and_then(|settings| settings.get_int(key).ok())
+            .filter(|value| *value > 0)
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    };
     let image_limit = limit("studio.image_budget_bytes");
     let mut head = [0u8; 8];
     let n = {
         let mut f = File::open(path).map_err(|e| format!("Cannot read source image: {e}"))?;
-        f.read(&mut head)
-            .map_err(|e| format!("Cannot read source image: {e}"))?
+        let mut filled = 0usize;
+        while filled < head.len() {
+            work.check()?;
+            match f.read(&mut head[filled..]) {
+                Ok(0) => break,
+                Ok(got) => filled += got,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Cannot read source image: {e}")),
+            }
+        }
+        filled
     };
     if n >= 8 && head == *b"\x89PNG\r\n\x1a\n" {
-        let bytes = fs::read(path).map_err(|e| format!("Cannot read PNG source: {e}"))?;
-        let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32_with_limits(&bytes, image_limit, limit("studio.png_chunk_limit"))?;
-        return Surface::from_pixels(work, w, h, pixels);
+        let (w, h, pixels) =
+            disc_library::studio_compositor::image_io::decode_png_file_reserved(
+                path,
+                image_limit,
+                limit("studio.png_chunk_limit"),
+                &mut || work.check(),
+            )?;
+        return Surface::from_reserved_pixels(work, w, h, pixels);
     }
     if n >= 2 && &head[..2] == b"BM" {
-        let bytes = fs::read(path).map_err(|e| format!("Cannot read BMP source: {e}"))?;
         let (w, h, pixels) =
-            disc_library::studio_compositor::image_io::decode_bmp_rgba_f32_with_limit(&bytes, path, image_limit)?;
-        return Surface::from_pixels(work, w, h, pixels);
+            disc_library::studio_compositor::image_io::decode_bmp_file_reserved(
+                path,
+                image_limit,
+                &mut || work.check(),
+            )?;
+        return Surface::from_reserved_pixels(work, w, h, pixels);
     }
     ppm(work, path)
 }
@@ -1848,5 +1864,145 @@ mod tests {
             "10-bit P010 luma must distinguish shades {y_left} vs {y_right}"
         );
         assert_eq!(y_right, y_left + 1);
+    }
+
+    #[test]
+    fn render_scene_frame_retains_working_set_reservation_until_dropped() {
+        use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+        let prev = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        let baseline = memory_budget::shared_status().resident_system;
+        // 32x32 render_scene needs canvas (16384) + rgba16 (8192) + bgra (4096) = 28672 B peak,
+        // and retains rgba16 (8192) + bgra (4096) = 12288 B while the Frame lives.
+        let ceiling = baseline + 32_000;
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling),
+            reserve: Some(0),
+        });
+
+        let scene = Scene::new("Budgeted", 32, 32);
+        let mut resolver = FixedResolver::new();
+        let frame = render_scene(&scene, 5, &mut resolve_fixed(&mut resolver)).unwrap();
+        assert_eq!(frame.reserved_bytes(), 8_192 + 4_096);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+        assert!(
+            WorkingSet::reserve(22_000).is_err(),
+            "live rendered Frame must keep its WorkingSet reservation active"
+        );
+
+        drop(frame);
+        assert_eq!(memory_budget::shared_status().resident_system, baseline);
+        assert!(
+            WorkingSet::reserve(22_000).is_ok(),
+            "dropping rendered Frame must release its WorkingSet reservation"
+        );
+    }
+
+    #[test]
+    fn load_source_image_budgets_and_cancels_png_and_bmp_files() {
+        use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+        let prev = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "compositor-src-{:016x}",
+            u64::from_le_bytes(nonce)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        let set = SceneSet {
+            scenes: vec![Scene::new("Src", 32, 32)],
+            active: 0,
+        };
+        let png_path = dir.join("plate.png");
+        let bmp_path = dir.join("plate.bmp");
+        for path in [&png_path, &bmp_path] {
+            let req = json!({
+                "action": "render",
+                "show": set.to_json(),
+                "output": path,
+                "width": 32,
+                "height": 32
+            });
+            render(req.as_object().unwrap()).unwrap();
+        }
+
+        let baseline = memory_budget::shared_status().resident_system;
+        for path in [&png_path, &bmp_path] {
+            // 1. Pre-cancelled Render refuses PNG/BMP immediately with zero leaked budget.
+            let cancelled = Render::new(None);
+            cancelled.cancel();
+            let err = load_source_image(&cancelled, path).err().expect("cancel error");
+            assert!(err.contains("cancelled"), "{err}");
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+            // 2. Tight Standard ceiling below image working set refuses cleanly.
+            memory_budget::apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + 1024),
+                reserve: Some(0),
+            });
+            let work = Render::new(None);
+            let err = load_source_image(&work, path).err().expect("budget error");
+            assert!(
+                err.contains("Memory budget") || err.contains("exceeding budget"),
+                "{err}"
+            );
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+            // 3. Normal ceiling loads into a Surface that keeps its reservation until drop.
+            memory_budget::apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + 256 * 1024),
+                reserve: Some(0),
+            });
+            let surface = load_source_image(&work, path).unwrap();
+            assert_eq!((surface.width, surface.height), (32, 32));
+            assert_eq!(
+                memory_budget::shared_status().resident_system,
+                baseline + 32 * 32 * 16
+            );
+            drop(surface);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+            // 4. YOLO remains uncapped even with a 1-byte ceiling.
+            memory_budget::apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: Ceiling::Bytes(1),
+                reserve: Some(0),
+            });
+            let yolo_surface = load_source_image(&work, path).unwrap();
+            assert_eq!((yolo_surface.width, yolo_surface.height), (32, 32));
+            drop(yolo_surface);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+        }
     }
 }

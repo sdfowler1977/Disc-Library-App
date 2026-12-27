@@ -614,6 +614,9 @@ fn shared_config_cell() -> &'static Mutex<BudgetConfig> {
     CONFIG.get_or_init(|| Mutex::new(BudgetConfig::default()))
 }
 
+#[cfg(test)]
+pub(crate) static TEST_SHARED_BUDGET_LOCK: Mutex<()> = Mutex::new(());
+
 /// The budget configuration the process is running under.
 pub fn shared_config() -> BudgetConfig {
     *shared_config_cell().lock().unwrap_or_else(|e| e.into_inner())
@@ -894,8 +897,21 @@ pub fn unload_shared(name: &str) -> bool {
 pub struct WorkingSet(u64);
 
 impl WorkingSet {
+    /// A zero-byte reservation that holds no headroom until grown.
+    pub fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Bytes currently held by this reservation.
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+
     pub fn reserve(bytes: usize) -> Result<Self, String> {
         let bytes = u64::try_from(bytes).map_err(|_| "Working set size overflow")?;
+        if bytes == 0 {
+            return Ok(Self(0));
+        }
         let fresh = measure();
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         ledger.refresh_host_capacity(fresh);
@@ -911,12 +927,67 @@ impl WorkingSet {
             .ok_or("Working set size overflow")?;
         Ok(Self(bytes))
     }
+
+    /// Reserve `additional` bytes and fold them into this live reservation.
+    pub fn grow(&mut self, additional: usize) -> Result<(), String> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let extra = Self::reserve(additional)?;
+        let merged = self
+            .0
+            .checked_add(extra.0)
+            .ok_or("Working set size overflow")?;
+        self.0 = merged;
+        std::mem::forget(extra);
+        Ok(())
+    }
+
+    /// Release any reserved bytes above `target` back to the shared ledger.
+    pub fn shrink_to(&mut self, target: usize) {
+        let target = u64::try_from(target).unwrap_or(u64::MAX);
+        if target < self.0 {
+            let release = self.0 - target;
+            let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.working_bytes -= release;
+            self.0 = target;
+        }
+    }
 }
 
 impl Drop for WorkingSet {
     fn drop(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         ledger.working_bytes -= self.0;
+    }
+}
+
+/// A shareable handle to a live `WorkingSet` reservation for value types such
+/// as frames that support `Clone` while keeping resident pixel buffers
+/// accounted for until the last owning value is dropped.
+#[derive(Debug)]
+pub struct WorkingSetLease(std::sync::Arc<WorkingSet>);
+
+impl WorkingSetLease {
+    pub fn new(working_set: WorkingSet) -> Self {
+        Self(std::sync::Arc::new(working_set))
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
+}
+
+impl Clone for WorkingSetLease {
+    fn clone(&self) -> Self {
+        let bytes = usize::try_from(self.0.bytes()).unwrap_or(usize::MAX);
+        match WorkingSet::reserve(bytes) {
+            Ok(fresh) => Self(std::sync::Arc::new(fresh)),
+            Err(_) => Self(std::sync::Arc::clone(&self.0)),
+        }
     }
 }
 

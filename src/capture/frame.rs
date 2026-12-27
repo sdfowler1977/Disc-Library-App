@@ -5,6 +5,9 @@
 //! FFI and no unsafe live in this module: the OS side is isolated in
 //! crates/disc-os-ffi and the orchestration in src/screen_capture.rs.
 
+use disc_library::memory_budget::{WorkingSet, WorkingSetLease};
+use disc_library::studio_compositor::surface::ReservedBuffer;
+
 pub type R<T> = Result<T, String>;
 
 /// A rectangle in frame or screen coordinates.
@@ -72,14 +75,28 @@ impl Rect {
 /// Carries 8-bit BGRA for display/preview consumers and optional 16-bit
 /// straight RGBA (`0..=65535`) so live compositing and 10-bit/HDR encoders
 /// preserve full precision end-to-end without 8-bit truncation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
     pub bgra: Vec<u8>,
     pub rgba16: Option<Vec<[u16; 4]>>,
+    bgra_memory: Option<WorkingSetLease>,
+    rgba16_memory: Option<WorkingSetLease>,
 }
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.pts_ms == other.pts_ms
+            && self.bgra == other.bgra
+            && self.rgba16 == other.rgba16
+    }
+}
+
+impl Eq for Frame {}
 
 impl Frame {
     /// A zero-filled frame of the given size.
@@ -90,6 +107,8 @@ impl Frame {
             pts_ms,
             bgra: vec![0u8; width as usize * height as usize * 4],
             rgba16: None,
+            bgra_memory: None,
+            rgba16_memory: None,
         }
     }
 
@@ -117,6 +136,35 @@ impl Frame {
             pts_ms,
             bgra,
             rgba16: None,
+            bgra_memory: None,
+            rgba16_memory: None,
+        })
+    }
+
+    /// Wrap a working-set-budgeted BGRA buffer, retaining its `WorkingSet`
+    /// reservation for the lifetime of this frame.
+    pub fn from_reserved_bgra(
+        width: u32,
+        height: u32,
+        pts_ms: u64,
+        bgra: ReservedBuffer<u8>,
+    ) -> R<Self> {
+        let expected = width as usize * height as usize * 4;
+        if bgra.len() != expected {
+            return Err(format!(
+                "frame buffer holds {} bytes, expected {expected} for {width}x{height}",
+                bgra.len()
+            ));
+        }
+        let (data, memory) = bgra.into_parts();
+        Ok(Self {
+            width,
+            height,
+            pts_ms,
+            bgra: data,
+            rgba16: None,
+            bgra_memory: Some(WorkingSetLease::new(memory)),
+            rgba16_memory: None,
         })
     }
 
@@ -147,6 +195,8 @@ impl Frame {
             pts_ms,
             bgra,
             rgba16: Some(rgba16),
+            bgra_memory: None,
+            rgba16_memory: None,
         })
     }
 
@@ -162,7 +212,32 @@ impl Frame {
             ));
         }
         self.rgba16 = Some(rgba16);
+        self.rgba16_memory = None;
         Ok(self)
+    }
+
+    /// Attach a working-set-budgeted 16-bit straight RGBA plane to this frame,
+    /// retaining its `WorkingSet` reservation for the lifetime of this frame.
+    pub fn with_reserved_rgba16(mut self, rgba16: ReservedBuffer<[u16; 4]>) -> R<Self> {
+        let expected = self.width as usize * self.height as usize;
+        if rgba16.len() != expected {
+            return Err(format!(
+                "16-bit frame buffer holds {} pixels, expected {expected} for {}x{}",
+                rgba16.len(),
+                self.width,
+                self.height
+            ));
+        }
+        let (data, memory) = rgba16.into_parts();
+        self.rgba16 = Some(data);
+        self.rgba16_memory = Some(WorkingSetLease::new(memory));
+        Ok(self)
+    }
+
+    /// Total bytes currently held in the shared working-set ledger by this frame.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.bgra_memory.as_ref().map_or(0, |lease| lease.bytes())
+            .saturating_add(self.rgba16_memory.as_ref().map_or(0, |lease| lease.bytes()))
     }
 
     /// The 16-bit straight RGBA pixel at `(x, y)` (lossless when `rgba16` is
@@ -210,25 +285,49 @@ impl Frame {
                 rect.x, rect.y, rect.width, rect.height, self.width, self.height
             ));
         }
-        let mut out = Vec::with_capacity(rect.area() as usize * 4);
+        let bgra_bytes = rect.area() as usize * 4;
+        let bgra_memory = if self.bgra_memory.is_some() {
+            Some(WorkingSetLease::new(WorkingSet::reserve(bgra_bytes)?))
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(bgra_bytes)
+            .map_err(|e| format!("Cannot allocate cropped frame: {e}"))?;
         for row in 0..rect.height {
             let start = ((rect.y + row as i32) as usize * self.width as usize + rect.x as usize) * 4;
             out.extend_from_slice(&self.bgra[start..start + rect.width as usize * 4]);
         }
-        let rgba16 = self.rgba16.as_ref().map(|high| {
-            let mut out16 = Vec::with_capacity(rect.area() as usize);
-            for row in 0..rect.height {
-                let start = (rect.y + row as i32) as usize * self.width as usize + rect.x as usize;
-                out16.extend_from_slice(&high[start..start + rect.width as usize]);
+        let (rgba16, rgba16_memory) = match self.rgba16.as_ref() {
+            Some(high) => {
+                let px_count = rect.area() as usize;
+                let mem = if self.rgba16_memory.is_some() {
+                    Some(WorkingSetLease::new(WorkingSet::reserve(
+                        px_count * std::mem::size_of::<[u16; 4]>(),
+                    )?))
+                } else {
+                    None
+                };
+                let mut out16 = Vec::new();
+                out16
+                    .try_reserve_exact(px_count)
+                    .map_err(|e| format!("Cannot allocate cropped 16-bit frame: {e}"))?;
+                for row in 0..rect.height {
+                    let start = (rect.y + row as i32) as usize * self.width as usize + rect.x as usize;
+                    out16.extend_from_slice(&high[start..start + rect.width as usize]);
+                }
+                (Some(out16), mem)
             }
-            out16
-        });
+            None => (None, None),
+        };
         Ok(Frame {
             width: rect.width,
             height: rect.height,
             pts_ms: self.pts_ms,
             bgra: out,
             rgba16,
+            bgra_memory,
+            rgba16_memory,
         })
     }
 

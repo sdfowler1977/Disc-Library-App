@@ -1018,6 +1018,88 @@ pub struct Surface {
     _memory: WorkingSet,
 }
 
+/// A pixel buffer paired with its live `WorkingSet` reservation so resident
+/// memory remains accounted for in the shared ledger for the entire lifetime
+/// of the returned buffer or owning frame.
+#[derive(Debug)]
+pub struct ReservedBuffer<T> {
+    data: Vec<T>,
+    memory: WorkingSet,
+}
+
+impl<T> ReservedBuffer<T> {
+    pub fn new(data: Vec<T>, memory: WorkingSet) -> Self {
+        Self { data, memory }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.memory.bytes()
+    }
+
+    /// Transfer ownership of the pixel buffer together with its live
+    /// `WorkingSet` reservation to an owning container such as `Frame` or
+    /// `Surface` without releasing the reservation.
+    pub fn into_parts(self) -> (Vec<T>, WorkingSet) {
+        (self.data, self.memory)
+    }
+}
+
+impl<T> std::ops::Deref for ReservedBuffer<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl<T> std::ops::DerefMut for ReservedBuffer<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+impl<T> AsRef<[T]> for ReservedBuffer<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.data
+    }
+}
+
+impl<T: PartialEq> PartialEq for ReservedBuffer<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl<T: Eq> Eq for ReservedBuffer<T> {}
+
+impl<T: PartialEq> PartialEq<[T]> for ReservedBuffer<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        self.data.as_slice() == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for ReservedBuffer<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        &self.data == other
+    }
+}
+
 pub fn rgba(c: Rgb) -> Pixel {
     [c.r, c.g, c.b, 1.]
 }
@@ -1080,6 +1162,66 @@ impl Surface {
         })
     }
 
+    /// Wrap an already-reserved floating-point RGBA pixel buffer into a
+    /// `Surface` by transferring its live `WorkingSet` lease directly without
+    /// releasing or double-reserving the budget.
+    pub fn from_reserved_pixels(
+        work: &Render,
+        width: u32,
+        height: u32,
+        pixels: ReservedBuffer<Pixel>,
+    ) -> R<Self> {
+        work.check()?;
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err("Invalid compositor surface extent".into());
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("Surface extent overflow")?;
+        if pixels.len() != len {
+            return Err("Surface pixel count mismatch".into());
+        }
+        let bytes = len
+            .checked_mul(size_of::<Pixel>())
+            .ok_or("Surface byte count overflow")?;
+        let (data, mut memory) = pixels.into_parts();
+        if (memory.bytes() as usize) < bytes {
+            memory.grow(bytes - memory.bytes() as usize)?;
+        } else {
+            memory.shrink_to(bytes);
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels: data,
+            _memory: memory,
+        })
+    }
+
+    /// Clone this surface after reserving its working-set memory up front.
+    pub fn try_clone(&self, work: &Render) -> R<Self> {
+        work.check()?;
+        let len = self.pixels.len();
+        let bytes = len
+            .checked_mul(size_of::<Pixel>())
+            .ok_or("Surface byte count overflow")?;
+        let memory = WorkingSet::reserve(bytes)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(len)
+            .map_err(|e| format!("Cannot allocate {bytes} compositor bytes: {e}"))?;
+        for chunk in self.pixels.chunks(65536) {
+            work.check()?;
+            pixels.extend_from_slice(chunk);
+        }
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            pixels,
+            _memory: memory,
+        })
+    }
+
     pub fn from_frame(work: &Render, frame: &Frame) -> R<Self> {
         let w = frame.width;
         let mut out = Self::new(work, w, frame.height, [0.; 4])?;
@@ -1116,13 +1258,15 @@ impl Surface {
     }
 
     /// Quantize the surface directly to 16-bit RGBA `[0..=65535]` samples
-    /// using runtime-dispatched SIMD across bounded CPU workers.
-    pub fn rgba16(&self, work: &Render) -> R<Vec<[u16; 4]>> {
+    /// using runtime-dispatched SIMD across bounded CPU workers. The returned
+    /// buffer keeps its `WorkingSet` reservation alive until dropped or
+    /// transferred into an owning frame.
+    pub fn rgba16(&self, work: &Render) -> R<ReservedBuffer<[u16; 4]>> {
         let len = self.pixels.len();
         let bytes = len
             .checked_mul(size_of::<[u16; 4]>())
             .ok_or("16-bit frame byte count overflow")?;
-        let _memory = WorkingSet::reserve(bytes)?;
+        let memory = WorkingSet::reserve(bytes)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|e| format!("Cannot allocate 16-bit output frame: {e}"))?;
@@ -1134,16 +1278,16 @@ impl Surface {
             let end = start + dst_slice.len();
             quantize_rgba_f32_to_u16_span(&src[start..end], dst_slice);
         })?;
-        Ok(out)
+        Ok(ReservedBuffer::new(out, memory))
     }
 
-    pub fn bytes(&self, work: &Render, bgra: bool) -> R<Vec<u8>> {
+    pub fn bytes(&self, work: &Render, bgra: bool) -> R<ReservedBuffer<u8>> {
         let len = self
             .pixels
             .len()
             .checked_mul(4)
             .ok_or("Image byte count overflow")?;
-        let _memory = WorkingSet::reserve(len)?;
+        let memory = WorkingSet::reserve(len)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|e| format!("Cannot allocate output frame: {e}"))?;
@@ -1170,7 +1314,7 @@ impl Surface {
                 offset += take;
             }
         })?;
-        Ok(out)
+        Ok(ReservedBuffer::new(out, memory))
     }
 
     /// Apply a 4x4 affine RGB color matrix across bounded multicore CPU workers
@@ -1967,5 +2111,102 @@ mod tests {
         assert!(doc["device_executions"].as_array().unwrap().is_empty());
         assert!(!doc["fallbacks"].as_array().unwrap().is_empty());
         assert_eq!(doc["residency"]["system_bytes"].as_u64(), Some(32 * 32 * 16));
+    }
+
+    #[test]
+    fn rgba16_and_bytes_keep_working_set_reserved_until_dropped() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode, TEST_SHARED_BUDGET_LOCK};
+
+        let _shared_lock = TEST_SHARED_BUDGET_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        let baseline = memory_budget::shared_status().resident_system;
+        // 32x32 surface: pixels = 16384 B, rgba16 = 8192 B, bytes = 4096 B (total = 28672 B).
+        let ceiling = baseline + 30_000;
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling),
+            reserve: Some(0),
+        });
+
+        let render = Render::with_options(None, Some("cpu"), Some(2), false, true);
+        let surface = Surface::new(&render, 32, 32, [0.25, 0.5, 0.75, 1.0]).unwrap();
+        let rgba16 = surface.rgba16(&render).unwrap();
+        let bgra = surface.bytes(&render, true).unwrap();
+        assert_eq!(rgba16.reserved_bytes(), 8192);
+        assert_eq!(bgra.reserved_bytes(), 4096);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 16_384 + 8_192 + 4_096
+        );
+
+        // Dropping the Surface releases only its f32 canvas; both returned pixel
+        // buffers must remain accounted in the shared ledger while alive.
+        drop(surface);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 8_192 + 4_096
+        );
+
+        // Remaining headroom is ceiling - (baseline + 12288) = 17712 bytes.
+        assert!(
+            WorkingSet::reserve(20_000).is_err(),
+            "live rgba16 + bytes reservations must constrain subsequent WorkingSet requests"
+        );
+
+        drop(rgba16);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+
+        drop(bgra);
+        assert_eq!(memory_budget::shared_status().resident_system, baseline);
+        assert!(
+            WorkingSet::reserve(20_000).is_ok(),
+            "dropping returned pixel buffers must restore full headroom"
+        );
+
+        // Compositor::render_scene must transfer the WorkingSet lease into studio_compositor::Frame.
+        let mut compositor = crate::studio_compositor::Compositor::new(32, 32);
+        let mut sc = crate::studio_compositor::Scene::new("main", "Main");
+        sc.add_source(crate::studio_compositor::Source::new(
+            "bg",
+            "Backdrop",
+            crate::studio_compositor::SourceKind::Color,
+            crate::studio_compositor::SourceContent::Color(Rgb::new(0.2, 0.4, 0.6)),
+        ));
+        compositor.add_scene(sc);
+        let mut provider = crate::studio_compositor::StaticFrames::new();
+        let frame = compositor.render_scene("main", &mut provider).unwrap();
+        assert_eq!(frame.reserved_bytes(), 4_096);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+        drop(frame);
+        assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+        // YOLO mode remains uncapped even with a 1-byte configured ceiling.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: Some(0),
+        });
+        let yolo_surface = Surface::new(&render, 32, 32, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        let yolo_16 = yolo_surface.rgba16(&render).unwrap();
+        let yolo_8 = yolo_surface.bytes(&render, true).unwrap();
+        assert_eq!(yolo_16.len(), 1024);
+        assert_eq!(yolo_8.len(), 4096);
     }
 }

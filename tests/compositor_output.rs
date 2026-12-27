@@ -1325,3 +1325,59 @@ fn configured_source_and_rate_limits_are_local_and_yolo_bypasses_them() {
         set(0);
     }
 }
+
+#[test]
+fn png_and_bmp_sources_enforce_memory_budget_cancel_cleanly_and_keep_yolo_uncapped() {
+    let session = Session::new();
+    session.render(&request("plate.png"));
+    session.render(&request("plate.bmp"));
+
+    let set = |pair: &str| {
+        response(
+            session
+                .command()
+                .args(["--settings-set", pair])
+                .output()
+                .unwrap(),
+        )
+    };
+    let status = || {
+        response(
+            session
+                .command()
+                .args(["--studio-compositor", "status"])
+                .output()
+                .unwrap(),
+        )
+    };
+
+    for (src, prefix) in [("plate.png", "png"), ("plate.bmp", "bmp")] {
+        // 1. Tight memory budget refuses before allocating/publishing, keeping status healthy.
+        set("memory_budget.ceiling_bytes=1024");
+        let mut r = request(&format!("{prefix}_budget.ppm"));
+        r["sources"]["s"] = json!({"image": src});
+        session.refuse(&r);
+        assert!(!session.0.join(format!("{prefix}_budget.ppm")).exists());
+        assert_eq!(status()["action"], "status");
+
+        // 2. YOLO bypasses the software memory cap on the exact same PNG/BMP source.
+        response(
+            session
+                .command()
+                .args(["--yolo", "--studio-compositor", "render", &r.to_string()])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(session.read(&format!("{prefix}_budget.ppm")).len(), 13 + 64 * 64 * 3);
+        set("memory_budget.ceiling_bytes=0");
+
+        // 3. Cancellation refuses PNG/BMP decode cleanly without publishing.
+        let stop = format!("{prefix}_stop");
+        fs::write(session.0.join(&stop), b"cancel").unwrap();
+        let mut rc = request(&format!("{prefix}_cancelled.ppm"));
+        rc["sources"]["s"] = json!({"image": src});
+        rc["cancel_file"] = json!(stop);
+        session.refuse(&rc);
+        assert!(!session.0.join(format!("{prefix}_cancelled.ppm")).exists());
+    }
+}
