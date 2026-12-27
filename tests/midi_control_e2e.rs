@@ -1063,3 +1063,68 @@ fn runtime_midi_timings_are_configurable_over_cli_settings_and_mcp_on_real_smf()
     );
     assert_eq!(mcp_bad["isError"], true, "{mcp_bad}");
 }
+
+#[test]
+fn large_smf_replay_is_linear_and_coalesces_repeated_pad_note_offs() {
+    let space = workspace("large-smf-coalesce");
+    let data = space.join("data");
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({
+            "profile": "Live",
+            "trigger": "note:36",
+            "target": "toggle_recording",
+        }),
+    );
+
+    // Build a real 10,000-event Format 0 Standard MIDI File with 5 repeated presses of note 36.
+    const TOTAL_EVENTS: usize = 10_000;
+    let mut track = Vec::with_capacity(TOTAL_EVENTS * 4 + 4);
+    for index in 0..TOTAL_EVENTS {
+        let note = if index % 2_000 == 0 {
+            36u8
+        } else {
+            (40 + (index % 80)) as u8
+        };
+        track.push(0x01);
+        track.push(0x90);
+        track.push(note);
+        track.push(100);
+    }
+    track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+    let mut smf = Vec::with_capacity(22 + track.len());
+    smf.extend_from_slice(b"MThd");
+    smf.extend_from_slice(&6u32.to_be_bytes());
+    smf.extend_from_slice(&0u16.to_be_bytes());
+    smf.extend_from_slice(&1u16.to_be_bytes());
+    smf.extend_from_slice(&480u16.to_be_bytes());
+    smf.extend_from_slice(b"MTrk");
+    smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+    smf.extend_from_slice(&track);
+
+    let midi_path = space.join("large-session.mid");
+    fs::write(&midi_path, &smf).expect("write large SMF fixture");
+
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": midi_path.display().to_string(), "note_hold_ms": 120}),
+    );
+    assert_eq!(replay["messages"], TOTAL_EVENTS, "{replay}");
+    assert_eq!(replay["fired"].as_array().expect("fired array").len(), 5);
+    let fb: Vec<u8> = replay["feedback"]
+        .as_array()
+        .expect("feedback array")
+        .iter()
+        .map(|v| v.as_u64().expect("byte") as u8)
+        .collect();
+    let note_on_count = fb.windows(3).filter(|w| *w == [0x90, 36, 100]).count();
+    let note_off_count = fb.windows(3).filter(|w| *w == [0x80, 36, 0]).count();
+    assert_eq!(note_on_count, 5, "all 5 pad echoes transmit Note On");
+    assert_eq!(
+        note_off_count, 1,
+        "repeated pad echoes coalesce pending Note Offs into a single Note Off"
+    );
+}

@@ -162,7 +162,9 @@ impl SystemEvent {
 #[derive(Default)]
 pub struct MidiStream {
     pending: Vec<u8>,
+    cursor: usize,
     running_status: Option<u8>,
+    in_sysex: bool,
 }
 
 impl MidiStream {
@@ -176,59 +178,63 @@ impl MidiStream {
         self.pending.extend_from_slice(bytes);
         let mut messages = Vec::new();
         loop {
-            while let Some(&byte) = self.pending.first() {
+            if self.in_sysex {
+                // Emit any interleaved real-time messages inside the exclusive
+                // block, then consume through 0xF7 (or up to a new status byte).
+                while self.cursor < self.pending.len() {
+                    let byte = self.pending[self.cursor];
+                    if byte >= 0xF8 {
+                        if let Some(event) = real_time_event(byte) {
+                            messages.push(MidiMessage::System(event));
+                        }
+                        self.cursor += 1;
+                    } else if byte == 0xF7 {
+                        self.in_sysex = false;
+                        self.cursor += 1;
+                        break;
+                    } else if byte >= 0x80 {
+                        // A new non-realtime status terminates an unclosed SysEx.
+                        self.in_sysex = false;
+                        break;
+                    } else {
+                        self.cursor += 1;
+                    }
+                }
+                if self.in_sysex {
+                    break;
+                }
+            }
+            while self.cursor < self.pending.len() {
+                let byte = self.pending[self.cursor];
                 if byte < 0xF8 {
                     break;
                 }
                 if let Some(event) = real_time_event(byte) {
                     messages.push(MidiMessage::System(event));
                 }
-                self.pending.remove(0);
+                self.cursor += 1;
             }
-            if self.pending.is_empty() {
+            if self.cursor >= self.pending.len() {
                 break;
             }
-            let status = self.pending[0];
+            let status = self.pending[self.cursor];
             if status >= 0xF0 {
                 // System-common messages (0xF0..=0xF7) cancel running status per MIDI 1.0.
                 self.running_status = None;
                 match status {
                     0xF0 => {
-                        // Emit any interleaved real-time messages inside the exclusive
-                        // block, then consume through 0xF7 (or up to a new status byte).
-                        let mut index = 1;
-                        let mut terminated = false;
-                        while index < self.pending.len() {
-                            let byte = self.pending[index];
-                            if byte >= 0xF8 {
-                                if let Some(event) = real_time_event(byte) {
-                                    messages.push(MidiMessage::System(event));
-                                }
-                                self.pending.remove(index);
-                                continue;
-                            }
-                            if byte == 0xF7 {
-                                self.pending.drain(..=index);
-                                terminated = true;
-                                break;
-                            }
-                            if byte >= 0x80 {
-                                // A new non-realtime status terminates an unclosed SysEx.
-                                self.pending.drain(..index);
-                                terminated = true;
-                                break;
-                            }
-                            index += 1;
-                        }
-                        if !terminated {
-                            break;
-                        }
+                        self.in_sysex = true;
+                        self.cursor += 1;
                     }
                     0xF1 | 0xF2 | 0xF3 => {
                         let count = system_common_data(status);
-                        match self.take_data_after(1, count, &mut messages) {
-                            DataTake::Ready(data) => {
-                                self.pending.drain(..=count);
+                        match self.take_data_after(self.cursor + 1, count, &mut messages) {
+                            DataTake::Ready {
+                                data,
+                                next_cursor,
+                                ..
+                            } => {
+                                self.cursor = next_cursor;
                                 if status == 0xF2 {
                                     let position = ((data[1] as u16) << 7) | data[0] as u16;
                                     messages.push(MidiMessage::System(SystemEvent::SongPosition(
@@ -241,7 +247,7 @@ impl MidiStream {
                                 }
                             }
                             DataTake::Interrupted(next_status_at) => {
-                                self.pending.drain(..next_status_at);
+                                self.cursor = next_status_at;
                             }
                             DataTake::NeedMore => break,
                         }
@@ -250,7 +256,7 @@ impl MidiStream {
                     // 0xF6 Tune Request, stray 0xF7) consume the status byte without
                     // stalling subsequent parsing.
                     _ => {
-                        self.pending.remove(0);
+                        self.cursor += 1;
                     }
                 }
                 continue;
@@ -258,17 +264,21 @@ impl MidiStream {
             if status < 0x80 {
                 // A data byte with no status of its own: apply the active running status.
                 let Some(running) = self.running_status else {
-                    self.pending.remove(0);
+                    self.cursor += 1;
                     continue;
                 };
                 let count = channel_data_len(running);
-                match self.take_data_after(0, count, &mut messages) {
-                    DataTake::Ready(data) => {
-                        self.pending.drain(..count);
-                        decode(running, &data, &mut messages);
+                match self.take_data_after(self.cursor, count, &mut messages) {
+                    DataTake::Ready {
+                        data,
+                        len,
+                        next_cursor,
+                    } => {
+                        self.cursor = next_cursor;
+                        decode(running, &data[..len], &mut messages);
                     }
                     DataTake::Interrupted(next_status_at) => {
-                        self.pending.drain(..next_status_at);
+                        self.cursor = next_status_at;
                     }
                     DataTake::NeedMore => break,
                 }
@@ -276,31 +286,54 @@ impl MidiStream {
             }
             let count = channel_data_len(status);
             self.running_status = Some(status);
-            match self.take_data_after(1, count, &mut messages) {
-                DataTake::Ready(data) => {
-                    self.pending.drain(..=count);
-                    decode(status, &data, &mut messages);
+            match self.take_data_after(self.cursor + 1, count, &mut messages) {
+                DataTake::Ready {
+                    data,
+                    len,
+                    next_cursor,
+                } => {
+                    self.cursor = next_cursor;
+                    decode(status, &data[..len], &mut messages);
                 }
                 DataTake::Interrupted(next_status_at) => {
-                    self.pending.drain(..next_status_at);
+                    self.cursor = next_status_at;
                 }
                 DataTake::NeedMore => break,
             }
         }
+        // Compact once per push: clear when fully consumed, or keep only the
+        // unconsumed non-realtime tail bytes (interleaved real-time bytes in an
+        // incomplete message were already emitted above).
+        if self.cursor >= self.pending.len() {
+            self.pending.clear();
+            self.cursor = 0;
+        } else {
+            let mut write = 0usize;
+            for read in self.cursor..self.pending.len() {
+                let byte = self.pending[read];
+                if byte < 0xF8 {
+                    self.pending[write] = byte;
+                    write += 1;
+                }
+            }
+            self.pending.truncate(write);
+            self.cursor = 0;
+        }
         messages
     }
 
-    /// Scans `count` 7-bit data bytes starting at `start`, emitting and removing
-    /// any interleaved real-time bytes (`>= 0xF8`). Leaves the status byte intact
+    /// Scans `count` 7-bit data bytes starting at `start`, emitting any
+    /// interleaved real-time bytes (`>= 0xF8`). Leaves the status byte intact
     /// if more bytes are needed, or reports the index of an interrupting status
     /// byte (`0x80..=0xF7`).
     fn take_data_after(
-        &mut self,
+        &self,
         start: usize,
         count: usize,
         messages: &mut Vec<MidiMessage>,
     ) -> DataTake {
-        let mut data = Vec::with_capacity(count);
+        let mut data = [0u8; 2];
+        let mut len = 0usize;
         let mut index = start;
         while index < self.pending.len() {
             let byte = self.pending[index];
@@ -308,17 +341,22 @@ impl MidiStream {
                 if let Some(event) = real_time_event(byte) {
                     messages.push(MidiMessage::System(event));
                 }
-                self.pending.remove(index);
+                index += 1;
                 continue;
             }
             if byte >= 0x80 {
                 return DataTake::Interrupted(index);
             }
-            data.push(byte);
-            if data.len() == count {
-                return DataTake::Ready(data);
-            }
+            data[len] = byte;
+            len += 1;
             index += 1;
+            if len == count {
+                return DataTake::Ready {
+                    data,
+                    len,
+                    next_cursor: index,
+                };
+            }
         }
         DataTake::NeedMore
     }
@@ -326,7 +364,11 @@ impl MidiStream {
 
 /// Result of attempting to read the data bytes of a pending MIDI message.
 enum DataTake {
-    Ready(Vec<u8>),
+    Ready {
+        data: [u8; 2],
+        len: usize,
+        next_cursor: usize,
+    },
     Interrupted(usize),
     NeedMore,
 }
@@ -2376,11 +2418,12 @@ fn open_feedback_output(
 }
 
 /// Dispatches immediate MIDI feedback events and schedules Note Off messages
-/// after each `FeedbackEvent::Note`'s `hold_ms` duration, propagating every
-/// output write error.
+/// after each `FeedbackEvent::Note`'s `hold_ms` duration, coalescing repeated
+/// echoes for the same `(channel, note)` to the latest deadline and propagating
+/// every output write error.
 #[derive(Default)]
 struct FeedbackQueue {
-    pending_note_offs: Vec<(Instant, Vec<u8>)>,
+    pending_note_offs: BTreeMap<(u8, u8), (Instant, Vec<u8>)>,
     transmitted: Vec<u8>,
 }
 
@@ -2431,10 +2474,25 @@ impl FeedbackQueue {
         for event in events {
             let bytes = event.to_bytes();
             self.write_bytes(&bytes, writer)?;
-            if let FeedbackEvent::Note { hold_ms, .. } = event {
+            if let FeedbackEvent::Note {
+                channel,
+                note,
+                hold_ms,
+                ..
+            } = event
+            {
                 if let Some(off) = event.note_off_bytes() {
+                    let key = ((*channel).clamp(1, 16), *note);
+                    let due = now + Duration::from_millis(*hold_ms);
                     self.pending_note_offs
-                        .push((now + Duration::from_millis(*hold_ms), off));
+                        .entry(key)
+                        .and_modify(|(existing_due, existing_off)| {
+                            if due > *existing_due {
+                                *existing_due = due;
+                            }
+                            *existing_off = off.clone();
+                        })
+                        .or_insert((due, off));
                 }
             }
         }
@@ -2442,7 +2500,7 @@ impl FeedbackQueue {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.pending_note_offs.iter().map(|(due, _)| *due).min()
+        self.pending_note_offs.values().map(|(due, _)| *due).min()
     }
 
     fn flush_due(
@@ -2450,19 +2508,19 @@ impl FeedbackQueue {
         writer: &mut Option<&mut dyn FeedbackOut>,
         now: Instant,
     ) -> Result<(), String> {
-        let mut remaining = Vec::with_capacity(self.pending_note_offs.len());
+        let mut remaining = BTreeMap::new();
         let pending = std::mem::take(&mut self.pending_note_offs);
         let mut due_now = Vec::new();
-        for item in pending {
-            if item.0 <= now {
-                due_now.push(item);
+        for (key, (due, bytes)) in pending {
+            if due <= now {
+                due_now.push((due, key, bytes));
             } else {
-                remaining.push(item);
+                remaining.insert(key, (due, bytes));
             }
         }
         self.pending_note_offs = remaining;
-        due_now.sort_by_key(|(due, _)| *due);
-        for (_, bytes) in due_now {
+        due_now.sort_by_key(|(due, key, _)| (*due, *key));
+        for (_, _, bytes) in due_now {
             self.write_bytes(&bytes, writer)?;
         }
         Ok(())
@@ -2473,9 +2531,13 @@ impl FeedbackQueue {
         writer: &mut Option<&mut dyn FeedbackOut>,
         wait_for_hold: bool,
     ) -> Result<(), String> {
-        let mut pending = std::mem::take(&mut self.pending_note_offs);
-        pending.sort_by_key(|(due, _)| *due);
-        for (due, bytes) in pending {
+        let mut pending: Vec<(Instant, (u8, u8), Vec<u8>)> =
+            std::mem::take(&mut self.pending_note_offs)
+                .into_iter()
+                .map(|(key, (due, bytes))| (due, key, bytes))
+                .collect();
+        pending.sort_by_key(|(due, key, _)| (*due, *key));
+        for (due, _, bytes) in pending {
             if wait_for_hold {
                 if let Some(remaining) = due.checked_duration_since(Instant::now()) {
                     std::thread::sleep(remaining);
@@ -3556,6 +3618,286 @@ mod tests {
         assert_eq!(res["fired"].as_array().unwrap().len(), 1);
         assert!(live_short.written.windows(3).any(|w| w == [0x90, 36, 100]));
         assert!(live_short.written.windows(3).any(|w| w == [0x80, 36, 0]));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn midi_stream_replays_large_recorded_session_linearly_and_preserves_chunked_realtime() {
+        // 1. Build a real Format 0 Standard MIDI File with 20,000 events (60,000 wire bytes).
+        const EVENT_COUNT: usize = 20_000;
+        let mut track = Vec::with_capacity(EVENT_COUNT * 4 + 4);
+        for index in 0..EVENT_COUNT {
+            let note = (index % 120) as u8;
+            let velocity = 40 + (index % 80) as u8;
+            // Delta time 1 tick + Note On on channel 1.
+            track.push(0x01);
+            track.push(0x90);
+            track.push(note);
+            track.push(velocity);
+        }
+        // End of Track meta event.
+        track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+        let mut smf = Vec::with_capacity(22 + track.len());
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        smf.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+        smf.extend_from_slice(&480u16.to_be_bytes()); // division
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(&track);
+
+        let parsed = crate::midi_file::MidiFile::parse(&smf).expect("large SMF parses");
+        assert_eq!(parsed.events.len(), EVENT_COUNT);
+        let wire = parsed.stream();
+        assert_eq!(wire.len(), EVENT_COUNT * 3);
+
+        let started = Instant::now();
+        let mut stream = MidiStream::new();
+        let decoded = stream.push(&wire);
+        let elapsed = started.elapsed();
+        assert_eq!(decoded.len(), EVENT_COUNT);
+        assert_eq!(
+            decoded[0],
+            MidiMessage::NoteOn {
+                channel: 1,
+                note: 0,
+                velocity: 40
+            }
+        );
+        assert_eq!(
+            decoded[EVENT_COUNT - 1],
+            MidiMessage::NoteOn {
+                channel: 1,
+                note: ((EVENT_COUNT - 1) % 120) as u8,
+                velocity: (40 + (EVENT_COUNT - 1) % 80) as u8,
+            }
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "20,000-event replay should parse in linear time, took {:?}",
+            elapsed
+        );
+
+        // 2. Chunked parsing with interleaved real-time bytes across incomplete messages
+        //    and chunked SysEx must emit each real-time message exactly once, in order.
+        let mut chunked = MidiStream::new();
+        // Incomplete Note On with interleaved Clock (0xF8): Clock emits now; Note On waits.
+        assert_eq!(
+            chunked.push(&[0x90, 0xF8, 60]),
+            vec![MidiMessage::System(SystemEvent::Clock)]
+        );
+        // Completing the Note On must NOT re-emit Clock; running status follows with Start (0xFA).
+        assert_eq!(
+            chunked.push(&[100, 61, 0xFA, 90]),
+            vec![
+                MidiMessage::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 100
+                },
+                MidiMessage::System(SystemEvent::Start),
+                MidiMessage::NoteOn {
+                    channel: 1,
+                    note: 61,
+                    velocity: 90
+                },
+            ]
+        );
+        // Chunked SysEx with interleaved Clock in chunk 1 and termination + CC in chunk 2.
+        assert_eq!(
+            chunked.push(&[0xF0, 0x7E, 0xF8, 0x06]),
+            vec![MidiMessage::System(SystemEvent::Clock)]
+        );
+        assert_eq!(
+            chunked.push(&[0x01, 0xF7, 0xB1, 7, 120]),
+            vec![MidiMessage::ControlChange {
+                channel: 2,
+                controller: 7,
+                value: 120
+            }]
+        );
+    }
+
+    #[test]
+    fn feedback_queue_coalesces_repeated_note_offs_to_latest_deadline() {
+        // 1. Deterministic unit test on FeedbackQueue with exact timestamps.
+        let mut queue = FeedbackQueue::default();
+        let mut out = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
+        let mut writer: Option<&mut dyn FeedbackOut> = Some(&mut out);
+        let t0 = Instant::now();
+
+        // Press pad (ch 1, note 36), pad (ch 1, note 37), and (ch 2, note 36) at t0 with 100ms hold.
+        queue
+            .emit(
+                &[
+                    FeedbackEvent::Note {
+                        channel: 1,
+                        note: 36,
+                        velocity: 100,
+                        hold_ms: 100,
+                    },
+                    FeedbackEvent::Note {
+                        channel: 1,
+                        note: 37,
+                        velocity: 100,
+                        hold_ms: 100,
+                    },
+                    FeedbackEvent::Note {
+                        channel: 2,
+                        note: 36,
+                        velocity: 100,
+                        hold_ms: 100,
+                    },
+                ],
+                &mut writer,
+                t0,
+            )
+            .expect("initial emits succeed");
+
+        // Re-press (ch 1, note 36) at t0 + 60ms with 100ms hold -> extends deadline to t0 + 160ms.
+        queue
+            .emit(
+                &[FeedbackEvent::Note {
+                    channel: 1,
+                    note: 36,
+                    velocity: 110,
+                    hold_ms: 100,
+                }],
+                &mut writer,
+                t0 + Duration::from_millis(60),
+            )
+            .expect("repeat emit succeeds");
+
+        // At t0 + 110ms (past first press's 100ms deadline, before second press's 160ms deadline):
+        // (1, 37) and (2, 36) must turn off, while (1, 36) must stay lit.
+        queue
+            .flush_due(&mut writer, t0 + Duration::from_millis(110))
+            .expect("flush at 110ms");
+        let sent_at_110: Vec<&[u8]> = out.frames.iter().map(|(_, b)| b.as_slice()).collect();
+        assert!(sent_at_110.contains(&[0x80, 37, 0].as_slice()));
+        assert!(sent_at_110.contains(&[0x81, 36, 0].as_slice()));
+        assert!(
+            !sent_at_110.contains(&[0x80, 36, 0].as_slice()),
+            "repeated note echo must not send an early Note Off before the newer hold expires: {:?}",
+            sent_at_110
+        );
+
+        // At t0 + 160ms: (1, 36) turns off exactly once.
+        queue
+            .flush_due(&mut writer, t0 + Duration::from_millis(160))
+            .expect("flush at 160ms");
+        let ch1_n36_offs = out
+            .frames
+            .iter()
+            .filter(|(_, b)| b.as_slice() == [0x80, 36, 0])
+            .count();
+        assert_eq!(
+            ch1_n36_offs, 1,
+            "coalesced pending Note Offs must emit exactly one Note Off for (ch 1, note 36)"
+        );
+        assert!(queue.next_deadline().is_none());
+
+        // 2. End-to-end through listen_ports with two delayed presses of the same pad.
+        struct TimedInput {
+            events: std::collections::VecDeque<(Instant, Vec<u8>)>,
+        }
+        impl MidiInputSource for TimedInput {
+            fn read_within(&mut self, buffer: &mut [u8], window: Duration) -> io::Result<usize> {
+                let Some((at, _)) = self.events.front() else {
+                    std::thread::sleep(window.min(Duration::from_millis(5)));
+                    return Ok(0);
+                };
+                let now = Instant::now();
+                if now < *at {
+                    let wait = at.saturating_duration_since(now).min(window);
+                    std::thread::sleep(wait);
+                    if Instant::now() < *at {
+                        return Ok(0);
+                    }
+                }
+                let (_, bytes) = self.events.pop_front().unwrap();
+                let count = bytes.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-coalesce-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            note_hold_ms: Some(120),
+            learn_timeout_ms: None,
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(
+            &json!({
+                "action": "profile_save",
+                "name": "Live",
+                "bindings": [{
+                    "trigger": "note:36",
+                    "action": { "kind": "toggle_recording" },
+                }],
+            }),
+            &mut context,
+        )
+        .expect("profile saved");
+
+        let start = Instant::now();
+        let mut input = TimedInput {
+            events: std::collections::VecDeque::from([
+                (start, vec![0x90, 36, 100]),
+                (start + Duration::from_millis(55), vec![0x90, 36, 100]),
+            ]),
+        };
+        let mut live_out = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
+        let res = listen_ports(
+            Duration::from_millis(260),
+            &mut context,
+            &mut input,
+            Some(&mut live_out),
+            None,
+            false,
+        )
+        .expect("listen_ports succeeds");
+        assert_eq!(res["fired"].as_array().unwrap().len(), 2);
+        let note_ons: Vec<&(Instant, Vec<u8>)> = live_out
+            .frames
+            .iter()
+            .filter(|(_, b)| b.as_slice() == [0x90, 36, 100])
+            .collect();
+        let note_offs: Vec<&(Instant, Vec<u8>)> = live_out
+            .frames
+            .iter()
+            .filter(|(_, b)| b.as_slice() == [0x80, 36, 0])
+            .collect();
+        assert_eq!(note_ons.len(), 2, "expected two Note On echoes");
+        assert_eq!(note_offs.len(), 1, "expected one coalesced Note Off");
+        let hold_after_second = note_offs[0].0.saturating_duration_since(note_ons[1].0);
+        assert!(
+            hold_after_second >= Duration::from_millis(90),
+            "coalesced Note Off must wait for the second press's hold (~120ms), fired after {:?}",
+            hold_after_second
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 }

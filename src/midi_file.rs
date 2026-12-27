@@ -229,7 +229,8 @@ impl MidiFile {
 
     /// The bytes every event carries, in chronological order.
     pub fn stream(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let total: usize = self.events.iter().map(|event| event.bytes.len()).sum();
+        let mut bytes = Vec::with_capacity(total);
         for event in &self.events {
             bytes.extend_from_slice(&event.bytes);
         }
