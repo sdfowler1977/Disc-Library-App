@@ -1001,23 +1001,7 @@ fn run(
         .and_then(|r| r.get_text("audio.mic_device_1").ok());
     let selected_input = runtime_reg
         .as_ref()
-        .map(|r| SelectedInput {
-            device: r.get_text("capture.audio_input_device").unwrap_or_default(),
-            sample_rate: r
-                .get_int("capture.audio_input_sample_rate_hz")
-                .unwrap_or_default()
-                .max(0) as u32,
-            channels: r
-                .get_int("capture.audio_input_channels")
-                .unwrap_or_default()
-                .max(0) as u16,
-            sample_format: r
-                .get_text("capture.audio_input_sample_format")
-                .ok()
-                .and_then(|s| disc_os_ffi::audio_input::SampleFormat::parse(&s))
-                .unwrap_or_default(),
-            gain_db: r.get_float("capture.audio_input_gain_db").unwrap_or_default(),
-        })
+        .map(SelectedInput::from_registry)
         .unwrap_or_default();
     let audio = (!embedded_sound).then(|| {
         AudioSource::open(
@@ -6244,7 +6228,7 @@ impl PacketSink for AdGateSink {
 ///
 /// The choice comes from the audio input capture operation, so the device the
 /// studio records is one of the devices the operator could enumerate.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct SelectedInput {
     /// The device identifier the operator chose. Empty means the platform default.
     device: String,
@@ -6258,40 +6242,175 @@ struct SelectedInput {
     gain_db: f64,
 }
 
-/// The audio the chosen input device delivered, on the pipeline rate.
+impl SelectedInput {
+    fn from_registry(r: &disc_library::settings_registry::SettingsRegistry) -> Self {
+        Self {
+            device: r.get_text("capture.audio_input_device").unwrap_or_default(),
+            sample_rate: r
+                .get_int("capture.audio_input_sample_rate_hz")
+                .unwrap_or_default()
+                .clamp(0, i64::from(u32::MAX)) as u32,
+            channels: r
+                .get_int("capture.audio_input_channels")
+                .unwrap_or_default()
+                .clamp(0, i64::from(u16::MAX)) as u16,
+            sample_format: r
+                .get_text("capture.audio_input_sample_format")
+                .ok()
+                .and_then(|s| disc_os_ffi::audio_input::SampleFormat::parse(&s))
+                .unwrap_or_default(),
+            gain_db: r.get_float("capture.audio_input_gain_db").unwrap_or_default(),
+        }
+    }
+}
+
+/// Resolved microphone capture plan for one Studio session.
+#[derive(Clone, Debug, PartialEq)]
+enum StudioMicPlan {
+    /// Studio microphone capture is disabled; no input device may be opened.
+    Disabled,
+    /// Explicitly chosen `capture.audio_input_device`; failure to open fails setup.
+    ExplicitInput {
+        device: String,
+        sample_rate: u32,
+        channels: u16,
+        sample_format: disc_os_ffi::audio_input::SampleFormat,
+        gain_db: f64,
+    },
+    /// Legacy explicit `audio.mic_device_1` when `capture.audio_input_device`
+    /// is empty or `"default"` and per-application capture is active.
+    LegacyNamedMic {
+        device: String,
+        sample_rate: u32,
+        channels: u16,
+        sample_format: disc_os_ffi::audio_input::SampleFormat,
+        gain_db: f64,
+    },
+    /// Platform default input device using the saved audio input settings.
+    DefaultInput {
+        sample_rate: u32,
+        channels: u16,
+        sample_format: disc_os_ffi::audio_input::SampleFormat,
+        gain_db: f64,
+    },
+}
+
+fn resolve_studio_mic_plan(
+    enable_mic: bool,
+    enable_loopback: bool,
+    mic_device: Option<&str>,
+    requested_channels: usize,
+    selected: &SelectedInput,
+) -> StudioMicPlan {
+    if !enable_mic {
+        return StudioMicPlan::Disabled;
+    }
+    let req_ch = requested_channels.clamp(1, 8) as u16;
+    let channels = if selected.channels > 0 {
+        selected.channels
+    } else {
+        req_ch
+    };
+    let sample_rate = if selected.sample_rate > 0 {
+        selected.sample_rate
+    } else {
+        48_000
+    };
+    let chosen = selected.device.trim();
+    if !chosen.is_empty() && !chosen.eq_ignore_ascii_case("default") {
+        return StudioMicPlan::ExplicitInput {
+            device: chosen.to_owned(),
+            sample_rate,
+            channels,
+            sample_format: selected.sample_format,
+            gain_db: selected.gain_db,
+        };
+    }
+    if let Some(name) = mic_device.map(str::trim) {
+        if !enable_loopback
+            && !name.is_empty()
+            && !name.eq_ignore_ascii_case("default")
+        {
+            return StudioMicPlan::LegacyNamedMic {
+                device: name.to_owned(),
+                sample_rate,
+                channels,
+                sample_format: selected.sample_format,
+                gain_db: selected.gain_db,
+            };
+        }
+    }
+    StudioMicPlan::DefaultInput {
+        sample_rate,
+        channels,
+        sample_format: selected.sample_format,
+        gain_db: selected.gain_db,
+    }
+}
+
+/// Convert raw lossless `f64` device samples into a 48 kHz Studio `AudioChunk`,
+/// applying channel remapping, saved gain trim, and stateful lossless resampling.
+fn process_input_samples(
+    raw: &[f64],
+    src_channels: u16,
+    target_channels: u16,
+    src_rate: u32,
+    gain_db: f64,
+    resampler: &mut Option<disc_library::audio_input_capture::ResamplerF64>,
+) -> Option<AudioChunk> {
+    if raw.is_empty() {
+        return None;
+    }
+    let src_ch = usize::from(src_channels.max(1));
+    let dst_ch = usize::from(target_channels.max(1));
+    let mut f64_samples =
+        disc_library::audio_input_capture::remap_channels_f64(raw, src_ch, dst_ch);
+    if f64_samples.is_empty() {
+        return None;
+    }
+    if gain_db != 0.0 {
+        disc_library::audio_input_capture::apply_gain_f64(&mut f64_samples, gain_db);
+    }
+    let resampled = if src_rate > 0 && src_rate != 48_000 {
+        let state = resampler.get_or_insert_with(|| {
+            disc_library::audio_input_capture::ResamplerF64::new(src_rate, 48_000, dst_ch)
+        });
+        state.process(&f64_samples)
+    } else {
+        f64_samples
+    };
+    let samples = disc_os_ffi::audio_input::f64_to_i16_samples(&resampled);
+    if samples.len() < dst_ch {
+        return None;
+    }
+    Some(AudioChunk {
+        sample_rate: 48_000,
+        channels: dst_ch as u16,
+        samples,
+    })
+}
+
+/// The audio the input stream delivered, on the 48 kHz Studio pipeline rate.
 ///
-/// The device delivers the format it opened with, so the block is converted
-/// to the rate the studio mixes, records and monitors in before it reaches
-/// the mixer. The clock stays the video clock, so the sound stays in step
-/// with the picture it is recorded with.
+/// The device delivers the format it opened with, so the block is remapped,
+/// gain-trimmed, and resampled to the rate the studio mixes, records and
+/// monitors in before it reaches the mixer. The clock stays the video clock,
+/// so the sound stays in step with the picture it is recorded with.
 fn read_selected_input(
     input: &disc_os_ffi::audio_input::InputStream,
     target_channels: u16,
     gain_db: f64,
+    resampler: &mut Option<disc_library::audio_input_capture::ResamplerF64>,
 ) -> Option<AudioChunk> {
     let raw = input.read_f64();
-    if raw.is_empty() {
-        return None;
-    }
-    let src_channels = usize::from(input.channels().max(1));
-    let dst_channels = usize::from(target_channels.max(1));
-    let mut f64_samples =
-        disc_library::audio_input_capture::remap_channels_f64(&raw, src_channels, dst_channels);
-    if gain_db != 0.0 {
-        disc_library::audio_input_capture::apply_gain_f64(&mut f64_samples, gain_db);
-    }
-    let samples = disc_os_ffi::audio_input::f64_to_i16_samples(&f64_samples);
-    let rate = input.sample_rate();
-    let samples = if rate == 48_000 || rate == 0 {
-        samples
-    } else {
-        crate::capture::resample_multichannel_i16(&samples, dst_channels, rate, 48_000)
-    };
-    Some(AudioChunk {
-        sample_rate: 48_000,
-        channels: dst_channels as u16,
-        samples,
-    })
+    process_input_samples(
+        &raw,
+        input.channels(),
+        target_channels,
+        input.sample_rate(),
+        gain_db,
+        resampler,
+    )
 }
 
 /// The sound the studio records: the system desktop loopback (Track 1) AND live
@@ -6300,34 +6419,25 @@ fn read_selected_input(
 struct AudioSource {
     #[cfg(windows)]
     loopback: Option<disc_os_ffi::capture_win::WasapiLoopback>,
-    #[cfg(windows)]
-    mic: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
     #[cfg(target_os = "linux")]
     loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
-    #[cfg(target_os = "linux")]
-    mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
-    /// The device the operator chose, opened through the shared audio input
-    /// runtime. It stands in for the platform microphone when it is present.
+    /// The active microphone / audio input stream (explicitly selected device,
+    /// legacy named microphone, or platform default device), opened through the
+    /// shared audio input runtime with the saved rate, channels, and format.
+    /// Always `None` when Studio microphone capture is disabled.
     input: Option<disc_os_ffi::audio_input::InputStream>,
-    /// Target channel count for the chosen input stream.
+    /// Target channel count for the input stream.
     input_channels: u16,
     /// The trim the operator set on that input, in decibels.
     input_gain_db: f64,
+    /// Stateful lossless resampler used when the opened input rate differs from
+    /// the 48 kHz Studio mixer rate.
+    input_resampler: Option<disc_library::audio_input_capture::ResamplerF64>,
 }
 
 impl AudioSource {
     fn has_mic(&self) -> bool {
-        if self.input.is_some() {
-            return true;
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            self.mic.is_some()
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            false
-        }
+        self.input.is_some()
     }
 
     fn open(
@@ -6338,154 +6448,120 @@ impl AudioSource {
         selected: &SelectedInput,
     ) -> Result<Self, String> {
         let req_ch = requested_channels.clamp(1, 8) as u8;
-        let chosen = selected.device.trim();
-        let explicit = !chosen.is_empty() && !chosen.eq_ignore_ascii_case("default");
-        let input_channels = if selected.channels > 0 {
-            selected.channels
-        } else {
-            u16::from(req_ch)
-        };
-        let input = if explicit {
-            let rate = if selected.sample_rate > 0 {
-                selected.sample_rate
-            } else {
-                48_000
-            };
-            Some(
-                disc_os_ffi::audio_input::InputStream::open_with_format(
-                    chosen,
-                    rate,
-                    input_channels,
-                    selected.sample_format,
+        let plan = resolve_studio_mic_plan(
+            enable_mic,
+            enable_loopback,
+            mic_device,
+            requested_channels,
+            selected,
+        );
+        let (input, input_channels, input_gain_db) = match plan {
+            StudioMicPlan::Disabled => (None, u16::from(req_ch), 0.0),
+            StudioMicPlan::ExplicitInput {
+                device,
+                sample_rate,
+                channels,
+                sample_format,
+                gain_db,
+            } => {
+                let stream = disc_os_ffi::audio_input::InputStream::open_with_format(
+                    &device,
+                    sample_rate,
+                    channels,
+                    sample_format,
                 )
                 .map_err(|reason| {
                     format!("The selected audio input device could not be opened: {reason}")
-                })?,
-            )
-        } else {
-            None
+                })?;
+                (Some(stream), channels, gain_db)
+            }
+            StudioMicPlan::LegacyNamedMic {
+                device,
+                sample_rate,
+                channels,
+                sample_format,
+                gain_db,
+            } => {
+                let stream = disc_os_ffi::audio_input::InputStream::open_with_format(
+                    &device,
+                    sample_rate,
+                    channels,
+                    sample_format,
+                )
+                .ok();
+                (stream, channels, gain_db)
+            }
+            StudioMicPlan::DefaultInput {
+                sample_rate,
+                channels,
+                sample_format,
+                gain_db,
+            } => {
+                let stream = disc_os_ffi::audio_input::InputStream::open_with_format(
+                    "",
+                    sample_rate,
+                    channels,
+                    sample_format,
+                )
+                .ok();
+                (stream, channels, gain_db)
+            }
         };
-        // The chosen device replaces the platform microphone, so the session
-        // records the device the operator named and nothing else.
-        let use_platform_mic = input.is_none();
         #[cfg(windows)]
-        {
-            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
-            Ok(Self {
-                loopback: enable_loopback
-                    .then(disc_os_ffi::capture_win::WasapiLoopback::open)
-                    .flatten(),
-                mic: if !use_platform_mic {
-                    None
-                } else {
-                    match mic_device.map(str::trim) {
-                        _ if !enable_mic => None,
-                        Some(id) if !enable_loopback && !id.eq_ignore_ascii_case("default") => {
-                            disc_os_ffi::capture_win::WasapiMicCapture::open_endpoint_with_format(
-                                id,
-                                selected.sample_rate,
-                                input_channels,
-                                selected.sample_format,
-                            )
-                        }
-                        _ => disc_os_ffi::capture_win::WasapiMicCapture::open_default_with_format(
-                            selected.sample_rate,
-                            input_channels,
-                            selected.sample_format,
-                        ),
-                    }
-                },
-                input,
-                input_channels,
-                input_gain_db: selected.gain_db,
-            })
-        }
+        let loopback = enable_loopback
+            .then(disc_os_ffi::capture_win::WasapiLoopback::open)
+            .flatten();
         #[cfg(target_os = "linux")]
-        {
-            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
-            Ok(Self {
-                loopback: enable_loopback
-                    .then(|| {
-                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch)
-                    })
-                    .flatten(),
-                mic: if !use_platform_mic {
-                    None
-                } else {
-                    match mic_device.map(str::trim) {
-                        _ if !enable_mic => None,
-                        Some(name) if !enable_loopback && !name.eq_ignore_ascii_case("default") => {
-                            disc_os_ffi::audio_linux::LinuxAudioCapture::open_named_microphone_channels(
-                                name, req_ch,
-                            )
-                        }
-                        _ => disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_channels(
-                            req_ch,
-                        ),
-                    }
-                },
-                input,
-                input_channels,
-                input_gain_db: selected.gain_db,
-            })
-        }
+        let loopback = enable_loopback
+            .then(|| disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch))
+            .flatten();
         #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
-            Ok(Self {
-                input,
-                input_channels,
-                input_gain_db: selected.gain_db,
-            })
-        }
+        let _ = (enable_loopback, req_ch);
+        Ok(Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            loopback,
+            input,
+            input_channels,
+            input_gain_db,
+            input_resampler: None,
+        })
     }
 
     /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA)
-    /// along with their native captured channel counts (1..=8ch).
+    /// along with their native captured channel counts and input format.
     fn backend_note(&self) -> Option<String> {
-        if let Some(input) = self.input.as_ref() {
-            return Some(format!(
-                "{} Input ({}ch)",
-                input.backend().label(),
-                input.channels()
-            ));
-        }
         #[cfg(windows)]
-        {
-            match (self.loopback.as_ref(), self.mic.as_ref()) {
-                (Some(l), Some(m)) => Some(format!(
-                    "WASAPI Desktop ({}ch) + Mic ({}ch)",
-                    l.channels(),
-                    m.channels()
-                )),
-                (Some(l), None) => Some(format!("WASAPI Desktop ({}ch)", l.channels())),
-                (None, Some(m)) => Some(format!("WASAPI Mic ({}ch)", m.channels())),
-                (None, None) => None,
-            }
-        }
+        let desktop = self
+            .loopback
+            .as_ref()
+            .map(|l| format!("WASAPI Desktop ({}ch)", l.channels()));
         #[cfg(target_os = "linux")]
-        {
-            match (self.loopback.as_ref(), self.mic.as_ref()) {
-                (Some(l), Some(m)) => Some(format!(
-                    "{} Desktop ({}ch) + {} Mic ({}ch)",
-                    l.backend().label(),
-                    l.channels(),
-                    m.backend().label(),
-                    m.channels()
-                )),
-                (Some(l), None) => Some(format!("{} Desktop ({}ch)", l.backend().label(), l.channels())),
-                (None, Some(m)) => Some(format!("{} Mic ({}ch)", m.backend().label(), m.channels())),
-                (None, None) => None,
-            }
-        }
+        let desktop = self
+            .loopback
+            .as_ref()
+            .map(|l| format!("{} Desktop ({}ch)", l.backend().label(), l.channels()));
         #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            None
+        let desktop: Option<String> = None;
+
+        let input = self.input.as_ref().map(|input| {
+            format!(
+                "{} Input ({}ch, {} Hz, {})",
+                input.backend().label(),
+                input.channels(),
+                input.sample_rate(),
+                input.sample_format().name(),
+            )
+        });
+        match (desktop, input) {
+            (Some(d), Some(i)) => Some(format!("{d} + {i}")),
+            (Some(d), None) => Some(d),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
         }
     }
 
     /// Whatever desktop loopback and microphone audio were captured since the last read,
-    /// preserving all native device channels (`1..=8`) end-to-end without stereo folding.
+    /// preserving all native device channels end-to-end without stereo folding.
     fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
         #[cfg(any(windows, target_os = "linux"))]
         let decode_chunk = |channels: u16, bytes: Vec<u8>| -> Option<AudioChunk> {
@@ -6507,41 +6583,28 @@ impl AudioSource {
             })
         };
         #[cfg(windows)]
-        {
-            let loop_chunk = self.loopback.as_ref().and_then(|l| {
-                let (ch, bytes) =
-                    l.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
-                decode_chunk(ch, bytes)
-            });
-            let mic_chunk = match self.input.as_ref() {
-                Some(input) => read_selected_input(input, self.input_channels, self.input_gain_db),
-                None => self.mic.as_ref().and_then(|m| {
-                    let (ch, bytes) =
-                        m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
-                    decode_chunk(ch, bytes)
-                }),
-            };
-            (loop_chunk, mic_chunk)
-        }
+        let loop_chunk = self.loopback.as_ref().and_then(|l| {
+            let (ch, bytes) =
+                l.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
+            decode_chunk(ch, bytes)
+        });
         #[cfg(target_os = "linux")]
-        {
-            let loop_chunk = self.loopback.as_ref().and_then(|l| {
-                let (ch, bytes) = l.read_multichannel_48k_pcm();
-                decode_chunk(ch, bytes)
-            });
-            let mic_chunk = match self.input.as_ref() {
-                Some(input) => read_selected_input(input, self.input_channels, self.input_gain_db),
-                None => self.mic.as_ref().and_then(|m| {
-                    let (ch, bytes) = m.read_multichannel_48k_pcm();
-                    decode_chunk(ch, bytes)
-                }),
-            };
-            (loop_chunk, mic_chunk)
-        }
+        let loop_chunk = self.loopback.as_ref().and_then(|l| {
+            let (ch, bytes) = l.read_multichannel_48k_pcm();
+            decode_chunk(ch, bytes)
+        });
         #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            (None, None)
-        }
+        let loop_chunk = None;
+
+        let mic_chunk = self.input.as_ref().and_then(|input| {
+            read_selected_input(
+                input,
+                self.input_channels,
+                self.input_gain_db,
+                &mut self.input_resampler,
+            )
+        });
+        (loop_chunk, mic_chunk)
     }
 }
 
@@ -10252,6 +10315,212 @@ mod tests {
         assert_eq!(dsp.eq_bands.len(), 1);
         assert_eq!(dsp.eq_bands[0].freq_hz, 1200.0);
         assert!(dsp.source_filters.contains_key("mic"));
+    }
+
+    #[test]
+    fn studio_mic_disable_honors_explicit_and_unavailable_audio_input_device() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        use disc_os_ffi::audio_input::SampleFormat;
+
+        for disabled_label in ["Disabled", "None", "Off"] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_user(
+                "capture.audio_input_device",
+                SettingValue::Text("definitely-missing-studio-input".into()),
+            )
+            .unwrap();
+            reg.set_user("capture.audio_input_sample_rate_hz", SettingValue::Int(44_100))
+                .unwrap();
+            reg.set_user("capture.audio_input_channels", SettingValue::Int(1))
+                .unwrap();
+            reg.set_user(
+                "capture.audio_input_sample_format",
+                SettingValue::Text("s24le".into()),
+            )
+            .unwrap();
+            reg.set_user("capture.audio_input_gain_db", SettingValue::Float(-12.0))
+                .unwrap();
+            reg.set_user(
+                "audio.mic_device_1",
+                SettingValue::Text(disabled_label.into()),
+            )
+            .unwrap();
+
+            let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+            assert!(
+                dsp.mic_1_disabled,
+                "audio.mic_device_1={disabled_label} must disable Studio mic"
+            );
+            let selected = SelectedInput::from_registry(&reg);
+            assert_eq!(selected.device, "definitely-missing-studio-input");
+            assert_eq!(selected.sample_rate, 44_100);
+            assert_eq!(selected.channels, 1);
+            assert_eq!(selected.sample_format, SampleFormat::S24Le);
+            assert_eq!(selected.gain_db, -12.0);
+
+            assert_eq!(
+                resolve_studio_mic_plan(
+                    !dsp.mic_1_disabled,
+                    false,
+                    Some(disabled_label),
+                    dsp.channel_count,
+                    &selected,
+                ),
+                StudioMicPlan::Disabled
+            );
+
+            // Disabling the Studio mic must not open capture.audio_input_device
+            // and must not fail setup even when that selected device is unavailable.
+            let mut source = AudioSource::open(
+                !dsp.mic_1_disabled,
+                false,
+                Some(disabled_label),
+                dsp.channel_count,
+                &selected,
+            )
+            .expect("disabled Studio mic must not fail setup on unavailable selected input");
+            assert!(!source.has_mic());
+            assert!(source.backend_note().is_none());
+            let (loop_chunk, mic_chunk) = source.read_inputs();
+            assert!(loop_chunk.is_none());
+            assert!(mic_chunk.is_none());
+        }
+
+        // Re-enabling Studio mic with an unavailable explicit capture.audio_input_device
+        // must attempt to open it and report a scoped setup error.
+        let mut enabled_reg = SettingsRegistry::new();
+        enabled_reg
+            .set_user(
+                "capture.audio_input_device",
+                SettingValue::Text("definitely-missing-studio-input".into()),
+            )
+            .unwrap();
+        enabled_reg
+            .set_user("audio.mic_device_1", SettingValue::Text("Default".into()))
+            .unwrap();
+        let dsp = AudioMixDspConfig::try_from_registry(Some(&enabled_reg)).unwrap();
+        assert!(!dsp.mic_1_disabled);
+        let selected = SelectedInput::from_registry(&enabled_reg);
+        assert_eq!(
+            resolve_studio_mic_plan(
+                !dsp.mic_1_disabled,
+                false,
+                Some("Default"),
+                dsp.channel_count,
+                &selected,
+            ),
+            StudioMicPlan::ExplicitInput {
+                device: "definitely-missing-studio-input".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                sample_format: SampleFormat::S16Le,
+                gain_db: 0.0,
+            }
+        );
+        let err = AudioSource::open(
+            !dsp.mic_1_disabled,
+            false,
+            Some("Default"),
+            dsp.channel_count,
+            &selected,
+        )
+        .err()
+        .expect("enabled Studio mic with unavailable explicit device must fail setup");
+        assert!(
+            err.contains("could not be opened"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn studio_default_device_plan_and_input_processing_apply_saved_settings() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        use disc_os_ffi::audio_input::SampleFormat;
+
+        for device_setting in ["", "default", "DEFAULT"] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_user("audio.channels", SettingValue::Text("5.1".into()))
+                .unwrap();
+            reg.set_user(
+                "capture.audio_input_device",
+                SettingValue::Text(device_setting.into()),
+            )
+            .unwrap();
+            reg.set_user("capture.audio_input_sample_rate_hz", SettingValue::Int(44_100))
+                .unwrap();
+            reg.set_user("capture.audio_input_channels", SettingValue::Int(1))
+                .unwrap();
+            reg.set_user(
+                "capture.audio_input_sample_format",
+                SettingValue::Text("s24le".into()),
+            )
+            .unwrap();
+            reg.set_user("capture.audio_input_gain_db", SettingValue::Float(-12.0))
+                .unwrap();
+
+            let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+            assert_eq!(dsp.channel_count, 6);
+            let selected = SelectedInput::from_registry(&reg);
+            assert_eq!(
+                resolve_studio_mic_plan(
+                    !dsp.mic_1_disabled,
+                    true,
+                    Some("Default"),
+                    dsp.channel_count,
+                    &selected,
+                ),
+                StudioMicPlan::DefaultInput {
+                    sample_rate: 44_100,
+                    channels: 1,
+                    sample_format: SampleFormat::S24Le,
+                    gain_db: -12.0,
+                },
+                "default-device Studio capture must honor saved rate, channels, format, and gain rather than DSP channel count or hardcoded 48k/s16le"
+            );
+        }
+
+        // Uncapped high channel count must pass through without a hard cap.
+        let mut uncapped_reg = SettingsRegistry::new();
+        uncapped_reg
+            .set_user("capture.audio_input_channels", SettingValue::Int(16))
+            .unwrap();
+        let uncapped_selected = SelectedInput::from_registry(&uncapped_reg);
+        assert_eq!(
+            resolve_studio_mic_plan(true, true, None, 2, &uncapped_selected),
+            StudioMicPlan::DefaultInput {
+                sample_rate: 48_000,
+                channels: 16,
+                sample_format: SampleFormat::S16Le,
+                gain_db: 0.0,
+            }
+        );
+
+        // Verify process_input_samples applies channel remapping (2ch -> 1ch),
+        // saved gain (-12 dB = 0.2512x), and stateful 44.1 kHz -> 48 kHz resampling.
+        let frames_per_block = 441usize;
+        let stereo_dc: Vec<f64> = vec![0.8; frames_per_block * 2];
+        let mut resampler = None;
+        let first = process_input_samples(&stereo_dc, 2, 1, 44_100, -12.0, &mut resampler)
+            .expect("first resampled block");
+        let second = process_input_samples(&stereo_dc, 2, 1, 44_100, -12.0, &mut resampler)
+            .expect("second resampled block");
+        assert_eq!(first.sample_rate, 48_000);
+        assert_eq!(first.channels, 1);
+        assert_eq!(second.sample_rate, 48_000);
+        assert_eq!(second.channels, 1);
+        let total_out_frames = first.samples.len() + second.samples.len();
+        // 882 frames at 44.1 kHz -> ~960 frames at 48 kHz (allowing 2-frame lookahead latency).
+        assert!(
+            (956..=962).contains(&total_out_frames),
+            "expected ~960 resampled frames from 882 @ 44.1 kHz, got {total_out_frames}"
+        );
+        let expected_i16 = (0.8 * 10.0_f64.powf(-12.0 / 20.0) * 32_768.0).round() as i32;
+        for &s in first.samples.iter().chain(second.samples.iter()) {
+            assert!(
+                (i32::from(s) - expected_i16).abs() <= 4,
+                "expected gain-trimmed mono sample ~{expected_i16}, got {s}"
+            );
+        }
     }
 
     #[test]

@@ -99,11 +99,24 @@ impl ApplicationSources {
         let mut blocks = Vec::with_capacity(self.alignment.len());
         if self.desk.mic && previous.is_some() {
             let samples = mic.map_or_else(Vec::new, |chunk| {
-                chunk
-                    .samples
-                    .into_iter()
-                    .map(|x| f32::from(x) / 32768.0)
-                    .collect()
+                let src_ch = usize::from(chunk.channels.max(1));
+                if src_ch == 2 {
+                    chunk
+                        .samples
+                        .into_iter()
+                        .map(|x| f32::from(x) / 32768.0)
+                        .collect()
+                } else {
+                    let f64_in: Vec<f64> = chunk
+                        .samples
+                        .into_iter()
+                        .map(|x| f64::from(x) / 32768.0)
+                        .collect();
+                    disc_library::audio_input_capture::remap_channels_f64(&f64_in, src_ch, 2)
+                        .into_iter()
+                        .map(|x| x as f32)
+                        .collect()
+                }
             });
             blocks.push(self.alignment[0].block(samples, len)?);
         }

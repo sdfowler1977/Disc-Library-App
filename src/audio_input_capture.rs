@@ -430,7 +430,7 @@ impl Resampler {
 
 /// A full-precision `f64` rate conversion that keeps its phase across blocks
 /// without quantizing 24-bit/32-bit/float32 input.
-pub(crate) struct ResamplerF64 {
+pub struct ResamplerF64 {
     channels: usize,
     step: f64,
     position: f64,
@@ -438,7 +438,7 @@ pub(crate) struct ResamplerF64 {
 }
 
 impl ResamplerF64 {
-    pub(crate) fn new(source_rate: u32, target_rate: u32, channels: usize) -> Self {
+    pub fn new(source_rate: u32, target_rate: u32, channels: usize) -> Self {
         Self {
             channels: channels.max(1),
             step: f64::from(source_rate) / f64::from(target_rate.max(1)),
@@ -447,7 +447,7 @@ impl ResamplerF64 {
         }
     }
 
-    pub(crate) fn process(&mut self, source: &[f64]) -> Vec<f64> {
+    pub fn process(&mut self, source: &[f64]) -> Vec<f64> {
         self.pending.extend_from_slice(source);
         let channels = self.channels;
         let mut out = Vec::new();
