@@ -4,6 +4,13 @@
 //! bitmap face for words and a seven-segment face for the digits a timecode
 //! is made of. Nothing is measured from a font file and nothing is read from
 //! the host, so the same request always produces the same picture.
+//!
+//! Pictures hold full 16-bit samples (`0..=65535`) together with their source
+//! bit depth and optional colour description so 8-, 10-, 12- and 16-bit
+//! sources keep their precision end to end. Allocations use fallible
+//! reservation and consult the active R16 memory budget outside YOLO mode.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::R;
 
@@ -107,44 +114,153 @@ const DIGIT_SEGMENTS: [u8; 10] = [
     SEGMENT_A | SEGMENT_B | SEGMENT_C | SEGMENT_D | SEGMENT_F | SEGMENT_G,
 ];
 
-/// A picture in red, green and blue, with one byte per channel.
+/// Full-scale 16-bit sample value.
+pub const PEAK: u16 = u16::MAX;
+
+/// A memory-budget reservation released automatically on drop.
+pub struct MemoryLease(String);
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = crate::memory_budget::unload_shared(&self.0);
+        }
+    }
+}
+
+/// Reserves `bytes` against the active R16 memory budget when not in YOLO mode.
+///
+/// In YOLO mode (either global `ResourceMode::Yolo` or per-request `yolo`),
+/// software budget caps are lifted so all available system memory may be used;
+/// actual allocation failure is still caught truthfully by fallible
+/// `try_reserve_exact`.
+pub fn reserve_memory(bytes: u64, yolo: bool) -> R<MemoryLease> {
+    if bytes == 0 || yolo || crate::memory_budget::shared_config().mode.is_yolo() {
+        return Ok(MemoryLease(String::new()));
+    }
+    static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("timecode_slate:{id}");
+    let fresh = crate::memory_budget::measure_system();
+    let mut ledger = crate::memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.load(&name, bytes, 0).map_err(|failure| {
+        format!(
+            "Timecode slate needs {} bytes of resident memory and the active memory budget allows {}",
+            failure.system_bytes, failure.ceiling
+        )
+    })?;
+    ledger.pin(&name);
+    Ok(MemoryLease(name))
+}
+
+/// Allocates a vector of `len` copies of `zero` using fallible reservation.
+pub fn try_zeroed_vec<T: Clone>(len: usize, zero: T, what: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|error| format!("Could not allocate {len} entries for {what}: {error}"))?;
+    out.resize(len, zero);
+    Ok(out)
+}
+
+/// Expands an 8-bit RGB colour triple onto the full 16-bit `0..=65535` grid.
+pub fn expand_colour(colour: [u8; 3]) -> [u16; 3] {
+    [
+        u16::from(colour[0]) * 257,
+        u16::from(colour[1]) * 257,
+        u16::from(colour[2]) * 257,
+    ]
+}
+
+/// A picture in red, green and blue, held at full 16-bit sample precision
+/// (`0..=65535`) with optional straight alpha and colourimetry metadata.
 pub struct Picture {
     /// The width of the picture in pixels.
     pub width: u32,
     /// The height of the picture in pixels.
     pub height: u32,
-    /// The channels of every pixel, in red, green, blue order.
-    pub rgb: Vec<u8>,
-    /// How much of every pixel is covered, from nothing to all of it.
+    /// Significant bit depth of the picture (8, 10, 12, or 16).
+    pub depth: u8,
+    /// The channels of every pixel in red, green, blue order (`0..=65535`).
+    pub rgb: Vec<u16>,
+    /// Optional straight-alpha coverage plane (`0..=65535`).
     ///
-    /// A picture that is written without a transparency channel carries this
-    /// at its full value everywhere. A picture that is written with one
-    /// starts with nothing covered, so only what is drawn onto it shows.
-    pub alpha: Vec<u8>,
+    /// Opaque pictures leave this `None` to avoid allocating an unused plane;
+    /// transparent guides and PNG sources carrying alpha populate it.
+    pub alpha: Option<Vec<u16>>,
+    /// Optional H.273 colour primaries preserved from the source.
+    pub primaries: Option<u16>,
+    /// Optional H.273 transfer characteristics preserved from the source.
+    pub transfer: Option<u16>,
+    /// Optional H.273 matrix coefficients preserved from the source.
+    pub matrix: Option<u16>,
+    /// Optional full-range flag preserved from the source.
+    pub full_range: Option<bool>,
+    /// Memory-budget reservation kept alive while the picture buffers live.
+    _lease: Option<MemoryLease>,
 }
 
 impl Picture {
-    /// A picture of the given size, filled with black and fully covered.
-    pub fn new(width: u32, height: u32) -> Picture {
-        let count = (width as usize) * (height as usize);
-        Picture {
+    /// Allocates an opaque picture of the given size and bit depth, filled
+    /// with black, using checked geometry, the active memory budget, and
+    /// fallible allocation.
+    pub fn try_new(width: u32, height: u32, depth: u8, yolo: bool) -> R<Picture> {
+        Self::allocate(width, height, depth, false, yolo)
+    }
+
+    /// Allocates a transparent picture of the given size and bit depth where
+    /// nothing is covered yet, so only drawn overlays show.
+    pub fn try_transparent(width: u32, height: u32, depth: u8, yolo: bool) -> R<Picture> {
+        Self::allocate(width, height, depth, true, yolo)
+    }
+
+    /// Allocates a picture with or without an alpha plane.
+    pub fn allocate(
+        width: u32,
+        height: u32,
+        depth: u8,
+        with_alpha: bool,
+        yolo: bool,
+    ) -> R<Picture> {
+        if width == 0 || height == 0 {
+            return Err("A picture needs a width and height above zero".into());
+        }
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| format!("Picture geometry {width}x{height} overflows host memory"))?;
+        let rgb_len = pixels
+            .checked_mul(3)
+            .ok_or_else(|| format!("Picture RGB buffer {width}x{height} overflows host memory"))?;
+        let channels = if with_alpha { 4u64 } else { 3u64 };
+        let bytes = (pixels as u64)
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>() as u64))
+            .ok_or_else(|| format!("Picture byte count {width}x{height} overflows accounting"))?;
+        let lease = reserve_memory(bytes, yolo)?;
+        let rgb = try_zeroed_vec(rgb_len, 0u16, "picture RGB samples")?;
+        let alpha = if with_alpha {
+            Some(try_zeroed_vec(pixels, 0u16, "picture alpha samples")?)
+        } else {
+            None
+        };
+        Ok(Picture {
             width,
             height,
-            rgb: vec![0; count * 3],
-            alpha: vec![255; count],
-        }
+            depth: depth.clamp(8, 16),
+            rgb,
+            alpha,
+            primaries: None,
+            transfer: None,
+            matrix: None,
+            full_range: None,
+            _lease: Some(lease),
+        })
     }
 
-    /// A picture of the given size with nothing covered, so what is drawn
-    /// onto it shows against whatever it is laid over.
-    pub fn transparent(width: u32, height: u32) -> Picture {
-        let mut picture = Picture::new(width, height);
-        picture.alpha.fill(0);
-        picture
-    }
-
-    /// Mixes a colour into one pixel. A coverage of nothing changes nothing
-    /// and a coverage of one replaces the pixel.
+    /// Mixes a colour into one pixel at full 16-bit precision. A coverage of
+    /// zero changes nothing and a coverage of one replaces the pixel.
     pub fn blend(&mut self, x: i64, y: i64, colour: [u8; 3], coverage: f64) {
         if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             return;
@@ -153,17 +269,32 @@ impl Picture {
         if coverage <= 0.0 {
             return;
         }
+        let source = expand_colour(colour);
         let index = (y as usize) * (self.width as usize) + (x as usize);
         let offset = index * 3;
-        for channel in 0..3 {
-            let behind = self.rgb[offset + channel] as f64;
-            let source = colour[channel] as f64;
-            let mixed = source * coverage + behind * (1.0 - coverage);
-            self.rgb[offset + channel] = mixed.round().clamp(0.0, 255.0) as u8;
-        }
-        let covered = (coverage * 255.0).round() as u8;
-        if covered > self.alpha[index] {
-            self.alpha[index] = covered;
+        if let Some(alpha) = self.alpha.as_mut() {
+            let a_src = coverage;
+            let a_dst = f64::from(alpha[index]) / f64::from(PEAK);
+            let a_out = a_src + a_dst * (1.0 - a_src);
+            if a_out > 0.0 {
+                for channel in 0..3 {
+                    let behind = f64::from(self.rgb[offset + channel]);
+                    let fg = f64::from(source[channel]);
+                    let mixed = (fg * a_src + behind * a_dst * (1.0 - a_src)) / a_out;
+                    self.rgb[offset + channel] =
+                        mixed.round().clamp(0.0, f64::from(PEAK)) as u16;
+                }
+                alpha[index] = (a_out * f64::from(PEAK))
+                    .round()
+                    .clamp(0.0, f64::from(PEAK)) as u16;
+            }
+        } else {
+            for channel in 0..3 {
+                let behind = f64::from(self.rgb[offset + channel]);
+                let fg = f64::from(source[channel]);
+                let mixed = fg * coverage + behind * (1.0 - coverage);
+                self.rgb[offset + channel] = mixed.round().clamp(0.0, f64::from(PEAK)) as u16;
+            }
         }
     }
 
@@ -191,7 +322,7 @@ impl Picture {
         }
     }
 
-    /// Paints the four edges of a rectangle.
+    /// Paints the four edges of a rectangle without double-blending corners.
     pub fn outline(
         &mut self,
         x: i64,
@@ -205,18 +336,32 @@ impl Picture {
         if width == 0 || height == 0 {
             return;
         }
-        let thickness = thickness.max(1);
-        self.rectangle(x, y, width, thickness, colour, coverage);
-        self.rectangle(x, y + height as i64 - thickness as i64, width, thickness, colour, coverage);
-        self.rectangle(x, y, thickness, height, colour, coverage);
-        self.rectangle(
-            x + width as i64 - thickness as i64,
-            y,
-            thickness,
-            height,
-            colour,
-            coverage,
-        );
+        let t = thickness.max(1).min(width).min(height);
+        self.rectangle(x, y, width, t, colour, coverage);
+        if height > t {
+            self.rectangle(
+                x,
+                y + height as i64 - t as i64,
+                width,
+                t,
+                colour,
+                coverage,
+            );
+        }
+        let inner_h = height.saturating_sub(t.saturating_mul(2));
+        if inner_h > 0 {
+            self.rectangle(x, y + t as i64, t, inner_h, colour, coverage);
+            if width > t {
+                self.rectangle(
+                    x + width as i64 - t as i64,
+                    y + t as i64,
+                    t,
+                    inner_h,
+                    colour,
+                    coverage,
+                );
+            }
+        }
     }
 
     /// Draws a run of text with the five-by-seven face and returns the width
@@ -267,8 +412,8 @@ impl Picture {
     /// took.
     ///
     /// The text is eleven characters long: eight digits and the three
-    /// separators that stand between the hours, the minutes, the seconds and
-    /// the frames.
+    /// separators (`:` for non-drop-frame, `;` before frames for drop-frame)
+    /// that stand between the hours, the minutes, the seconds and the frames.
     pub fn timecode(
         &mut self,
         x: i64,
@@ -289,6 +434,10 @@ impl Picture {
             match character {
                 ':' => {
                     self.separator(pen, y, unit, colour, coverage);
+                    pen += colon_width as i64;
+                }
+                ';' => {
+                    self.drop_separator(pen, y, unit, colour, coverage);
                     pen += colon_width as i64;
                 }
                 character if character.is_ascii_digit() => {
@@ -360,12 +509,24 @@ impl Picture {
         }
     }
 
-    /// Draws the two dots that stand between two groups of digits.
+    /// Draws the colon (`:`) separator for non-drop-frame timecode.
     fn separator(&mut self, x: i64, y: i64, unit: u32, colour: [u8; 3], coverage: f64) {
-        let unit = unit as i64;
-        let left = x + unit;
-        self.rectangle(left, y + 2 * unit, unit as u32, unit as u32, colour, coverage);
-        self.rectangle(left, y + 6 * unit, unit as u32, unit as u32, colour, coverage);
+        let u = unit as i64;
+        let left = x + u;
+        self.rectangle(left, y + 2 * u, unit, unit, colour, coverage);
+        self.rectangle(left, y + 6 * u, unit, unit, colour, coverage);
+    }
+
+    /// Draws the semicolon (`;`) separator for drop-frame timecode: an upper
+    /// dot plus a lower dot with a descending comma tail inside the `3*unit`
+    /// separator cell.
+    fn drop_separator(&mut self, x: i64, y: i64, unit: u32, colour: [u8; 3], coverage: f64) {
+        let u = unit as i64;
+        let left = x + u;
+        self.rectangle(left, y + 2 * u, unit, unit, colour, coverage);
+        self.rectangle(left, y + 6 * u, unit, unit, colour, coverage);
+        self.rectangle(left, y + 7 * u, unit, unit, colour, coverage);
+        self.rectangle(x, y + 8 * u, unit, unit, colour, coverage);
     }
 }
 
@@ -438,59 +599,55 @@ pub fn draw_safe_area(
     colour: [u8; 3],
     coverage: f64,
 ) {
-    let thickness = thickness.max(1);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let t = thickness.max(1).min(area.width).min(area.height);
     match style {
         GuideStyle::Outline => picture.outline(
             area.left,
             area.top,
             area.width,
             area.height,
-            thickness,
+            t,
             colour,
             coverage,
         ),
         GuideStyle::Corners => {
-            let arm = (area.width.min(area.height) / 4).max(thickness);
-            let (x, y) = (area.left, area.top);
-            let (w, h) = (area.width as i64, area.height as i64);
-            // The four corners: a horizontal arm and a vertical arm each.
-            for (corner_x, corner_y, horizontal, vertical) in [
-                (x, y, 1, 1),
-                (x + w - arm as i64, y, -1, 1),
-                (x, y + h - thickness as i64, 1, -1),
-                (
-                    x + w - arm as i64,
-                    y + h - thickness as i64,
-                    -1,
-                    -1,
-                ),
-            ] {
-                let horizontal_left = if horizontal > 0 {
-                    corner_x
-                } else {
-                    corner_x + thickness as i64 - arm as i64
-                };
-                picture.rectangle(
-                    horizontal_left,
-                    corner_y,
-                    arm,
-                    thickness,
-                    colour,
-                    coverage,
-                );
-                let vertical_top = if vertical > 0 {
-                    corner_y
-                } else {
-                    corner_y + thickness as i64 - arm as i64
-                };
-                picture.rectangle(
-                    corner_x,
-                    vertical_top,
-                    thickness,
-                    arm,
-                    colour,
-                    coverage,
-                );
+            let arm = (area.width.min(area.height) / 4)
+                .max(t)
+                .min(area.width)
+                .min(area.height);
+            let stem = arm.saturating_sub(t);
+            let x = area.left;
+            let y = area.top;
+            let w = area.width as i64;
+            let h = area.height as i64;
+            let ti = t as i64;
+            let armi = arm as i64;
+
+            // Top-left corner bracket flush to (x, y).
+            picture.rectangle(x, y, arm, t, colour, coverage);
+            if stem > 0 {
+                picture.rectangle(x, y + ti, t, stem, colour, coverage);
+            }
+
+            // Top-right corner bracket flush to (x + w, y).
+            picture.rectangle(x + w - armi, y, arm, t, colour, coverage);
+            if stem > 0 {
+                picture.rectangle(x + w - ti, y + ti, t, stem, colour, coverage);
+            }
+
+            // Bottom-left corner bracket flush to (x, y + h).
+            picture.rectangle(x, y + h - ti, arm, t, colour, coverage);
+            if stem > 0 {
+                picture.rectangle(x, y + h - armi, t, stem, colour, coverage);
+            }
+
+            // Bottom-right corner bracket flush to (x + w, y + h).
+            picture.rectangle(x + w - armi, y + h - ti, arm, t, colour, coverage);
+            if stem > 0 {
+                picture.rectangle(x + w - ti, y + h - armi, t, stem, colour, coverage);
             }
         }
         GuideStyle::Crosshair => {
@@ -499,25 +656,25 @@ pub fn draw_safe_area(
                 area.top,
                 area.width,
                 area.height,
-                thickness,
+                t,
                 colour,
                 coverage,
             );
             let centre_x = area.left + area.width as i64 / 2;
             let centre_y = area.top + area.height as i64 / 2;
-            let arm = (area.width.min(area.height) / 12).max(thickness);
+            let arm = (area.width.min(area.height) / 12).max(t);
             picture.rectangle(
                 centre_x - arm as i64 / 2,
-                centre_y - thickness as i64 / 2,
+                centre_y - t as i64 / 2,
                 arm,
-                thickness,
+                t,
                 colour,
                 coverage,
             );
             picture.rectangle(
-                centre_x - thickness as i64 / 2,
+                centre_x - t as i64 / 2,
                 centre_y - arm as i64 / 2,
-                thickness,
+                t,
                 arm,
                 colour,
                 coverage,
@@ -570,7 +727,7 @@ impl SlateScale {
     }
 }
 
-/// Draws a slate card over the whole picture.
+/// Draws a slate card over the whole picture at full 16-bit precision.
 ///
 /// The card is a background, a headline, a second line, a rule and the
 /// detail lines that name the reel, the date, the operator and the note. A
@@ -582,10 +739,13 @@ pub fn draw_slate(
     background: [u8; 3],
     ink: [u8; 3],
 ) {
+    let bg16 = expand_colour(background);
     for pixel in picture.rgb.chunks_exact_mut(3) {
-        pixel.copy_from_slice(&background);
+        pixel.copy_from_slice(&bg16);
     }
-    picture.alpha.fill(255);
+    if let Some(alpha) = picture.alpha.as_mut() {
+        alpha.fill(PEAK);
+    }
     let width = picture.width as i64;
     let height = picture.height as i64;
     let margin = width / 12;
@@ -606,7 +766,14 @@ pub fn draw_slate(
     // The rule sits below the words and above the detail lines.
     let rule_top = height * 50 / 100;
     let rule_thickness = scale.detail.max(1);
-    picture.rectangle(margin, rule_top, (width - 2 * margin) as u32, rule_thickness, ink, 0.75);
+    picture.rectangle(
+        margin,
+        rule_top,
+        (width - 2 * margin) as u32,
+        rule_thickness,
+        ink,
+        0.75,
+    );
 
     let details = [
         ("REEL", card.reel.as_str()),
@@ -635,7 +802,9 @@ pub fn parse_colour(text: &str) -> R<[u8; 3]> {
     let trimmed = text.trim();
     let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{text:?} is not a colour written as six hexadecimal digits"));
+        return Err(format!(
+            "{text:?} is not a colour written as six hexadecimal digits"
+        ));
     }
     let value = u32::from_str_radix(digits, 16).map_err(|e| e.to_string())?;
     Ok([
@@ -674,9 +843,18 @@ mod tests {
         [255, 255, 255]
     }
 
+    fn green() -> [u8; 3] {
+        [0, 255, 0]
+    }
+
+    fn pixel_at(picture: &Picture, x: u32, y: u32) -> [u16; 3] {
+        let off = ((y as usize) * (picture.width as usize) + (x as usize)) * 3;
+        [picture.rgb[off], picture.rgb[off + 1], picture.rgb[off + 2]]
+    }
+
     #[test]
     fn text_takes_the_width_of_its_glyphs() {
-        let picture = Picture::new(80, 20);
+        let picture = Picture::try_new(80, 20, 8, false).unwrap();
         assert_eq!(picture.text_width("", 2), 0);
         assert_eq!(picture.text_width("A", 2), 10);
         assert_eq!(picture.text_width("AB", 2), 22);
@@ -684,26 +862,114 @@ mod tests {
 
     #[test]
     fn a_glyph_marks_the_pixels_it_covers() {
-        let mut picture = Picture::new(8, 8);
+        let mut picture = Picture::try_new(8, 8, 8, false).unwrap();
         picture.text(0, 0, "I", 1, white(), 1.0);
-        // The middle column of the letter is lit at every row.
         for row in 0..7 {
-            assert_eq!(picture.rgb[(row * 8 + 2) * 3], 255);
+            assert_eq!(pixel_at(&picture, 2, row), [PEAK, PEAK, PEAK]);
         }
-        // The first column carries nothing.
-        assert_eq!(picture.rgb[0], 0);
+        assert_eq!(pixel_at(&picture, 0, 0), [0, 0, 0]);
     }
 
     #[test]
     fn a_timecode_lights_eight_digits_and_three_separators() {
-        let mut picture = Picture::new(400, 80);
+        let mut picture = Picture::try_new(400, 80, 8, false).unwrap();
         let (width, height) = picture.timecode(0, 0, 4, "01:02:03:04", white(), 1.0);
         assert_eq!(width, picture.timecode_width(4));
         assert_eq!(height, picture.timecode_height(4));
-        // Eight digits of five units, a unit of air after every digit but the
-        // last, and three units for each of the three separators.
         assert_eq!(width, 224);
         assert_eq!(height, 36);
+    }
+
+    #[test]
+    fn drop_frame_semicolon_renders_distinct_from_colon() {
+        let mut non_drop = Picture::try_new(400, 80, 8, false).unwrap();
+        let mut drop = Picture::try_new(400, 80, 8, false).unwrap();
+        let nd_size = non_drop.timecode(0, 0, 4, "00:01:00:02", white(), 1.0);
+        let df_size = drop.timecode(0, 0, 4, "00:01:00;02", white(), 1.0);
+        assert_eq!(nd_size, df_size, "semicolon occupies the same separator advance");
+        assert_ne!(
+            non_drop.rgb, drop.rgb,
+            "drop-frame semicolon must visually differ from non-drop-frame colon"
+        );
+        // The third separator starts after 6 digits (each 6*unit) and 2 colons (each 3*unit):
+        // x = (6*6 + 2*3) * 4 = 42 * 4 = 168. Its tail lights rows 7*4..9*4 = 28..36.
+        let sep_x = (6 * 6 + 2 * 3) * 4;
+        assert_eq!(pixel_at(&non_drop, sep_x, 8 * 4), [0, 0, 0]);
+        assert_eq!(pixel_at(&drop, sep_x, 8 * 4), [PEAK, PEAK, PEAK]);
+    }
+
+    #[test]
+    fn corners_guide_aligns_all_four_brackets_to_exact_safe_area_edges() {
+        let mut picture = Picture::try_new(200, 100, 8, false).unwrap();
+        let area = SafeArea {
+            left: 20,
+            top: 10,
+            width: 160,
+            height: 80,
+        };
+        let thickness = 2;
+        let arm = 80 / 4; // 20
+        draw_safe_area(&mut picture, &area, GuideStyle::Corners, thickness, green(), 1.0);
+
+        let right_edge = (area.left + area.width as i64 - 1) as u32; // 179
+        let bottom_edge = (area.top + area.height as i64 - 1) as u32; // 89
+        let left_edge = area.left as u32; // 20
+        let top_edge = area.top as u32; // 10
+
+        // All four outer corner pixels must be lit.
+        for (x, y) in [
+            (left_edge, top_edge),
+            (right_edge, top_edge),
+            (left_edge, bottom_edge),
+            (right_edge, bottom_edge),
+        ] {
+            assert_eq!(
+                pixel_at(&picture, x, y),
+                [0, PEAK, 0],
+                "corner pixel ({x}, {y}) must be lit"
+            );
+        }
+
+        // Right-side horizontal arms end flush at right_edge and start at right_edge + 1 - arm = 160.
+        assert_eq!(pixel_at(&picture, right_edge + 1 - arm, top_edge), [0, PEAK, 0]);
+        assert_eq!(pixel_at(&picture, right_edge - arm, top_edge), [0, 0, 0]);
+        assert_eq!(pixel_at(&picture, right_edge + 1 - arm, bottom_edge), [0, PEAK, 0]);
+        assert_eq!(pixel_at(&picture, right_edge - arm, bottom_edge), [0, 0, 0]);
+
+        // Right-side vertical arms sit on the right edge (not shifted inward to right_edge + 1 - arm).
+        assert_eq!(pixel_at(&picture, right_edge, top_edge + arm - 1), [0, PEAK, 0]);
+        assert_eq!(pixel_at(&picture, right_edge, top_edge + arm), [0, 0, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge + 1 - arm, top_edge + 5),
+            [0, 0, 0],
+            "no vertical arm may be shifted inward from the right boundary"
+        );
+        assert_eq!(pixel_at(&picture, right_edge, bottom_edge + 1 - arm), [0, PEAK, 0]);
+        assert_eq!(pixel_at(&picture, right_edge, bottom_edge - arm), [0, 0, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge + 1 - arm, bottom_edge - 5),
+            [0, 0, 0],
+            "no bottom-right vertical arm may be shifted inward from the right boundary"
+        );
+
+        // Nothing outside the safe-area rectangle is lit.
+        assert_eq!(pixel_at(&picture, right_edge + 1, top_edge), [0, 0, 0]);
+        assert_eq!(pixel_at(&picture, left_edge - 1, top_edge), [0, 0, 0]);
+    }
+
+    #[test]
+    fn high_bit_depth_samples_survive_untouched_outside_overlay() {
+        let mut picture = Picture::try_new(64, 64, 16, false).unwrap();
+        // Fill with fine 16-bit values that cannot be represented in 8-bit.
+        for (i, px) in picture.rgb.chunks_exact_mut(3).enumerate() {
+            px[0] = (1000 + (i % 60_000)) as u16;
+            px[1] = (2000 + (i % 60_000)) as u16;
+            px[2] = (3000 + (i % 60_000)) as u16;
+        }
+        let untouched_before = pixel_at(&picture, 60, 60);
+        picture.rectangle(0, 0, 8, 8, white(), 1.0);
+        assert_eq!(pixel_at(&picture, 0, 0), [PEAK, PEAK, PEAK]);
+        assert_eq!(pixel_at(&picture, 60, 60), untouched_before);
     }
 
     #[test]

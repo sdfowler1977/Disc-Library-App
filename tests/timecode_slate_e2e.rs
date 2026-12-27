@@ -281,13 +281,13 @@ fn a_drop_frame_clock_leaves_two_numbers_out_of_every_minute() {
     let dir = scratch("timecode-slate-drop-frame");
 
     // At twenty-nine and ninety-seven frames a second the clock counts thirty
-    // frames a second and leaves out the readings :00 and :01 of every
-    // minute, except every tenth minute.
+    // frames a second and leaves out the readings ;00 and ;01 of every
+    // minute, except every tenth minute, formatted with the drop-frame ';'.
     for (frame, reading) in [
-        (1799u64, "00:00:59:29"),
-        (1800, "00:01:00:02"),
-        (3598, "00:02:00:02"),
-        (17982, "00:10:00:00"),
+        (1799u64, "00:00:59;29"),
+        (1800, "00:01:00;02"),
+        (3598, "00:02:00;02"),
+        (17982, "00:10:00;00"),
     ] {
         let output = dir.join(format!("df{frame}.ppm"));
         let receipt = operation(
@@ -546,6 +546,7 @@ fn the_settings_registry_carries_the_overlay_knobs() {
         "timecode_slate.safe_areas",
         "timecode_slate.guide_style",
         "timecode_slate.guide_colour",
+        "timecode_slate.output_depth",
     ] {
         assert!(
             keys.contains(&knob),
@@ -670,6 +671,10 @@ fn the_operations_widget_declares_the_operation() {
     let control = widget["controls"]["timecode_slate"]
         .as_object()
         .expect("the operations widget must declare the timecode operation");
+    assert!(
+        widget["controls"]["dvd_remote"].is_object(),
+        "the operations widget must preserve master's dvd_remote operation"
+    );
     assert_eq!(control["label"], "Timecode burn-in, slate and safe areas");
     let actions = control["actions"]
         .as_array()
@@ -689,6 +694,7 @@ fn the_operations_widget_declares_the_operation() {
         "output:path",
         "report:path",
         "burn_in:bool",
+        "output_depth:choice:source|8|10|12|16",
         "timecode_position:choice:top_left|top_right|bottom_left|bottom_right|top_center|bottom_center|center",
         "slate_background:choice:black|white|grey",
         "guide_style:choice:outline|corners|crosshair",
@@ -714,6 +720,716 @@ fn the_operations_widget_declares_the_operation() {
         declared,
         format!("sha256:{:x}", Sha256::digest(canonical.as_bytes())),
         "the operations widget content digest must match its content"
+    );
+}
+
+/// Reads a P6 PPM of either 8-bit (`maxval=255`) or 16-bit (`maxval=65535`).
+fn read_ppm_any_depth(path: &Path) -> (usize, usize, usize, Vec<u16>) {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert_eq!(&bytes[0..2], b"P6");
+    let mut cursor = 2usize;
+    let field = |cursor: &mut usize| -> usize {
+        while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        let start = *cursor;
+        while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        std::str::from_utf8(&bytes[start..*cursor])
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let width = field(&mut cursor);
+    let height = field(&mut cursor);
+    let maxval = field(&mut cursor);
+    cursor += 1;
+    let payload = &bytes[cursor..];
+    if maxval == 65535 {
+        assert_eq!(payload.len(), width * height * 6);
+        let samples = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        (width, height, maxval, samples)
+    } else {
+        assert_eq!(maxval, 255);
+        assert_eq!(payload.len(), width * height * 3);
+        let samples = payload.iter().map(|&b| u16::from(b)).collect();
+        (width, height, maxval, samples)
+    }
+}
+
+#[test]
+fn real_video_burn_publishes_playable_output_with_burned_timecode() {
+    let dir = scratch("timecode-slate-video-burn");
+    let slide = write_fixture(dir.path(), "slide.ppm");
+    let source_mp4 = dir.join("source.mp4");
+
+    // Generate a real 8-bit H.264 MP4 using the shipped photo_slideshow operation.
+    let made = cli(
+        dir.path(),
+        &[
+            "--photo-slideshow",
+            &json!({
+                "images": [slide.to_string_lossy()],
+                "output": source_mp4.to_string_lossy(),
+                "width": WIDTH,
+                "height": HEIGHT,
+                "fps": 25,
+                "denominator": 1,
+                "duration_ms": 400,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "codec": "h264",
+                "container": "mp4",
+                "fade_in_ms": 0,
+                "fade_out_ms": 0
+            })
+            .to_string(),
+        ],
+    );
+    let source_frames = made["frames"].as_u64().unwrap();
+    assert!(source_frames >= 8, "expected multi-frame source video: {made}");
+    assert!(source_mp4.is_file());
+
+    let burned_mp4 = dir.join("burned.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": source_mp4.to_string_lossy(),
+            "output": burned_mp4.to_string_lossy(),
+            "slate_frames": 2,
+            "slate_title": "REEL ONE",
+            "timecode_position": "bottom_left",
+            "safe_areas": false,
+        }),
+    );
+
+    assert!(
+        burned_mp4.is_file(),
+        "P1-1: burned video output must exist on disk after reported success"
+    );
+    assert!(
+        fs::metadata(&burned_mp4).unwrap().len() > 0,
+        "burned video output must be non-empty"
+    );
+    assert_eq!(receipt["frames"], source_frames + 2);
+    assert_eq!(receipt["first_timecode"], "00:00:00:00");
+    assert_eq!(receipt["bit_depth"], 8);
+    assert_eq!(receipt["codec"], "h264");
+
+    // Decode actual frames back from burned.mp4 via color_scopes to verify
+    // the burned timecode pixels exist and advance across frames.
+    let frame_early = dir.join("frame2.ppm");
+    let frame_later = dir.join("frame7.ppm");
+    let g2 = cli(
+        dir.path(),
+        &[
+            "--color-scopes",
+            &json!({
+                "action": "grade",
+                "source": burned_mp4.to_string_lossy(),
+                "output": frame_early.to_string_lossy(),
+                "frame": 2
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(g2["frames"], source_frames + 2);
+    cli(
+        dir.path(),
+        &[
+            "--color-scopes",
+            &json!({
+                "action": "grade",
+                "source": burned_mp4.to_string_lossy(),
+                "output": frame_later.to_string_lossy(),
+                "frame": 7
+            })
+            .to_string(),
+        ],
+    );
+
+    let (w2, h2, _, p2) = read_ppm_any_depth(&frame_early);
+    let (w7, h7, _, p7) = read_ppm_any_depth(&frame_later);
+    assert_eq!((w2, h2), (WIDTH, HEIGHT));
+    assert_eq!((w7, h7), (WIDTH, HEIGHT));
+
+    // Bottom-left region must contain bright timecode pixels far above the dark backdrop.
+    let mut bright_bottom_left = 0usize;
+    let mut diff_bottom_left = 0usize;
+    for y in (HEIGHT / 2)..HEIGHT {
+        for x in 0..(WIDTH / 2) {
+            let off = (y * WIDTH + x) * 3;
+            if p2[off] > 180 && p2[off + 1] > 180 && p2[off + 2] > 180 {
+                bright_bottom_left += 1;
+            }
+            if p2[off].abs_diff(p7[off]) > 40 {
+                diff_bottom_left += 1;
+            }
+        }
+    }
+    assert!(
+        bright_bottom_left > 50,
+        "burned video frame must contain bright burned timecode pixels in bottom-left (got {bright_bottom_left})"
+    );
+    assert!(
+        diff_bottom_left > 20,
+        "consecutive video frames must show advancing timecode digits (diff pixels={diff_bottom_left})"
+    );
+}
+
+#[test]
+fn invalid_and_skipped_drop_frame_timecodes_are_refused() {
+    let dir = scratch("timecode-slate-invalid-df");
+
+    // Skipped drop-frame labels at 29.97 DF must be refused, never silently renumbered.
+    for bad in ["00:01:00:00", "00:01:00;00", "00:01:00:01", "00:01:00;01"] {
+        let out = dir.join("skipped.ppm");
+        let err = refused(
+            dir.path(),
+            json!({
+                "action": "slate",
+                "burn_in": true,
+                "output": out.to_string_lossy(),
+                "width": WIDTH,
+                "height": HEIGHT,
+                "frame_rate_num": 30000,
+                "frame_rate_den": 1001,
+                "drop_frame": true,
+                "start_timecode": bad,
+            }),
+        );
+        assert!(
+            err.contains("skipped drop-frame"),
+            "{bad} must be refused as skipped drop-frame: {err}"
+        );
+        assert!(!out.exists());
+    }
+
+    // Frame label >= nominal rate must be refused.
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": dir.join("oob.ppm").to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+            "frame_rate_num": 25,
+            "frame_rate_den": 1,
+            "start_timecode": "00:00:00:25",
+        }),
+    );
+    assert!(err.contains("outside 0..25"), "out-of-range frame must be refused: {err}");
+
+    // Semicolon separator when drop_frame is disabled must be refused.
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": dir.join("semi.ppm").to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+            "frame_rate_num": 25,
+            "frame_rate_den": 1,
+            "drop_frame": false,
+            "start_timecode": "00:01:00;02",
+        }),
+    );
+    assert!(err.contains("drop-frame separator"), "unexpected semicolon must be refused: {err}");
+
+    // Valid drop-frame start_timecode succeeds and preserves exact reading with ';'.
+    let df_out = dir.join("valid_df.ppm");
+    let nd_out = dir.join("valid_nd.ppm");
+    let df_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": df_out.to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+            "frame_rate_num": 30000,
+            "frame_rate_den": 1001,
+            "drop_frame": true,
+            "start_timecode": "00:01:00;02",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(df_receipt["timecode"], "00:01:00;02");
+
+    let nd_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": nd_out.to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+            "frame_rate_num": 30,
+            "frame_rate_den": 1,
+            "drop_frame": false,
+            "start_timecode": "00:01:00:02",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(nd_receipt["timecode"], "00:01:00:02");
+
+    // P2-2: Pixel-level check that drop-frame ';' renders differently from non-drop-frame ':'.
+    let (_, _, _, df_px) = read_ppm_any_depth(&df_out);
+    let (_, _, _, nd_px) = read_ppm_any_depth(&nd_out);
+    assert_ne!(
+        df_px, nd_px,
+        "drop-frame overlay must visually distinguish ';' from ':'"
+    );
+}
+
+#[test]
+fn high_bit_depth_precision_is_preserved_through_burn_slate_guides_and_video() {
+    let dir = scratch("timecode-slate-hbd");
+
+    // 1. 16-bit P6 PPM still source with fine 16-bit values that would collapse in 8-bit.
+    let src16 = dir.join("source16.ppm");
+    let mut ppm16 = format!("P6\n{WIDTH} {HEIGHT}\n65535\n").into_bytes();
+    for i in 0..(WIDTH * HEIGHT) {
+        let (r, g, b): (u16, u16, u16) = if i % 2 == 0 {
+            (10001, 20003, 30007)
+        } else {
+            (10002, 20004, 30008)
+        };
+        ppm16.extend_from_slice(&r.to_be_bytes());
+        ppm16.extend_from_slice(&g.to_be_bytes());
+        ppm16.extend_from_slice(&b.to_be_bytes());
+    }
+    fs::write(&src16, ppm16).unwrap();
+
+    let out16_ppm = dir.join("burned16.ppm");
+    let r_ppm = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src16.to_string_lossy(),
+            "output": out16_ppm.to_string_lossy(),
+            "timecode_position": "bottom_left",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(r_ppm["bit_depth"], 16);
+    let (w, h, maxval, px) = read_ppm_any_depth(&out16_ppm);
+    assert_eq!((w, h, maxval), (WIDTH, HEIGHT, 65535));
+    // Top-right untouched pixels must retain exact 16-bit values with zero 8-bit quantization!
+    let even_idx = (10 * WIDTH + (WIDTH - 10)) * 3;
+    let odd_idx = (10 * WIDTH + (WIDTH - 9)) * 3;
+    assert_eq!(&px[even_idx..even_idx + 3], &[10001, 20003, 30007]);
+    assert_eq!(&px[odd_idx..odd_idx + 3], &[10002, 20004, 30008]);
+
+    let out16_png = dir.join("burned16.png");
+    let r_png = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src16.to_string_lossy(),
+            "output": out16_png.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(r_png["bit_depth"], 16);
+    let png_bytes = fs::read(&out16_png).unwrap();
+    assert_eq!(png_bytes[24], 16, "burned 16-bit PNG IHDR must declare depth 16");
+
+    // 2. High-bit-depth standalone slate and guides (output_depth: 16).
+    let slate16 = dir.join("slate16.png");
+    let r_slate = operation(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": slate16.to_string_lossy(),
+            "width": 160,
+            "height": 96,
+            "output_depth": "16",
+            "slate_title": "HDR SLATE",
+        }),
+    );
+    assert_eq!(r_slate["bit_depth"], 16);
+    assert_eq!(fs::read(&slate16).unwrap()[24], 16);
+
+    let guides16 = dir.join("guides16.png");
+    let r_guides = operation(
+        dir.path(),
+        json!({
+            "action": "guides",
+            "burn_in": true,
+            "output": guides16.to_string_lossy(),
+            "width": 160,
+            "height": 96,
+            "output_depth": "16",
+            "guide_style": "corners",
+        }),
+    );
+    assert_eq!(r_guides["bit_depth"], 16);
+    let g_bytes = fs::read(&guides16).unwrap();
+    assert_eq!(g_bytes[24], 16, "16-bit guides PNG IHDR must declare depth 16");
+    assert_eq!(g_bytes[25], 6, "16-bit guides PNG must carry RGBA transparency");
+
+    // 3. 10-bit ProRes MOV video burn preserves high bit depth in .mov and refuses silent 8-bit .mp4 narrowing.
+    let src10_mov = dir.join("source10.mov");
+    cli(
+        dir.path(),
+        &[
+            "--photo-slideshow",
+            &json!({
+                "images": [src16.to_string_lossy()],
+                "output": src10_mov.to_string_lossy(),
+                "width": 160,
+                "height": 96,
+                "fps": 25,
+                "denominator": 1,
+                "duration_ms": 160,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "codec": "prores",
+                "container": "mov",
+                "fade_in_ms": 0,
+                "fade_out_ms": 0
+            })
+            .to_string(),
+        ],
+    );
+
+    // Refuses silent downgrade to 8-bit .mp4.
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src10_mov.to_string_lossy(),
+            "output": dir.join("downgraded.mp4").to_string_lossy(),
+        }),
+    );
+    assert!(
+        err.contains(".mov"),
+        "10-bit video burn to .mp4 must refuse silent 8-bit narrowing: {err}"
+    );
+
+    // Preserves 10-bit precision into lossless 16-bit PNG-in-MOV.
+    let burned10_mov = dir.join("burned10.mov");
+    let r_mov = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src10_mov.to_string_lossy(),
+            "output": burned10_mov.to_string_lossy(),
+            "slate_frames": 1,
+            "safe_areas": false,
+        }),
+    );
+    assert!(burned10_mov.is_file());
+    assert_eq!(r_mov["bit_depth"], 10);
+    assert_eq!(r_mov["codec"], "png");
+
+    // Extract frame 1 back via color_scopes and verify 16-bit output and burned timecode.
+    let extracted16 = dir.join("extracted10_frame1.ppm");
+    cli(
+        dir.path(),
+        &[
+            "--color-scopes",
+            &json!({
+                "action": "grade",
+                "source": burned10_mov.to_string_lossy(),
+                "output": extracted16.to_string_lossy(),
+                "frame": 1
+            })
+            .to_string(),
+        ],
+    );
+    let (_, _, max16, _) = read_ppm_any_depth(&extracted16);
+    assert_eq!(max16, 65535, "10-bit burned MOV must decode back at 16-bit depth");
+}
+
+#[test]
+fn oversubscribed_dimensions_fail_truthfully_under_memory_budget() {
+    let dir = scratch("timecode-slate-mem-budget");
+    let out = dir.join("huge.png");
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": out.to_string_lossy(),
+            "width": 500000,
+            "height": 500000,
+        }),
+    );
+    assert!(
+        err.contains("memory") || err.contains("allocate") || err.contains("overflow"),
+        "oversized picture must fail with a truthful memory error: {err}"
+    );
+    assert!(!out.exists(), "failed allocation must not leave an output file");
+}
+
+#[test]
+fn corners_guide_renders_right_edge_flush_to_safe_area_boundary() {
+    let dir = scratch("timecode-slate-corners-pixels");
+    let source = write_fixture(dir.path(), "source.ppm");
+    let out = dir.join("corners.ppm");
+    operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": source.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "timecode_opacity": 0.0,
+            "timecode_box": false,
+            "safe_areas": true,
+            "action_safe_width_pct": 80.0,
+            "action_safe_height_pct": 80.0,
+            "title_safe_width_pct": 80.0,
+            "title_safe_height_pct": 80.0,
+            "guide_style": "corners",
+            "guide_width_pct": 1.0,
+            "guide_opacity": 1.0,
+            "guide_colour": "#00FF00",
+        }),
+    );
+    let (w, h, _, px) = read_ppm_any_depth(&out);
+    assert_eq!((w, h), (WIDTH, HEIGHT));
+    // 80% of 320x180 = 256x144, left = 32, top = 18, right_edge = 287, bottom_edge = 161.
+    let at = |x: usize, y: usize| -> [u16; 3] {
+        let off = (y * WIDTH + x) * 3;
+        [px[off], px[off + 1], px[off + 2]]
+    };
+    assert_eq!(at(32, 18), [0, 255, 0], "top-left corner must be lit");
+    assert_eq!(at(287, 18), [0, 255, 0], "top-right corner must sit flush at right edge 287");
+    assert_eq!(at(32, 161), [0, 255, 0], "bottom-left corner must be lit");
+    assert_eq!(at(287, 161), [0, 255, 0], "bottom-right corner must sit flush at right edge 287");
+    // Outside right edge must remain backdrop.
+    assert_eq!(at(288, 18), [40, 60, 80]);
+}
+
+#[test]
+fn ten_bit_hevc_mp4_burn_preserves_exact_ten_bit_precision_in_mov() {
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+
+    // Real 8-frame reordered 10-bit HEVC Main 10 (128x128) where frame 0 has
+    // 10-bit luma code 131 (not divisible by 4 -> exact 16-bit value 5012,
+    // whereas 8-bit narrowing would shift it to 5087).
+    let config = hex_bytes(concat!(
+        "0102200000009000000000001ef000fcfdfafa00000f03",
+        "a00001001840010c01ffff02200000030090000003000003001e959409",
+        "a10001002c42010102200000030090000003000003001ea01020204d96565924caf016a122012080000003008000000c84",
+        "a2000100074401c172b42240"
+    ));
+    let raw = hex_bytes(concat!(
+        "000000142801af1d80f70209fffce36fb1c007f44ca50918",
+        "0000000e0201d02149e292602918ecf98be80000000a0201e044957861248d53",
+        "0000000b0001e024fd7e8b0a608bc20000000b0001e066b5fd4614408bc2",
+        "000000100201d0389755f72920602198e4f98be80000001a0201e0c22555fdc612c0d39e3358ff193b24674c0a23d049e20e",
+        "0000000b0001e0a6f5ff48b0a28bc2"
+    ));
+    let mut samples = Vec::new();
+    let mut slice = raw.as_slice();
+    while !slice.is_empty() {
+        let len = u32::from_be_bytes(slice[..4].try_into().unwrap()) as usize + 4;
+        samples.push(slice[..len].to_vec());
+        slice = &slice[len..];
+    }
+    let times = [0i32, 160, 80, 40, 120, 280, 240, 200];
+    let count = samples.len() as u32;
+    let duration = count * 40;
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mdat = mp4_box(b"mdat", &samples.concat());
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&duration.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&(128u32 << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(128u32 << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&duration.to_be_bytes());
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut hvc1 = vec![0u8; 78];
+    hvc1[6..8].copy_from_slice(&1u16.to_be_bytes());
+    hvc1[24..26].copy_from_slice(&128u16.to_be_bytes());
+    hvc1[26..28].copy_from_slice(&128u16.to_be_bytes());
+    hvc1[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    hvc1[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    hvc1[40..42].copy_from_slice(&1u16.to_be_bytes());
+    hvc1[74..76].copy_from_slice(&24u16.to_be_bytes());
+    hvc1[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    hvc1.extend(mp4_box(b"hvcC", &config));
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_box(b"hvc1", &hvc1));
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&40u32.to_be_bytes());
+    let mut ctts = vec![1, 0, 0, 0];
+    ctts.extend(count.to_be_bytes());
+    for (i, &pts) in times.iter().enumerate() {
+        ctts.extend(1u32.to_be_bytes());
+        ctts.extend((pts - 40 * i as i32).to_be_bytes());
+    }
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&count.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+    let mut stsz = vec![0u8; 12];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for s in &samples {
+        stsz.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+    let mut stco = vec![0u8; 12];
+    stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+    let mut stss = vec![0u8; 12];
+    stss[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stss[8..12].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_box(b"stsd", &stsd));
+    stbl.extend(mp4_box(b"stts", &stts));
+    stbl.extend(mp4_box(b"ctts", &ctts));
+    stbl.extend(mp4_box(b"stsc", &stsc));
+    stbl.extend(mp4_box(b"stsz", &stsz));
+    stbl.extend(mp4_box(b"stco", &stco));
+    stbl.extend(mp4_box(b"stss", &stss));
+    let mut minf = Vec::new();
+    minf.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_box(b"stbl", &stbl));
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_box(b"mdhd", &mdhd));
+    mdia.extend(mp4_box(b"hdlr", &hdlr));
+    mdia.extend(mp4_box(b"minf", &minf));
+    let mut trak = Vec::new();
+    trak.extend(mp4_box(b"tkhd", &tkhd));
+    trak.extend(mp4_box(b"mdia", &mdia));
+    let mut moov = Vec::new();
+    moov.extend(mp4_box(b"mvhd", &mvhd));
+    moov.extend(mp4_box(b"trak", &trak));
+    let mut mp4 = Vec::new();
+    mp4.extend(ftyp);
+    mp4.extend(mdat);
+    mp4.extend(mp4_box(b"moov", &moov));
+
+    let dir = scratch("timecode-slate-hevc10");
+    let src_hevc = dir.join("hevc10.mp4");
+    fs::write(&src_hevc, mp4).unwrap();
+
+    // Refuses silent 8-bit narrowing to .mp4.
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_hevc.to_string_lossy(),
+            "output": dir.join("narrowed.mp4").to_string_lossy(),
+        }),
+    );
+    assert!(err.contains("10-bit") && err.contains(".mov"), "{err}");
+
+    // Preserves exact 10-bit precision into lossless 16-bit PNG-in-MOV.
+    let out_mov = dir.join("burned_hevc10.mov");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_hevc.to_string_lossy(),
+            "output": out_mov.to_string_lossy(),
+            "timecode_position": "bottom_left",
+            "safe_areas": false,
+        }),
+    );
+    assert!(out_mov.is_file());
+    assert_eq!(receipt["bit_depth"], 10);
+    assert_eq!(receipt["codec"], "png");
+    assert_eq!(receipt["frames"], 8);
+
+    // Decode frame 0 back to 16-bit PPM and verify exact 10-bit code 131 -> 5012
+    // survives untouched in top-right (never rounded to 8-bit 5087) AND bottom-left
+    // carries the burned timecode.
+    let f0 = dir.join("hevc10_f0.ppm");
+    cli(
+        dir.path(),
+        &[
+            "--color-scopes",
+            &json!({
+                "action": "grade",
+                "source": out_mov.to_string_lossy(),
+                "output": f0.to_string_lossy(),
+                "frame": 0
+            })
+            .to_string(),
+        ],
+    );
+    let (w, h, maxval, px) = read_ppm_any_depth(&f0);
+    assert_eq!((w, h, maxval), (128, 128, 65535));
+    let expected_10bit = ((131.0_f64 - 64.0) * 65535.0 / 876.0).round() as u16; // 5012
+    let top_right = (4 * 128 + 120) * 3;
+    assert_eq!(
+        &px[top_right..top_right + 3],
+        &[expected_10bit, expected_10bit, expected_10bit],
+        "10-bit HEVC sample 131 must survive as exact 16-bit {expected_10bit} without 8-bit rounding"
+    );
+    let mut lit_tc = 0usize;
+    for y in 64..128 {
+        for x in 0..128 {
+            let off = (y * 128 + x) * 3;
+            if px[off] == 65535 && px[off + 1] == 65535 && px[off + 2] == 65535 {
+                lit_tc += 1;
+            }
+        }
+    }
+    assert!(
+        lit_tc > 20,
+        "10-bit HEVC burned MOV frame must carry burned white timecode pixels (got {lit_tc})"
     );
 }
 

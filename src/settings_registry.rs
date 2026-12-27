@@ -2736,6 +2736,9 @@ pub const TIMECODE_SLATE_GUIDE_STYLES: [&str; 3] = ["outline", "corners", "cross
 /// The backgrounds the timecode burn-in may give a slate card.
 pub const TIMECODE_SLATE_BACKGROUNDS: [&str; 3] = ["black", "white", "grey"];
 
+/// The output bit depths the timecode burn-in, slate and safe-area guides support.
+pub const TIMECODE_SLATE_OUTPUT_DEPTHS: [&str; 5] = ["source", "8", "10", "12", "16"];
+
 /// Bounded legacy input aliases for `scene_collections.export_format` and
 /// export requests so existing `studio.json` files and scripts continue to
 /// load without ever advertising or writing the obsolete identifiers.
@@ -4310,7 +4313,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "timecode_slate",
-        "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
+        "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
         r#"{}"#,
     ),
 ];
@@ -5209,6 +5212,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Choice,
             SettingValue::Text("#00FF00".into()),
             Rule::Text,
+        ),
+        (
+            "timecode_slate.output_depth",
+            "Output bit depth for burned frames, slates and safe-area guides",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("source".into()),
+            Rule::Choice(&TIMECODE_SLATE_OUTPUT_DEPTHS),
         ),
     ] {
         entries.push(descriptor(

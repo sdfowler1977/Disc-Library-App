@@ -214,6 +214,7 @@ pub struct Mp4Writer {
     brand: Mp4Brand,
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
+    video_sample_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
     video: VideoState,
@@ -338,6 +339,7 @@ impl Mp4Writer {
             brand: if quicktime_brand { Mp4Brand::QuickTime } else { Mp4Brand::Isom },
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
+            video_sample_depth: 0x0018,
             color_nclx: None,
             avcc_record: Vec::new(),
             video: VideoState {
@@ -374,6 +376,12 @@ impl Mp4Writer {
         self.video_fourcc = sample_fourcc;
         self.video_config_fourcc = config_fourcc;
         self.avcc_record = config_record;
+    }
+
+    /// Override the visual sample entry bit-depth field (default `0x0018` = 24-bit RGB;
+    /// `0x0030` = 48-bit for 16-bit-per-channel PNG frames in QuickTime `.mov`).
+    pub fn set_video_sample_depth(&mut self, depth: u16) {
+        self.video_sample_depth = depth;
     }
 
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
@@ -1038,9 +1046,12 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        // Intra-frame 4:2:2 samples carry their own frame headers, with no
-        // decoder configuration atom in the visual sample entry.
-        let cfg_box = if matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco") {
+        // Intra-frame 4:2:2 and QuickTime PNG samples carry their own frame
+        // headers, with no decoder configuration atom in the visual sample entry.
+        let cfg_box = if matches!(
+            &self.video_fourcc,
+            b"apch" | b"apcn" | b"apcs" | b"apco" | b"png "
+        ) {
             Vec::new()
         } else {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -1056,7 +1067,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0u32.to_be_bytes());
         vis_body.extend_from_slice(&1u16.to_be_bytes());
         vis_body.extend_from_slice(&[0u8; 32]);
-        vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        vis_body.extend_from_slice(&self.video_sample_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {

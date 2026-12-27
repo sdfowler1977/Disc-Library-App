@@ -4,27 +4,36 @@
 //! The source is decoded by the product's own decoders and the export is
 //! written by the product's own encoders, so nothing outside the program is
 //! called and the finished file holds only what a player needs.
+//!
+//! Video burning streams one presentation picture at a time (retaining only
+//! the codec's bounded reorder window) and passes AAC audio packets through
+//! one sample at a time without decoding entire tracks into RAM. High-bit-depth
+//! sources (10/12/16-bit HEVC, ProRes, PNG, PPM) retain full 16-bit precision
+//! end to end, and finished files are published atomically without overwriting.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::media_pipeline::{
     self,
-    aac::{AacEncoder, AacPcmStream},
     compute::ComputeTopology,
     h264::{BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder},
-    mp4::{self, AudioTrackSpec, Mp4Track, Mp4Writer},
-    MediaTags,
+    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Track, Mp4Writer},
+    prores, MediaTags,
 };
 
-use super::render::Picture;
+use super::render::{reserve_memory, try_zeroed_vec, MemoryLease, Picture};
 use super::{FrameRate, R, Settings};
 
 /// What a finished export carries.
 pub struct BurnOutcome {
     /// The container the export was written in.
     pub format: &'static str,
+    /// The video codec written into the container (`"h264"` or `"png"`).
+    pub codec: &'static str,
+    /// The preserved bit depth of the output video (8, 10, 12, or 16).
+    pub bit_depth: u8,
     /// The width of the export in pixels.
     pub width: u32,
     /// The height of the export in pixels.
@@ -79,32 +88,67 @@ fn track_frame_rate(video: &Mp4Track) -> R<FrameRate> {
     FrameRate::new(timescale, delta)
 }
 
-/// A whole number carried down from a full-range sample.
-fn to_u8(sample: u16) -> u8 {
-    ((u32::from(sample) + 128) / 257).min(255) as u8
-}
-
-/// Reads a picture into the overlay's own picture type.
-pub fn read_picture(path: &Path) -> R<Picture> {
-    let bytes = std::fs::read(path).map_err(|error| {
+/// Reads a still picture into a full 16-bit `Picture` without narrowing its
+/// source bit depth, using fallible allocation and the active memory budget.
+pub fn read_picture(path: &Path, yolo: bool) -> R<Picture> {
+    let meta = std::fs::metadata(path).map_err(|error| {
         format!(
             "The source picture at {} could not be read: {error}",
             path.display()
         )
     })?;
-    let (frame, _format) = crate::color_scopes::decode_still_picture(path, &bytes, false)?;
-    let mut picture = Picture::new(frame.width as u32, frame.height as u32);
-    for (index, pixel) in picture.rgb.chunks_exact_mut(3).enumerate() {
-        pixel[0] = to_u8(frame.red[index]);
-        pixel[1] = to_u8(frame.green[index]);
-        pixel[2] = to_u8(frame.blue[index]);
+    if meta.is_dir() {
+        return Err(format!(
+            "The source picture at {} names a directory",
+            path.display()
+        ));
     }
-    picture.alpha.fill(255);
+    let file_len = meta.len();
+    let _read_lease = reserve_memory(file_len, yolo)?;
+    let byte_cap = usize::try_from(file_len)
+        .map_err(|_| format!("The source picture at {} exceeds host address space", path.display()))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_cap)
+        .map_err(|error| format!("Could not allocate buffer to read {}: {error}", path.display()))?;
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "The source picture at {} could not be read: {error}",
+            path.display()
+        )
+    })?;
+    file.read_to_end(&mut bytes).map_err(|error| {
+        format!(
+            "The source picture at {} could not be read: {error}",
+            path.display()
+        )
+    })?;
+
+    let (frame, _format) = crate::color_scopes::decode_still_picture(path, &bytes, true)?;
+    drop(bytes);
+    drop(_read_lease);
+
+    let width = u32::try_from(frame.width).map_err(|_| "Source picture width exceeds 32 bits")?;
+    let height =
+        u32::try_from(frame.height).map_err(|_| "Source picture height exceeds 32 bits")?;
+    let has_alpha = frame.alpha.is_some();
+    let mut picture = Picture::allocate(width, height, frame.depth, has_alpha, yolo)?;
+    for (index, pixel) in picture.rgb.chunks_exact_mut(3).enumerate() {
+        pixel[0] = frame.red[index];
+        pixel[1] = frame.green[index];
+        pixel[2] = frame.blue[index];
+    }
+    if let (Some(dst_alpha), Some(src_alpha)) = (picture.alpha.as_mut(), frame.alpha.as_ref()) {
+        dst_alpha.copy_from_slice(src_alpha);
+    }
+    picture.primaries = frame.primaries;
+    picture.transfer = frame.transfer;
+    picture.matrix = frame.matrix;
     Ok(picture)
 }
 
-/// Writes bytes beside their destination and only takes the place when they
-/// are whole.
+/// Writes bytes beside their destination and publishes atomically without
+/// overwriting any existing file.
 fn write_bytes(path: &Path, bytes: &[u8]) -> R<()> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| format!("Cannot allocate a name: {error}"))?;
@@ -112,6 +156,7 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> R<()> {
         ".timecode-slate-{:032x}.part",
         u128::from_ne_bytes(nonce)
     ));
+    let guard = StagedFile(temporary.clone());
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -123,19 +168,90 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> R<()> {
         file.sync_all()
             .map_err(|error| format!("Cannot sync {}: {error}", temporary.display()))?;
     }
-    std::fs::hard_link(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
+    crate::queue::publish(&temporary, path).map_err(|error| {
         format!(
             "Cannot publish {} without overwriting: {error}",
             path.display()
         )
     })?;
-    let _ = std::fs::remove_file(&temporary);
+    drop(guard);
+    verify_published_file(path)?;
     Ok(())
 }
 
-/// Writes a picture and returns the format it was written in.
-pub fn write_picture(path: &Path, picture: &Picture, transparent: bool) -> R<&'static str> {
+/// Verifies that `path` exists as a non-empty regular file after publication.
+fn verify_published_file(path: &Path) -> R<()> {
+    let meta = std::fs::metadata(path).map_err(|error| {
+        format!(
+            "Published output {} is missing or unreadable: {error}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "Published output {} is not a non-empty file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a `Picture` into a `color_scopes::Frame` using fallible allocation
+/// and preserving full 16-bit precision, depth, optional alpha, and colour tags.
+fn picture_to_frame(
+    picture: &Picture,
+    include_alpha: bool,
+    yolo: bool,
+) -> R<(crate::color_scopes::Frame, MemoryLease)> {
+    let count = (picture.width as usize)
+        .checked_mul(picture.height as usize)
+        .ok_or("Picture dimensions overflow")?;
+    let channels = if include_alpha { 4u64 } else { 3u64 };
+    let plane_bytes = (count as u64)
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>() as u64))
+        .ok_or("Picture plane byte count overflows")?;
+    let lease = reserve_memory(plane_bytes, yolo)?;
+    let mut red = try_zeroed_vec(count, 0u16, "red output plane")?;
+    let mut green = try_zeroed_vec(count, 0u16, "green output plane")?;
+    let mut blue = try_zeroed_vec(count, 0u16, "blue output plane")?;
+    for (index, pixel) in picture.rgb.chunks_exact(3).enumerate() {
+        red[index] = pixel[0];
+        green[index] = pixel[1];
+        blue[index] = pixel[2];
+    }
+    let alpha = if include_alpha {
+        let mut a = try_zeroed_vec(count, u16::MAX, "alpha output plane")?;
+        if let Some(src_alpha) = picture.alpha.as_ref() {
+            a.copy_from_slice(src_alpha);
+        }
+        Some(a)
+    } else {
+        None
+    };
+    let frame = crate::color_scopes::Frame {
+        width: picture.width as usize,
+        height: picture.height as usize,
+        red,
+        green,
+        blue,
+        depth: picture.depth,
+        alpha,
+        primaries: picture.primaries,
+        transfer: picture.transfer,
+        matrix: picture.matrix,
+    };
+    Ok((frame, lease))
+}
+
+/// Writes a picture preserving `picture.depth` (8-bit or 16-bit for
+/// 10/12/16-bit sources) and returns the format it was written in.
+pub fn write_picture(
+    path: &Path,
+    picture: &Picture,
+    transparent: bool,
+    yolo: bool,
+) -> R<&'static str> {
     let format = match extension(path).as_deref() {
         Some("png") => "png",
         Some("ppm") => "ppm",
@@ -152,38 +268,8 @@ pub fn write_picture(path: &Path, picture: &Picture, transparent: bool) -> R<&'s
             ))
         }
     };
-    let count = picture.width as usize * picture.height as usize;
-    let mut red = Vec::with_capacity(count);
-    let mut green = Vec::with_capacity(count);
-    let mut blue = Vec::with_capacity(count);
-    for pixel in picture.rgb.chunks_exact(3) {
-        red.push(u16::from(pixel[0]) * 257);
-        green.push(u16::from(pixel[1]) * 257);
-        blue.push(u16::from(pixel[2]) * 257);
-    }
-    let alpha = if transparent {
-        Some(
-            picture
-                .alpha
-                .iter()
-                .map(|&value| u16::from(value) * 257)
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let frame = crate::color_scopes::Frame {
-        width: picture.width as usize,
-        height: picture.height as usize,
-        red,
-        green,
-        blue,
-        depth: 8,
-        alpha,
-        primaries: None,
-        transfer: None,
-        matrix: None,
-    };
+    let include_alpha = format == "png" && (transparent || picture.alpha.is_some());
+    let (frame, _lease) = picture_to_frame(picture, include_alpha, yolo)?;
     let bytes = match format {
         "png" => crate::color_scopes::media::encode_png(&frame)?,
         _ => crate::color_scopes::media::encode_ppm(&frame)?,
@@ -192,35 +278,74 @@ pub fn write_picture(path: &Path, picture: &Picture, transparent: bool) -> R<&'s
     Ok(format)
 }
 
-/// The colour matrix a track is described by, taken from the colour box of
-/// the track and falling back to the size of the picture.
-fn matrix_of(video: &Mp4Track) -> u16 {
-    if let Some((_primaries, _transfer, matrix, _full_range)) = video.color_description {
-        if matrix != 0 && matrix != 2 {
-            return matrix;
-        }
-    }
-    if video.width >= 1280 || video.height >= 720 {
-        1
-    } else {
-        6
+/// Resolves colour metadata `(primaries, transfer, matrix, full_range)` from
+/// bitstream VUI tags, container `colr` tags, and picture dimensions.
+fn resolve_colour(
+    width: u32,
+    height: u32,
+    vui: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+    container: Option<(u16, u16, u16, Option<bool>)>,
+) -> (Option<u16>, Option<u16>, u16, bool) {
+    let pick = |a: Option<u16>, b: Option<u16>| a.filter(|&v| v != 2).or(b.filter(|&v| v != 2));
+    let c_p = container.map(|c| c.0);
+    let c_t = container.map(|c| c.1);
+    let c_m = container.map(|c| c.2);
+    let c_f = container.and_then(|c| c.3);
+    let primaries = pick(vui.0, c_p);
+    let transfer = pick(vui.1, c_t);
+    let matrix = pick(vui.2, c_m)
+        .filter(|&m| m != 0 || matches!(vui.2, Some(0)) || matches!(c_m, Some(0)))
+        .unwrap_or_else(|| {
+            if primaries == Some(9) {
+                9
+            } else if width >= 1280 || height >= 720 {
+                1
+            } else {
+                6
+            }
+        });
+    let full_range = vui.3.or(c_f).unwrap_or(false);
+    (primaries, transfer, matrix, full_range)
+}
+
+/// Extracts the bit depth declared in an HEVC `hvcC` configuration record.
+fn hevc_bit_depth(hvcc: &[u8]) -> u8 {
+    match crate::hevc_av1::parse_hvcc(hvcc) {
+        Ok(cfg) => cfg.bit_depth_luma.max(cfg.bit_depth_chroma).clamp(8, 16),
+        Err(_) => 8,
     }
 }
 
-/// Whether a track is written with a full range of luma.
-fn full_range_of(video: &Mp4Track) -> bool {
-    video
-        .color_description
-        .and_then(|(_, _, _, full_range)| full_range)
-        .unwrap_or(false)
+/// Peeks the PNG IHDR bit depth of the first sample in a `png ` track.
+fn peek_png_track_depth(source: &Path, video: &Mp4Track) -> R<u8> {
+    let mut file = std::fs::File::open(source)
+        .map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
+    let sample = mp4::read_sample(&mut file, video, 0)?;
+    if sample.len() >= 25 && &sample[0..8] == b"\x89PNG\r\n\x1a\n" && &sample[12..16] == b"IHDR" {
+        Ok(sample[24].clamp(8, 16))
+    } else {
+        Ok(8)
+    }
 }
 
 /// The decoder that reads the source video.
 enum Source {
-    /// An advanced video coding stream.
+    /// An H.264 / AVC stream (8-bit).
     Avc(BaselineH264Decoder),
-    /// A high efficiency video coding stream.
+    /// An H.265 / HEVC stream (8-bit Main or 10/12-bit Main 10).
     Hevc(crate::legacy_footage::hevc::dec::HvccStreamDecoder),
+    /// A 10-bit 4:2:2 SMPTE RDD 36 ProRes stream.
+    ProRes,
+    /// A QuickTime lossless PNG stream (8-bit or 16-bit).
+    Png,
+}
+
+/// The output video encoder.
+enum VideoEncoder {
+    /// 8-bit H.264 / AVC encoder.
+    Avc(Box<RealH264Encoder>),
+    /// Lossless 16-bit QuickTime PNG (`png `) encoder preserving 10/12/16-bit depth.
+    LosslessPng,
 }
 
 /// A file that is removed when the export is not published.
@@ -232,20 +357,13 @@ impl Drop for StagedFile {
     }
 }
 
-/// The sound of a source track.
-struct Sound {
-    /// The sound as whole samples, left channel first.
-    samples: Vec<f32>,
-    /// The rate the sound runs at.
-    sample_rate: u32,
-    /// The number of channels the sound carries.
-    channels: u16,
-}
-
-/// Reads the source video and writes the export with the overlays burned in.
+/// Reads the source video and writes the export with the overlays burned in,
+/// streaming one presentation picture and one audio packet at a time.
 ///
 /// The slate is written before the program and the sound is held back by the
-/// length of the slate, so the sound and the picture stay together.
+/// length of the slate, so the sound and the picture stay together. High-bit-
+/// depth sources preserve their precision end to end via 16-bit QuickTime PNG
+/// output in `.mov`, and finished exports are verified and published atomically.
 pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<BurnOutcome> {
     let container = match extension(&settings.output).as_deref() {
         Some("mp4") => "mp4",
@@ -264,6 +382,8 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         }
     };
 
+    let first_frame = settings.first_frame(rate)?;
+
     let tracks = mp4::read_tracks(source)?;
     let video = tracks
         .iter()
@@ -274,9 +394,9 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
     if width == 0 || height == 0 {
         return Err("The video track of the source has no size".into());
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    if width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
         return Err(format!(
-            "The video track of the source is {} by {}, which is not an even size",
+            "The video track dimensions {}x{} exceed MP4/MOV container limits",
             width, height
         ));
     }
@@ -285,48 +405,81 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         return Err("The video track of the source carries no pictures".into());
     }
 
-    let decoder = match video.codec.as_str() {
-        "avc1" | "avc3" => Source::Avc(BaselineH264Decoder::from_avcc(&video.avcc_record)?),
-        "hvc1" | "hev1" => Source::Hevc(
-            crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&video.avcc_record)?,
+    let (mut decoder, source_depth) = match video.codec.as_str() {
+        "avc1" | "avc3" => (
+            Source::Avc(BaselineH264Decoder::from_avcc(&video.avcc_record)?),
+            8u8,
         ),
+        "hvc1" | "hev1" => {
+            let depth = hevc_bit_depth(&video.avcc_record);
+            (
+                Source::Hevc(
+                    crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(
+                        &video.avcc_record,
+                    )?,
+                ),
+                depth,
+            )
+        }
+        "apch" | "apcn" | "apcs" | "apco" => (Source::ProRes, 10u8),
+        "png " => (Source::Png, peek_png_track_depth(source, video)?),
         other => {
             return Err(format!(
-                "The source video is coded as {other:?}, which the burn-in cannot read; it reads H.264 and H.265 video"
+                "The source video is coded as {other:?}, which the burn-in cannot read; it reads H.264, H.265, ProRes and QuickTime PNG video"
             ))
         }
     };
 
-    // The sound is read before the pictures are written, so a source whose
-    // sound cannot be carried is refused before any work is done.
-    let mut sounds = Vec::new();
-    for track in tracks.iter().filter(|track| track.is_audio()) {
+    let output_depth = settings.resolved_depth(Some(source_depth));
+    let high_depth = output_depth > 8;
+    if !high_depth && (width % 2 != 0 || height % 2 != 0) {
+        return Err(format!(
+            "The video track of the source is {} by {}, which is not an even size for H.264 4:2:0 encoding",
+            width, height
+        ));
+    }
+    if high_depth && container != "mov" {
+        return Err(format!(
+            "Preserving {output_depth}-bit video precision requires a .mov output path (H.264 .mp4 output supports 8-bit only); choose a .mov output path or set output_depth to 8"
+        ));
+    }
+
+    // Validate audio tracks up front without decoding whole audio streams into RAM.
+    let audio_tracks: Vec<&Mp4Track> = tracks.iter().filter(|track| track.is_audio()).collect();
+    for track in &audio_tracks {
         if track.codec != "mp4a" {
             return Err(format!(
                 "The source sound is coded as {:?}, which the burn-in cannot carry; it carries AAC sound",
                 track.codec
             ));
         }
-        sounds.push(read_sound(source, track)?);
+        if track.aac_config().is_empty() {
+            return Err("The source AAC sound track is missing its AudioSpecificConfig".into());
+        }
     }
 
     let mut topology = media_pipeline::active_topology(false);
-    // The workers the job asks for set how many slices the encoder cuts each
-    // picture into, so the export runs across the cores the job names.
     if settings.workers > 0 {
         topology.default_workers = settings.workers;
     }
+
+    // Reserve bounded per-frame decode/encode working set (independent of total
+    // frame count). In YOLO mode software caps are lifted while fallible
+    // allocations still protect against actual OOM.
     let pixels = u64::from(width) * u64::from(height);
-    if !settings.yolo && !topology.memory.allows(pixels * 48) {
-        return Err("Insufficient memory for the export dimensions".into());
-    }
+    let working_bytes = pixels
+        .checked_mul(if matches!(decoder, Source::Hevc(_)) {
+            96
+        } else {
+            48
+        })
+        .ok_or("Video working-set byte count overflows")?;
+    let _working_lease = reserve_memory(working_bytes, settings.yolo)?;
+
+    let (base_primaries, base_transfer, base_matrix, base_full_range) =
+        resolve_colour(width, height, (None, None, None, None), video.color_description);
 
     let rounded = rate.nominal();
-    let bitrate = (pixels * u64::from(rounded) / 4000).clamp(800, u32::MAX as u64) as u32;
-    let mut config = H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
-    config.rate_control = RateControlMode::Crf { crf: 18 };
-    let mut encoder = RealH264Encoder::with_config(config);
-
     let (staged, file) = mp4::open_unique_scratch_file(&settings.output, container)?;
     let guard = StagedFile(staged.clone());
     let mut writer = Mp4Writer::create_with_file(
@@ -339,212 +492,113 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         &[],
     )?;
     writer.set_picture_rate(rate.numerator, rate.denominator)?;
-    writer.set_video_config(encoder.avcc_record());
 
-    // The sound tracks are declared before the first picture is written.
-    let mut sound_writers = Vec::new();
-    for sound in &sounds {
-        let stream = AacPcmStream::new(AacEncoder::new(sound.sample_rate, sound.channels, 256));
-        let index = writer.add_audio(AudioTrackSpec::aac(
-            "Source",
-            *b"und",
-            sound.sample_rate,
-            sound.channels,
-            stream.audio_specific_config(),
-        ));
-        // The slate holds the sound back by its own length, and the encoder
-        // delay of the sound is trimmed on the media clock.
-        writer.set_audio_lead_ms(index, slate_milliseconds(settings, rate));
-        writer.set_audio_media_start(index, 1024)?;
-        sound_writers.push((index, stream));
-    }
-
-    let mut durations: Vec<u32> = Vec::with_capacity(frame_count + settings.slate_frames as usize);
-    let mut written = 0u64;
-    let first_frame = settings.first_frame(rate);
-
-    // The slate is written first so that the export opens on the card.
-    for index in 0..settings.slate_frames {
-        let reading =
-            super::timecode_at(first_frame + u64::from(index), rate, settings.drop_frame);
-        let mut picture = Picture::new(width, height);
-        super::apply_slate(&mut picture, settings, &reading);
-        write_picture_frame(
-            &mut writer,
-            &mut encoder,
-            &topology,
-            &picture,
-            &mut durations,
-            rate,
-            written,
-            true,
-        )?;
-        written += 1;
-    }
-
-    let mut input = std::fs::File::open(source).map_err(|error| {
-        format!(
-            "The source at {} could not be read: {error}",
-            source.display()
-        )
-    })?;
-    let matrix = matrix_of(video);
-    let full_range = full_range_of(video);
-    let pictures = decode_pictures(&mut input, video, decoder, matrix, full_range)?;
-    for (index, picture) in pictures.into_iter().enumerate() {
-        let reading = super::timecode_at(
-            first_frame + u64::from(settings.slate_frames) + index as u64,
-            rate,
-            settings.drop_frame,
+    let (mut encoder, expected_fourcc, codec_name) = if high_depth {
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"png ", [0; 4], Vec::new());
+        writer.set_video_sample_depth(48);
+        if base_primaries.is_some() || base_transfer.is_some() {
+            writer.set_color_info(
+                base_primaries.unwrap_or(2),
+                base_transfer.unwrap_or(2),
+                0,
+                true,
+            );
+        }
+        (VideoEncoder::LosslessPng, "png ", "png")
+    } else {
+        let bitrate = (pixels * u64::from(rounded) / 4000).clamp(800, u32::MAX as u64) as u32;
+        let mut config = H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
+        config.rate_control = RateControlMode::Crf { crf: 18 };
+        config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
+        config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
+        config.matrix_coefficients = u8::try_from(base_matrix).ok();
+        let enc = RealH264Encoder::with_config(config);
+        writer.set_video_config(enc.avcc_record());
+        writer.set_color_info(
+            base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+            base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+            base_matrix,
+            base_full_range,
         );
-        let mut picture = picture;
-        super::apply_overlays(&mut picture, settings, &reading);
-        write_picture_frame(
-            &mut writer,
-            &mut encoder,
-            &topology,
-            &picture,
-            &mut durations,
-            rate,
-            written,
-            index == 0,
-        )?;
-        written += 1;
-    }
-
-    writer.set_video_durations(&durations)?;
-    for (index, sound) in sounds.iter().enumerate() {
-        let (track, stream) = &mut sound_writers[index];
-        write_sound(&mut writer, track, stream, sound)?;
-    }
-    writer.finish()?;
-    drop(guard);
-
-    let first = super::timecode_at(first_frame, rate, settings.drop_frame);
-    let last = super::timecode_at(
-        first_frame + written.saturating_sub(1),
-        rate,
-        settings.drop_frame,
-    );
-    Ok(BurnOutcome {
-        format: container,
-        width,
-        height,
-        frames: written,
-        first_timecode: first.format(),
-        last_timecode: last.format(),
-        audio_tracks: sounds.len(),
-    })
-}
-
-/// The length of the slate in milliseconds.
-fn slate_milliseconds(settings: &Settings, rate: &FrameRate) -> u64 {
-    let frames = u64::from(settings.slate_frames);
-    let numerator = u64::from(rate.numerator);
-    let denominator = u64::from(rate.denominator);
-    frames * denominator * 1000 / numerator.max(1)
-}
-
-/// Reads and decodes the sound of a source track.
-fn read_sound(source: &Path, track: &Mp4Track) -> R<Sound> {
-    let mut file = std::fs::File::open(source).map_err(|error| {
-        format!(
-            "The source at {} could not be read: {error}",
-            source.display()
-        )
-    })?;
-    let mut samples = Vec::with_capacity(track.sizes.len());
-    for index in 0..track.sizes.len() {
-        samples.push(mp4::read_sample(&mut file, track, index)?);
-    }
-    let channels = track.channels.max(1);
-    let decoded = crate::media_pipeline::aac_lc::decode_audio(&samples, channels as usize)?;
-    Ok(Sound {
-        samples: decoded,
-        sample_rate: track.sample_rate.max(1),
-        channels,
-    })
-}
-
-/// Writes the sound of the source into the export.
-fn write_sound(
-    writer: &mut Mp4Writer,
-    index: &mut usize,
-    stream: &mut AacPcmStream,
-    sound: &Sound,
-) -> R<()> {
-    let channels = sound.channels as usize;
-    let total = sound.samples.len() / channels.max(1);
-    if total == 0 {
-        return Ok(());
-    }
-    let mut block = vec![0i16; 1024 * channels];
-    let mut written = 0u64;
-    while written < total as u64 {
-        for (position, frame) in block.chunks_exact_mut(channels).enumerate() {
-            let at = written + position as u64;
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let source_at = (at as usize) * channels + channel;
-                let value = sound.samples.get(source_at).copied().unwrap_or(0.0);
-                *sample = (value.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            }
-        }
-        let packets = stream.push(&block);
-        if packets.len() != 1 || packets[0].data.is_empty() {
-            return Err("Could not encode the sound of the export".into());
-        }
-        writer.write_audio_sample_with_duration(
-            *index,
-            &packets[0].data,
-            (total as u64 - written).min(1024) as u32,
-        )?;
-        written += 1024;
-    }
-    Ok(())
-}
-
-/// Encodes one picture and writes it into the export.
-fn write_picture_frame(
-    writer: &mut Mp4Writer,
-    encoder: &mut RealH264Encoder,
-    topology: &ComputeTopology,
-    picture: &Picture,
-    durations: &mut Vec<u32>,
-    rate: &FrameRate,
-    index: u64,
-    keyframe: bool,
-) -> R<()> {
-    let (y, u, v) = media_pipeline::color::rgb24_to_yuv420p(
-        &picture.rgb,
-        picture.width as usize,
-        picture.height as usize,
-    )?;
-    let numerator = u64::from(rate.numerator.max(1));
-    let denominator = u64::from(rate.denominator.max(1));
-    let pts_us = index * 1_000_000 * denominator / numerator;
-    let (sample, _) = encoder.encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe);
-    writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-    durations.push(rate.denominator);
-    Ok(())
-}
-
-/// Reads the source video and gives every picture in the order it is shown.
-fn decode_pictures(
-    input: &mut std::fs::File,
-    video: &Mp4Track,
-    decoder: Source,
-    matrix: u16,
-    full_range: bool,
-) -> R<Vec<Picture>> {
-    let (mut avc, mut hevc) = match decoder {
-        Source::Avc(decoder) => (Some(decoder), None),
-        Source::Hevc(decoder) => (None, Some(decoder)),
+        (VideoEncoder::Avc(Box::new(enc)), "avc1", "h264")
     };
 
-    // The pictures are shown in the order the composition offsets give, which
-    // is not always the order they are decoded in.
+    // Declare every passthrough audio track before writing the first video sample.
+    let slate_ms = slate_milliseconds(settings, rate);
+    let mut out_audio_indices = Vec::new();
+    for track in &audio_tracks {
+        let name = if track.name.is_empty() {
+            "Source"
+        } else {
+            track.name.as_str()
+        };
+        let asc = if track.audio_specific_config != [0, 0] {
+            track.audio_specific_config
+        } else {
+            let raw = track.aac_config();
+            if raw.len() < 2 {
+                return Err("The source AAC sound track has a truncated AudioSpecificConfig".into());
+            }
+            [raw[0], raw[1]]
+        };
+        let index = writer.add_audio(AudioTrackSpec::aac(
+            name,
+            track.language,
+            track.sample_rate.max(1),
+            track.channels.max(1),
+            asc,
+        ));
+        writer.set_audio_lead_ms(index, track.start_delay_ms.saturating_add(slate_ms));
+        if track.media_start > 0 {
+            writer.set_audio_media_start(index, track.media_start)?;
+        }
+        out_audio_indices.push(index);
+    }
+
+    let total_expected = frame_count
+        .checked_add(settings.slate_frames as usize)
+        .ok_or("Total output frame count overflows")?;
+    let mut durations: Vec<u32> = Vec::new();
+    durations
+        .try_reserve_exact(total_expected)
+        .map_err(|error| format!("Could not allocate frame duration table: {error}"))?;
+    let mut written = 0u64;
+
+    // Stream slate frames reusing a single Picture allocation.
+    if settings.slate_frames > 0 {
+        let mut slate_picture = Picture::try_new(width, height, output_depth, settings.yolo)?;
+        slate_picture.primaries = base_primaries;
+        slate_picture.transfer = base_transfer;
+        slate_picture.matrix = Some(base_matrix);
+        slate_picture.full_range = Some(base_full_range);
+        for index in 0..settings.slate_frames {
+            let reading =
+                super::timecode_at(first_frame + u64::from(index), rate, settings.drop_frame);
+            super::apply_slate(&mut slate_picture, settings, &reading, rate);
+            write_video_frame(
+                &mut writer,
+                &mut encoder,
+                &topology,
+                &slate_picture,
+                base_matrix,
+                base_full_range,
+                settings.yolo,
+                &mut durations,
+                rate,
+                written,
+                true,
+            )?;
+            written += 1;
+        }
+    }
+
+    // Build presentation order (24 bytes/frame, never decoded pixels).
+    let mut order: Vec<(i128, usize)> = Vec::new();
+    order
+        .try_reserve_exact(frame_count)
+        .map_err(|error| format!("Could not allocate presentation order table: {error}"))?;
     let mut tick = 0i128;
-    let mut order = Vec::with_capacity(video.sample_durations.len());
     for (index, &delta) in video.sample_durations.iter().enumerate() {
         let offset = video
             .composition_offsets
@@ -556,68 +610,488 @@ fn decode_pictures(
     }
     order.sort_unstable();
 
-    let mut pictures = Vec::with_capacity(order.len());
-    let mut pending: HashMap<usize, media_pipeline::h264::DecodedYuvFrame> = HashMap::new();
-    let mut ready: VecDeque<crate::legacy_footage::hevc::SignalPicture> = VecDeque::new();
+    let mut input = std::fs::File::open(source).map_err(|error| {
+        format!(
+            "The source at {} could not be read: {error}",
+            source.display()
+        )
+    })?;
+
+    // Stream source pictures one presentation frame at a time; only the codec's
+    // bounded reorder window is ever resident.
+    let mut sample_buf = Vec::new();
+    let mut pending_avc: HashMap<usize, (media_pipeline::h264::DecodedYuvFrame, MemoryLease)> =
+        HashMap::new();
+    let mut ready_hevc: VecDeque<crate::legacy_footage::hevc::SignalPicture> = VecDeque::new();
     let mut next = 0usize;
-    for (_, target) in order {
-        if let Some(decoder) = avc.as_mut() {
-            while next <= target {
-                let sample = mp4::read_sample(input, video, next)?;
-                let decoded = decoder.decode_avcc_sample(&sample)?;
-                pending.insert(next, decoded);
-                next += 1;
+
+    for (display_index, (_, target)) in order.into_iter().enumerate() {
+        let mut picture = match &mut decoder {
+            Source::Avc(avc) => {
+                while next <= target {
+                    mp4::read_sample_into(&mut input, video, next, &mut sample_buf)?;
+                    let decoded = avc.decode_avcc_sample(&sample_buf)?;
+                    let yuv_bytes = (decoded.y.len() + decoded.u.len() + decoded.v.len()) as u64;
+                    let lease = reserve_memory(yuv_bytes, settings.yolo)?;
+                    pending_avc.insert(next, (decoded, lease));
+                    next += 1;
+                }
+                let (decoded, _yuv_lease) = pending_avc
+                    .remove(&target)
+                    .ok_or_else(|| "The source video is missing a picture".to_string())?;
+                let vui = (
+                    avc.vui_primaries().map(u16::from),
+                    avc.vui_transfer().map(u16::from),
+                    avc.vui_matrix_coefficients().map(u16::from),
+                    avc.vui_full_range(),
+                );
+                let (primaries, transfer, matrix, full_range) = resolve_colour(
+                    decoded.width as u32,
+                    decoded.height as u32,
+                    vui,
+                    video.color_description,
+                );
+                yuv420_to_picture(
+                    &decoded.y,
+                    &decoded.u,
+                    &decoded.v,
+                    decoded.width,
+                    decoded.height,
+                    8,
+                    output_depth,
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                    settings.yolo,
+                )?
             }
-            let decoded = pending
-                .remove(&target)
-                .ok_or_else(|| "The source video is missing a picture".to_string())?;
-            let rgb = media_pipeline::color::yuv420p_matrix_to_rgb24(
-                &decoded.y,
-                &decoded.u,
-                &decoded.v,
-                decoded.width,
-                decoded.height,
-                matrix,
-                full_range,
-            )?;
-            let mut picture = Picture::new(decoded.width as u32, decoded.height as u32);
-            picture.rgb.copy_from_slice(&rgb);
-            picture.alpha.fill(255);
-            pictures.push(picture);
-        } else if let Some(decoder) = hevc.as_mut() {
-            while ready.is_empty() && next < video.sample_durations.len() {
-                let sample = mp4::read_sample(input, video, next)?;
-                ready.extend(decoder.push_signal(&sample)?);
-                next += 1;
+            Source::Hevc(hevc) => {
+                while ready_hevc.is_empty() && next < frame_count {
+                    mp4::read_sample_into(&mut input, video, next, &mut sample_buf)?;
+                    ready_hevc.extend(hevc.push_signal(&sample_buf)?);
+                    next += 1;
+                }
+                if ready_hevc.is_empty() {
+                    ready_hevc.extend(hevc.flush_signal());
+                }
+                let signal = ready_hevc
+                    .pop_front()
+                    .ok_or_else(|| "The source video is missing a picture".to_string())?;
+                if signal.depth > 8 && output_depth <= 8 && settings.output_depth.is_none() {
+                    return Err(format!(
+                        "Decoded HEVC picture carries {}-bit samples, which exceeds the 8-bit encoder",
+                        signal.depth
+                    ));
+                }
+                let (primaries, transfer, matrix, full_range) = resolve_colour(
+                    signal.width as u32,
+                    signal.height as u32,
+                    signal.color,
+                    video.color_description,
+                );
+                yuv420_to_picture(
+                    &signal.y,
+                    &signal.u,
+                    &signal.v,
+                    signal.width,
+                    signal.height,
+                    signal.depth,
+                    output_depth,
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                    settings.yolo,
+                )?
             }
-            if ready.is_empty() {
-                ready.extend(decoder.flush_signal());
+            Source::ProRes => {
+                mp4::read_sample_into(&mut input, video, target, &mut sample_buf)?;
+                let decoded = prores::decode_prores_frame(&sample_buf)?;
+                let vui = (
+                    Some(u16::from(decoded.color.primaries)),
+                    Some(u16::from(decoded.color.transfer)),
+                    Some(u16::from(decoded.color.matrix)),
+                    Some(false),
+                );
+                let (primaries, transfer, matrix, full_range) = resolve_colour(
+                    decoded.width as u32,
+                    decoded.height as u32,
+                    vui,
+                    video.color_description,
+                );
+                yuv422_10_to_picture(
+                    &decoded.y10,
+                    &decoded.cb10,
+                    &decoded.cr10,
+                    decoded.width,
+                    decoded.height,
+                    output_depth,
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                    settings.yolo,
+                )?
             }
-            let signal = ready
-                .pop_front()
-                .ok_or_else(|| "The source video is missing a picture".to_string())?;
-            let (red, green, blue) = media_pipeline::color::yuv420p_matrix_to_rgb16(
-                &signal.y,
-                &signal.u,
-                &signal.v,
-                signal.width,
-                signal.height,
-                signal.depth,
-                matrix,
-                full_range,
-                None,
-            )?;
-            let mut picture = Picture::new(signal.width as u32, signal.height as u32);
-            for (index, pixel) in picture.rgb.chunks_exact_mut(3).enumerate() {
-                pixel[0] = to_u8(red[index]);
-                pixel[1] = to_u8(green[index]);
-                pixel[2] = to_u8(blue[index]);
+            Source::Png => {
+                mp4::read_sample_into(&mut input, video, target, &mut sample_buf)?;
+                let (frame, _) = crate::color_scopes::decode_still_picture(source, &sample_buf, false)?;
+                let w = u32::try_from(frame.width).map_err(|_| "PNG frame width overflows")?;
+                let h = u32::try_from(frame.height).map_err(|_| "PNG frame height overflows")?;
+                let mut pic = Picture::try_new(w, h, output_depth, settings.yolo)?;
+                for (i, px) in pic.rgb.chunks_exact_mut(3).enumerate() {
+                    px[0] = frame.red[i];
+                    px[1] = frame.green[i];
+                    px[2] = frame.blue[i];
+                }
+                pic.primaries = frame.primaries.or(base_primaries);
+                pic.transfer = frame.transfer.or(base_transfer);
+                pic.matrix = frame.matrix.or(Some(base_matrix));
+                pic.full_range = Some(true);
+                pic
             }
-            picture.alpha.fill(255);
-            pictures.push(picture);
-        } else {
-            return Err("The source video carries no decoder".into());
+        };
+
+        let reading = super::timecode_at(
+            first_frame + u64::from(settings.slate_frames) + display_index as u64,
+            rate,
+            settings.drop_frame,
+        );
+        super::apply_overlays(&mut picture, settings, &reading, rate);
+        let frame_matrix = picture.matrix.unwrap_or(base_matrix);
+        let frame_full = picture.full_range.unwrap_or(base_full_range);
+        write_video_frame(
+            &mut writer,
+            &mut encoder,
+            &topology,
+            &picture,
+            frame_matrix,
+            frame_full,
+            settings.yolo,
+            &mut durations,
+            rate,
+            written,
+            display_index == 0,
+        )?;
+        written += 1;
+    }
+
+    writer.set_video_durations(&durations)?;
+
+    // Stream compressed AAC packets directly from source into output one sample
+    // at a time (O(1) memory, zero generational re-encode loss).
+    let mut audio_buf = Vec::new();
+    for (track, &out_index) in audio_tracks.iter().zip(&out_audio_indices) {
+        let fallback_dur = track.sample_delta.max(1024);
+        for sample_idx in 0..track.sizes.len() {
+            mp4::read_sample_into(&mut input, track, sample_idx, &mut audio_buf)?;
+            mp4::clean_aac_sample(&mut audio_buf)?;
+            let duration = track
+                .sample_durations
+                .get(sample_idx)
+                .copied()
+                .filter(|&d| d > 0)
+                .unwrap_or(fallback_dur);
+            writer.write_audio_sample_with_duration(out_index, &audio_buf, duration)?;
         }
     }
-    Ok(pictures)
+
+    writer.finish()?;
+
+    // Verify the finalized container before publishing.
+    let out_tracks = mp4::read_tracks(&staged)?;
+    let out_video = out_tracks
+        .iter()
+        .find(|track| track.is_video())
+        .ok_or_else(|| "Finalized export is missing its video track".to_string())?;
+    if out_video.codec != expected_fourcc
+        || out_video.width != width
+        || out_video.height != height
+        || out_video.sizes.len() as u64 != written
+        || out_video.sizes.contains(&0)
+    {
+        return Err(format!(
+            "Finalized export video track failed integrity verification (codec={}, {}x{}, {} of {} frames)",
+            out_video.codec,
+            out_video.width,
+            out_video.height,
+            out_video.sizes.len(),
+            written
+        ));
+    }
+
+    // Publish atomically without overwriting, then confirm the output file exists.
+    crate::queue::publish(&staged, &settings.output).map_err(|error| {
+        format!(
+            "Cannot publish {} without overwriting: {error}",
+            settings.output.display()
+        )
+    })?;
+    drop(guard);
+    verify_published_file(&settings.output)?;
+
+    let first = super::timecode_at(first_frame, rate, settings.drop_frame);
+    let last = super::timecode_at(
+        first_frame + written.saturating_sub(1),
+        rate,
+        settings.drop_frame,
+    );
+    Ok(BurnOutcome {
+        format: container,
+        codec: codec_name,
+        bit_depth: output_depth,
+        width,
+        height,
+        frames: written,
+        first_timecode: first.format_for(rate, settings.drop_frame),
+        last_timecode: last.format_for(rate, settings.drop_frame),
+        audio_tracks: audio_tracks.len(),
+    })
+}
+
+/// Converts a YUV 4:2:0 plane set (8-, 10-, 12- or 16-bit) directly into a
+/// 16-bit `Picture` preserving precision and colour tags.
+#[allow(clippy::too_many_arguments)]
+fn yuv420_to_picture<T: Copy + Into<u16>>(
+    y: &[T],
+    u: &[T],
+    v: &[T],
+    width: usize,
+    height: usize,
+    source_depth: u8,
+    output_depth: u8,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    matrix: u16,
+    full_range: bool,
+    yolo: bool,
+) -> R<Picture> {
+    let (red, green, blue) = media_pipeline::color::yuv420p_matrix_to_rgb16(
+        y,
+        u,
+        v,
+        width,
+        height,
+        source_depth,
+        matrix,
+        full_range,
+        transfer,
+    )?;
+    let w = u32::try_from(width).map_err(|_| "Video width exceeds 32 bits")?;
+    let h = u32::try_from(height).map_err(|_| "Video height exceeds 32 bits")?;
+    let mut picture = Picture::try_new(w, h, output_depth, yolo)?;
+    for (index, pixel) in picture.rgb.chunks_exact_mut(3).enumerate() {
+        pixel[0] = red[index];
+        pixel[1] = green[index];
+        pixel[2] = blue[index];
+    }
+    picture.primaries = primaries;
+    picture.transfer = transfer;
+    picture.matrix = Some(matrix);
+    picture.full_range = Some(full_range);
+    Ok(picture)
+}
+
+/// Converts 10-bit 4:2:2 YUV (ProRes) directly into a 16-bit `Picture` without
+/// narrowing to 8-bit or subsampling vertically.
+#[allow(clippy::too_many_arguments)]
+fn yuv422_10_to_picture(
+    y: &[u16],
+    cb: &[u16],
+    cr: &[u16],
+    width: usize,
+    height: usize,
+    output_depth: u8,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    matrix: u16,
+    full_range: bool,
+    yolo: bool,
+) -> R<Picture> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes picture geometry overflows")?;
+    let chroma_w = width / 2;
+    if y.len() < pixels || cb.len() < chroma_w * height || cr.len() < chroma_w * height {
+        return Err("ProRes picture planes are shorter than declared dimensions".into());
+    }
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y_min = if full_range { 0.0 } else { 64.0 };
+    let y_span = if full_range { 1023.0 } else { 876.0 };
+    let c_mid = 512.0;
+    let c_span = if full_range { 1023.0 } else { 896.0 };
+
+    let w = u32::try_from(width).map_err(|_| "ProRes width exceeds 32 bits")?;
+    let h = u32::try_from(height).map_err(|_| "ProRes height exceeds 32 bits")?;
+    let mut picture = Picture::try_new(w, h, output_depth, yolo)?;
+    let encode = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    for row in 0..height {
+        for col in 0..width {
+            let yi = row * width + col;
+            let ci = row * chroma_w + (col / 2);
+            let yn = (f64::from(y[yi]) - y_min) / y_span;
+            let u = (f64::from(cb[ci]) - c_mid) / c_span;
+            let v = (f64::from(cr[ci]) - c_mid) / c_span;
+            let r = yn + 2.0 * (1.0 - kr) * v;
+            let b = yn + 2.0 * (1.0 - kb) * u;
+            let g = yn - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v;
+            let off = yi * 3;
+            picture.rgb[off] = encode(r);
+            picture.rgb[off + 1] = encode(g);
+            picture.rgb[off + 2] = encode(b);
+        }
+    }
+    picture.primaries = primaries;
+    picture.transfer = transfer;
+    picture.matrix = Some(matrix);
+    picture.full_range = Some(full_range);
+    Ok(picture)
+}
+
+/// Converts 16-bit RGB into 8-bit YUV 4:2:0 using the active H.273 matrix and
+/// range with multicore row striping and fallible allocation.
+fn rgb16_to_yuv420p_8bit(
+    rgb: &[u16],
+    width: usize,
+    height: usize,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("8-bit YUV420 encoding requires positive even dimensions".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("YUV420 dimensions overflow")?;
+    let chroma = count / 4;
+    let mut y = try_zeroed_vec(count, 0u8, "Y plane")?;
+    let mut cb = try_zeroed_vec(chroma, 0u8, "Cb plane")?;
+    let mut cr = try_zeroed_vec(chroma, 0u8, "Cr plane")?;
+
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y_min = if full_range { 0.0 } else { 16.0 };
+    let y_span = if full_range { 255.0 } else { 219.0 };
+    let y_hi = if full_range { 255.0 } else { 235.0 };
+    let c_span = if full_range { 255.0 } else { 224.0 };
+    let c_lo = if full_range { 0.0 } else { 16.0 };
+    let c_hi = if full_range { 255.0 } else { 240.0 };
+    let cb_div = 2.0 * (1.0 - kb);
+    let cr_div = 2.0 * (1.0 - kr);
+    let cw = width / 2;
+
+    let convert_band = |cy0: usize, y_band: &mut [u8], cb_band: &mut [u8], cr_band: &mut [u8]| {
+        for (local_cy, (u_row, v_row)) in cb_band
+            .chunks_exact_mut(cw)
+            .zip(cr_band.chunks_exact_mut(cw))
+            .enumerate()
+        {
+            let cy = cy0 + local_cy;
+            let y_rows = &mut y_band[local_cy * width * 2..(local_cy + 1) * width * 2];
+            for cx in 0..cw {
+                let mut cb_sum = 0.0;
+                let mut cr_sum = 0.0;
+                for px in [2 * cx, 2 * cx + 1, width + 2 * cx, width + 2 * cx + 1] {
+                    let at = (cy * width * 2 + px) * 3;
+                    let r = f64::from(rgb[at]) / 65535.0;
+                    let g = f64::from(rgb[at + 1]) / 65535.0;
+                    let b = f64::from(rgb[at + 2]) / 65535.0;
+                    let luma = kr * r + kg * g + kb * b;
+                    y_rows[px] = (y_min + y_span * luma).round().clamp(y_min, y_hi) as u8;
+                    cb_sum += (b - luma) / cb_div;
+                    cr_sum += (r - luma) / cr_div;
+                }
+                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25))
+                    .round()
+                    .clamp(c_lo, c_hi) as u8;
+                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25))
+                    .round()
+                    .clamp(c_lo, c_hi) as u8;
+            }
+        }
+    };
+
+    let threads = workers.max(1).min((height / 2).max(1));
+    if height >= 32 && threads > 1 {
+        let rows = (height / 2).div_ceil(threads).max(4);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y
+                .chunks_mut(rows * width * 2)
+                .zip(cb.chunks_mut(rows * cw))
+                .zip(cr.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
+        });
+    } else {
+        convert_band(0, &mut y, &mut cb, &mut cr);
+    }
+    Ok((y, cb, cr))
+}
+
+/// The length of the slate in milliseconds.
+fn slate_milliseconds(settings: &Settings, rate: &FrameRate) -> u64 {
+    let frames = u64::from(settings.slate_frames);
+    let numerator = u64::from(rate.numerator);
+    let denominator = u64::from(rate.denominator);
+    frames * denominator * 1000 / numerator.max(1)
+}
+
+/// Encodes one picture and writes it into the export.
+#[allow(clippy::too_many_arguments)]
+fn write_video_frame(
+    writer: &mut Mp4Writer,
+    encoder: &mut VideoEncoder,
+    topology: &ComputeTopology,
+    picture: &Picture,
+    matrix: u16,
+    full_range: bool,
+    yolo: bool,
+    durations: &mut Vec<u32>,
+    rate: &FrameRate,
+    index: u64,
+    keyframe: bool,
+) -> R<()> {
+    match encoder {
+        VideoEncoder::Avc(enc) => {
+            let (y, u, v) = rgb16_to_yuv420p_8bit(
+                &picture.rgb,
+                picture.width as usize,
+                picture.height as usize,
+                matrix,
+                full_range,
+                topology.default_workers,
+            )?;
+            let numerator = u64::from(rate.numerator.max(1));
+            let denominator = u64::from(rate.denominator.max(1));
+            let pts_us = index * 1_000_000 * denominator / numerator;
+            let (sample, _) = enc.encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe);
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        }
+        VideoEncoder::LosslessPng => {
+            let (frame, _lease) = picture_to_frame(picture, false, yolo)?;
+            let png = crate::color_scopes::media::encode_png(&frame)?;
+            writer.write_video_sample(&png, true)?;
+        }
+    }
+    durations.push(rate.denominator);
+    Ok(())
 }
