@@ -3631,10 +3631,12 @@ impl App {
         if let Some(handle) = self.capture.take() {
             let finished = match handle {
                 crate::capture::ActiveCapture::Window(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend, Vec::new()))
                 }
                 crate::capture::ActiveCapture::Engine(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle
+                        .stop()
+                        .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
@@ -3649,7 +3651,7 @@ impl App {
                 &mut self.stream_deck,
             );
             match finished {
-                Ok((output, frames, duration_ms, backend)) => {
+                Ok((output, frames, duration_ms, backend, warnings)) => {
                     let title = {
                         let t = self.cap_title.trim();
                         if t.is_empty() {
@@ -3658,24 +3660,31 @@ impl App {
                             t.to_string()
                         }
                     };
+                    let warning_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", warnings.join("; "))
+                    };
                     let mut j = Job::new(output.clone(), None);
                     j.name = title;
                     j.phase = "Saved".into();
                     j.pct = 1.0;
                     j.saved = output.clone();
                     j.note = format!(
-                        "Stream capture ({} frames, {:.1}s, {})",
+                        "Stream capture ({} frames, {:.1}s, {}){}",
                         frames,
                         duration_ms as f64 / 1000.0,
-                        backend
+                        backend,
+                        warning_note
                     );
                     let _ = j.persist();
                     self.jobs.insert(0, j);
                     self.status = format!(
-                        "Saved capture {} ({} frames, {:.1}s)",
+                        "Saved capture {} ({} frames, {:.1}s){}",
                         output.display(),
                         frames,
-                        duration_ms as f64 / 1000.0
+                        duration_ms as f64 / 1000.0,
+                        warning_note
                     );
                 }
                 Err(e) => {
@@ -3724,6 +3733,23 @@ impl App {
         }
     }
 
+    fn stream_stop_status(receipt: &serde_json::Value) -> String {
+        let frames = receipt["frames"].as_u64().unwrap_or(0);
+        let mut status = format!("Stream stopped ({frames} frames).");
+        for result in [receipt, &receipt["recording_stopped"]] {
+            if let Some(warnings) = result["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    status.push(' ');
+                    status.push_str(warning);
+                }
+            }
+            if let Some(path) = result["chapters_sidecar"].as_str() {
+                status.push_str(&format!(" Chapters saved to {path}."));
+            }
+        }
+        status
+    }
+
     fn stop_real_stream(&mut self) {
         match self.mcp.studio_stream_stop() {
             Ok(val) => {
@@ -3734,8 +3760,7 @@ impl App {
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
-                let frames = val["frames"].as_u64().unwrap_or(0);
-                self.status = format!("Stream stopped ({frames} frames).");
+                self.status = Self::stream_stop_status(&val);
             }
             Err(e) => {
                 if self.capture_studio.streaming() {

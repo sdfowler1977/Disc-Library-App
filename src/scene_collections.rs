@@ -1090,31 +1090,27 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
                 .map_err(|e| format!("The folder '{}' cannot be created: {e}", parent.display()))?;
         }
     }
-    let unique = format!(
-        "{}.{}.{}.tmp",
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("document"),
-        std::process::id(),
-        COUNTER.with(|counter| {
-            let mut value = counter.borrow_mut();
-            *value += 1;
-            *value
-        })
-    );
-    let tmp = path.with_file_name(unique);
-    fs::write(&tmp, text)
-        .map_err(|e| format!("'{}' cannot be written: {e}", tmp.display()))?;
-    let file = fs::File::open(&tmp).map_err(|e| format!("'{}' cannot be opened: {e}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("'{}' cannot be flushed: {e}", tmp.display()))?;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let (tmp, mut file) = loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("{stem}.{}.{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("'{}' cannot be created: {e}", tmp.display())),
+        }
+    };
+    // Flush the original writable handle. A read-only reopen cannot be
+    // flushed on Windows and would leave the collection unpublished.
+    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
     drop(file);
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("'{}' cannot replace '{}': {e}", tmp.display(), path.display()))
-}
-
-thread_local! {
-    static COUNTER: std::cell::RefCell<u64> = const { std::cell::RefCell::new(0) };
+    result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("'{}' cannot be saved: {e}", path.display())
+    })
 }
 
 /// The SHA-256 of the bytes a document was written with.
