@@ -2794,6 +2794,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
         ),
     ];
     studio_entries(&mut entries);
+    midi_entries(&mut entries);
     entries
 }
 
@@ -4612,6 +4613,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "clip_color_match",
         "Clip colour matching against a reference clip or frame (analyze, preview, match, export_lut; reference, targets, output, output_dir, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, match_strength, attributes, consistency, consistency_window, distribution_bins, analysis_frames, iterations, damping, contrast_damping, lut_edge, workers)",
         r#"{"match_strength":1.0,"attributes":["exposure","white_balance","contrast","saturation","color_distribution"],"consistency":"sequence","consistency_window":3,"distribution_bins":12,"analysis_frames":6,"iterations":12,"damping":0.7,"contrast_damping":0.6,"lut_edge":33,"workers":0}"#,
+    ),
+    (
+        "midi_control",
+        "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
+        "{}",
     ),
     (
         "timecode_slate",
@@ -7567,6 +7573,73 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
 }
 
+/// The settings the MIDI control-surface mapping carries.
+///
+/// The port names are free text because the host publishes whatever ports it
+/// publishes; no ceiling is placed on either of them.
+fn midi_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor(
+        "midi.input_device",
+        "MIDI port the control surface sends from",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.output_device",
+        "MIDI port the control surface receives on",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.feedback_enabled",
+        "Tell the control surface what happened",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.active_profile",
+        "Control-surface profile the surface drives",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.learn_timeout_ms",
+        "Time in milliseconds MIDI learn listens for an incoming control",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(30_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "midi.note_hold_ms",
+        "Duration in milliseconds a note echo stays lit before sending Note Off",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+}
+
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
@@ -7581,6 +7654,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("recording.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
+        || key.starts_with("midi.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
