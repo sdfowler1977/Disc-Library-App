@@ -14,7 +14,7 @@
 //!   the live studio audio mixer (`LiveCaptureControl.latest_program_audio`)
 //!   or the studio replay buffer (`ReplayBuffer`), falling back truthfully to
 //!   digital silence when no live studio audio source is active (never a
-//!   hardcoded test sine wave). Honors `audio_tracks` (`0..=8`): Track 0 on
+//!   hardcoded test sine wave). Honors the transport's audio track IDs: Track 0 on
 //!   standard RTMP AAC-LC / SRT `kind=3` / WHIP `m=audio`, and auxiliary
 //!   tracks `1..N` via Enhanced RTMP v2 Multitrack Audio (`mp4a`, `trackId`)
 //!   and SRT high-bit auxiliary track packets (`0x80 | track_id`).
@@ -961,7 +961,30 @@ impl ProductDestinationSink {
             video: true,
             audio: target.audio_tracks > 0,
         };
+        crate::streaming_outputs::validate_audio_tracks(target.audio_tracks, target.protocol)?;
         let endpoint = build_endpoint(target, safe_bitrate)?;
+        let audio_bitrate_kbps = if tracks.audio && target.protocol != StreamProtocol::Whip {
+            let registry = crate::engine_cli::runtime_settings().ok();
+            let applications = registry.as_ref()
+                .and_then(|r| r.get_text("capture.app_audio_inputs").ok())
+                .and_then(|text| disc_library::studio_audio_mixer::application_inputs(&text).ok())
+                .is_some_and(|inputs| !inputs.is_empty());
+            let explicit = registry.as_ref().and_then(|r| {
+                use disc_library::settings_registry::Origin;
+                let (value, origin) = r.get_with_origin("output.audio_bitrate_kbps").ok()?;
+                if applications || matches!(origin, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession) {
+                    value.as_int()
+                } else { None }
+            });
+            let raw = explicit.unwrap_or(128);
+            if applications && raw > 576 {
+                return Err("48 kHz stereo AAC-LC supports at most 576 kbps".into());
+            }
+            u32::try_from(if applications { raw.max(192) } else { raw })
+                .map_err(|_| "Audio bitrate exceeds the codec field range")?
+        } else {
+            0
+        };
 
         let transport = match target.protocol {
             StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
@@ -1184,9 +1207,14 @@ impl ProductDestinationSink {
 
             // 2. Studio replay ring multi-track audio packets (real captured PCM).
             if let Ok(replay) = feed.replay.lock() {
-                let retained = replay.retained_audio_packets(64);
+                // Recording stems may explicitly be excluded from the stream.
+                let retained = if replay.recording_labels.is_empty() {
+                    replay.retained_audio_packets(64.max(track_count))
+                } else {
+                    Vec::new()
+                };
                 if !retained.is_empty() {
-                    let mut by_track: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
+                    let mut by_track: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
                     for (track_idx, _pts, bytes) in retained {
                         by_track.entry(track_idx).or_default().push(bytes);
                     }
@@ -1195,7 +1223,7 @@ impl ProductDestinationSink {
                         let mut out = Vec::with_capacity(track_count);
                         for track_idx in 0..track_count {
                             let buf = by_track
-                                .get(&(track_idx as u8))
+                                .get(&track_idx)
                                 .filter(|list| !list.is_empty())
                                 .map(|list| {
                                     let chosen = &list[(sequence as usize) % list.len()];
@@ -1227,7 +1255,7 @@ fn probe_audio_source_kind(feed: Option<&LiveStudioAudioFeed>) -> &'static str {
         }
     }
     if let Ok(replay) = feed.replay.lock() {
-        if !replay.retained_audio_packets(1).is_empty() {
+        if replay.recording_labels.is_empty() && !replay.retained_audio_packets(1).is_empty() {
             return "studio_replay_buffer";
         }
     }
@@ -2010,6 +2038,8 @@ mod tests {
             .unwrap();
         }
         assert_eq!(probe_audio_source_kind(Some(&feed)), "studio_replay_buffer");
+        replay.lock().unwrap().recording_labels = vec!["Program Mix".into(), "Private".into()];
+        assert_eq!(probe_audio_source_kind(Some(&feed)), "digital_silence");
 
         // Populate live studio mixer control: takes priority over replay buffer.
         {
@@ -2022,6 +2052,19 @@ mod tests {
             });
         }
         assert_eq!(probe_audio_source_kind(Some(&feed)), "live_studio_mixer");
+    }
+
+    #[test]
+    fn application_tracks_use_the_full_transport_id_field() {
+        use crate::streaming_outputs::validate_audio_tracks;
+        for (protocol, count) in [
+            (StreamProtocol::Rtmp, 256),
+            (StreamProtocol::Rtmps, 256),
+            (StreamProtocol::Srt, 128),
+        ] {
+            assert_eq!(validate_audio_tracks(count, protocol).unwrap(), count);
+            assert!(validate_audio_tracks(count + 1, protocol).is_err());
+        }
     }
 
     #[test]
@@ -2215,7 +2258,9 @@ mod tests {
                 pts_ms: 0,
                 sample_rate: 48_000,
                 channels: 2,
-                tracks: vec![t0, t1],
+                tracks: std::iter::once(t0)
+                    .chain((1..=9).map(|gain| t1.iter().map(|s| *s / gain).collect()))
+                    .collect(),
             });
         let feed = LiveStudioAudioFeed { control, replay };
 
@@ -2223,7 +2268,7 @@ mod tests {
             sample_target("live", StreamProtocol::Rtmp, &format!("rtmp://127.0.0.1:{port}/live"), "k");
         target.width = 64;
         target.height = 48;
-        target.audio_tracks = 2;
+        target.audio_tracks = 10;
 
         let mut sink = ProductDestinationSink::connect(
             &target,
@@ -2241,8 +2286,8 @@ mod tests {
         let neg = sink.negotiation().expect("negotiation metadata");
         assert_eq!(neg.codec, "h264");
         assert_eq!(neg.audio_source, "live_studio_mixer");
-        assert_eq!(neg.audio_tracks_configured, 2);
-        assert_eq!(neg.audio_tracks_transmitted, 2);
+        assert_eq!(neg.audio_tracks_configured, 10);
+        assert_eq!(neg.audio_tracks_transmitted, 10);
         drop(sink);
 
         let audio_tags = srv.join().unwrap();
@@ -2258,6 +2303,11 @@ mod tests {
             .collect();
         assert!(!t0_frames.is_empty(), "Track 0 AAC-LC frames missing");
         assert!(!t1_frames.is_empty(), "Track 1 Enhanced RTMP v2 AAC-LC frames missing");
+        for id in 2..=9 {
+            assert!(audio_tags.iter().any(|p| p.len() > 7 &&
+                p.starts_with(&[0x95, 1, b'm', b'p', b'4', b'a', id])),
+                "Track {id} AAC-LC frames missing");
+        }
         // Track 0 (1000 Hz) and Track 1 (250 Hz) carry distinct real studio audio bitstreams!
         assert_ne!(
             &t0_frames[0][2..],
