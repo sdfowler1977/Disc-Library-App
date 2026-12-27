@@ -28,12 +28,14 @@ use sha2::{Digest, Sha256};
 // The contracts the declarations are written against
 // ---------------------------------------------------------------------------
 
-/// Active neutral, versionless declaration format.
-pub const WIDGET_FORMAT: &str = "widget.declaration";
-/// Active neutral, versionless host contract format.
-pub const HOST_FORMAT: &str = "widget.host";
+/// Current widget declaration format.
+pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
+/// Current host contract format.
+pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// Active neutral universal host identifier.
-pub const HOST_ID: &str = "host.widget";
+pub const HOST_ID: &str = "host.dazzle.universal";
+pub const HOST_VERSION: &str = "1.0.0";
+pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 /// The slot catalog the declarations claim.
 pub const SLOT_CATALOG_ID: &str = "slot_catalog.widget";
 
@@ -70,8 +72,11 @@ pub const CAPTURE_STUDIO_WIDGET: &str = "widget.disc-library.capture-studio";
 pub const CAPTURE_STUDIO_DOCUMENT_PATH: &str =
     concat!("design", "/widgets/widget.disc-library.capture-studio.dzv3");
 /// The capture studio declaration, embedded at build time.
-pub const CAPTURE_STUDIO_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.dzv3"));
+pub const CAPTURE_STUDIO_SOURCE: &str = include_str!(concat!(
+    "../",
+    "design",
+    "/widgets/widget.disc-library.capture-studio.dzv3"
+));
 
 /// The macro pad widget identity (neutral active identifier).
 pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
@@ -102,11 +107,8 @@ pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
 ];
 
 /// The commands the macro pad binding answers.
-pub const STREAM_DECK_PAD_COMMANDS: [&str; 3] = [
-    "select_playbook",
-    "run_playbook",
-    "save_replay_clip",
-];
+pub const STREAM_DECK_PAD_COMMANDS: [&str; 3] =
+    ["select_playbook", "run_playbook", "save_replay_clip"];
 
 /// The commands a macro key may carry: the pad's own commands plus the
 /// capture studio's, which the pad forwards to the studio.
@@ -133,6 +135,19 @@ pub const CAPTURE_STUDIO_FIELDS: [&str; 2] = ["frame_rate", "bitrate"];
 
 /// The active neutral, versionless node types the two declarations carry.
 pub const NODE_TYPES: [&str; 10] = [
+    "component.v3.layout.group",
+    "component.v3.control.button",
+    "component.v3.control.toggle",
+    "component.v3.control.switch",
+    "component.v3.control.choice_list",
+    "component.v3.control.stepper",
+    "component.v3.control.text_field",
+    "component.v3.control.bounded_collection",
+    "component.v3.data.readout",
+    "component.v3.feedback.state_surface",
+];
+
+const NEUTRAL_NODE_TYPES: [&str; 10] = [
     "component.layout.group",
     "component.control.button",
     "component.control.toggle",
@@ -438,11 +453,11 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     let mut index = 0usize;
     while index + nb.len() <= hb.len() {
         if &hb[index..index + nb.len()] == nb {
-            let before_ok = index == 0
-                || !(hb[index - 1].is_ascii_alphanumeric() || hb[index - 1] == b'_');
+            let before_ok =
+                index == 0 || !(hb[index - 1].is_ascii_alphanumeric() || hb[index - 1] == b'_');
             let after = index + nb.len();
-            let after_ok = after >= hb.len()
-                || !(hb[after].is_ascii_alphanumeric() || hb[after] == b'_');
+            let after_ok =
+                after >= hb.len() || !(hb[after].is_ascii_alphanumeric() || hb[after] == b'_');
             if before_ok && after_ok {
                 return true;
             }
@@ -462,10 +477,7 @@ pub fn forbidden_label(label: &str) -> Option<&'static str> {
     {
         return Some(token);
     }
-    const FORBIDDEN_BRAND_PHRASES: [&str; 2] = [
-        concat!("stream ", "deck"),
-        concat!("el", "gato"),
-    ];
+    const FORBIDDEN_BRAND_PHRASES: [&str; 2] = [concat!("stream ", "deck"), concat!("el", "gato")];
     FORBIDDEN_BRAND_PHRASES
         .iter()
         .copied()
@@ -583,14 +595,15 @@ fn sorted_str_array(value: Option<&Value>) -> Vec<String> {
 /// format, the host, the identity and the catalog claim.
 fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), BindingError> {
     let fmt = expect_str(document, "format")?;
-    let is_legacy = fmt == legacy_compat::LEGACY_WIDGET_FORMAT;
-    if fmt != WIDGET_FORMAT && !is_legacy {
+    let is_v3 = fmt == WIDGET_FORMAT;
+    if fmt != WIDGET_FORMAT && fmt != "widget.declaration" {
         return Err(BindingError::Field {
             field: "format".to_owned(),
             message: format!("expected {WIDGET_FORMAT:?}"),
         });
     }
-    if expect_str(document, "id")? != widget {
+    let id = expect_str(document, "id")?;
+    if id != widget && !(widget == MACRO_PAD_WIDGET && id == legacy_compat::LEGACY_MACRO_PAD_WIDGET) {
         return Err(BindingError::Field {
             field: "id".to_owned(),
             message: format!("expected {widget:?}"),
@@ -621,17 +634,17 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             field: "host_contract".to_owned(),
             message: "missing".to_owned(),
         })?;
-    let expected_host_id = if is_legacy { legacy_compat::LEGACY_HOST_ID } else { HOST_ID };
+    let expected_host_id = if is_v3 { HOST_ID } else { "host.widget" };
     if expect_str(host, "host_id")? != expected_host_id {
         return Err(BindingError::Field {
             field: "host_contract.host_id".to_owned(),
             message: format!("expected {expected_host_id:?}"),
         });
     }
-    let expected_host_fmt = if is_legacy {
-        legacy_compat::LEGACY_HOST_FORMAT
-    } else {
+    let expected_host_fmt = if is_v3 {
         HOST_FORMAT
+    } else {
+        "widget.host"
     };
     if expect_str(host, "format")? != expected_host_fmt {
         return Err(BindingError::Field {
@@ -639,7 +652,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {expected_host_fmt:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if expect_str(host, "host_version")? != legacy_compat::LEGACY_HOST_VERSION {
             return Err(BindingError::Field {
                 field: "host_contract.host_version".to_owned(),
@@ -664,7 +677,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {SLOT_CATALOG_ID:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if catalog.get("schema_version").and_then(|v| v.as_u64())
             != Some(legacy_compat::LEGACY_SLOT_CATALOG_SCHEMA_VERSION)
         {
@@ -683,8 +696,10 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
         });
     }
     let declared_slots = sorted_str_array(catalog.get("slots"));
-    let mut catalog_slots: Vec<String> =
-        WIDGET_SLOT_CATALOG.iter().map(|s| s.id.to_owned()).collect();
+    let mut catalog_slots: Vec<String> = WIDGET_SLOT_CATALOG
+        .iter()
+        .map(|s| s.id.to_owned())
+        .collect();
     catalog_slots.sort();
     if declared_slots != catalog_slots {
         return Err(BindingError::Slot {
@@ -732,8 +747,11 @@ fn validate_slots(document: &Value) -> Result<(), BindingError> {
             });
         }
         let mut nesting = sorted_str_array(got.get("allowed_nesting"));
-        let mut want_nesting: Vec<String> =
-            want.allowed_nesting.iter().map(|entry| entry.to_string()).collect();
+        let mut want_nesting: Vec<String> = want
+            .allowed_nesting
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect();
         nesting.sort();
         want_nesting.sort();
         if nesting != want_nesting {
@@ -741,10 +759,7 @@ fn validate_slots(document: &Value) -> Result<(), BindingError> {
                 message: format!("slot {:?} allows the wrong nesting", want.id),
             });
         }
-        for (key, expected) in [
-            ("min_count", want.min_count),
-            ("max_count", want.max_count),
-        ] {
+        for (key, expected) in [("min_count", want.min_count), ("max_count", want.max_count)] {
             let found = got
                 .get(key)
                 .and_then(|value| value.as_u64())
@@ -811,7 +826,7 @@ fn walk_node(
         });
     }
     let normalized_type = legacy_compat::normalize_node_type(node_type);
-    if !NODE_TYPES.contains(&normalized_type) {
+    if !NEUTRAL_NODE_TYPES.contains(&normalized_type) {
         return Err(BindingError::Node {
             message: format!("the node {id:?} carries the unknown type {node_type:?}"),
         });
@@ -824,8 +839,14 @@ fn walk_node(
         });
     }
     if slot != "root" {
-        let known = ["content", "decoration", "status", "actions", "future_extensions"]
-            .contains(&slot);
+        let known = [
+            "content",
+            "decoration",
+            "status",
+            "actions",
+            "future_extensions",
+        ]
+        .contains(&slot);
         if !known {
             return Err(BindingError::Node {
                 message: format!("the node {id:?} answers to the slot {slot:?}"),
@@ -1005,9 +1026,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
     for mode in ["basic", "professional"] {
         if !states.contains(&mode) {
             return Err(BindingError::Node {
-                message: format!(
-                    "the state matrix does not carry the {mode:?} mode state"
-                ),
+                message: format!("the state matrix does not carry the {mode:?} mode state"),
             });
         }
     }
@@ -1088,7 +1107,11 @@ fn validate_declaration_inner(
 
 /// The capture studio declaration, validated.
 pub fn capture_studio_declaration() -> Result<Value, BindingError> {
-    validate_declaration(CAPTURE_STUDIO_SOURCE, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS)
+    validate_declaration(
+        CAPTURE_STUDIO_SOURCE,
+        CAPTURE_STUDIO_WIDGET,
+        &CAPTURE_STUDIO_COMMANDS,
+    )
 }
 
 /// The macro pad declaration, validated.
@@ -2199,9 +2222,12 @@ impl StreamDeckPadState {
 
     /// Assign a key a label and a command the pad answers.
     pub fn assign(&mut self, index: usize, label: &str, command: &str) -> Result<(), BindingError> {
-        let key = self.keys.get_mut(index).ok_or_else(|| BindingError::Engine {
-            message: format!("the pad holds no key at index {index}"),
-        })?;
+        let key = self
+            .keys
+            .get_mut(index)
+            .ok_or_else(|| BindingError::Engine {
+                message: format!("the pad holds no key at index {index}"),
+            })?;
         if label.trim().is_empty() {
             return Err(BindingError::Engine {
                 message: "the key needs a label".to_owned(),
@@ -2209,7 +2235,9 @@ impl StreamDeckPadState {
         }
         if !PAD_KEY_COMMANDS.contains(&command) {
             return Err(BindingError::Engine {
-                message: format!("the key carries the command {command:?}, which the pad does not answer"),
+                message: format!(
+                    "the key carries the command {command:?}, which the pad does not answer"
+                ),
             });
         }
         key.label = label.to_owned();
@@ -2219,9 +2247,12 @@ impl StreamDeckPadState {
 
     /// Rename a key without changing its assigned command.
     pub fn set_key_label(&mut self, index: usize, label: &str) -> Result<(), BindingError> {
-        let key = self.keys.get_mut(index).ok_or_else(|| BindingError::Engine {
-            message: format!("the pad holds no key at index {index}"),
-        })?;
+        let key = self
+            .keys
+            .get_mut(index)
+            .ok_or_else(|| BindingError::Engine {
+                message: format!("the pad holds no key at index {index}"),
+            })?;
         if label.trim().is_empty() {
             return Err(BindingError::Engine {
                 message: "the key needs a label".to_owned(),
@@ -2244,9 +2275,12 @@ impl StreamDeckPadState {
 
     /// The live tally state a key mirrors.
     pub fn tally(&self, index: usize) -> Result<TallyState, BindingError> {
-        self.keys.get(index).map(|key| key.tally).ok_or_else(|| BindingError::Engine {
-            message: format!("the pad holds no key at index {index}"),
-        })
+        self.keys
+            .get(index)
+            .map(|key| key.tally)
+            .ok_or_else(|| BindingError::Engine {
+                message: format!("the pad holds no key at index {index}"),
+            })
     }
 
     /// The live tally state of every key, in grid order.
@@ -2256,9 +2290,12 @@ impl StreamDeckPadState {
 
     /// Move a key's tally state.
     pub fn set_tally(&mut self, index: usize, tally: TallyState) -> Result<(), BindingError> {
-        let key = self.keys.get_mut(index).ok_or_else(|| BindingError::Engine {
-            message: format!("the pad holds no key at index {index}"),
-        })?;
+        let key = self
+            .keys
+            .get_mut(index)
+            .ok_or_else(|| BindingError::Engine {
+                message: format!("the pad holds no key at index {index}"),
+            })?;
         key.tally = tally;
         Ok(())
     }
@@ -2410,9 +2447,12 @@ impl StreamDeckPadState {
             "run_playbook" => {
                 let name = match parameter {
                     Some(name) => name.to_owned(),
-                    None => self.selected_playbook().ok_or_else(|| BindingError::Engine {
-                        message: "the pad holds no selected playbook".to_owned(),
-                    })?.to_owned(),
+                    None => self
+                        .selected_playbook()
+                        .ok_or_else(|| BindingError::Engine {
+                            message: "the pad holds no selected playbook".to_owned(),
+                        })?
+                        .to_owned(),
                 };
                 let receipt = self.run_playbook(&name)?;
                 Ok(PadCommandOutcome::PlaybookRun { receipt })
@@ -2499,7 +2539,9 @@ pub struct LiveRuntimeState {
 
 /// Extract the `"state"` map from an operation or saved settings document,
 /// rejecting non-object values instead of silently falling back to defaults.
-fn state_map<'a>(document: &'a Value) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
+fn state_map<'a>(
+    document: &'a Value,
+) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
     match document.get("state") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(map)) => {
@@ -2508,7 +2550,9 @@ fn state_map<'a>(document: &'a Value) -> Result<Option<&'a serde_json::Map<Strin
                     && key != STREAM_DECK_PAD_WIDGET
                     && key != legacy_compat::LEGACY_MACRO_PAD_WIDGET
                 {
-                    return Err(format!("the saved widget state names unknown widget {key:?}"));
+                    return Err(format!(
+                        "the saved widget state names unknown widget {key:?}"
+                    ));
                 }
             }
             Ok(Some(map))
@@ -2704,7 +2748,14 @@ pub fn sync_tallies(studio: &CaptureStudioState, pad: &mut StreamDeckPadState) {
             Some("start_stream") | Some("stop_stream") => streaming,
             _ => continue,
         };
-        let _ = pad.set_tally(index, if live { TallyState::OnAir } else { TallyState::Off });
+        let _ = pad.set_tally(
+            index,
+            if live {
+                TallyState::OnAir
+            } else {
+                TallyState::Off
+            },
+        );
     }
 }
 
@@ -2765,8 +2816,7 @@ fn run_widget_command(
             }
             match name {
                 "set_mode" => {
-                    let mode = parameter
-                        .ok_or_else(|| "the command needs the mode".to_owned())?;
+                    let mode = parameter.ok_or_else(|| "the command needs the mode".to_owned())?;
                     let mode = ProductMode::parse(mode)
                         .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
                     studio.set_mode(mode);
@@ -2810,8 +2860,7 @@ fn run_widget_command(
             }
             match name {
                 "set_mode" => {
-                    let mode = parameter
-                        .ok_or_else(|| "the command needs the mode".to_owned())?;
+                    let mode = parameter.ok_or_else(|| "the command needs the mode".to_owned())?;
                     let mode = ProductMode::parse(mode)
                         .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
                     studio.set_mode(mode);
@@ -2833,7 +2882,8 @@ fn run_widget_command(
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| "the command needs the grid columns".to_owned())?
                         as usize;
-                    pad.configure_grid(rows, columns).map_err(|e| e.to_string())?;
+                    pad.configure_grid(rows, columns)
+                        .map_err(|e| e.to_string())?;
                     json!({"outcome": "grid_configured", "command": name, "rows": rows, "columns": columns})
                 }
                 "assign_key" => {
@@ -2908,7 +2958,9 @@ fn run_widget_command(
                     value
                 }
                 _ => {
-                    let outcome = pad.run_command(name, parameter).map_err(|e| e.to_string())?;
+                    let outcome = pad
+                        .run_command(name, parameter)
+                        .map_err(|e| e.to_string())?;
                     if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
                         apply_forwarded_to_studio(studio, command, parameter)?;
                     }
@@ -3025,7 +3077,9 @@ impl CaptureStudioState {
             let on = value
                 .as_bool()
                 .ok_or_else(|| "constant_frame_rate is not a boolean".to_owned())?;
-            state.set_constant_frame_rate(on).map_err(|e| e.to_string())?;
+            state
+                .set_constant_frame_rate(on)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(value) = object.get("multi_track_audio") {
             let on = value
@@ -3039,13 +3093,17 @@ impl CaptureStudioState {
                 .ok_or_else(|| "the transition is not text".to_owned())?;
             let transition = SceneTransition::parse(transition)
                 .ok_or_else(|| format!("the state carries no transition named {transition:?}"))?;
-            state.set_transition(transition).map_err(|e| e.to_string())?;
+            state
+                .set_transition(transition)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(value) = object.get("source") {
             let source = value
                 .as_str()
                 .ok_or_else(|| "the source is not text".to_owned())?;
-            state.select_source_named(source).map_err(|e| e.to_string())?;
+            state
+                .select_source_named(source)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(value) = object.get("mode") {
             let mode = value
@@ -3108,7 +3166,9 @@ impl StreamDeckPadState {
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| "the grid columns are not a whole number".to_owned())?
                 as usize;
-            state.configure_grid(rows, columns).map_err(|e| e.to_string())?;
+            state
+                .configure_grid(rows, columns)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(value) = object.get("keys") {
             let keys = value
@@ -3147,9 +3207,13 @@ impl StreamDeckPadState {
                     }
                 };
                 if let Some(command) = command {
-                    state.assign(index, label, command).map_err(|e| e.to_string())?;
+                    state
+                        .assign(index, label, command)
+                        .map_err(|e| e.to_string())?;
                 } else {
-                    state.set_key_label(index, label).map_err(|e| e.to_string())?;
+                    state
+                        .set_key_label(index, label)
+                        .map_err(|e| e.to_string())?;
                 }
                 state.set_tally(index, tally).map_err(|e| e.to_string())?;
             }
@@ -3217,7 +3281,12 @@ fn run_operation(
         None | Some(Value::Null) => {}
         Some(Value::Array(commands)) => {
             for command in commands {
-                outcomes.push(run_widget_command(&mut studio, &mut pad, command, allow_live)?);
+                outcomes.push(run_widget_command(
+                    &mut studio,
+                    &mut pad,
+                    command,
+                    allow_live,
+                )?);
             }
         }
         Some(other) => return Err(format!("commands must be a list, found {other}")),

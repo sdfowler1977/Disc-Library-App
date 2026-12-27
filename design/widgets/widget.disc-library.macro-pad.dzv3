@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:394106607082155ffd5b0fb4c252e926171d9b3960cfe90fd4fba13be2b155fc",
+  "content_digest": "sha256:c4bb2b18d524a256a3bfd1e391fcd1d18b4f97f1eb7d254c7bc7cd200fa483c2",
   "data_contracts": [
     "macro-pad",
     "macro-pad.status",
@@ -159,14 +159,16 @@
     ],
     "validator_role": "diagnostic_only"
   },
-  "format": "widget.declaration",
+  "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
-    "format": "widget.host",
-    "host_id": "host.widget",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
     "slot_catalog": {
       "catalog": "slot_catalog.widget",
       "ownership": "widget_owned",
+      "schema_version": 2,
       "slots": [
         "content",
         "decoration",
@@ -211,9 +213,10 @@
     "provider_world_authority": false
   },
   "migration": {
-    "migration_policy": "preserve_stable_ids",
+    "migration_policy": "native_v3_preserve_stable_ids",
     "replacement": "none",
-    "source_format": "widget.declaration"
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
   },
   "object_tree": {
     "children": [
@@ -250,7 +253,7 @@
         },
         "slot": "decoration",
         "stable_id": "bc5a4f78-563b-5138-9c9d-57c583e27ebf",
-        "type": "component.layout.group",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
@@ -291,7 +294,7 @@
                 },
                 "slot": "content",
                 "stable_id": "6988cfa7-0d9f-57d0-998c-04e5945ba5b6",
-                "type": "component.control.toggle",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               },
               {
@@ -328,7 +331,7 @@
                 },
                 "slot": "content",
                 "stable_id": "04bd90b7-c9c8-5c7e-97e3-db587f86318b",
-                "type": "component.control.toggle",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               }
             ],
@@ -369,7 +372,7 @@
             },
             "slot": "content",
             "stable_id": "8f451582-d01b-5978-ad8c-ef12e72f3af0",
-            "type": "component.layout.group",
+            "type": "component.v3.layout.group",
             "widget_class": "group"
           },
           {
@@ -412,7 +415,7 @@
                 },
                 "slot": "content",
                 "stable_id": "10a8cc21-f3c1-56e3-9f26-95c0acb45c76",
-                "type": "component.data.readout",
+                "type": "component.v3.data.readout",
                 "widget_class": "readout"
               },
               {
@@ -453,7 +456,7 @@
                 },
                 "slot": "content",
                 "stable_id": "67cfb2bd-30fb-5770-ad2b-ecaffaad7297",
-                "type": "component.data.readout",
+                "type": "component.v3.data.readout",
                 "widget_class": "readout"
               }
             ],
@@ -495,7 +498,7 @@
             },
             "slot": "content",
             "stable_id": "f2967d10-ca0e-50c0-8f49-72090bfa0d40",
-            "type": "component.control.bounded_collection",
+            "type": "component.v3.control.bounded_collection",
             "widget_class": "bounded_collection"
           },
           {
@@ -534,7 +537,7 @@
             },
             "slot": "content",
             "stable_id": "cc4c5a92-d636-5ccc-94aa-1b300c2790a2",
-            "type": "component.control.choice_list",
+            "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
           },
           {
@@ -571,7 +574,7 @@
             },
             "slot": "content",
             "stable_id": "5112e809-203f-525a-88df-078ddefab13e",
-            "type": "component.control.stepper",
+            "type": "component.v3.control.stepper",
             "widget_class": "stepper"
           }
         ],
@@ -604,7 +607,7 @@
         },
         "slot": "content",
         "stable_id": "03422351-f28b-520a-923e-188acc18aefd",
-        "type": "component.layout.group",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
@@ -646,7 +649,7 @@
         },
         "slot": "status",
         "stable_id": "86c8aac6-ddaf-5e17-8ac1-7e8cfd68ef16",
-        "type": "component.feedback.state_surface",
+        "type": "component.v3.feedback.state_surface",
         "widget_class": "state_surface"
       },
       {
@@ -681,7 +684,7 @@
         },
         "slot": "actions",
         "stable_id": "360bdade-c211-590c-9069-4026ce0db869",
-        "type": "component.control.button",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       },
       {
@@ -716,7 +719,7 @@
         },
         "slot": "actions",
         "stable_id": "0a0321e8-7669-5811-b193-6ae92f8b1c47",
-        "type": "component.control.button",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       }
     ],
@@ -749,7 +752,7 @@
     },
     "slot": "root",
     "stable_id": "4e968ffe-3bec-50f6-b17b-bc09fffe12f7",
-    "type": "component.layout.group",
+    "type": "component.v3.layout.group",
     "widget_class": "widget"
   },
   "observability_contract": {

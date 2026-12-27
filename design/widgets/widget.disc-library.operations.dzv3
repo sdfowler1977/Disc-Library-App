@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:13fb554ba98cd2a5a4794caa64dd108ad754917a5d471f51820fd3203a98551c",
+  "content_digest": "sha256:d79a8bbdcc5dd496919a1befb1ad05274f331d7dd0a6b073295a12215b8fc4f4",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -34,6 +34,7 @@
     "audio_mastering": {"label":"Audio mastering","fields":["source:path","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","target_lufs:float","ceiling_db:float","limit:bool","arrangement:choice:source|mono|stereo|surround_five|surround_seven","low_frequency:choice:drop|to_surround|to_front","cleanup:bool","rumble_cutoff_hz:float","hum_frequency_hz:float","presence_frequency_hz:float","presence_gain_db:float","click_threshold:float","gate_threshold:float","gate_ratio:float","gate_attack_ms:float","gate_release_ms:float","bitrate_kbps:uint"]},
     "audio_route": {"label":"Audio routing","fields":["sources:list:source.path|track.uint|bus.uint|gain_db.float|pan.float|mute.bool","buses:list:name.text|channels.uint|gain_db.float|destination.choice:output,monitor|mute.bool","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","stems_dir:path","stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","bitrate_kbps:uint"]},
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
+    "dvd_remote": {"label":"Virtual remote","actions":["inspect","press","jump","keymap","status","frame","window","unload"],"fields":["source:path","button:text","alias:text","keymap:choice:load|apply","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint","output:path","window:choice:open|status|close","hidden:bool","contract_version:uint","default_audio_language:text","default_subtitle_language:text","auto_skip_warnings:bool","resume_last_position:bool","repeat_delay_ms:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "crash_safe_recover": {"label":"Crash-safe recover","fields":["path:path"]},
     "recording_recovery_prompt": {"label":"Crash recovery prompt","actions":["list","recover","keep_partial","discard","restore"],"fields":["path:path"]},
@@ -129,8 +130,8 @@
     },
     "radio_recorder": {
       "label": "Radio recorder",
-      "actions": ["status", "stations_list", "station_add", "station_remove", "record_station", "schedule_list", "schedule_add", "schedule_remove", "schedule_run_due", "wishlist_list", "wishlist_add", "history"],
-      "fields": ["id:text", "station_id:text", "name:text", "url:text", "genre:text", "country:text", "query:text", "artist:text", "title:text", "output_dir:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|m4b|alac|aiff", "duration_seconds:uint", "split_on_metadata:bool", "write_tags:bool", "start_utc:text", "now_utc:text", "recurrence:choice:once|daily|weekly|weekdays|weekends", "enabled:bool"]
+      "actions": ["status", "stations_list", "station_add", "station_remove", "record_station", "record_multi", "schedule_list", "schedule_add", "schedule_remove", "schedule_run_due", "wishlist_list", "wishlist_add", "wishlist_remove", "history"],
+      "fields": ["id:text", "station_id:text", "station_ids:text", "max_parallel_stations:uint", "name:text", "url:text", "genre:text", "country:text", "query:text", "artist:text", "title:text", "output_dir:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|m4b|alac|aiff", "duration_seconds:uint", "split_on_metadata:bool", "write_tags:bool", "start_utc:text", "now_utc:text", "recurrence:choice:once|daily|weekly|weekdays|weekends", "enabled:bool"]
     },
     "podcast_manager": {
       "label": "Podcast manager",

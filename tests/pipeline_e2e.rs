@@ -5217,3 +5217,49 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
     assert_eq!(scale_from_dpi(0), 50);
     assert_eq!(scale_from_dpi(10_000), 500);
 }
+
+#[test]
+fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    disc_library::streaming_outputs::reset_live_vcam_ring();
+    // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(0, 0, 180, 30, 0, &[])
+            .is_err(),
+        "zero width must return an error"
+    );
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+            0,
+            64,
+            36,
+            30,
+            0,
+            &[0u8; 16],
+        )
+        .is_err(),
+        "truncated BGRA payload must return an error"
+    );
+
+    let bgra = vec![0x80u8; 64 * 36 * 4];
+    let r1 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        0, 64, 36, 30, 0, &bgra,
+    )
+    .expect("valid production virtual camera frame publishes");
+    assert!(r1.accepted);
+    assert_eq!(r1.frames_published, 1);
+    assert_eq!(r1.ring_depth, 1);
+    assert_eq!(r1.width, 64);
+    assert_eq!(r1.height, 36);
+
+    let r2 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        1, 64, 36, 30, 33, &bgra,
+    )
+    .expect("second frame publishes to the same shared production ring");
+    assert_eq!(r2.frames_published, 2);
+    assert_eq!(r2.ring_depth, 2);
+    let last = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+        .expect("last receipt recorded");
+    assert_eq!(last.frames_published, 2);
+    assert_eq!(last.pts_ms, 33);
+    disc_library::streaming_outputs::reset_live_vcam_ring();
+}

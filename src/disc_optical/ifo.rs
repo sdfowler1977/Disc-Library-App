@@ -444,16 +444,12 @@ fn parse_vts_ifo(bytes: &[u8]) -> Result<(AspectRatio, Vec<AudioTrack>, Vec<(u8,
     Ok((aspect, audio_tracks, pgc_stats))
 }
 
-/// Owned DVD-Video IFO reader: opens VIDEO_TS/VIDEO_TS.IFO and each referenced VTS_XX_0.IFO.
-pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
-    let video_ts = if root.join("VIDEO_TS").is_dir() {
-        root.join("VIDEO_TS")
-    } else {
-        root.to_path_buf()
-    };
-    let vmg_path = video_ts.join("VIDEO_TS.IFO");
-    let vmg = fs::read(&vmg_path)
-        .map_err(|e| format!("failed to read {}: {e}", vmg_path.display()))?;
+/// Owned DVD-Video IFO reader over an arbitrary byte loader (directory, ISO/UDF image, or drive).
+pub fn read_dvd_structure_with<F>(mut load_ifo: F) -> Result<DvdSummary, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let vmg = load_ifo("VIDEO_TS.IFO")?;
     if vmg.len() < SECTOR_SIZE || &vmg[0..12] != b"DVDVIDEO-VMG" {
         return Err("invalid VIDEO_TS.IFO magic".to_string());
     }
@@ -504,9 +500,8 @@ pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
         let vts_title_number = vmg[e + 7];
 
         if !vts_cache.contains_key(&vts_number) {
-            let vts_path = video_ts.join(format!("VTS_{vts_number:02}_0.IFO"));
-            let vts_bytes = fs::read(&vts_path)
-                .map_err(|err| format!("failed to read {}: {err}", vts_path.display()))?;
+            let vts_name = format!("VTS_{vts_number:02}_0.IFO");
+            let vts_bytes = load_ifo(&vts_name)?;
             let parsed = parse_vts_ifo(&vts_bytes)?;
             vts_cache.insert(vts_number, parsed);
         }
@@ -531,6 +526,19 @@ pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
     Ok(DvdSummary {
         titles,
         menu_vm_commands,
+    })
+}
+
+/// Owned DVD-Video IFO reader: opens VIDEO_TS/VIDEO_TS.IFO and each referenced VTS_XX_0.IFO.
+pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
+    let video_ts = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else {
+        root.to_path_buf()
+    };
+    read_dvd_structure_with(|name| {
+        let path = video_ts.join(name);
+        fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))
     })
 }
 
@@ -866,37 +874,31 @@ fn dvd_text_chapter_names(vmg: &[u8], target_title: u16) -> Vec<Option<String>> 
     names
 }
 
-/// Read the real chapter timestamps (and DVD-Text names where present) for one title of a DVD.
-pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<TitleChapters, String> {
-    let video_ts = if root.join("VIDEO_TS").is_dir() {
-        root.join("VIDEO_TS")
-    } else {
-        root.to_path_buf()
-    };
-    let vmg = fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap_or_default();
-    let text_names = dvd_text_chapter_names(&vmg, title.title_number);
-
-    let vts_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.vts_number));
-    let vts = fs::read(&vts_path)
-        .map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
+/// Read the real chapter timestamps (and DVD-Text names where present) from in-memory VMG and VTS IFO bytes.
+pub fn read_dvd_title_chapters_from_bytes(
+    vmg: &[u8],
+    vts: &[u8],
+    title: &TitleSummary,
+) -> Result<TitleChapters, String> {
+    let text_names = dvd_text_chapter_names(vmg, title.title_number);
     if vts.len() < SECTOR_SIZE || &vts[0..12] != b"DVDVIDEO-VTS" {
         return Err("invalid VTS IFO magic".to_string());
     }
 
-    let ptt_sector = read_u32_be(&vts, 0xC8)? as usize;
+    let ptt_sector = read_u32_be(vts, 0xC8)? as usize;
     let ptt_base = ptt_sector * SECTOR_SIZE;
     let ttn = usize::from(title.vts_title_number.max(1));
     let mut ptt_entries: Vec<(usize, usize)> = Vec::new();
     if ptt_sector > 0 && ptt_base + 8 + ttn * 4 <= vts.len() {
-        let link_rel = read_u32_be(&vts, ptt_base + 8 + (ttn - 1) * 4)? as usize;
+        let link_rel = read_u32_be(vts, ptt_base + 8 + (ttn - 1) * 4)? as usize;
         let link = ptt_base + link_rel;
         for idx in 0..usize::from(title.chapters) {
             let off = link + idx * 4;
             if off + 4 > vts.len() {
                 break;
             }
-            let pgcn = read_u16_be(&vts, off)? as usize;
-            let pgn = read_u16_be(&vts, off + 2)? as usize;
+            let pgcn = read_u16_be(vts, off)? as usize;
+            let pgn = read_u16_be(vts, off + 2)? as usize;
             ptt_entries.push((pgcn, pgn));
         }
     }
@@ -908,14 +910,14 @@ pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<Titl
     let mut pgc_order: Vec<usize> = Vec::new();
     for &(pgcn, _) in &ptt_entries {
         if pgcn > 0 && !pgc_cache.contains_key(&pgcn) {
-            if let Some(info) = pgc_cell_starts_ms(&vts, pgcn) {
+            if let Some(info) = pgc_cell_starts_ms(vts, pgcn) {
                 pgc_order.push(pgcn);
                 pgc_cache.insert(pgcn, info);
             }
         }
     }
     if pgc_order.is_empty() {
-        if let Some(info) = pgc_cell_starts_ms(&vts, ttn) {
+        if let Some(info) = pgc_cell_starts_ms(vts, ttn) {
             pgc_order.push(ttn);
             pgc_cache.insert(ttn, info);
         }
@@ -961,6 +963,20 @@ pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<Titl
         duration_ms: total_ms,
         chapters,
     })
+}
+
+/// Read the real chapter timestamps (and DVD-Text names where present) for one title of a DVD.
+pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<TitleChapters, String> {
+    let video_ts = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else {
+        root.to_path_buf()
+    };
+    let vmg = fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap_or_default();
+    let vts_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.vts_number));
+    let vts = fs::read(&vts_path)
+        .map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
+    read_dvd_title_chapters_from_bytes(&vmg, &vts, title)
 }
 
 /// Select the disc's feature title and read its chapters. Uses `preferred_title`
@@ -1108,6 +1124,33 @@ pub fn parse_vts_audio_map_for_pgc(
 /// channels, role, availability, and physical substream ID from PGC 1's audio stream control table.
 pub fn parse_vts_audio_map(bytes: &[u8]) -> Result<Vec<ResolvedAudioTrack>, String> {
     parse_vts_audio_map_for_pgc(bytes, 1)
+}
+
+/// Read the DVD `VTS_AST_ATR` sample rate (48_000 or 96_000 Hz) and quantization
+/// bit depth (16, 20, or 24 bits) for a 0-based audio track index.
+pub fn parse_vts_audio_format(bytes: &[u8], track_index: u8) -> Option<(u32, u16)> {
+    if bytes.len() < SECTOR_SIZE || &bytes[0..12] != b"DVDVIDEO-VTS" {
+        return None;
+    }
+    let audio_count = read_u16_be(bytes, 0x202).ok()?.min(8) as u8;
+    if track_index >= audio_count {
+        return None;
+    }
+    let a = 0x204 + usize::from(track_index) * 8;
+    let b1 = *bytes.get(a + 1)?;
+    let quant_code = (b1 >> 6) & 0x03;
+    let rate_code = (b1 >> 4) & 0x03;
+    let bit_depth = match quant_code {
+        0 => 16,
+        1 => 20,
+        2 => 24,
+        _ => 16,
+    };
+    let sample_rate = match rate_code {
+        1 => 96_000,
+        _ => 48_000,
+    };
+    Some((sample_rate, bit_depth))
 }
 
 /// Selects the default audio stream for a title:

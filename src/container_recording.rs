@@ -371,6 +371,8 @@ pub struct ContainerEncodeOptions {
     pub target_sample_rate_hz: Option<u32>,
     pub target_audio_channels: Option<usize>,
     pub audio_sync_offset_ms: i64,
+    pub audio_auto_sync: bool,
+    pub audio_sync_reference: Option<PathBuf>,
     pub audio_codec: RecordingAudioCodec,
     pub audio_bitrate_kbps: u32,
     pub audio_bit_depth: u16,
@@ -439,6 +441,8 @@ impl ContainerEncodeOptions {
             target_sample_rate_hz: None,
             target_audio_channels: None,
             audio_sync_offset_ms: 0,
+            audio_auto_sync: false,
+            audio_sync_reference: None,
             audio_codec: RecordingAudioCodec::Aac,
             audio_bitrate_kbps: (video_bitrate_kbps / 8).clamp(96, 512),
             audio_bit_depth: 16,
@@ -761,6 +765,17 @@ impl ContainerEncodeOptions {
         }
         if let Ok(sync_ms) = reg.get_int("audio.sync_offset_ms") {
             self.audio_sync_offset_ms = sync_ms.clamp(-10_000, 10_000);
+        }
+        if let Ok(auto_sync) = reg.get_bool("audio.auto_sync_enabled") {
+            self.audio_auto_sync = auto_sync;
+        }
+        if let Ok(ref_path) = reg.get_text("audio.sync_reference_path") {
+            let trimmed = ref_path.trim();
+            self.audio_sync_reference = if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            };
         }
         self.primary_audio_language = disc_library::settings_registry::resolve_audio_track_language(
             Some(reg),
@@ -5947,17 +5962,33 @@ impl ContainerMediaSink {
     /// Finalize the recording, executing Pass 2 when two-pass VBR is active,
     /// and returning the measured two-pass rate-control summary when applicable.
     pub fn finish_with_two_pass_report(self) -> R<Option<TwoPassVbrReport>> {
-        self.finish_internal().map(|(_, report)| report)
+        self.finish_internal().map(|(_, report, _)| report)
     }
 
     /// Finish encoding and return measured pass / bitrate / rate-control telemetry.
     /// When real two-pass VBR is active, executes Pass-2 encoding across all spooled
     /// frames before finalizing the container.
     pub fn finish_with_telemetry(self) -> R<TwoPassTelemetry> {
-        self.finish_internal().map(|(telemetry, _)| telemetry)
+        self.finish_internal().map(|(telemetry, _, _)| telemetry)
     }
 
-    fn finish_internal(mut self) -> R<(TwoPassTelemetry, Option<TwoPassVbrReport>)> {
+    /// Finalize the container and, when content-based waveform auto-sync is enabled
+    /// with a reference soundtrack (`audio_auto_sync` + `audio_sync_reference`),
+    /// run GCC-PHAT cross-correlation against the reference and apply lossless
+    /// offset + drift alignment in place.
+    pub fn finish_with_sync_report(
+        self,
+    ) -> R<Option<disc_library::media_pipeline::audio_sync::AutoSyncEstimate>> {
+        self.finish_internal().map(|(_, _, estimate)| estimate)
+    }
+
+    fn finish_internal(
+        mut self,
+    ) -> R<(
+        TwoPassTelemetry,
+        Option<TwoPassVbrReport>,
+        Option<disc_library::media_pipeline::audio_sync::AutoSyncEstimate>,
+    )> {
         self.flush_av1_encoder()?;
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
@@ -6056,6 +6087,17 @@ impl ContainerMediaSink {
             }
         };
 
+        let final_path = self.segment_path.clone();
+        let auto_sync_ref = if self.options.audio_auto_sync {
+            self.options
+                .audio_sync_reference
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty())
+        } else {
+            None
+        };
+        let container = self.options.container;
+
         let mut backend = self.backend.take().ok_or("Recording already finished")?;
         if !self.options.cfr && !self.vfr_durations.is_empty() {
             if let MuxBackend::StandardMp4(ref mut writer, _, _, _) = backend {
@@ -6067,10 +6109,24 @@ impl ContainerMediaSink {
             return Err(err);
         }
         self.close_marker_session()?;
+        let mut sync_estimate = None;
+        if let Some(ref_path) = auto_sync_ref {
+            if matches!(container, RecordingContainer::Mp4 | RecordingContainer::HybridMp4) {
+                let (estimate, _report) =
+                    disc_library::media_pipeline::audio_sync::auto_resync_mp4_from_reference(
+                        &final_path,
+                        &ref_path,
+                        &final_path,
+                        true,
+                        |_| Ok(()),
+                    )?;
+                sync_estimate = Some(estimate);
+            }
+        }
         if let Some(observer) = &mut self.segment_observer {
             observer(None);
         }
-        Ok((telemetry, two_pass_report))
+        Ok((telemetry, two_pass_report, sync_estimate))
     }
 
     fn execute_two_pass_pass2(&mut self, mut tp: MultipassStaging) -> R<TwoPassVbrReport> {
@@ -10429,11 +10485,14 @@ mod tests {
                 // Simulate mid-recording crash by recovering a snapshot taken BEFORE finish().
                 let crash_copy = dir.join(format!("{rc_name}_{mp_mode}_crash.mp4"));
                 std::fs::write(&crash_copy, &live_bytes).unwrap();
+                let flushed = crate::crash_safe_mp4::inspect(&crash_copy).unwrap();
+                assert!(flushed.fragments >= 1 && flushed.tracks[0].samples >= 4, "{flushed:?}");
                 let recovered = crate::crash_safe_mp4::recover(&crash_copy).unwrap();
-                assert!(
-                    recovered.fragments >= 1 && !recovered.tracks.is_empty() && recovered.tracks[0].samples >= 4,
-                    "{rc_name}/{mp_mode}: mid-recording crash snapshot must recover flushed video fragments: {recovered:?}"
-                );
+                assert_eq!(recovered.fragments, 0, "remux must yield a standard MP4");
+                assert_eq!(recovered.tracks[0].samples, flushed.tracks[0].samples);
+                let tracks = crate::media_pipeline::mp4::read_tracks(&crash_copy).unwrap();
+                let video = tracks.iter().find(|track| track.is_video()).unwrap();
+                assert_eq!(video.sizes.len() as u64, flushed.tracks[0].samples as u64);
 
                 let tel = sink.finish_with_telemetry().unwrap();
                 assert_eq!(
@@ -10970,6 +11029,122 @@ mod tests {
         sink_ffv1.finish().unwrap();
         let ffv1_bytes = std::fs::read(&out_ffv1).unwrap();
         assert!(ffv1_bytes.windows(6).any(|w| w == b"V_FFV1"), "MKV must declare official V_FFV1 CodecID");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_recording_content_based_gcc_phat_auto_sync_aligns_shifted_audio() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-lib-container-auto-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sr = 48_000usize;
+        let total_samples = sr * 5 / 2; // 2.5 s
+        let mut state = 0x1357_2468_9ACE_BDF0u64;
+        let mut ref_mono = vec![0.0f32; total_samples];
+        for i in 0..total_samples {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let white = (((state >> 40) as i32) - (1 << 23)) as f32 / (1 << 23) as f32;
+            let env = if (i / 4800) % 2 == 0 { 0.70 } else { 0.08 };
+            ref_mono[i] = white * env;
+        }
+        let ref_wav = dir.join("reference.wav");
+        {
+            let data_bytes = (ref_mono.len() * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&(sr as u32).to_le_bytes());
+            wav.extend_from_slice(&((sr * 2) as u32).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in &ref_mono {
+                let i = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                wav.extend_from_slice(&i.to_le_bytes());
+            }
+            std::fs::write(&ref_wav, wav).unwrap();
+        }
+
+        let shift_samples = (sr * 180) / 1000;
+        let mut shifted_stereo = Vec::with_capacity(total_samples * 2);
+        for i in 0..total_samples {
+            let s = ref_mono.get(i + shift_samples).copied().unwrap_or(0.0);
+            shifted_stereo.push(s);
+            shifted_stereo.push(s);
+        }
+
+        let out_mp4 = dir.join("auto_synced.mp4");
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        reg.set_user(
+            "audio.auto_sync_enabled",
+            disc_library::settings_registry::SettingValue::Bool(true),
+        )
+        .unwrap();
+        reg.set_user(
+            "audio.sync_reference_path",
+            disc_library::settings_registry::SettingValue::Text(
+                ref_wav.to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (25, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.apply_registry(&reg).unwrap();
+        assert!(opts.audio_auto_sync);
+        assert_eq!(opts.audio_sync_reference.as_deref(), Some(ref_wav.as_path()));
+
+        let mut sink = ContainerMediaSink::create(&out_mp4, opts).unwrap();
+        let frames_count = 62usize;
+        let audio_chunk = shifted_stereo.len() / frames_count;
+        let audio_chunk_even = (audio_chunk / 2) * 2;
+        for f in 0..frames_count {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            let lo = f * audio_chunk_even;
+            let hi = ((f + 1) * audio_chunk_even).min(shifted_stereo.len());
+            if hi > lo {
+                sink.push_audio(&shifted_stereo[lo..hi]).unwrap();
+            }
+        }
+        let estimate = sink
+            .finish_with_sync_report()
+            .unwrap()
+            .expect("GCC-PHAT auto-sync must run and return an estimate");
+        assert!(
+            (estimate.offset_ms - 180).abs() <= 25,
+            "expected GCC-PHAT to detect ~+180 ms shift (got {:+} ms, conf={:.2})",
+            estimate.offset_ms,
+            estimate.confidence
+        );
+
+        let post = disc_library::media_pipeline::audio_sync::estimate_sync_against_reference(
+            &out_mp4, &ref_wav,
+        )
+        .unwrap();
+        assert!(
+            post.offset_ms.abs() <= 20,
+            "post-sync MP4 must align within +-20 ms of reference (got {:+} ms)",
+            post.offset_ms
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

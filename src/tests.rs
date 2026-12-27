@@ -10,6 +10,18 @@ use std::{
     },
     time::Duration,
 };
+// Declaration audits are independent of the operation being dispatched.
+#[test]
+fn shipped_widget_declarations() {
+    crate::capture_studio_widgets::validate_shipped_declarations().unwrap();
+    disc_library::studio_shell::validate_shipped_studio_shell().unwrap();
+    disc_library::hdr_replay_widgets::validate_shipped_declarations().unwrap();
+    crate::codec_widgets::validate_shipped_codec_declarations().unwrap();
+    crate::monitor_picker::validate_shipped_declaration().unwrap();
+    crate::restore_widgets::validate_shipped_restore_declarations().unwrap();
+    crate::scaling_widgets::validate_shipped_scaling_declarations().unwrap();
+}
+
 #[test]
 fn names() {
     assert_eq!(guess("HELLO_WORLD_2022_DVD"), "Hello World (2022)");

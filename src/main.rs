@@ -116,7 +116,8 @@ mod picture;
 mod render;
 mod playback;
 mod overlay_removal;
-#[allow(dead_code)] mod dvd_remote;
+use disc_library::dvd_remote;
+pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;
 mod picture_clock;
@@ -131,6 +132,9 @@ use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_podcast, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
+#[cfg(test)]
+#[path = "../tests/support/remote_disc.rs"]
+mod remote_disc;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
@@ -170,6 +174,7 @@ fn main() {
             output_projector::save_layouts_on_exit();
             output_projector::close_all_native_windows_on_exit();
         }
+        dvd_remote_window::close_active_window();
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
