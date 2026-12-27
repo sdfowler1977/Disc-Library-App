@@ -1937,6 +1937,18 @@ impl Mp4SinkWriter {
     /// constant frame rate recording an editor-safe one, and an H.264 stream
     /// is held at the High profile so an editor takes it without a transcode.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::ProResProxy
+                | EncodeVideoCodec::ProResLt
+                | EncodeVideoCodec::ProRes422
+                | EncodeVideoCodec::ProRes422Hq
+        ) {
+            return Err(format!(
+                "{} must be encoded through the QuickTime ProRes container writer, not the Media Foundation MP4 sink",
+                settings.codec.label()
+            ));
+        }
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
         set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
@@ -1946,9 +1958,8 @@ impl Mp4SinkWriter {
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
         // The rate control mode the runtime settings chose. The platform's
-        // H.264 encoder carries a constant or a variable mode; a quantizer
-        // or lossless target is carried as the variable mode at the rate the
-        // settings name, which is what the encoder can hold of it.
+        // H.264 encoder carries a constant or a variable mode; CRF, 2-pass VBR,
+        // quantizer, and lossless targets map to the variable rate envelope on MF.
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
@@ -1958,15 +1969,19 @@ impl Mp4SinkWriter {
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;
-        // The keyframe interval the runtime settings chose; zero leaves the
-        // interval to the encoder.
-        if settings.keyframe_interval_frames > 0 {
-            set_u32(&v_out, KEYFRAME, settings.keyframe_interval_frames)?;
+        // The keyframe interval the runtime settings chose; all-intra forces 1.
+        let kf = if settings.codec == EncodeVideoCodec::H264Intra {
+            1
+        } else {
+            settings.keyframe_interval_frames
+        };
+        if kf > 0 {
+            set_u32(&v_out, KEYFRAME, kf)?;
         }
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if settings.codec == EncodeVideoCodec::H264 {
+        if matches!(settings.codec, EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;

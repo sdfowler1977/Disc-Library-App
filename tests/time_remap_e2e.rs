@@ -3629,3 +3629,385 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         assert!(!refused_ac3.exists(), "refused AC-3 remap must not write output");
     }
 }
+
+#[test]
+fn target_fps_above_1000_uses_presentation_clock_representability_across_cli_settings_and_rpc() {
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+    use media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+
+    let work = Work::new("target-fps-high");
+    // Short 4-frame clip at 400 fps (10 ms duration) so 1,200 fps and 2,400 fps
+    // produce compact 12- and 24-frame real MKV outputs quickly.
+    let src = work.file("fast-src.mov");
+    let mut writer = Mp4Writer::create(&src, 32, 16, 400, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(400, 1).unwrap();
+    writer.set_video_codec(*b"Y416", [0; 4], Vec::new());
+    for i in 0..4u16 {
+        let frame = YuvPicture::new(
+            32,
+            16,
+            16,
+            ChromaSubsampling::Yuv444,
+            ColorMetadata::bt709(),
+            vec![10_000 + i * 8_000; 32 * 16],
+            vec![32_768; 32 * 16],
+            vec![32_768; 32 * 16],
+            None,
+        )
+        .unwrap();
+        let (_, packed) = footage::pack_yuv16(&frame).unwrap();
+        writer.write_video_sample(&packed, true).unwrap();
+    }
+    writer.finish().unwrap();
+
+    // 1. CLI accepts numeric and rational target_fps > 1000.
+    let out_1200 = work.file("out-1200.mkv");
+    let r1200 = work.cli(
+        "time_remap",
+        json!({
+            "source": src,
+            "output": out_1200,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "cfr": true,
+            "target_fps": 1200,
+            "video_codec": "yuv16"
+        }),
+    );
+    assert_eq!(r1200["video_frames"], 12);
+    assert_eq!(r1200["execution"]["timing"]["nominal_fps_num"], 1200);
+    assert_eq!(r1200["execution"]["timing"]["nominal_fps_den"], 1);
+    assert_eq!(footage::read(&out_1200).unwrap().frames.len(), 12);
+
+    let out_rat = work.file("out-2400-rat.mkv");
+    let r_rat = work.cli(
+        "time_remap",
+        json!({
+            "source": src,
+            "output": out_rat,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "cfr": true,
+            "target_fps": "24000/10",
+            "video_codec": "yuv16"
+        }),
+    );
+    assert_eq!(r_rat["video_frames"], 24);
+    assert_eq!(r_rat["execution"]["timing"]["nominal_fps_num"], 2400);
+    assert_eq!(r_rat["execution"]["timing"]["nominal_fps_den"], 1);
+
+    // 2. Settings + RPC/MCP accept target_fps > 1000 and reject rates above the 1 GHz presentation clock.
+    work.settings_json(&["--settings-set", "time_remap.target_fps=1500"]);
+    let server = Server::start(&work);
+    let out_rpc = work.file("out-rpc-1500.mkv");
+    let r_rpc = server.tool(
+        "time_remap",
+        json!({
+            "source": src,
+            "output": out_rpc,
+            "speed": 1.0,
+            "interpolation": "blend",
+            "cfr": true,
+            "video_codec": "yuv16"
+        }),
+    );
+    assert_eq!(r_rpc["video_frames"], 15);
+    assert_eq!(r_rpc["execution"]["timing"]["nominal_fps_num"], 1500);
+    assert_eq!(r_rpc["execution"]["timing"]["nominal_fps_den"], 1);
+
+    let bad_out = work.file("bad-fps.mkv");
+    let err_num = server.tool_fail(
+        "time_remap",
+        json!({
+            "source": src,
+            "output": bad_out,
+            "speed": 1.0,
+            "cfr": true,
+            "target_fps": 1_000_000_001u64
+        }),
+    );
+    assert!(
+        err_num.contains("presentation clock"),
+        "rate above 1 GHz presentation clock must fail truthfully: {err_num}"
+    );
+    let err_rat = work.cli_fail(
+        "time_remap",
+        &json!({
+            "source": src,
+            "output": bad_out,
+            "speed": 1.0,
+            "cfr": true,
+            "target_fps": "1000000001/1"
+        })
+        .to_string(),
+    );
+    assert!(
+        err_rat.contains("presentation clock"),
+        "rational rate above 1 GHz presentation clock must fail truthfully: {err_rat}"
+    );
+    assert!(!bad_out.exists());
+}
+
+#[test]
+fn audio_sync_offset_range_is_runtime_configurable_without_fixed_60s_cap() {
+    let work = Work::new("sync-offset-configurable");
+    // Compact 8 kHz mono 1 s WAV so +65,000 ms shift stays small (~2.1 MiB).
+    let src = work.file("tone-8k.wav");
+    let samples: Vec<f32> = (0..8_000)
+        .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / 8_000.0).sin() as f32 * 0.4)
+        .collect();
+    audio_mastering::write_wave(
+        &src,
+        &Soundtrack::new(8_000, 1, samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // 1. Default uncapped mode accepts +65,000 ms (beyond old 60 s cap) via settings & CLI.
+    work.settings_json(&["--settings-set", "time_remap.audio_sync_offset_ms=65000"]);
+    let out_65s = work.file("shifted-65s.wav");
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source": src, "output": out_65s, "speed": 1.0, "audio_mode": "resample"}),
+    );
+    assert_eq!(receipt["frames"], 8_000 + 65 * 8_000);
+    let dec_65s = audio_mastering::read_wave(&out_65s).unwrap();
+    assert_eq!(dec_65s.frames(), 8_000 + 65 * 8_000);
+    assert!(
+        dec_65s.samples[..65 * 8_000].iter().all(|&s| s.abs() < 1e-6),
+        "positive 65 s shift must prepend silence"
+    );
+
+    // 2. Runtime-configurable audio_sync_max_offset_ms enforces user-chosen bounds.
+    work.settings_json(&["--settings-set", "time_remap.audio_sync_offset_ms=0"]);
+    work.settings_json(&["--settings-set", "time_remap.audio_sync_max_offset_ms=5000"]);
+    let refused = work.file("refused-6s.wav");
+    let err = work.cli_fail(
+        "time_remap",
+        &json!({
+            "source": src,
+            "output": refused,
+            "speed": 1.0,
+            "audio_sync_offset_ms": 6000
+        })
+        .to_string(),
+    );
+    assert!(
+        err.contains("audio_sync_max_offset_ms"),
+        "configured max offset must reject 6000 ms: {err}"
+    );
+    assert!(!refused.exists());
+
+    // Raising audio_sync_max_offset_ms in the request allows -65,000 ms cleanly.
+    let out_neg = work.file("shifted-neg-65s.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": out_65s,
+            "output": out_neg,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_sync_max_offset_ms": 70000,
+            "audio_sync_offset_ms": -65000
+        }),
+    );
+    assert_eq!(audio_mastering::read_wave(&out_neg).unwrap().frames(), 8_000);
+
+    // 3. MCP tool schema exposes audio_sync_max_offset_ms and audio_resync_horizon_ms
+    //    and has no hardcoded -60000..=60000 bounds on audio_sync_offset_ms.
+    let server = Server::start(&work);
+    let catalog = server.rpc("mcp", "tools/list", json!({}));
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    let remap_tool = tools
+        .iter()
+        .find(|t| t["name"] == "time_remap")
+        .expect("time_remap MCP tool");
+    let props = &remap_tool["inputSchema"]["properties"];
+    assert!(props["audio_sync_offset_ms"].get("minimum").is_none());
+    assert!(props["audio_sync_offset_ms"].get("maximum").is_none());
+    assert_eq!(props["audio_sync_max_offset_ms"]["type"], "integer");
+    assert_eq!(props["audio_resync_horizon_ms"]["type"], "integer");
+}
+
+#[test]
+fn audio_resync_horizon_ms_discovers_offsets_beyond_five_seconds() {
+    let work = Work::new("resync-horizon");
+    // 14-second 8 kHz mono reference with a broadband burst at 2.0..2.6 s.
+    let sr = 8_000usize;
+    let total_frames = 14 * sr;
+    let mut ref_samples = vec![0.0f32; total_frames];
+    for i in (2 * sr)..(2 * sr + sr * 6 / 10) {
+        let t = i as f64 / sr as f64;
+        let env = ((i - 2 * sr) as f64 / (sr * 6 / 10) as f64 * std::f64::consts::PI).sin();
+        let v = ((t * 211.0 * std::f64::consts::TAU).sin()
+            + 0.7 * (t * 487.0 * std::f64::consts::TAU).sin()
+            + 0.5 * (t * 823.0 * std::f64::consts::TAU).cos())
+            * 0.28
+            * env;
+        ref_samples[i] = v as f32;
+    }
+    let ref_path = work.file("horizon-ref.wav");
+    audio_mastering::write_wave(
+        &ref_path,
+        &Soundtrack::new(sr as u32, 1, ref_samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // Delay by +6,500 ms (beyond the old hardcoded 5 s search horizon).
+    let delayed_path = work.file("horizon-delayed-6500ms.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": ref_path,
+            "output": delayed_path,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_sync_offset_ms": 6500
+        }),
+    );
+    let delayed_frames = audio_mastering::read_wave(&delayed_path).unwrap().frames();
+    assert_eq!(delayed_frames, total_frames + 6500 * sr / 1000);
+
+    // With explicit 8,000 ms horizon, GCC-PHAT discovers and removes the 6.5 s delay.
+    let aligned_8s = work.file("horizon-aligned-8s.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": delayed_path,
+            "output": aligned_8s,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "audio_resync_horizon_ms": 8000,
+            "sync_reference": ref_path
+        }),
+    );
+    let aligned_8s_frames = audio_mastering::read_wave(&aligned_8s).unwrap().frames();
+    assert!(
+        aligned_8s_frames.abs_diff(total_frames) <= sr / 20,
+        "8 s horizon must recover 6.5 s offset (expected ~{total_frames}, got {aligned_8s_frames})"
+    );
+
+    // Via saved setting `time_remap.audio_resync_horizon_ms=0` (full overlap),
+    // the 6.5 s delay is also recovered automatically without specifying a per-call horizon.
+    work.settings_json(&["--settings-set", "time_remap.audio_resync_horizon_ms=0"]);
+    let aligned_auto = work.file("horizon-aligned-full.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": delayed_path,
+            "output": aligned_auto,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "sync_reference": ref_path
+        }),
+    );
+    let aligned_auto_frames = audio_mastering::read_wave(&aligned_auto).unwrap().frames();
+    assert!(
+        aligned_auto_frames.abs_diff(total_frames) <= sr / 20,
+        "zero horizon (full overlap) must recover 6.5 s offset (expected ~{total_frames}, got {aligned_auto_frames})"
+    );
+}
+
+#[test]
+fn fallible_allocation_and_sync_shift_budget_accounting_protect_phase_wsola_and_yolo() {
+    let work = Work::new("fallible-alloc-sync-budget");
+    let src = work.file("tone-budget.wav");
+    let sr = 48_000usize;
+    let samples: Vec<f32> = (0..sr / 4)
+        .flat_map(|i| {
+            let s = (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.35;
+            [s, s]
+        })
+        .collect();
+    audio_mastering::write_wave(
+        &src,
+        &Soundtrack::new(sr as u32, 2, samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // 1. Standard mode: retimed audio (96 KiB) + scratch fits inside 600 KiB,
+    //    but a +3,000 ms positive sync shift (~1.15 MiB) exceeds the budget and
+    //    must be rejected truthfully BEFORE allocation.
+    work.settings_json(&["--settings-set", "memory_budget.mode=standard"]);
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=600000"]);
+    let budget_out = work.file("sync-over-budget.wav");
+    let err_budget = work.cli_fail(
+        "time_remap",
+        &json!({
+            "source": src,
+            "output": budget_out,
+            "speed": 1.0,
+            "audio_mode": "phase",
+            "audio_sync_offset_ms": 3000
+        })
+        .to_string(),
+    );
+    assert!(
+        err_budget.contains("memory budget"),
+        "positive sync shift over ceiling must be rejected before allocation: {err_budget}"
+    );
+    assert!(!budget_out.exists());
+
+    // 2. YOLO mode lifts the software memory budget ceiling (valid 3 s shift succeeds),
+    //    while impossible sample/allocation sizes return truthful errors without aborting.
+    work.settings_json(&["--settings-set", "memory_budget.mode=yolo"]);
+    let yolo_ok = work.file("sync-yolo-ok.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": src,
+            "output": yolo_ok,
+            "speed": 1.0,
+            "audio_mode": "wsola",
+            "audio_sync_offset_ms": 3000
+        }),
+    );
+    assert_eq!(
+        audio_mastering::read_wave(&yolo_ok).unwrap().frames(),
+        sr / 4 + 3 * sr
+    );
+
+    for mode in ["phase", "wsola"] {
+        let huge_shift_out = work.file(&format!("yolo-huge-shift-{mode}.wav"));
+        let err_shift = work.cli_fail(
+            "time_remap",
+            &json!({
+                "source": src,
+                "output": huge_shift_out,
+                "speed": 1.0,
+                "audio_mode": mode,
+                "audio_sync_offset_ms": 1_000_000_000_000_000i64
+            })
+            .to_string(),
+        );
+        assert!(
+            err_shift.contains("overflow") || err_shift.contains("Cannot allocate"),
+            "YOLO impossible sync shift in {mode} must return truthful error, not abort: {err_shift}"
+        );
+        assert!(!huge_shift_out.exists());
+
+        let huge_speed_out = work.file(&format!("yolo-huge-speed-{mode}.wav"));
+        let err_speed = work.cli_fail(
+            "time_remap",
+            &json!({
+                "source": src,
+                "output": huge_speed_out,
+                "speed": 1e14,
+                "audio_mode": mode
+            })
+            .to_string(),
+        );
+        assert!(
+            err_speed.contains("overflow")
+                || err_speed.contains("Cannot allocate")
+                || err_speed.contains("cannot allocate"),
+            "YOLO impossible audio stretch in {mode} must return truthful error, not abort: {err_speed}"
+        );
+        assert!(!huge_speed_out.exists());
+    }
+}

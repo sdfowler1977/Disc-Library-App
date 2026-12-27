@@ -734,16 +734,34 @@ fn fft_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 ///   `reference` -> delay `target` audio by `+lag`.
 /// - Negative `lag_samples` means `target` audio occurs LATE relative to
 ///   `reference` -> advance `target` audio by `-|lag|`.
-pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+pub fn try_gcc_phat_lag(
+    target: &[f64],
+    reference: &[f64],
+    max_lag: usize,
+) -> Result<(f64, f64), String> {
     let n_in = target.len().min(reference.len());
     if n_in < 32 {
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     }
-    let fft_len = (target.len() + reference.len()).next_power_of_two().max(64);
-    let mut ref_re = vec![0.0f64; fft_len];
-    let mut ref_im = vec![0.0f64; fft_len];
-    let mut tgt_re = vec![0.0f64; fft_len];
-    let mut tgt_im = vec![0.0f64; fft_len];
+    let total_len = target
+        .len()
+        .checked_add(reference.len())
+        .ok_or("Audio correlation window overflows addressable length")?;
+    let fft_len = total_len
+        .checked_next_power_of_two()
+        .ok_or("Audio correlation FFT size overflows addressable length")?
+        .max(64);
+    let alloc_zeroed = |len: usize| -> Result<Vec<f64>, String> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| format!("Cannot allocate audio correlation buffer ({len} samples)"))?;
+        buf.resize(len, 0.0);
+        Ok(buf)
+    };
+    let mut ref_re = alloc_zeroed(fft_len)?;
+    let mut ref_im = alloc_zeroed(fft_len)?;
+    let mut tgt_re = alloc_zeroed(fft_len)?;
+    let mut tgt_im = alloc_zeroed(fft_len)?;
 
     let ref_mean = reference.iter().sum::<f64>() / reference.len() as f64;
     let tgt_mean = target.iter().sum::<f64>() / target.len() as f64;
@@ -762,9 +780,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     fft_inplace(&mut tgt_re, &mut tgt_im, false);
 
     // Cross-power spectrum R(f) = Ref(f) * conj(Tgt(f)) with PHAT whitening.
-    let mut mags = Vec::with_capacity(fft_len);
-    let mut prod_re = vec![0.0f64; fft_len];
-    let mut prod_im = vec![0.0f64; fft_len];
+    let mut mags = Vec::new();
+    mags.try_reserve_exact(fft_len)
+        .map_err(|_| format!("Cannot allocate audio correlation magnitudes ({fft_len} samples)"))?;
+    let mut prod_re = alloc_zeroed(fft_len)?;
+    let mut prod_im = alloc_zeroed(fft_len)?;
     let mut mag_sum = 0.0f64;
     for i in 0..fft_len {
         let xr = ref_re[i] * tgt_re[i] + ref_im[i] * tgt_im[i];
@@ -825,7 +845,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     } else {
         best_lag as f64
     };
-    (refined, confidence)
+    Ok((refined, confidence))
+}
+
+pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+    try_gcc_phat_lag(target, reference, max_lag).unwrap_or((0.0, 0.0))
 }
 
 /// Downsample mono PCM from `src_rate` to `CORR_RATE_HZ` (2,000 Hz) via

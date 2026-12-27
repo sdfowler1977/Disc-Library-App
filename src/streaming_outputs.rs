@@ -2225,6 +2225,247 @@ impl VirtualCamera {
     }
 }
 
+/// Measured receipt returned by the shared production virtual camera ring
+/// whenever a frame is published from the capture recorder or streaming surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveVcamPublishReceipt {
+    pub accepted: bool,
+    pub overwrote: bool,
+    pub dropped_frames: u64,
+    pub frames_published: u64,
+    pub ring_depth: usize,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pts_ms: u64,
+    pub sink_kind: String,
+    pub os_device: Option<String>,
+    pub os_sink_active: bool,
+    pub sink_status: String,
+}
+
+struct SharedLiveVcamState {
+    camera: VirtualCamera,
+    config: CameraConfig,
+    #[cfg(windows)]
+    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
+    last_receipt: Option<LiveVcamPublishReceipt>,
+}
+
+fn shared_live_vcam_slot() -> &'static std::sync::Mutex<Option<SharedLiveVcamState>> {
+    static LIVE_VCAM_RING: std::sync::OnceLock<std::sync::Mutex<Option<SharedLiveVcamState>>> =
+        std::sync::OnceLock::new();
+    LIVE_VCAM_RING.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(not(windows))]
+fn detect_v4l2_loopback_device() -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir("/sys/class/video4linux").ok()?;
+    for entry in entries.flatten() {
+        let name = std::fs::read_to_string(entry.path().join("name")).unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("v4l2loopback") || lower.contains("virtual") || lower.contains("dummy") {
+            let dev = std::path::PathBuf::from("/dev").join(entry.file_name());
+            if dev.exists() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+/// Publish one frame into the shared process-wide production virtual camera
+/// ring using an explicit [`CameraConfig`], returning a truthful receipt or an
+/// error on invalid geometry/config/publish failure.
+pub fn publish_live_vcam_frame_with_config(
+    config: &CameraConfig,
+    at_ms: u64,
+    frame_pixels: Vec<u8>,
+    bgra_bytes: &[u8],
+) -> R<LiveVcamPublishReceipt> {
+    let expected_bgra = (config.width as usize)
+        .checked_mul(config.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "virtual camera BGRA dimensions overflow".to_string())?;
+    if bgra_bytes.len() != expected_bgra {
+        return Err(format!(
+            "virtual camera BGRA buffer length {} does not match {}x{}x4 ({expected_bgra})",
+            bgra_bytes.len(),
+            config.width,
+            config.height
+        ));
+    }
+    let mut guard = shared_live_vcam_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
+    if needs_reinit {
+        let mut cam = VirtualCamera::new(config.clone())?;
+        cam.start()?;
+        *guard = Some(SharedLiveVcamState {
+            camera: cam,
+            config: config.clone(),
+            #[cfg(windows)]
+            win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
+                config.width,
+                config.height,
+            )
+            .ok(),
+            last_receipt: None,
+        });
+    }
+    let st = guard
+        .as_mut()
+        .ok_or_else(|| "virtual camera ring failed to initialize".to_string())?;
+    let seq = st.camera.published_frames();
+    let frame = Frame::new(seq, config.width, config.height, config.preferred_format, frame_pixels);
+    let outcome = st.camera.publish(&frame, at_ms)?;
+    let frames_published = st.camera.published_frames();
+    let ring_depth = st.camera.queued_frames();
+
+    #[cfg(windows)]
+    let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
+        Some(wvc) => match wvc.publish_bgra(
+            config.width,
+            config.height,
+            config.fps,
+            at_ms,
+            bgra_bytes,
+        ) {
+            Ok(()) => (
+                "windows_virtual_camera".to_string(),
+                Some("Windows Virtual Camera".to_string()),
+                true,
+                wvc.status_label(),
+            ),
+            Err(err) => (
+                "studio_ring".to_string(),
+                None,
+                false,
+                format!("Internal virtual camera ring active (Windows IPC: {err})"),
+            ),
+        },
+        None => (
+            "studio_ring".to_string(),
+            None,
+            false,
+            "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
+                .to_string(),
+        ),
+    };
+
+    #[cfg(not(windows))]
+    let (sink_kind, os_device, os_sink_active, sink_status) = match detect_v4l2_loopback_device() {
+        Some(dev_path) => match std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dev_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, bgra_bytes))
+        {
+            Ok(()) => (
+                "v4l2loopback".to_string(),
+                Some(dev_path.display().to_string()),
+                true,
+                format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
+            ),
+            Err(err) => (
+                "studio_ring".to_string(),
+                Some(dev_path.display().to_string()),
+                false,
+                format!(
+                    "Internal virtual camera ring active (OS device {} write refused: {err})",
+                    dev_path.display()
+                ),
+            ),
+        },
+        None => (
+            "studio_ring".to_string(),
+            None,
+            false,
+            "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
+                .to_string(),
+        ),
+    };
+
+    let receipt = LiveVcamPublishReceipt {
+        accepted: outcome.accepted,
+        overwrote: outcome.overwrote,
+        dropped_frames: outcome.dropped_frames,
+        frames_published,
+        ring_depth,
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+        pts_ms: at_ms,
+        sink_kind,
+        os_device,
+        os_sink_active,
+        sink_status,
+    };
+    st.last_receipt = Some(receipt.clone());
+    Ok(receipt)
+}
+
+/// Publish a live compositor BGRA frame from the capture recorder into the
+/// shared process-wide production virtual camera ring, validating inputs and
+/// returning a measured publish receipt.
+pub fn publish_live_recorder_vcam_frame(
+    _sequence: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pts_ms: u64,
+    bgra: &[u8],
+) -> R<LiveVcamPublishReceipt> {
+    if width == 0 || height == 0 || fps == 0 {
+        return Err(format!(
+            "virtual camera requires positive width, height, and fps (got {width}x{height} @ {fps} fps)"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "virtual camera frame size overflow".to_string())?;
+    if bgra.len() != expected {
+        return Err(format!(
+            "virtual camera BGRA payload length {} does not match {}x{}x4 ({expected})",
+            bgra.len(),
+            width,
+            height
+        ));
+    }
+    let config = CameraConfig::new(
+        width,
+        height,
+        fps,
+        4,
+        PixelFormat::Rgba,
+        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
+    )?;
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    publish_live_vcam_frame_with_config(&config, pts_ms, rgba, bgra)
+}
+
+/// Inspect the last measured publish receipt from the shared production
+/// virtual camera ring, if any frame has been published.
+pub fn live_recorder_vcam_last_receipt() -> Option<LiveVcamPublishReceipt> {
+    shared_live_vcam_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|st| st.last_receipt.clone())
+}
+
+/// Reset the shared production virtual camera ring (releases buffers on demand).
+pub fn reset_live_vcam_ring() {
+    let mut guard = shared_live_vcam_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 // ---------------------------------------------------------------------------
 // The keys
 // ---------------------------------------------------------------------------

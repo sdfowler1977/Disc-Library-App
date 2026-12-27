@@ -2058,7 +2058,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
-            Rule::Choice(&["vbr", "cbr", "cqp"]),
+            Rule::Choice(&["vbr", "vbr_2pass", "cbr", "crf", "cqp"]),
             PROFESSIONAL_ONLY,
             2,
         ),
@@ -4247,6 +4247,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "dvd_remote",
+        "DVD or Blu-ray virtual remote and live playback engine. Accepts directories, ISO/IMG images, or optical drives; supports inspect, status, press, jump, keymap, frame export, and native remote window control.",
+        r#"{"contract_version":2}"#,
+    ),
+    (
         "vhs_calibration",
         "Tape calibration (source, output, size, levels, setup, border, chroma, delay limit, reference, crop border)",
         r#"{}"#,
@@ -4292,6 +4297,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
 ];
+
+pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
@@ -4383,7 +4390,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "time_remap.audio_sync_offset_ms", "Audio sync offset in milliseconds", ValueType::Int, Unit::Milliseconds,
-        SettingValue::Int(0), Rule::BoundedInt { min: -60_000, max: 60_000 }, BOTH_MODES, 2,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_max_offset_ms", "Maximum allowed audio sync offset in milliseconds (uncapped when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync_horizon_ms", "Automatic audio resync search horizon in milliseconds (full overlap when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(5000), Rule::NonNegative, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "time_remap.container", "Video output container", ValueType::Text, Unit::Choice,
@@ -4549,6 +4564,60 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, value) in [
+        (
+            "dvd_remote.auto_skip_warnings",
+            "Skip the disc structure warnings the virtual remote reports",
+            false,
+        ),
+        (
+            "dvd_remote.resume_last_position",
+            "Resume the last playback position when the virtual remote reopens a disc",
+            false,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in [
+        (
+            "dvd_remote.default_audio_language",
+            "Default audio language the virtual remote selects when a title starts",
+        ),
+        (
+            "dvd_remote.default_subtitle_language",
+            "Default subtitle language the virtual remote selects when a title starts",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "dvd_remote.repeat_delay_ms",
+        "Repeat delay of the virtual remote in milliseconds",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The caption conform runs on exact rational frame rates named by label;
     // the captions operation validates the label against the standards it
     // knows and refuses one it cannot conform to.
@@ -5227,6 +5296,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_proxy",
                 "prores_lt",
                 "prores_422",
+                "prores_422_hq",
                 "prores_hq",
                 "ffv1",
                 "mjpeg",
@@ -5603,6 +5673,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("broadcast_capture.write_tags", "Write playback tags on recorded radio tracks and podcast episodes", true),
         ("broadcast_capture.track_sheet", "Write track-sheet metadata alongside split radio captures", true),
         ("broadcast_capture.deduplicate", "Deduplicate wish-list matches and podcast downloads", true),
+        ("stream.scheduler_enabled", "Background stream recording scheduler", true),
+        ("stream.podcast_auto_sync", "Auto-download subscribed podcast episodes", true),
+        ("stream.wishlist_auto_match", "Auto-fulfill radio and podcast capture wishlist", true),
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
@@ -5613,6 +5686,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("audio.auto_sync_enabled", "Waveform auto-sync against reference file", false),
         ("capture.auto_grab", "Find the playing window or game", false),
         ("capture.auto_crop", "Remove black bars on every edge", false),
         ("capture.auto_upscale", "Improve picture size without shrinking it", false),
@@ -5678,6 +5752,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("broadcast_capture.duration_seconds", "Default timed radio recording duration", 60, Unit::Seconds, Rule::Positive),
         ("broadcast_capture.max_episodes", "Default maximum podcast episodes per sync", 10, Unit::Count, Rule::Positive),
         ("broadcast_capture.poll_interval_ms", "Unattended schedule runner poll interval", 1000, Unit::Milliseconds, Rule::Positive),
+        ("stream.scheduler_poll_secs", "Stream scheduler poll interval", 15, Unit::Seconds, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5786,6 +5861,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.sync_reference_path", "Waveform auto-sync reference media path", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
@@ -6021,6 +6097,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key.starts_with("disc.")
+        || key == "dvd_remote"
+        || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")

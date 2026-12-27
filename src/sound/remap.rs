@@ -21,7 +21,7 @@ use crate::legacy_footage::{
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
     ac3,
-    audio_sync::gcc_phat_lag,
+    audio_sync::try_gcc_phat_lag,
     compute::{parallel_map, ComputeTopology},
     h264::{
         estimate_yuv420p_frame_complexity, H264EncoderConfig, RateControlMode, RealH264Encoder,
@@ -411,6 +411,8 @@ struct Options {
     audio_mode: AudioStretchMode,
     audio_resync: AudioResyncMode,
     audio_sync_offset_ms: i64,
+    audio_sync_max_offset_ms: u64,
+    audio_resync_horizon_ms: u64,
     sync_reference: Option<String>,
     audio_bitrate_kbps: Option<u32>,
     audio_bit_depth: Option<u16>,
@@ -507,13 +509,15 @@ fn parse_target_fps_value(value: &Value) -> Result<Option<(u32, u32)>, String> {
         return Ok(None);
     }
     if let Some(num) = value.as_f64() {
-        if !num.is_finite() || num < 0.0 || num > 1000.0 {
-            return Err("Invalid target_fps: must be finite and within 0..=1000".into());
+        if !num.is_finite() || num < 0.0 {
+            return Err("Invalid target_fps: must be a finite non-negative frame rate".into());
         }
         if num == 0.0 {
             return Ok(None);
         }
-        return Ok(Some(rational_fps_from_f64(num)?));
+        let ratio = rational_fps_from_f64(num)?;
+        FrameRate::new(ratio)?;
+        return Ok(Some(ratio));
     }
     if let Some(raw) = value.as_str() {
         let trimmed = raw.trim();
@@ -532,18 +536,22 @@ fn parse_target_fps_value(value: &Value) -> Result<Option<(u32, u32)>, String> {
                 .trim()
                 .parse()
                 .map_err(|_| "Invalid target_fps rational denominator")?;
-            if n == 0 || d == 0 || f64::from(n) / f64::from(d) > 1000.0 {
+            if n == 0 || d == 0 {
                 return Err("Invalid target_fps rational rate".into());
             }
-            return Ok(Some(reduce_ratio(n, d)));
+            let ratio = reduce_ratio(n, d);
+            FrameRate::new(ratio)?;
+            return Ok(Some(ratio));
         }
         let parsed: f64 = trimmed
             .parse()
             .map_err(|_| "Invalid target_fps: expected positive number or N/D rational")?;
-        if !parsed.is_finite() || parsed <= 0.0 || parsed > 1000.0 {
-            return Err("Invalid target_fps: must be positive and <= 1000".into());
+        if !parsed.is_finite() || parsed <= 0.0 {
+            return Err("Invalid target_fps: must be a positive finite frame rate".into());
         }
-        return Ok(Some(rational_fps_from_f64(parsed)?));
+        let ratio = rational_fps_from_f64(parsed)?;
+        FrameRate::new(ratio)?;
+        return Ok(Some(ratio));
     }
     Err("Invalid target_fps".into())
 }
@@ -563,6 +571,9 @@ fn reduce_ratio(mut num: u32, mut den: u32) -> (u32, u32) {
 }
 
 fn rational_fps_from_f64(fps: f64) -> Result<(u32, u32), String> {
+    if !fps.is_finite() || fps <= 0.0 || fps > 1_000_000_000.0 {
+        return Err("Invalid frame rate for the nanosecond presentation clock".into());
+    }
     for &(approx, num, den) in &[
         (23.976, 24_000u32, 1001u32),
         (29.97, 30_000u32, 1001u32),
@@ -575,14 +586,19 @@ fn rational_fps_from_f64(fps: f64) -> Result<(u32, u32), String> {
         }
     }
     let rounded = fps.round();
-    if (fps - rounded).abs() < 1e-4 && rounded >= 1.0 && rounded <= 1000.0 {
+    if (fps - rounded).abs() < 1e-4 && rounded >= 1.0 && rounded <= 1_000_000_000.0 {
         return Ok((rounded as u32, 1));
     }
-    let scaled = (fps * 1000.0).round();
-    if !scaled.is_finite() || scaled < 1.0 || scaled > f64::from(u32::MAX) {
-        return Err("target_fps overflows rational clock".into());
+    for scale in [1_000u32, 100, 10, 1, 1_000_000] {
+        let scaled = (fps * f64::from(scale)).round();
+        if scaled.is_finite() && scaled >= 1.0 && scaled <= f64::from(u32::MAX) {
+            let ratio = reduce_ratio(scaled as u32, scale);
+            if FrameRate::new(ratio).is_ok() {
+                return Ok(ratio);
+            }
+        }
     }
-    Ok(reduce_ratio(scaled as u32, 1000))
+    Err("target_fps overflows rational clock".into())
 }
 
 impl Options {
@@ -622,6 +638,8 @@ impl Options {
                 | "audio_mode"
                 | "audio_resync"
                 | "audio_sync_offset_ms"
+                | "audio_sync_max_offset_ms"
+                | "audio_resync_horizon_ms"
                 | "sync_reference"
                 | "audio_bitrate_kbps"
                 | "audio_bit_depth"
@@ -810,6 +828,28 @@ impl Options {
             None => AudioResyncMode::Exact,
             Some(v) => AudioResyncMode::parse(v.as_str().ok_or("Invalid audio_resync")?)?,
         };
+        let audio_sync_max_offset_ms = match fields.get("audio_sync_max_offset_ms") {
+            None => 0u64,
+            Some(v) => v
+                .as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64)
+                        .map(|f| f as u64)
+                })
+                .ok_or("Invalid audio_sync_max_offset_ms")?,
+        };
+        let audio_resync_horizon_ms = match fields.get("audio_resync_horizon_ms") {
+            None => 5_000u64,
+            Some(v) => v
+                .as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64)
+                        .map(|f| f as u64)
+                })
+                .ok_or("Invalid audio_resync_horizon_ms")?,
+        };
         let audio_sync_offset_ms = match fields.get("audio_sync_offset_ms") {
             None => 0i64,
             Some(v) => {
@@ -817,12 +857,17 @@ impl Options {
                     .as_i64()
                     .or_else(|| {
                         v.as_f64()
-                            .filter(|f| f.is_finite() && f.fract() == 0.0)
+                            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
                             .map(|f| f as i64)
                     })
                     .ok_or("Invalid audio_sync_offset_ms")?;
-                if !(-60_000..=60_000).contains(&ms) {
-                    return Err("audio_sync_offset_ms must be within -60000..=60000 ms".into());
+                if ms == i64::MIN {
+                    return Err("audio_sync_offset_ms overflows signed millisecond range".into());
+                }
+                if audio_sync_max_offset_ms > 0 && ms.unsigned_abs() > audio_sync_max_offset_ms {
+                    return Err(format!(
+                        "audio_sync_offset_ms ({ms} ms) exceeds configured audio_sync_max_offset_ms ({audio_sync_max_offset_ms} ms)"
+                    ));
                 }
                 ms
             }
@@ -1123,6 +1168,8 @@ impl Options {
             audio_mode,
             audio_resync,
             audio_sync_offset_ms,
+            audio_sync_max_offset_ms,
+            audio_resync_horizon_ms,
             sync_reference,
             audio_bitrate_kbps,
             audio_bit_depth,
@@ -2240,26 +2287,29 @@ impl SpooledAudioTrack {
     fn create_from_samples(track: &Soundtrack, offset_ms: i64) -> Result<Self, String> {
         let (mut spool, mut writer) = Self::begin(track)?;
         let ch = spool.meta.channels;
-        let shift_frames = if offset_ms != 0 && track.sample_rate > 0 {
-            ((offset_ms.unsigned_abs() * u64::from(track.sample_rate) + 500) / 1000) as usize
-        } else {
-            0
-        };
+        let shift_frames = sync_shift_frames(offset_ms, track.sample_rate)?;
         let mut written_samples = 0usize;
         if offset_ms > 0 && shift_frames > 0 {
             let silence = vec![0u8; 4096 * 4];
-            let mut rem_samples = shift_frames * ch;
+            let mut rem_samples = shift_frames
+                .checked_mul(ch)
+                .ok_or("Audio sync shift sample count overflow")?;
             while rem_samples > 0 {
                 let n = rem_samples.min(4096);
                 writer
                     .write_all(&silence[..n * 4])
                     .map_err(|e| format!("Cannot write audio spool silence: {e}"))?;
-                written_samples += n;
+                written_samples = written_samples
+                    .checked_add(n)
+                    .ok_or("Audio spool sample count overflow")?;
                 rem_samples -= n;
             }
         }
         let start_idx = if offset_ms < 0 && shift_frames > 0 {
-            (shift_frames * ch).min(track.samples.len().saturating_sub(ch))
+            shift_frames
+                .checked_mul(ch)
+                .unwrap_or(usize::MAX)
+                .min(track.samples.len().saturating_sub(ch))
         } else {
             0
         };
@@ -2297,11 +2347,7 @@ impl SpooledAudioTrack {
         }
         let out_frames = frame_count(layout, rate)?;
         let (mut spool, mut writer) = Self::begin(track)?;
-        let shift_frames = if offset_ms != 0 && track.sample_rate > 0 {
-            ((offset_ms.unsigned_abs() * u64::from(track.sample_rate) + 500) / 1000) as usize
-        } else {
-            0
-        };
+        let shift_frames = sync_shift_frames(offset_ms, track.sample_rate)?;
         let mut written_frames = 0usize;
         if offset_ms > 0 && shift_frames > 0 {
             let silence = vec![0u8; 4096 * ch * 4];
@@ -2530,6 +2576,38 @@ fn resample_range(
     Ok(())
 }
 
+fn try_alloc_zeroed<T: Copy + Default>(len: usize, label: &str) -> Result<Vec<T>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| format!("Cannot allocate {label} ({len} elements)"))?;
+    buf.resize(len, T::default());
+    Ok(buf)
+}
+
+fn sync_shift_frames(offset_ms: i64, sample_rate: u32) -> Result<usize, String> {
+    if offset_ms == 0 || sample_rate == 0 {
+        return Ok(0);
+    }
+    let frames_u128 = u128::from(offset_ms.unsigned_abs())
+        .checked_mul(u128::from(sample_rate))
+        .and_then(|n| n.checked_add(500))
+        .map(|n| n / 1000)
+        .ok_or("Audio sync offset overflows sample frame count")?;
+    usize::try_from(frames_u128)
+        .map_err(|_| "Audio sync offset overflows addressable sample count".into())
+}
+
+fn sync_shift_extra_bytes(offset_ms: i64, sample_rate: u32, channels: usize) -> Result<u128, String> {
+    if offset_ms <= 0 || sample_rate == 0 || channels == 0 {
+        return Ok(0);
+    }
+    let frames = sync_shift_frames(offset_ms, sample_rate)?;
+    (frames as u128)
+        .checked_mul(channels as u128)
+        .and_then(|n| n.checked_mul(size_of::<f32>() as u128))
+        .ok_or_else(|| "Audio sync shift byte size overflow".into())
+}
+
 /// Retime a soundtrack within the active R16 memory budget. Checks full working
 /// set BEFORE allocation and batches channels so peak scratch never exceeds
 /// the resident ceiling.
@@ -2560,15 +2638,18 @@ fn soundtrack_with_budget(
         .checked_mul(channels as u128)
         .and_then(|n| n.checked_mul(size_of::<f32>() as u128))
         .ok_or("Audio input duration overflow")?;
-    let out_bytes = (out_frames as u128)
-        .checked_mul(channels as u128)
-        .and_then(|n| n.checked_mul(size_of::<f32>() as u128))
+    let out_samples = out_frames
+        .checked_mul(channels)
+        .ok_or("Audio output duration overflow")?;
+    let out_bytes = (out_samples as u128)
+        .checked_mul(size_of::<f32>() as u128)
         .ok_or("Audio output duration overflow")?;
     let single_ch_scratch = if mode == AudioStretchMode::Resample {
         0u128
     } else {
-        ((in_frames as u128) + (out_frames as u128))
-            .checked_mul(size_of::<f64>() as u128)
+        (in_frames as u128)
+            .checked_add(out_frames as u128)
+            .and_then(|n| n.checked_mul(size_of::<f64>() as u128))
             .ok_or("Audio scratch overflow")?
     };
 
@@ -2586,7 +2667,8 @@ fn soundtrack_with_budget(
 
     if mode == AudioStretchMode::Resample {
         let mut interleaved = Vec::new();
-        interleaved.try_reserve_exact(out_frames.checked_mul(channels).ok_or("Audio output duration overflow")?)
+        interleaved
+            .try_reserve_exact(out_samples)
             .map_err(|_| "Cannot allocate retimed audio samples")?;
         resample_range(&input, layout, 0..out_frames, |s| interleaved.push(s))?;
         input.samples = interleaved;
@@ -2606,22 +2688,26 @@ fn soundtrack_with_budget(
             .clamp(1, channels.min(max_workers))
     };
 
-    let mut interleaved = vec![0.0f32; out_frames * channels];
+    let mut interleaved = try_alloc_zeroed::<f32>(out_samples, "retimed audio samples")?;
     let mut ch_start = 0usize;
     while ch_start < channels {
         let ch_end = (ch_start + batch_channels).min(channels);
         let batch_indices: Vec<usize> = (ch_start..ch_end).collect();
         let (stretched_batch, _) =
             parallel_map(&topology, "time_remap_audio", &batch_indices, |&ch| {
-                let mut plane = Vec::with_capacity(in_frames);
+                let mut plane = Vec::new();
+                plane
+                    .try_reserve_exact(in_frames)
+                    .map_err(|_| "Cannot allocate audio channel scratch buffer".to_string())?;
                 for f in 0..in_frames {
                     plane.push(f64::from(input.samples[f * channels + ch]));
                 }
                 stretch_audio_layout(&plane, rate, layout, out_frames, mode)
+                    .map_err(|e| e.to_string())
             });
         for (offset, plane_res) in stretched_batch.into_iter().enumerate() {
             let ch = ch_start + offset;
-            let plane = plane_res.map_err(|e| e.to_string())?;
+            let plane = plane_res?;
             for (f, &sample) in plane.iter().enumerate() {
                 interleaved[f * channels + ch] = sample as f32;
             }
@@ -2632,14 +2718,22 @@ fn soundtrack_with_budget(
     Ok(input)
 }
 
-fn downsample_mono_2khz(sound: &Soundtrack) -> Vec<f64> {
+fn downsample_mono_2khz(sound: &Soundtrack) -> Result<Vec<f64>, String> {
     if sound.channels == 0 || sound.sample_rate == 0 || sound.frames() == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let in_frames = sound.frames();
-    let out_frames = ((in_frames as u64 * 2000) / u64::from(sound.sample_rate)).max(1) as usize;
+    let out_frames_u128 = (in_frames as u128)
+        .checked_mul(2000)
+        .map(|n| n / u128::from(sound.sample_rate))
+        .ok_or("Audio resync preview length overflow")?
+        .max(1);
+    let out_frames = usize::try_from(out_frames_u128)
+        .map_err(|_| "Audio resync preview exceeds addressable length")?;
     let ratio = f64::from(sound.sample_rate) / 2000.0;
-    let mut out = Vec::with_capacity(out_frames);
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_frames)
+        .map_err(|_| format!("Cannot allocate audio resync preview ({out_frames} samples)"))?;
     for i in 0..out_frames {
         let start = ((i as f64) * ratio).floor() as usize;
         let end = (((i + 1) as f64) * ratio).ceil().min(in_frames as f64) as usize;
@@ -2655,12 +2749,27 @@ fn downsample_mono_2khz(sound: &Soundtrack) -> Vec<f64> {
         }
         out.push(if count > 0 { sum / count as f64 } else { 0.0 });
     }
-    out
+    Ok(out)
+}
+
+fn resync_max_lag_samples(common: usize, horizon_ms: u64) -> usize {
+    let half = (common / 2).max(1);
+    if horizon_ms == 0 {
+        return half;
+    }
+    let horizon_u128 = u128::from(horizon_ms)
+        .saturating_mul(2000)
+        .saturating_add(500)
+        / 1000;
+    usize::try_from(horizon_u128)
+        .unwrap_or(half)
+        .clamp(1, half)
 }
 
 fn compute_resync_offset_ms_from_preview(
     options: &Options,
     primary_2k: Option<&[f64]>,
+    budget_limit: Option<u64>,
 ) -> Result<i64, String> {
     if options.audio_resync == AudioResyncMode::None {
         return Ok(0);
@@ -2673,18 +2782,44 @@ fn compute_resync_offset_ms_from_preview(
                 .audio
                 .first()
                 .ok_or("sync_reference has no audio track")?;
-            let ref_2k = downsample_mono_2khz(ref_track);
+            let ref_2k = downsample_mono_2khz(ref_track)?;
             let common = target_2k.len().min(ref_2k.len());
             if common >= 64 {
-                let max_lag = (common / 2).clamp(1, 2000 * 5);
+                if let Some(limit) = budget_limit {
+                    let fft_len = common
+                        .checked_mul(2)
+                        .and_then(usize::checked_next_power_of_two)
+                        .ok_or("Audio resync FFT size overflow")?
+                        .max(64);
+                    let fft_bytes = (fft_len as u128)
+                        .checked_mul(7)
+                        .and_then(|n| n.checked_mul(size_of::<f64>() as u128))
+                        .ok_or("Audio resync FFT working-set overflow")?;
+                    if fft_bytes > u128::from(limit) {
+                        return Err(format!(
+                            "Audio auto-resync correlation exceeds the current memory budget ({fft_bytes} bytes required, ceiling {limit} bytes)"
+                        ));
+                    }
+                }
+                let max_lag = resync_max_lag_samples(common, options.audio_resync_horizon_ms);
                 let (lag_samples, confidence) =
-                    gcc_phat_lag(&target_2k[..common], &ref_2k[..common], max_lag);
+                    try_gcc_phat_lag(&target_2k[..common], &ref_2k[..common], max_lag)?;
                 if confidence > 1.5 && lag_samples.is_finite() {
                     let measured_ms = (lag_samples * 1000.0 / 2000.0).round() as i64;
-                    total_ms = total_ms.saturating_add(measured_ms);
+                    total_ms = total_ms
+                        .checked_add(measured_ms)
+                        .ok_or("Audio resync total offset overflow")?;
                 }
             }
         }
+    }
+    if options.audio_sync_max_offset_ms > 0
+        && total_ms.unsigned_abs() > options.audio_sync_max_offset_ms
+    {
+        return Err(format!(
+            "Resolved audio sync offset ({total_ms} ms) exceeds configured audio_sync_max_offset_ms ({} ms)",
+            options.audio_sync_max_offset_ms
+        ));
     }
     Ok(total_ms)
 }
@@ -2692,30 +2827,59 @@ fn compute_resync_offset_ms_from_preview(
 fn compute_resync_offset_ms(
     options: &Options,
     tracks: &[Soundtrack],
+    budget_limit: Option<u64>,
 ) -> Result<i64, String> {
-    let preview = tracks.first().map(downsample_mono_2khz);
-    compute_resync_offset_ms_from_preview(options, preview.as_deref())
+    let preview = tracks.first().map(downsample_mono_2khz).transpose()?;
+    compute_resync_offset_ms_from_preview(options, preview.as_deref(), budget_limit)
 }
 
-fn apply_audio_sync_shift(mut track: Soundtrack, offset_ms: i64) -> Soundtrack {
+fn apply_audio_sync_shift(
+    mut track: Soundtrack,
+    offset_ms: i64,
+    budget_limit: Option<u64>,
+) -> Result<Soundtrack, String> {
     if offset_ms == 0 || track.channels == 0 || track.sample_rate == 0 {
-        return track;
+        return Ok(track);
     }
     let ch = track.channels;
-    let shift_frames =
-        ((offset_ms.unsigned_abs() * u64::from(track.sample_rate) + 500) / 1000) as usize;
+    let shift_frames = sync_shift_frames(offset_ms, track.sample_rate)?;
     if shift_frames == 0 {
-        return track;
+        return Ok(track);
     }
     if offset_ms > 0 {
-        let mut shifted = vec![0.0f32; shift_frames * ch + track.samples.len()];
-        shifted[shift_frames * ch..].copy_from_slice(&track.samples);
+        let shift_samples = shift_frames
+            .checked_mul(ch)
+            .ok_or("Audio sync shift sample count overflow")?;
+        let total_samples = shift_samples
+            .checked_add(track.samples.len())
+            .ok_or("Audio sync shifted sample count overflow")?;
+        let old_bytes = (track.samples.len() as u128)
+            .checked_mul(size_of::<f32>() as u128)
+            .ok_or("Audio input byte size overflow")?;
+        let new_bytes = (total_samples as u128)
+            .checked_mul(size_of::<f32>() as u128)
+            .ok_or("Audio sync shifted byte size overflow")?;
+        let peak_bytes = old_bytes
+            .checked_add(new_bytes)
+            .ok_or("Audio sync peak byte size overflow")?;
+        if let Some(limit) = budget_limit {
+            if peak_bytes > u128::from(limit) {
+                return Err(format!(
+                    "Audio sync shift exceeds the current memory budget ({peak_bytes} bytes required, ceiling {limit} bytes)"
+                ));
+            }
+        }
+        let mut shifted = try_alloc_zeroed::<f32>(total_samples, "sync-shifted audio samples")?;
+        shifted[shift_samples..].copy_from_slice(&track.samples);
         track.samples = shifted;
     } else {
-        let drop_samples = (shift_frames * ch).min(track.samples.len().saturating_sub(ch));
+        let drop_samples = shift_frames
+            .checked_mul(ch)
+            .unwrap_or(usize::MAX)
+            .min(track.samples.len().saturating_sub(ch));
         track.samples.drain(..drop_samples);
     }
-    track
+    Ok(track)
 }
 
 pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
@@ -2723,13 +2887,39 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
     let options = Options::parse(x.as_object().ok_or("Expected a JSON object")?)?;
     let layout = options.layout(input.duration())?;
     let topology = resolve_topology(options.accelerator);
+    let is_yolo = topology.memory.policy == MemoryPolicy::Yolo;
+    let ceiling = u128::from(topology.memory.resident_ceiling_bytes);
+    let budget_limit = if is_yolo {
+        None
+    } else {
+        Some(topology.memory.resident_ceiling_bytes)
+    };
     let in_bytes = (input.samples.len() * size_of::<f32>()) as u64;
     let in_frames = input.frames();
     let out_frames = frame_count(&layout, f64::from(input.sample_rate))?;
+    let out_samples = out_frames
+        .checked_mul(input.channels)
+        .ok_or("Audio output duration overflow")?;
+    let pre_shift_out_bytes = (out_samples as u128)
+        .checked_mul(size_of::<f32>() as u128)
+        .ok_or("Audio output byte size overflow")?;
+    if options.audio_resync != AudioResyncMode::None && options.audio_sync_offset_ms > 0 {
+        let shift_extra =
+            sync_shift_extra_bytes(options.audio_sync_offset_ms, input.sample_rate, input.channels)?;
+        let shift_peak = pre_shift_out_bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(shift_extra))
+            .ok_or("Audio sync shift working-set overflow")?;
+        if !is_yolo && shift_peak > ceiling {
+            return Err(format!(
+                "Audio sync shift exceeds the current memory budget ({shift_peak} bytes required, ceiling {ceiling} bytes)"
+            ));
+        }
+    }
     let single_ch_scratch = ((in_frames + out_frames) * size_of::<f64>()) as u64;
     let mut retimed = soundtrack(input, &layout, options.audio_mode, options.accelerator)?;
-    let offset_ms = compute_resync_offset_ms(&options, std::slice::from_ref(&retimed))?;
-    retimed = apply_audio_sync_shift(retimed, offset_ms);
+    let offset_ms = compute_resync_offset_ms(&options, std::slice::from_ref(&retimed), budget_limit)?;
+    retimed = apply_audio_sync_shift(retimed, offset_ms, budget_limit)?;
     let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
     let measured_peak = in_bytes
         .saturating_add(out_bytes)
@@ -4158,6 +4348,14 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         0
     };
     let dur_scale = timeline.layout.output_duration() / timeline.source_duration;
+    let sync_shift_scale = if options.audio_resync != AudioResyncMode::None
+        && options.audio_sync_offset_ms > 0
+        && timeline.source_duration > 0.0
+    {
+        (options.audio_sync_offset_ms as f64 / 1000.0) / timeline.source_duration
+    } else {
+        0.0
+    };
     let est_retimed_audio_per_track: Vec<u128> = if !header.audio_track_estimated_bytes.is_empty() {
         header
             .audio_track_estimated_bytes
@@ -4171,7 +4369,29 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     } else {
         Vec::new()
     };
-    let total_resident_audio_est: u128 = est_retimed_audio_per_track.iter().copied().sum();
+    let est_sync_extra_per_track: Vec<u128> = if sync_shift_scale > 0.0 {
+        if !header.audio_track_estimated_bytes.is_empty() {
+            header
+                .audio_track_estimated_bytes
+                .iter()
+                .map(|&b| ((b as f64) * sync_shift_scale).ceil() as u128)
+                .collect()
+        } else if header.audio_tracks > 0 && header.estimated_audio_bytes > 0 {
+            let per = ((header.estimated_audio_bytes as f64 / header.audio_tracks as f64)
+                * sync_shift_scale)
+                .ceil() as u128;
+            vec![per; header.audio_tracks]
+        } else {
+            Vec::new()
+        }
+    } else {
+        vec![0u128; est_retimed_audio_per_track.len()]
+    };
+    let total_resident_audio_est: u128 = est_retimed_audio_per_track
+        .iter()
+        .zip(est_sync_extra_per_track.iter())
+        .map(|(&out_b, &extra_b)| out_b.saturating_add(extra_b))
+        .sum();
     let mut in_memory_audio_build_peak = 0u128;
     let mut max_single_track_spool_phase = 0u128;
     let mut running_prev_tracks = 0u128;
@@ -4208,6 +4428,21 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
             in_memory_audio_build_peak.max(running_prev_tracks.saturating_add(single_track_in_mem));
         max_single_track_spool_phase = max_single_track_spool_phase.max(single_track_spool);
         running_prev_tracks = running_prev_tracks.saturating_add(out_b);
+    }
+    if sync_shift_scale > 0.0 {
+        let mut shifted_so_far = running_prev_tracks;
+        for (&out_b, &extra_b) in est_retimed_audio_per_track
+            .iter()
+            .zip(est_sync_extra_per_track.iter())
+        {
+            // During positive sync shift, both the unshifted track and its
+            // newly allocated shifted copy coexist transiently in RAM.
+            let transient_peak = shifted_so_far
+                .saturating_add(out_b)
+                .saturating_add(extra_b);
+            in_memory_audio_build_peak = in_memory_audio_build_peak.max(transient_peak);
+            shifted_so_far = shifted_so_far.saturating_add(extra_b);
+        }
     }
 
     // 2. Pre-decode R16 budget check, audio residency decision, & chunk sizing.
@@ -4461,7 +4696,11 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 let effective_sync = match sync_ms_resolved {
                     Some(ms) => ms,
                     None => {
-                        let ms = compute_resync_offset_ms_from_preview(&options, None)?;
+                        let ms = compute_resync_offset_ms_from_preview(
+                            &options,
+                            None,
+                            track_budget_opt,
+                        )?;
                         sync_ms_resolved = Some(ms);
                         ms
                     }
@@ -4496,8 +4735,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 let effective_sync = match sync_ms_resolved {
                     Some(ms) => ms,
                     None => {
-                        let preview = downsample_mono_2khz(&retimed);
-                        let ms = compute_resync_offset_ms_from_preview(&options, Some(&preview))?;
+                        let preview = downsample_mono_2khz(&retimed)?;
+                        let ms = compute_resync_offset_ms_from_preview(
+                            &options,
+                            Some(&preview),
+                            track_budget_opt.map(|b| b.saturating_sub(out_bytes)),
+                        )?;
                         sync_ms_resolved = Some(ms);
                         ms
                     }
@@ -4553,21 +4796,85 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
             tracks.push(retimed);
         }
-        let effective_sync_ms = compute_resync_offset_ms(&options, &tracks)?;
+        let effective_sync_ms = compute_resync_offset_ms(
+            &options,
+            &tracks,
+            track_budget_opt.map(|b| b.saturating_sub(cumulative_audio_bytes)),
+        )?;
         if effective_sync_ms != 0 {
             let prev_bytes = cumulative_audio_bytes;
-            tracks = tracks
-                .into_iter()
-                .map(|track| apply_audio_sync_shift(track, effective_sync_ms))
-                .collect();
-            let new_bytes: u64 = tracks
-                .iter()
-                .map(|s| (s.samples.len() * size_of::<f32>()) as u64)
-                .sum();
-            telemetry.working_set.free(prev_bytes);
-            telemetry.working_set.alloc(new_bytes);
+            let mut shift_peak_bytes = u128::from(cumulative_audio_bytes);
+            let mut shifted_total_bytes = u128::from(cumulative_audio_bytes);
+            if effective_sync_ms > 0 {
+                for track in &tracks {
+                    let old_b = (track.samples.len() as u128)
+                        .checked_mul(size_of::<f32>() as u128)
+                        .ok_or("Audio track byte size overflow")?;
+                    let extra_b = sync_shift_extra_bytes(
+                        effective_sync_ms,
+                        track.sample_rate,
+                        track.channels,
+                    )?;
+                    let new_b = old_b
+                        .checked_add(extra_b)
+                        .ok_or("Audio sync shifted byte size overflow")?;
+                    shift_peak_bytes = shift_peak_bytes.max(
+                        shifted_total_bytes
+                            .checked_add(new_b)
+                            .ok_or("Audio sync peak byte size overflow")?,
+                    );
+                    shifted_total_bytes = shifted_total_bytes
+                        .checked_add(extra_b)
+                        .ok_or("Audio sync total byte size overflow")?;
+                }
+            }
+            if !is_yolo && track_budget_opt.is_some_and(|b| shift_peak_bytes > u128::from(b)) {
+                if header.supports_streaming {
+                    let mut spooled = Vec::with_capacity(tracks.len());
+                    for track in tracks {
+                        let spool =
+                            SpooledAudioTrack::create_from_samples(&track, effective_sync_ms)?;
+                        spooled.push(spool);
+                    }
+                    telemetry.working_set.free(prev_bytes);
+                    RetimedAudioStore::DiskSpool(spooled)
+                } else {
+                    return Err(format!(
+                        "Audio sync shift exceeds the current memory budget ({shift_peak_bytes} bytes required, ceiling {ceiling} bytes)"
+                    ));
+                }
+            } else {
+                let mut shifted_tracks = Vec::with_capacity(tracks.len());
+                let mut running_bytes = u128::from(cumulative_audio_bytes);
+                for track in tracks {
+                    let old_b = (track.samples.len() as u128)
+                        .checked_mul(size_of::<f32>() as u128)
+                        .ok_or("Audio track byte size overflow")?;
+                    let other_bytes = running_bytes.saturating_sub(old_b);
+                    let per_track_budget = track_budget_opt.map(|b| {
+                        u128::from(b)
+                            .saturating_sub(other_bytes)
+                            .min(u128::from(u64::MAX)) as u64
+                    });
+                    let shifted =
+                        apply_audio_sync_shift(track, effective_sync_ms, per_track_budget)?;
+                    let new_b = (shifted.samples.len() as u128)
+                        .checked_mul(size_of::<f32>() as u128)
+                        .ok_or("Audio sync shifted byte size overflow")?;
+                    running_bytes = other_bytes.saturating_add(new_b);
+                    shifted_tracks.push(shifted);
+                }
+                let new_bytes: u64 = shifted_tracks
+                    .iter()
+                    .map(|s| (s.samples.len() * size_of::<f32>()) as u64)
+                    .sum();
+                telemetry.working_set.free(prev_bytes);
+                telemetry.working_set.alloc(new_bytes);
+                RetimedAudioStore::Memory(shifted_tracks)
+            }
+        } else {
+            RetimedAudioStore::Memory(tracks)
         }
-        RetimedAudioStore::Memory(tracks)
     };
     if header.audio_tracks > 0 {
         telemetry

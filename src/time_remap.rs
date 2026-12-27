@@ -2959,15 +2959,22 @@ pub fn plan_stretch(
     if input.len() < frame {
         return Err(invalid("the source is shorter than one frame"));
     }
-    let output_samples = (input.len() as f64 * ratio).round() as usize;
+    let exact_output = (input.len() as f64 * ratio).round();
+    if !exact_output.is_finite() || exact_output < 0.0 || exact_output >= usize::MAX as f64 {
+        return Err(invalid("the stretched audio length overflows addressable samples"));
+    }
+    let output_samples = exact_output as usize;
     let hop = frame / 2;
     let count = if output_samples == 0 {
         0
     } else {
-        (output_samples + hop - 1) / hop
+        output_samples.div_ceil(hop)
     };
     let last_source = input.len() - frame;
-    let mut frames = Vec::with_capacity(count);
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(count)
+        .map_err(|_| invalid("cannot allocate the audio stretch plan"))?;
     let mut previous: Option<usize> = None;
     for index in 0..count {
         let output_offset = index * hop;
@@ -3032,8 +3039,20 @@ fn match_score(input: &[f64], continuation: usize, candidate: usize, hop: usize)
 
 /// The stretched audio, laid out from the plan.
 pub fn synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Vec<f64> {
-    let mut output = vec![0.0; plan.output_samples];
-    let mut weight = vec![0.0; plan.output_samples];
+    try_synthesize_stretch(input, plan).expect("stretch output allocation")
+}
+
+fn try_alloc_f64(len: usize, value: f64, what: &str) -> Result<Vec<f64>, TimeRemapError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| invalid(&format!("cannot allocate {what}")))?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+fn try_synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Result<Vec<f64>, TimeRemapError> {
+    let mut output = try_alloc_f64(plan.output_samples, 0.0, "the WSOLA output buffer")?;
+    let mut weight = try_alloc_f64(plan.output_samples, 0.0, "the WSOLA weight buffer")?;
     for frame in plan.frames() {
         let window = hann(frame.length);
         for index in 0..frame.length {
@@ -3053,7 +3072,7 @@ pub fn synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Vec<f64> {
             *value /= weight[index];
         }
     }
-    output
+    Ok(output)
 }
 
 /// The window that lays one frame over the next, matched at the ends.
@@ -3405,20 +3424,22 @@ fn resample_segment(
     seg_src: &[f64],
     seg_out_len: usize,
     profile: SpeedProfile,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, TimeRemapError> {
     if seg_out_len == 0 || seg_src.is_empty() {
-        return vec![0.0; seg_out_len];
+        return try_alloc_f64(seg_out_len, 0.0, "the resampled audio segment");
     }
     let mean = profile.mean();
     let last_src = (seg_src.len() - 1) as f64;
     let denom = seg_out_len.max(1) as f64;
-    let mut out = Vec::with_capacity(seg_out_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(seg_out_len)
+        .map_err(|_| invalid("cannot allocate the resampled audio segment"))?;
     for idx in 0..seg_out_len {
         let share = (idx as f64 / denom).clamp(0.0, 1.0);
         let place = profile.place_at_share(share, mean);
         out.push(sample_linear(seg_src, place * last_src));
     }
-    out
+    Ok(out)
 }
 
 /// Pitch-preserving phase vocoder operating along any `SpeedProfile`
@@ -3430,22 +3451,26 @@ fn synthesize_phase_profile(
     seg_src: &[f64],
     seg_out_len: usize,
     profile: SpeedProfile,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, TimeRemapError> {
     if seg_out_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if seg_src.is_empty() {
-        return vec![0.0; seg_out_len];
+        return try_alloc_f64(seg_out_len, 0.0, "the phase vocoder output buffer");
     }
     if let [sample] = seg_src {
-        return vec![*sample; seg_out_len];
+        return try_alloc_f64(seg_out_len, *sample, "the phase vocoder output buffer");
     }
     let mean = profile.mean();
     if matches!(profile, SpeedProfile::Constant(speed) if (speed - 1.0).abs() < 1e-9)
         && seg_out_len == seg_src.len()
         && seg_src.len() >= 16
     {
-        return seg_src.to_vec();
+        let mut out = Vec::new();
+        out.try_reserve_exact(seg_src.len())
+            .map_err(|_| invalid("cannot allocate the phase vocoder output buffer"))?;
+        out.extend_from_slice(seg_src);
+        return Ok(out);
     }
 
     let plan = WindowPlan::for_segment(seg_src.len(), seg_out_len, profile.slowest());
@@ -3456,8 +3481,8 @@ fn synthesize_phase_profile(
     let synthesis_hop = plan.synthesis_hop;
     let half = length / 2;
     let window = hann(length);
-    let mut output = vec![0.0f64; seg_out_len];
-    let mut weight = vec![0.0f64; seg_out_len];
+    let mut output = try_alloc_f64(seg_out_len, 0.0, "the phase vocoder output buffer")?;
+    let mut weight = try_alloc_f64(seg_out_len, 0.0, "the phase vocoder weight buffer")?;
     let mut real = vec![0.0f64; length];
     let mut imaginary = vec![0.0f64; length];
     let mut rebuilt_real = vec![0.0f64; length];
@@ -3541,7 +3566,7 @@ fn synthesize_phase_profile(
             output[i] /= weight[i];
         }
     }
-    output
+    Ok(output)
 }
 
 /// Pitch-preserving WSOLA time-stretch along any `SpeedProfile`.
@@ -3549,9 +3574,9 @@ fn synthesize_wsola_profile(
     seg_src: &[f64],
     seg_out_len: usize,
     profile: SpeedProfile,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, TimeRemapError> {
     if seg_out_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let frame = choose_fft_frame(seg_src.len(), seg_out_len);
     if seg_src.len() < frame || frame < 16 || seg_out_len < frame {
@@ -3561,23 +3586,35 @@ fn synthesize_wsola_profile(
     if matches!(profile, SpeedProfile::Constant(speed) if (speed - 1.0).abs() < 1e-9)
         && seg_out_len == seg_src.len()
     {
-        return seg_src.to_vec();
+        let mut out = Vec::new();
+        out.try_reserve_exact(seg_src.len())
+            .map_err(|_| invalid("cannot allocate the WSOLA output buffer"))?;
+        out.extend_from_slice(seg_src);
+        return Ok(out);
     }
     if let SpeedProfile::Constant(_) = profile {
         let ratio = seg_out_len as f64 / seg_src.len() as f64;
         let search = (frame / 4).max(16);
         if let Ok(plan) = plan_stretch(seg_src, ratio, frame, search) {
-            let mut stretched = synthesize_stretch(seg_src, &plan);
+            let mut stretched = try_synthesize_stretch(seg_src, &plan)?;
+            if seg_out_len > stretched.len() {
+                stretched
+                    .try_reserve_exact(seg_out_len - stretched.len())
+                    .map_err(|_| invalid("cannot resize the WSOLA output buffer"))?;
+            }
             stretched.resize(seg_out_len, 0.0);
-            return stretched;
+            return Ok(stretched);
         }
     }
     // Curve-guided WSOLA for Linear / Bezier ramps.
     let hop = frame / 2;
     let search = (frame / 4).max(16);
     let last_source = seg_src.len() - frame;
-    let count = (seg_out_len + hop - 1) / hop;
-    let mut frames = Vec::with_capacity(count);
+    let count = seg_out_len.div_ceil(hop);
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(count)
+        .map_err(|_| invalid("cannot allocate the curve WSOLA frame plan"))?;
     let mut previous: Option<usize> = None;
     for index in 0..count {
         let output_offset = index * hop;
@@ -3615,7 +3652,7 @@ fn synthesize_wsola_profile(
         output_samples: seg_out_len,
         ratio: seg_out_len as f64 / seg_src.len() as f64,
     };
-    synthesize_stretch(seg_src, &plan)
+    try_synthesize_stretch(seg_src, &plan)
 }
 
 /// The phase renderer keeps the special timeline cases explicit. Short play
@@ -3629,12 +3666,16 @@ enum PhaseSegment<'a> {
 }
 
 impl PhaseSegment<'_> {
-    fn render(self, output_len: usize) -> Vec<f64> {
+    fn render(self, output_len: usize) -> Result<Vec<f64>, TimeRemapError> {
         match self {
-            Self::Empty => Vec::new(),
-            Self::Frozen => vec![0.0; output_len],
+            Self::Empty => Ok(Vec::new()),
+            Self::Frozen => try_alloc_f64(output_len, 0.0, "the frozen audio segment"),
             Self::Short(samples, direction, profile) => {
-                let mut ordered = samples.to_vec();
+                let mut ordered = Vec::new();
+                ordered
+                    .try_reserve_exact(samples.len())
+                    .map_err(|_| invalid("cannot allocate the short phase segment buffer"))?;
+                ordered.extend_from_slice(samples);
                 if direction == Direction::Reverse {
                     ordered.reverse();
                 }
@@ -3644,7 +3685,11 @@ impl PhaseSegment<'_> {
                 synthesize_phase_profile(samples, output_len, profile)
             }
             Self::Reverse(samples, profile) => {
-                let ordered: Vec<_> = samples.iter().rev().copied().collect();
+                let mut ordered = Vec::new();
+                ordered
+                    .try_reserve_exact(samples.len())
+                    .map_err(|_| invalid("cannot allocate the reversed phase segment buffer"))?;
+                ordered.extend(samples.iter().rev().copied());
                 synthesize_phase_profile(&ordered, output_len, profile)
             }
         }
@@ -3691,7 +3736,9 @@ pub fn stretch_audio_layout(
     }
     let last = (input.len() - 1) as f64;
     if mode == AudioStretchMode::Resample {
-        let mut out = Vec::with_capacity(output_frames);
+        let mut out = Vec::new();
+        out.try_reserve_exact(output_frames)
+            .map_err(|_| invalid("cannot allocate the resampled audio track"))?;
         for idx in 0..output_frames {
             let moment = layout
                 .source_at(idx as f64 / sample_rate)
@@ -3706,7 +3753,7 @@ pub fn stretch_audio_layout(
         return Ok(out);
     }
 
-    let mut out = vec![0.0f64; output_frames];
+    let mut out = try_alloc_f64(output_frames, 0.0, "the stretched audio track")?;
     let pieces = layout.layout_segments();
     let piece_count = pieces.len();
     for (piece_idx, (base, length, segment)) in pieces.into_iter().enumerate() {
@@ -3726,8 +3773,8 @@ pub fn stretch_audio_layout(
             RampSegment::Hold { .. } => {
                 // Freeze-frame hold: clean silence across the held duration.
                 if mode == AudioStretchMode::Phase {
-                    out[out_start..out_end]
-                        .copy_from_slice(&PhaseSegment::Frozen.render(seg_out_len));
+                    let frozen = PhaseSegment::Frozen.render(seg_out_len)?;
+                    out[out_start..out_end].copy_from_slice(&frozen);
                 } else {
                     out[out_start..out_end].fill(0.0);
                 }
@@ -3745,14 +3792,18 @@ pub fn stretch_audio_layout(
                 let mut rendered = match mode {
                     AudioStretchMode::Phase => {
                         let segment = PhaseSegment::play(seg_src, seg_out_len, direction, profile);
-                        segment.render(seg_out_len)
+                        segment.render(seg_out_len)?
                     }
                     AudioStretchMode::Wsola => {
-                        let mut seg_src = seg_src.to_vec();
+                        let mut seg_buf = Vec::new();
+                        seg_buf
+                            .try_reserve_exact(seg_src.len())
+                            .map_err(|_| invalid("cannot allocate the WSOLA source slice"))?;
+                        seg_buf.extend_from_slice(seg_src);
                         if direction == Direction::Reverse {
-                            seg_src.reverse();
+                            seg_buf.reverse();
                         }
-                        synthesize_wsola_profile(&seg_src, seg_out_len, profile)
+                        synthesize_wsola_profile(&seg_buf, seg_out_len, profile)?
                     }
                     AudioStretchMode::Resample => unreachable!(),
                 };
@@ -3803,9 +3854,11 @@ mod phase_profile_tests {
 
     #[test]
     fn phase_profile_handles_empty_short_and_long_segments() {
-        assert!(synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5)).is_empty());
+        assert!(synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5))
+            .unwrap()
+            .is_empty());
         assert_eq!(
-            synthesize_phase_profile(&[], 7, SpeedProfile::Constant(0.5)),
+            synthesize_phase_profile(&[], 7, SpeedProfile::Constant(0.5)).unwrap(),
             vec![0.0; 7]
         );
         for (source_len, output_len, speed) in [
@@ -3819,7 +3872,8 @@ mod phase_profile_tests {
                 .map(|i| ((i + 1) as f64 * 0.17).sin())
                 .collect();
             let result =
-                synthesize_phase_profile(&source, output_len, SpeedProfile::Constant(speed));
+                synthesize_phase_profile(&source, output_len, SpeedProfile::Constant(speed))
+                    .unwrap();
             assert_eq!(result.len(), output_len);
             assert!(result.iter().all(|value| value.is_finite()));
             assert!(result.iter().any(|value| value.abs() > 1e-8));
@@ -3832,9 +3886,12 @@ mod phase_profile_tests {
         let profile = SpeedProfile::Constant(1.0);
         assert!(PhaseSegment::play(&source, 0, Direction::Forward, profile)
             .render(0)
+            .unwrap()
             .is_empty());
-        assert_eq!(PhaseSegment::Frozen.render(12), vec![0.0; 12]);
-        let reverse = PhaseSegment::play(&source, 64, Direction::Reverse, profile).render(64);
+        assert_eq!(PhaseSegment::Frozen.render(12).unwrap(), vec![0.0; 12]);
+        let reverse = PhaseSegment::play(&source, 64, Direction::Reverse, profile)
+            .render(64)
+            .unwrap();
         assert_eq!(reverse, source.iter().rev().copied().collect::<Vec<_>>());
         let short = PhaseSegment::play(
             &source[..8],
@@ -3842,7 +3899,8 @@ mod phase_profile_tests {
             Direction::Reverse,
             SpeedProfile::Constant(0.5),
         )
-        .render(12);
+        .render(12)
+        .unwrap();
         assert_eq!(short.len(), 12);
         assert!(short.iter().all(|value| value.is_finite()));
     }
