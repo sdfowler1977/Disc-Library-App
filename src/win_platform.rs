@@ -45,6 +45,10 @@ pub fn cursor(hand: bool) {
 pub fn display_bounds_are_physical() -> bool {
     true
 }
+/// The desktop's current DPI in thousandths, read through the Win32 monitor path.
+pub fn surface_dpi_x1000() -> Option<u32> {
+    disc_os_ffi::capture_devices::desktop_dpi_x1000()
+}
 #[cfg(test)]
 pub fn start(hidden: bool) -> H {
     ffi::co_initialize_apartment();

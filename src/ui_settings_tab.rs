@@ -184,6 +184,11 @@ impl App {
         if key == "memory_budget.mode" {
             crate::overrides::remove_cli_override("memory_budget_mode");
         }
+        if key == "ui.window_backend" {
+            // The backend is resolved once at startup; drop any CLI force so
+            // the persisted choice wins on the next launch.
+            crate::overrides::remove_cli_override("window_backend");
+        }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
         }
@@ -997,6 +1002,29 @@ impl App {
                                     "cfg:set:memory_budget.mode:yolo",
                                     "YOLO",
                                     cur_mode == "yolo",
+                                ),
+                            ],
+                        );
+                    }
+                    crate::settings_registry::Rule::Choice(_) if view.key == "ui.window_backend" => {
+                        let cur_backend = view.value.as_text().unwrap_or("auto");
+                        self.seg_row(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            &[
+                                (
+                                    "cfg:set:ui.window_backend:auto",
+                                    "Auto",
+                                    cur_backend == "auto",
+                                ),
+                                ("cfg:set:ui.window_backend:x11", "X11", cur_backend == "x11"),
+                                (
+                                    "cfg:set:ui.window_backend:wayland",
+                                    "Wayland",
+                                    cur_backend == "wayland",
                                 ),
                             ],
                         );
