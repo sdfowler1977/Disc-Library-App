@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::capture_studio_widgets::{
-    canonical_digest, forbidden_label, validate_declaration, version_number, well_formed_stable_id,
-    BindingError, HOST_FORMAT, HOST_ID, HOST_VERSION, WIDGET_FORMAT,
+    canonical_digest, forbidden_label,
+    legacy_compat::{
+        LEGACY_HOST_FORMAT as HOST_FORMAT, LEGACY_HOST_ID as HOST_ID,
+        LEGACY_HOST_VERSION as HOST_VERSION, LEGACY_WIDGET_FORMAT as WIDGET_FORMAT,
+    },
+    validate_declaration, version_number, well_formed_stable_id, BindingError,
 };
 
 // ---------------------------------------------------------------------------
@@ -32,7 +36,7 @@ pub const STUDIO_HEADER_CHROME_SOURCE: &str =
 
 /// Live GUI action commands bound by the unified header chrome widget.
 pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "nav_home",
     "capture_page",
@@ -51,7 +55,7 @@ pub const PRO_STUDIO_WORKSPACE_SOURCE: &str =
 
 /// Live GUI action commands bound by the Professional Mode studio workspace widget.
 pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "pro:transition_exec",
     "pro:studio_mode",
@@ -76,7 +80,7 @@ pub const SETTINGS_STUDIO_JSON_SOURCE: &str =
 
 /// GUI action commands bound by the Studio Settings widget.
 pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "cfg:validate",
     "cfg:reload",

@@ -275,43 +275,61 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
-            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
-            let presented = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
-            );
-            if !presented.picture {
-                c.center(
-                    x + 10,
-                    t + 231,
-                    620,
-                    48,
-                    if self.prev_error.is_empty() {
-                        "Opening video…"
-                    } else {
-                        &self.prev_error
-                    },
-                    15,
-                    false,
-                    SOFT,
-                )
+            self.preview_view.viewport.area =
+                crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
+            self.preview_view.message = if self.prev_error.is_empty() {
+                "Opening video…".into()
+            } else {
+                self.prev_error.clone()
+            };
+            let target_frame = self.preview_view.transport.position.frame;
+            let target_ms = self.preview_view.transport.position.ms as i64;
+            let checkerboard = self.preview_checkerboard_alpha();
+            let chosen = self
+                .preview_frames
+                .select_for_display(target_frame, target_ms, Some(checkerboard))
+                .or(self.preview_current.as_ref());
+            let (before_slice, after_slice) = match chosen {
+                Some(entry) => {
+                    if !entry.size.is_empty() {
+                        self.preview_view.viewport.size = entry.size;
+                    }
+                    (
+                        Some(entry.before.as_slice()),
+                        entry.after.as_deref().or(Some(entry.before.as_slice())),
+                    )
+                }
+                None => (None, None),
+            };
+            let regions = self.preview_view.draw(c, before_slice, after_slice);
+            for (control, rect) in regions {
+                let key = match control {
+                    crate::preview_viewport::Control::StepBack => "pv:step_back",
+                    crate::preview_viewport::Control::StepForward => "pv:step_forward",
+                    crate::preview_viewport::Control::Compare => "pv:compare",
+                    crate::preview_viewport::Control::Scrub => "pv:scrub",
+                    crate::preview_viewport::Control::Split => "pv:split",
+                };
+                self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
             }
             c.txt(
                 x,
-                t + 472,
-                247,
+                t + 516,
+                260,
                 &format!(
-                    "{:.1} s    /    Audio {:.1} dBFS",
+                    "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
                     self.ms as f32 / 1000.,
-                    media::PreviewAudio::db(self.preview_audio.peak.load(std::sync::atomic::Ordering::Relaxed))
+                    self.preview_view.transport.position.frame,
+                    media::PreviewAudio::db(
+                        self.preview_audio
+                            .peak
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    )
                 ),
-                15,
+                13,
                 false,
                 SOFT,
             );
-            // What the surface shows of the picture: the frames that
-            // arrived, the tone map they were shown with and the displays the
-            // picture is placed on.
             let stats = self.viewport.stats();
             let placements = self.viewport.placements();
             let display = if placements.is_empty() {
@@ -333,35 +351,31 @@ impl App {
             };
             c.txt(
                 x,
-                t + 496,
-                247,
-                &format!("Frames {}    Dropped {}", stats.published, stats.dropped),
-                13,
+                t + 538,
+                260,
+                &format!(
+                    "Frames {}  ·  Dropped {}  ·  {}",
+                    stats.published,
+                    stats.dropped,
+                    self.viewport.tone().label()
+                ),
+                12,
                 false,
                 MUTED,
             );
-            c.txt(
-                x,
-                t + 520,
-                247,
-                &self.viewport.tone().label(),
-                13,
-                false,
-                MUTED,
-            );
-            c.txt(x + 274, t + 520, 366, &display, 13, false, MUTED);
+            c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
             self.btn(
                 c,
                 x + 274,
-                t + 464,
+                t + 516,
                 106,
-                41,
+                38,
                 if self.stream.is_none() { "" } else { "pause" },
                 if self.paused { "Resume" } else { "Pause" },
                 0,
             );
-            self.btn(c, x + 390, t + 464, 108, 41, "preview", "Replay", 0);
-            self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
+            self.btn(c, x + 390, t + 516, 108, 38, "preview", "Replay", 0);
+            self.btn(c, x + 510, t + 516, 130, 38, "close", "Back", 1);
             return;
         }
         let Some(i) = self.index() else { return };
@@ -395,6 +409,24 @@ impl App {
             false,
             if self.title.is_empty() { MUTED } else { WHITE },
         );
+        if can {
+            let title_text = self.title.clone();
+            self.record_text_caret(
+                c,
+                x,
+                t + 119,
+                s,
+                44,
+                x + 14,
+                t + 128,
+                (s - 28).max(20),
+                24,
+                &title_text,
+                16,
+                false,
+                false,
+            );
+        }
         let sel = j.options.get(j.pick);
         c.txt(
             x,
@@ -1256,6 +1288,10 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.is_cursor_mid_string() && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\u{1b}')) {
+            self.input_at_mid_cursor(s);
+            return;
+        }
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),
@@ -1374,7 +1410,10 @@ impl App {
             }
             return;
         }
-        if self.page == Page::Library && self.lib.library_view && !self.lib.field.is_empty() {
+        if self.page == Page::Library
+            && (self.lib.library_view || self.lib.resync_view)
+            && !self.lib.field.is_empty()
+        {
             self.batch_text(s);
             return;
         }
@@ -2056,19 +2095,19 @@ impl App {
                     result["actions_run"].as_u64().unwrap_or(0)
                 );
             }
-            "capmode:basic" => {
+            "capmode:standard" | "capmode:basic" => {
                 self.capture_details = false;
-                self.edit.extra.capture_mode = "basic".into();
-                self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
+                self.edit.extra.capture_mode = "standard".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Standard);
                 self.capture_studio
-                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Standard);
                 self.stream_deck
-                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Standard);
                 let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
-                let _ = self.mcp.studio_set_mode("basic");
+                let _ = self.mcp.studio_set_mode("standard");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Basic Mode active — streamlined disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated professional disc intake and standard MP4 capture.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();
@@ -2580,14 +2619,14 @@ impl App {
                                 });
                             let video = crate::screen_capture::settings::video_settings(
                                 &settings,
-                                crate::screen_capture::engine::EngineMode::Basic,
+                                crate::screen_capture::engine::EngineMode::Standard,
                                 0,
                                 0,
                                 disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
                             );
                             let audio = crate::screen_capture::settings::audio_tracks(
                                 &settings,
-                                crate::screen_capture::engine::EngineMode::Basic,
+                                crate::screen_capture::engine::EngineMode::Standard,
                             );
                             let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                             let handle = crate::capture::start_capture_with_container(
@@ -2664,11 +2703,11 @@ impl App {
             // and persisted state.
             "cs_mode" | "pad_mode" => {
                 let next = match self.capture_studio.mode() {
-                    crate::capture_studio_widgets::ProductMode::Basic => {
+                    crate::capture_studio_widgets::ProductMode::Standard => {
                         crate::capture_studio_widgets::ProductMode::Professional
                     }
                     crate::capture_studio_widgets::ProductMode::Professional => {
-                        crate::capture_studio_widgets::ProductMode::Basic
+                        crate::capture_studio_widgets::ProductMode::Standard
                     }
                 };
                 self.capture_studio.set_mode(next);
@@ -2961,6 +3000,41 @@ impl App {
                 let window = self.stream_deck.clip_window_seconds();
                 self.save_real_replay_clip(window);
             }
+            "tray_replay_toggle_feed" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_START_STOP,
+                ));
+            }
+            "tray_replay_save" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_SAVE_REPLAY,
+                ));
+            }
+            "tray_replay_keep_short" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_SHORT,
+                ));
+            }
+            "tray_replay_keep_medium" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_MEDIUM,
+                ));
+            }
+            "tray_replay_keep_long" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_LONG,
+                ));
+            }
+            "tray_replay_open_window" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_OPEN_WINDOW,
+                ));
+            }
+            "tray_replay_quit" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_QUIT,
+                ));
+            }
             k if k.starts_with("pad_key:") => {
                 match k["pad_key:".len()..].parse::<usize>() {
                     Ok(index) => {
@@ -3231,7 +3305,18 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
-            "pause" => self.paused = !self.paused,
+            "pause" => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.preview_view.transport.pause();
+                } else {
+                    self.preview_view.transport.play();
+                }
+            }
+            "pv:step_back" | "pv:step_forward" | "pv:compare" => {
+                self.preview_view_command(key);
+            }
+            "pv:scrub" | "pv:split" => {}
             "copy" => {
                 let j = &self.jobs[ii];
                 clip(
@@ -3586,14 +3671,42 @@ impl App {
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
         let (replay, control) = self.mcp.capture_bindings()?;
-        let handle = crate::screen_capture::engine::start_capture_with_replay(
+        let tap_budget = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory().is_none() {
+                let dir = self.replay_save_dir();
+                let _ = fs::create_dir_all(&dir);
+                tray.set_save_directory(dir);
+            }
+            tray.start_feed();
+            self.tray_last_feed = tray.feed_state();
+            tray.status().window.budget_bytes
+        };
+        let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+            self.tray_replay.clone(),
+            tap_budget,
+        )?;
+        if let Ok(mut ctrl) = control.lock() {
+            ctrl.replay_taps.push(tap);
+        }
+        let handle = match crate::screen_capture::engine::start_capture_with_replay(
             engine_mode,
             &settings,
             &out_dir,
             &base_name,
             Some(replay),
             Some(control),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drainer.stop();
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+                return Err(err);
+            }
+        };
+        self.tray_drainer = Some(drainer);
         self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
@@ -3631,12 +3744,22 @@ impl App {
         if let Some(handle) = self.capture.take() {
             let finished = match handle {
                 crate::capture::ActiveCapture::Window(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend, Vec::new()))
                 }
                 crate::capture::ActiveCapture::Engine(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle
+                        .stop()
+                        .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
+            if let Some(drainer) = self.tray_drainer.take() {
+                drainer.stop();
+            }
+            {
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+            }
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -3649,7 +3772,7 @@ impl App {
                 &mut self.stream_deck,
             );
             match finished {
-                Ok((output, frames, duration_ms, backend)) => {
+                Ok((output, frames, duration_ms, backend, warnings)) => {
                     let title = {
                         let t = self.cap_title.trim();
                         if t.is_empty() {
@@ -3658,24 +3781,31 @@ impl App {
                             t.to_string()
                         }
                     };
+                    let warning_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", warnings.join("; "))
+                    };
                     let mut j = Job::new(output.clone(), None);
                     j.name = title;
                     j.phase = "Saved".into();
                     j.pct = 1.0;
                     j.saved = output.clone();
                     j.note = format!(
-                        "Stream capture ({} frames, {:.1}s, {})",
+                        "Stream capture ({} frames, {:.1}s, {}){}",
                         frames,
                         duration_ms as f64 / 1000.0,
-                        backend
+                        backend,
+                        warning_note
                     );
                     let _ = j.persist();
                     self.jobs.insert(0, j);
                     self.status = format!(
-                        "Saved capture {} ({} frames, {:.1}s)",
+                        "Saved capture {} ({} frames, {:.1}s){}",
                         output.display(),
                         frames,
-                        duration_ms as f64 / 1000.0
+                        duration_ms as f64 / 1000.0,
+                        warning_note
                     );
                 }
                 Err(e) => {
@@ -3724,6 +3854,23 @@ impl App {
         }
     }
 
+    fn stream_stop_status(receipt: &serde_json::Value) -> String {
+        let frames = receipt["frames"].as_u64().unwrap_or(0);
+        let mut status = format!("Stream stopped ({frames} frames).");
+        for result in [receipt, &receipt["recording_stopped"]] {
+            if let Some(warnings) = result["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    status.push(' ');
+                    status.push_str(warning);
+                }
+            }
+            if let Some(path) = result["chapters_sidecar"].as_str() {
+                status.push_str(&format!(" Chapters saved to {path}."));
+            }
+        }
+        status
+    }
+
     fn stop_real_stream(&mut self) {
         match self.mcp.studio_stream_stop() {
             Ok(val) => {
@@ -3734,8 +3881,7 @@ impl App {
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
-                let frames = val["frames"].as_u64().unwrap_or(0);
-                self.status = format!("Stream stopped ({frames} frames).");
+                self.status = Self::stream_stop_status(&val);
             }
             Err(e) => {
                 if self.capture_studio.streaming() {
@@ -3762,11 +3908,17 @@ impl App {
         match self.mcp.replay_save(u64::from(window_seconds), None) {
             Ok(val) => {
                 let saved = val["saved"].as_str().map(str::to_owned);
+                let requested_seconds = val["requested_duration_seconds"]
+                    .as_u64()
+                    .and_then(|s| u32::try_from(s).ok())
+                    .unwrap_or(window_seconds);
+                let duration_ms = val["duration_ms"].as_u64();
                 let packet_count = val["packet_count"].as_u64().unwrap_or(0);
                 let byte_count = val["byte_count"].as_u64().unwrap_or(0);
                 let retention_grown = val["retention_grown"].as_bool().unwrap_or(false);
                 let receipt = crate::capture_studio_widgets::ClipReceipt {
-                    requested_seconds: window_seconds,
+                    requested_seconds,
+                    duration_ms,
                     retention_grown,
                     packet_count,
                     byte_count,
@@ -3775,12 +3927,23 @@ impl App {
                 };
                 self.capture_studio.record_clip(receipt.clone());
                 self.stream_deck.record_clip(receipt);
-                self.status = format!(
-                    "Replay clip saved: {} ({} packets, {} bytes).",
-                    saved.as_deref().unwrap_or("replay clip"),
-                    packet_count,
-                    byte_count
-                );
+                self.status = match duration_ms {
+                    Some(ms) => format!(
+                        "Replay clip saved ({}, req {} s, {} packets, {} bytes): {}",
+                        crate::capture_studio_widgets::format_clip_duration_ms(ms),
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                    None => format!(
+                        "Replay clip saved (req {} s, {} packets, {} bytes): {}",
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                };
             }
             Err(e) => {
                 self.status = format!("Replay save failed: {e}");
@@ -3844,9 +4007,10 @@ impl App {
                     crate::capture_studio_widgets::SceneTransition::Swipe => {
                         "cs_transition:luma_wipe"
                     }
-                    crate::capture_studio_widgets::SceneTransition::LumaWipe => {
-                        "cs_transition:cut"
-                    }
+                    crate::capture_studio_widgets::SceneTransition::LumaWipe => "cs_transition:slide",
+                    crate::capture_studio_widgets::SceneTransition::Slide => "cs_transition:fade_to_color",
+                    crate::capture_studio_widgets::SceneTransition::FadeToColor => "cs_transition:stinger",
+                    crate::capture_studio_widgets::SceneTransition::Stinger => "cs_transition:cut",
                 };
                 let _ = self.action(next);
             }

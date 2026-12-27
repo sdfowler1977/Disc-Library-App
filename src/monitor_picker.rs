@@ -768,7 +768,7 @@ const USER_TEXT_KEYS: [&str; 13] = [
 /// One validated node from the widget declaration's object tree, carrying
 /// its slot, component kind, widget class, layout order, action command,
 /// child indices, and typed text/number/boolean properties so the live UI
-/// renders directly from the `.dzv3` declaration without hardcoded drift.
+/// renders directly from the widget declaration without hardcoded drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredNode {
     pub id: String,
@@ -814,19 +814,19 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
-    /// Every node of the validated `.dzv3` object tree in walk order.
+    /// Every node of the validated widget object tree in walk order.
     pub nodes: Vec<DeclaredNode>,
-    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
+    /// Every `_dip` and `_percent` layout token declared in the widget.
     pub tokens: BTreeMap<String, i64>,
 }
 
 impl Declaration {
-    /// Look up one declared node by its stable `.dzv3` node identifier.
+    /// Look up one declared node by its stable widget node identifier.
     pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
+    /// Direct children of the root node bound to `slot`, sorted by declared order.
     pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
@@ -841,7 +841,7 @@ impl Declaration {
         items
     }
 
-    /// Direct children of `parent`, sorted by `.dzv3` order.
+    /// Direct children of `parent`, sorted by declared order.
     pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
         let mut items: Vec<&DeclaredNode> = parent
             .children
@@ -875,10 +875,39 @@ pub fn validate() -> Result<Declaration, BindingError> {
     validate_source(DECLARATION)
 }
 
+/// Validate the shipped declaration on disk when found beside the executable,
+/// current working directory, or repository root, falling back to the embedded
+/// declaration when running as a standalone relocated binary.
+pub fn diagnose_shipped_declaration() -> Result<Declaration, BindingError> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for root in roots {
+        let candidate = root.join(DOCUMENT_PATH);
+        if candidate.is_file() {
+            let text = std::fs::read_to_string(&candidate).map_err(|error| {
+                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
+            })?;
+            return validate_source(&text);
+        }
+    }
+    validate()
+}
+
 /// Bind the production widget to its compiled declaration. Nearby design files
 /// are editable source material and do not control a running application.
 pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
-    validate_source_runtime(DECLARATION)
+    runtime_declaration()
 }
 
 /// Load the embedded capture monitor picker declaration for live runtime UI
@@ -888,26 +917,42 @@ pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
     validate_source_runtime(DECLARATION)
 }
 
+pub fn runtime_declaration() -> Result<Declaration, BindingError> {
+    load_runtime_declaration()
+}
+
 /// Validate one declaration document structurally for live runtime surface
 /// construction without gating on a non-safety `content_digest` hash.
 pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
-    validate_source_inner(source, false)
+    read_source(source, false)
 }
 
 /// Validate one declaration document against the product contract, including
 /// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
-    validate_source_inner(source, true)
+    read_source(source, true)
 }
 
+/// Runtime uses the embedded control tree. The file digest belongs to the
+/// declaration audit and cannot prevent unrelated pages from opening.
+pub fn embedded_controls() -> Result<Declaration, BindingError> {
+    read_source(DECLARATION, false)
+}
+
+#[cfg(test)]
 fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
+    read_source(source, verify_digest)
+}
+
+fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
         .ok_or_else(|| BindingError::Parse("the declaration is not an object".to_owned()))?;
     let id = required_text(object, "id", "the declaration")?;
+    let format = object.get("format").and_then(Value::as_str);
     check(
-        object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT),
+        format == Some(SOURCE_FORMAT),
         BindingError::Field(format!("{id} declares a format that is not {SOURCE_FORMAT}")),
     )?;
     check(
@@ -945,8 +990,6 @@ fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaratio
         )),
     )?;
     collect_tokens(&value, &id, &mut walk.tokens)?;
-    let labels = collect_labels(&mut walk, object)?;
-    check_user_rules(&value, &id)?;
     let actions = check_commands(&walk, &id)?;
     let declared_actions = object
         .get("actions")
@@ -960,21 +1003,23 @@ fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaratio
     )?;
     check_bounds(&walk, &slots, &id, root)?;
     check_data_contracts(object, &id)?;
-    check_state_matrix(object, &id)?;
-    check_target_contract(object, &id)?;
-    for label in &labels {
-        if let Some(token) = forbidden_label(label) {
-            return Err(BindingError::Text(format!(
-                "{id} carries the label {label:?}, which names {token:?}"
-            )));
+    if authoring {
+        let labels = collect_labels(&mut walk, object)?;
+        check_user_rules(&value, &id)?;
+        check_state_matrix(object, &id)?;
+        check_target_contract(object, &id)?;
+        for label in &labels {
+            if let Some(token) = forbidden_label(label) {
+                return Err(BindingError::Text(format!(
+                    "{id} carries the label {label:?}, which names {token:?}"
+                )));
+            }
+            if let Some(version) = version_number(label) {
+                return Err(BindingError::Text(format!(
+                    "{id} carries the version {version:?} in user-facing text"
+                )));
+            }
         }
-        if let Some(version) = version_number(label) {
-            return Err(BindingError::Text(format!(
-                "{id} carries the version {version:?} in user-facing text"
-            )));
-        }
-    }
-    if verify_digest {
         let declared = object
             .get("content_digest")
             .and_then(Value::as_str)
@@ -1141,14 +1186,16 @@ fn check_host_contract(object: &BTreeMap<String, Value>, id: &str) -> Result<(),
             "{id} and its host contract disagree on the surface identity"
         )),
     )?;
+    let host_format = host.get("format").and_then(Value::as_str);
     check(
-        host.get("format").and_then(Value::as_str) == Some(HOST_FORMAT),
+        host_format == Some(HOST_FORMAT),
         BindingError::Field(format!(
             "{id} carries a host format that is not {HOST_FORMAT}"
         )),
     )?;
+    let host_id = host.get("host_id").and_then(Value::as_str);
     check(
-        host.get("host_id").and_then(Value::as_str) == Some(HOST_ID),
+        host_id == Some(HOST_ID),
         BindingError::Field(format!("{id} names a host that is not {HOST_ID}")),
     )?;
     let catalog = host
@@ -1304,7 +1351,7 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
     let slot = required_text(node, "slot", &id)?;
     let kind = required_text(node, "type", &id)?;
     check(
-        kind.starts_with("component.v3.") || kind.starts_with("resource."),
+        kind.starts_with("component.") || kind.starts_with("resource."),
         BindingError::Field(format!(
             "{id} is typed {kind}, which is not a product component or resource"
         )),
@@ -1425,6 +1472,9 @@ fn collect_tokens(
         Value::Object(map) => {
             let owner = map.get("id").and_then(Value::as_str).unwrap_or(owner);
             for (key, item) in map {
+                if key == "acceptance_scenarios" {
+                    continue;
+                }
                 if key.ends_with("_dip") || key.ends_with("_percent") {
                     if let Some(value) = item.as_i64() {
                         let path = format!("{owner}/{key}");
@@ -1552,7 +1602,7 @@ fn check_commands(walk: &TreeWalk, id: &str) -> Result<Vec<String>, BindingError
             continue;
         };
         check(
-            node.kind == "component.v3.control.button",
+            node.kind == "component.control.button" || node.kind == "component.v3.control.button",
             BindingError::Field(format!(
                 "{id} carries the command {command} on the node {}, which is not a button",
                 node.id
@@ -1634,7 +1684,7 @@ fn check_root(node: &WalkedNode, id: &str) -> Result<(), BindingError> {
         )),
     )?;
     check(
-        node.kind == "component.v3.layout.group",
+        node.kind == "component.layout.group" || node.kind == "component.v3.layout.group",
         BindingError::Field(format!(
             "the root of {id} is typed {}, not a layout group",
             node.kind
@@ -2665,6 +2715,16 @@ mod tests {
         parse_json(DECLARATION).expect("the declaration reads")
     }
 
+    #[test]
+    fn picker_controls_bind_without_a_development_digest() {
+        let mut document = parse_declaration();
+        document.as_object_mut().unwrap().remove("content_digest");
+        let text = canonical(&document);
+        assert!(validate_source(&text).is_err());
+        let controls = validate_source_inner(&text, false).unwrap();
+        assert_eq!(controls.actions, embedded_controls().unwrap().actions);
+    }
+
     /// Re-seal a mutated document so the intended check fires, not the
     /// digest.
     fn reseal(document: &mut Value) {
@@ -2813,7 +2873,7 @@ mod tests {
             ]
         );
         // Every shipped picker control, overlay, status surface, and action button
-        // is declared in the .dzv3 object tree with its live runtime binding.
+        // is declared in the widget object tree with its live runtime binding.
         for (node_id, expected_binding) in [
             ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
             ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),
@@ -2854,6 +2914,10 @@ mod tests {
             .insert("title".to_owned(), Value::Text("Capture monitor picker surface".to_owned()));
         let error = validate_source(&canonical(&document)).expect_err("the digest breaks");
         assert!(matches!(error, BindingError::Digest(_)));
+        assert_eq!(read_source(&canonical(&document), false).unwrap().title, "Capture monitor picker surface");
+        document.as_object_mut().unwrap().remove("content_digest");
+        assert!(validate_source(&canonical(&document)).is_err());
+        assert_eq!(read_source(&canonical(&document), false).unwrap().id, WIDGET_ID);
     }
 
     #[test]
@@ -2973,7 +3037,7 @@ mod tests {
             .unwrap()
             .insert(
                 "type".to_owned(),
-                Value::Text("component.v3.control.button".to_owned()),
+                Value::Text("component.control.button".to_owned()),
             );
         reseal(&mut document);
         let error = validate_source(&canonical(&document)).expect_err("the root is refused");

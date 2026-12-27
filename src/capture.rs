@@ -320,7 +320,7 @@ impl CaptureMode {
     pub fn engine_mode(self) -> Option<crate::screen_capture::engine::EngineMode> {
         match self {
             CaptureMode::Window => None,
-            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Basic),
+            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Standard),
             CaptureMode::Studio => Some(crate::screen_capture::engine::EngineMode::Studio),
         }
     }
@@ -488,28 +488,44 @@ pub fn bgra_to_p010(bgra: &[u8], w: usize, h: usize, p010: &mut [u8]) {
     }
 }
 
-/// Linearly resample interleaved 16-bit stereo PCM from src_rate Hz to dst_rate Hz.
-pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
-    if src.len() < 2 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
-        return src.to_vec();
+/// Linearly resample interleaved 16-bit multichannel PCM (`1..=8` channels)
+/// from `src_rate` Hz to `dst_rate` Hz, preserving every channel independently.
+pub fn resample_multichannel_i16(
+    src: &[i16],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<i16> {
+    let ch = channels.clamp(1, 8);
+    if src.len() < ch || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        let aligned = (src.len() / ch) * ch;
+        return src[..aligned].to_vec();
     }
-    let src_frames = src.len() / 2;
+    let src_frames = src.len() / ch;
     let dst_frames = (((src_frames as u64) * (dst_rate as u64) + (src_rate as u64 / 2))
         / (src_rate as u64))
         .max(1) as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
+    let mut out = Vec::with_capacity(dst_frames * ch);
     let ratio = src_rate as f64 / dst_rate as f64;
     for i in 0..dst_frames {
         let pos = i as f64 * ratio;
         let idx = (pos as usize).min(src_frames - 1);
         let next = (idx + 1).min(src_frames - 1);
         let frac = pos - idx as f64;
-        let l = src[idx * 2] as f64 * (1.0 - frac) + src[next * 2] as f64 * frac;
-        let r = src[idx * 2 + 1] as f64 * (1.0 - frac) + src[next * 2 + 1] as f64 * frac;
-        out.push(l.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
-        out.push(r.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        let inv = 1.0 - frac;
+        let base_a = idx * ch;
+        let base_b = next * ch;
+        for c in 0..ch {
+            let v = src[base_a + c] as f64 * inv + src[base_b + c] as f64 * frac;
+            out.push(v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        }
     }
     out
+}
+
+/// Linearly resample interleaved 16-bit stereo PCM from src_rate Hz to dst_rate Hz.
+pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    resample_multichannel_i16(src, 2, src_rate, dst_rate)
 }
 
 /// Convert QPC tick delta to Media Foundation 100-nanosecond (HNS) units.
@@ -568,6 +584,19 @@ trait CaptureMediaOutput {
     fn push_duplicate_frame(&mut self) -> R<()>;
     fn push_bgra_vfr(&mut self, bgra: &[u8], pts_us: u64, dur_us: u64) -> R<()>;
     fn push_audio(&mut self, samples: &[f32]) -> R<()>;
+
+    fn push_audio_with_video_pts(&mut self, samples: &[f32], _reference_video_us: u64) -> R<()> {
+        self.push_audio(samples)
+    }
+
+    fn push_extra_audio_i16_le_with_pts(
+        &mut self,
+        _extra_index: usize,
+        _bytes: &[u8],
+        _reference_video_us: u64,
+    ) -> R<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -590,6 +619,28 @@ impl CaptureMediaOutput for crate::container_recording::ContainerMediaSink {
 
     fn push_audio(&mut self, samples: &[f32]) -> R<()> {
         crate::container_recording::ContainerMediaSink::push_audio(self, samples)
+    }
+
+    fn push_audio_with_video_pts(&mut self, samples: &[f32], reference_video_us: u64) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_audio_with_video_pts(
+            self,
+            samples,
+            reference_video_us,
+        )
+    }
+
+    fn push_extra_audio_i16_le_with_pts(
+        &mut self,
+        extra_index: usize,
+        bytes: &[u8],
+        reference_video_us: u64,
+    ) -> R<()> {
+        crate::container_recording::ContainerMediaSink::push_extra_audio_i16_le_with_pts(
+            self,
+            extra_index,
+            bytes,
+            reference_video_us,
+        )
     }
 }
 
@@ -689,11 +740,12 @@ fn emit_container_audio<O: CaptureMediaOutput, S: Pcm48kStereoSource>(
     fifo: &mut LoopbackAudioFifo,
     audio_emitted: &mut u64,
     target_frames: u64,
+    reference_video_us: u64,
 ) -> R<()> {
     if fifo.sample_rate > 0 && fifo.channels > 0 && target_frames > *audio_emitted {
         let delta = (target_frames - *audio_emitted) as usize;
         let block = fifo.pull_block(source, delta);
-        sink.push_audio(&block)?;
+        sink.push_audio_with_video_pts(&block, reference_video_us)?;
         *audio_emitted = target_frames;
     }
     Ok(())
@@ -768,12 +820,14 @@ where
             let target_audio =
                 ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num)
                     as u64;
+            let video_pts_us = ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
             emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
                 &mut audio_emitted,
                 target_audio,
+                video_pts_us,
             )?;
         }
 
@@ -799,12 +853,15 @@ where
         }
         let target_audio =
             ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num) as u64;
+        let final_video_pts_us =
+            ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
         emit_container_audio(
             sink,
             audio_source.as_mut(),
             &mut audio_fifo,
             &mut audio_emitted,
             target_audio,
+            final_video_pts_us,
         )?;
     } else {
         let mut pending: Option<(Vec<u8>, u64)> = None;
@@ -850,6 +907,7 @@ where
                     &mut audio_fifo,
                     &mut audio_emitted,
                     target_audio,
+                    prev_pts_us.saturating_add(dur_us),
                 )?;
             }
         }
@@ -879,6 +937,7 @@ where
                 &mut audio_fifo,
                 &mut audio_emitted,
                 target_audio,
+                last_pts_us.saturating_add(dur_us),
             )?;
         }
     }
@@ -1004,6 +1063,11 @@ pub fn start_capture_with_container(
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
     }
     let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+    let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
+        .extra_audio_tracks
+        .iter()
+        .map(|t| t.source.clone())
+        .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
     let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
@@ -1023,10 +1087,51 @@ pub fn start_capture_with_container(
             .then(disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback)
             .flatten();
         #[cfg(target_os = "linux")]
-        let audio_backend_label = linux_audio
-            .as_ref()
-            .map(|a| format!(" + {} Audio", a.backend().label()))
-            .unwrap_or_default();
+        let mut extra_audio_notes: Vec<String> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let linux_extra_audio: Vec<Option<disc_os_ffi::audio_linux::LinuxAudioCapture>> =
+            extra_audio_sources
+                .iter()
+                .map(|src| match src {
+                    crate::container_recording::AudioTrackSource::SystemLoopback => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback()
+                    }
+                    crate::container_recording::AudioTrackSource::Microphone => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone()
+                    }
+                    crate::container_recording::AudioTrackSource::ApplicationPid {
+                        pid,
+                        name,
+                        ..
+                    } => match disc_os_ffi::audio_linux::LinuxAudioCapture::open_for_application(
+                        *pid, name,
+                    ) {
+                        Ok(cap) => Some(cap),
+                        Err(reason) => {
+                            // Scoped track refusal: never publish desktop audio under an app label.
+                            extra_audio_notes.push(reason);
+                            None
+                        }
+                    },
+                    crate::container_recording::AudioTrackSource::InputDevice(dev) => {
+                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_device(dev, dev)
+                    }
+                    crate::container_recording::AudioTrackSource::MixBus(_) => None,
+                })
+                .collect();
+        #[cfg(not(target_os = "linux"))]
+        let _ = &extra_audio_sources;
+        #[cfg(target_os = "linux")]
+        let audio_backend_label = {
+            let mut label = linux_audio
+                .as_ref()
+                .map(|a| format!(" + {} Audio", a.backend().label()))
+                .unwrap_or_default();
+            if !extra_audio_notes.is_empty() {
+                label.push_str(&format!(" [{}]", extra_audio_notes.join("; ")));
+            }
+            label
+        };
         #[cfg(not(target_os = "linux"))]
         let audio_backend_label = String::new();
 
@@ -1083,6 +1188,15 @@ pub fn start_capture_with_container(
             linux_audio,
             grab_fitted,
         )?;
+        #[cfg(target_os = "linux")]
+        for (idx, extra) in linux_extra_audio.iter().enumerate() {
+            if let Some(cap) = extra {
+                let pcm = cap.read_stereo_48k_pcm();
+                if !pcm.is_empty() {
+                    let _ = sink.push_extra_audio_i16_le(idx, &pcm);
+                }
+            }
+        }
         sink.finish()?;
         Ok(CaptureSummary {
             output: out_worker,
@@ -1222,7 +1336,33 @@ pub fn start_capture_with_framing_and_container(
     };
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    if container != crate::container_recording::RecordingContainer::Mp4 {
+    let needs_owned_container_sink = container
+        != crate::container_recording::RecordingContainer::Mp4
+        || registry.is_some_and(|reg| {
+            reg.get_bool("audio.app_capture_enabled").unwrap_or(false)
+                || ["2", "3", "4", "5", "6"].iter().any(|n| {
+                    reg.get_int(&format!("audio.track_{n}_app_pid"))
+                        .unwrap_or(0)
+                        > 0
+                        || !reg
+                            .get_text(&format!("audio.track_{n}_app_name"))
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty()
+                })
+                || matches!(
+                    reg.get_text("output.multipass").unwrap_or_default().as_str(),
+                    "quarter_res" | "full_res"
+                )
+                || reg
+                    .get_text("output.video_encoder")
+                    .map(|c| {
+                        let lc = c.to_ascii_lowercase();
+                        lc.starts_with("prores") || lc.starts_with("dnx")
+                    })
+                    .unwrap_or(false)
+        });
+    if needs_owned_container_sink {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1241,6 +1381,11 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
+        let extra_audio_sources: Vec<crate::container_recording::AudioTrackSource> = opts
+            .extra_audio_tracks
+            .iter()
+            .map(|t| t.source.clone())
+            .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1251,7 +1396,50 @@ pub fn start_capture_with_framing_and_container(
         let pause_c = pause.clone();
         let out_c = out.clone();
         let worker = thread::spawn(move || -> R<CaptureSummary> {
+            enum WinExtraAudio {
+                Loopback(ffi::WasapiLoopback),
+                Mic(ffi::WasapiMicCapture),
+                App(ffi::WasapiProcessLoopback),
+            }
+            impl WinExtraAudio {
+                fn read_pcm(&self) -> Vec<u8> {
+                    match self {
+                        Self::Loopback(w) => w.read_stereo_48k_pcm(resample_stereo_i16),
+                        Self::Mic(m) => m.read_stereo_48k_pcm(resample_stereo_i16),
+                        Self::App(p) => p.read_stereo_48k_pcm(),
+                    }
+                }
+            }
             let wasapi = ffi::WasapiLoopback::open();
+            let extra_caps: Vec<Option<WinExtraAudio>> = extra_audio_sources
+                .iter()
+                .map(|src| match src {
+                    crate::container_recording::AudioTrackSource::SystemLoopback => {
+                        ffi::WasapiLoopback::open().map(WinExtraAudio::Loopback)
+                    }
+                    crate::container_recording::AudioTrackSource::Microphone => {
+                        ffi::WasapiMicCapture::open().map(WinExtraAudio::Mic)
+                    }
+                    crate::container_recording::AudioTrackSource::ApplicationPid {
+                        pid,
+                        include_tree,
+                        ..
+                    } => {
+                        if *pid > 0 {
+                            ffi::WasapiProcessLoopback::open_for_pid(*pid, *include_tree)
+                                .ok()
+                                .map(WinExtraAudio::App)
+                        } else if hwnd > 0 {
+                            ffi::WasapiProcessLoopback::open_for_hwnd(hwnd, *include_tree)
+                                .ok()
+                                .map(WinExtraAudio::App)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
             let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
             let mut bgra = vec![0u8; w * h * 4];
             let mut live_vsr = use_live_vsr.then(|| {
@@ -1338,14 +1526,24 @@ pub fn start_capture_with_framing_and_container(
                     }
                     grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
                     sink.push_bgra(&bgra)?;
+                    v_idx += 1;
+                    frames_c.store(v_idx, Ordering::Relaxed);
+                    let ref_video_us =
+                        ((u128::from(v_idx) * 1_000_000 * fps_den) / fps_num) as u64;
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
-                            sink.push_audio_i16_le(&pcm)?;
+                            sink.push_audio_i16_le_with_pts(&pcm, ref_video_us)?;
                         }
                     }
-                    v_idx += 1;
-                    frames_c.store(v_idx, Ordering::Relaxed);
+                    for (idx, cap) in extra_caps.iter().enumerate() {
+                        if let Some(c) = cap {
+                            let pcm = c.read_pcm();
+                            if !pcm.is_empty() {
+                                sink.push_extra_audio_i16_le_with_pts(idx, &pcm, ref_video_us)?;
+                            }
+                        }
+                    }
                 }
                 let final_elapsed = pause_c
                     .lock()
@@ -1401,7 +1599,15 @@ pub fn start_capture_with_framing_and_container(
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
-                            sink.push_audio_i16_le(&pcm)?;
+                            sink.push_audio_i16_le_with_pts(&pcm, capture_pts_us)?;
+                        }
+                    }
+                    for (idx, cap) in extra_caps.iter().enumerate() {
+                        if let Some(c) = cap {
+                            let pcm = c.read_pcm();
+                            if !pcm.is_empty() {
+                                sink.push_extra_audio_i16_le_with_pts(idx, &pcm, capture_pts_us)?;
+                            }
                         }
                     }
                     if let Some((prev_bgra, prev_pts_us)) =
@@ -2185,5 +2391,22 @@ mod tests {
     #[test]
     fn linux_vfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
         assert_linux_capture_loop_drains_paused_audio(false);
+    }
+
+    #[test]
+    fn resample_multichannel_preserves_eight_discrete_channels() {
+        let frames_in = 441usize;
+        let mut src = Vec::with_capacity(frames_in * 8);
+        for _ in 0..frames_in {
+            for c in 0..8 {
+                src.push(((c as i16) + 1) * 1500);
+            }
+        }
+        let dst = resample_multichannel_i16(&src, 8, 44_100, 48_000);
+        assert_eq!(dst.len(), 480 * 8);
+        for c in 0..8 {
+            let expected = ((c as i16) + 1) * 1500;
+            assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
+        }
     }
 }

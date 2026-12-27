@@ -57,23 +57,25 @@ use std::path::Path;
 // The modes
 // ---------------------------------------------------------------------------
 
-/// The two modes the program runs.
+/// The two professional modes the program runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
-    /// The mode that records what plays, hands free.
-    Basic,
-    /// The mode that composites a scene and encodes it to a file.
+    /// Automated professional mode: hands-free disc/file conversion and
+    /// streamlined streaming capture with full professional output parity.
+    Standard,
+    /// Full manual studio mode: multi-layer scenes, live compositor, mixer,
+    /// and complete manual broadcast controls.
     Professional,
 }
 
 impl Mode {
     /// Both modes, in the order the program offers them.
-    pub const ALL: [Mode; 2] = [Mode::Basic, Mode::Professional];
+    pub const ALL: [Mode; 2] = [Mode::Standard, Mode::Professional];
 
     /// The name the program shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Basic => "Basic Mode",
+            Mode::Standard => "Standard Mode",
             Mode::Professional => "Professional Mode",
         }
     }
@@ -81,17 +83,17 @@ impl Mode {
     /// The name the mode is stored under.
     pub fn key(self) -> &'static str {
         match self {
-            Mode::Basic => "basic",
+            Mode::Standard => "standard",
             Mode::Professional => "professional",
         }
     }
 
-    /// Read a stored mode name. The name the earlier builds saved for the
-    /// professional mode is read as the professional mode, so a saved file
-    /// keeps working.
+    /// Read a stored mode name. Legacy names saved by earlier builds
+    /// (`basic` -> Standard, `advanced` -> Professional) migrate seamlessly so
+    /// saved files keep working.
     pub fn parse(text: &str) -> Option<Mode> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "basic" => Some(Mode::Basic),
+            "standard" | LEGACY_STANDARD_MODE => Some(Mode::Standard),
             "professional" | LEGACY_PROFESSIONAL_MODE => Some(Mode::Professional),
             _ => None,
         }
@@ -99,10 +101,10 @@ impl Mode {
 }
 
 /// The modes that show every setting.
-const BOTH_MODES: &[Mode] = &[Mode::Basic, Mode::Professional];
-/// The modes that show the basic capture settings.
-const BASIC_ONLY: &[Mode] = &[Mode::Basic];
-/// The modes that show the professional capture settings.
+const BOTH_MODES: &[Mode] = &[Mode::Standard, Mode::Professional];
+/// The modes that show the automated Standard capture settings.
+const STANDARD_ONLY: &[Mode] = &[Mode::Standard];
+/// The modes that show the manual Professional studio capture settings.
 const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Professional];
 
 // ---------------------------------------------------------------------------
@@ -509,6 +511,402 @@ pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse and validate `stream.whip_audio_tracks` (empty follows primary track `[1]`;
+/// otherwise comma-separated unique track indices in `1..=6`).
+pub fn parse_whip_audio_tracks(raw: &str) -> Result<Vec<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![1]);
+    }
+    let mut ids = Vec::new();
+    for token in trimmed.split(',') {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(format!(
+                "stream.whip_audio_tracks {raw:?} contains an empty track entry; use comma-separated integers 1..=6"
+            ));
+        }
+        let id: u64 = tok.parse().map_err(|_| {
+            format!(
+                "stream.whip_audio_tracks entry {tok:?} is not a valid track index; use integers 1..=6"
+            )
+        })?;
+        if !(1..=6).contains(&id) {
+            return Err(format!(
+                "stream.whip_audio_tracks track index {id} is out of range; use 1..=6"
+            ));
+        }
+        if ids.contains(&id) {
+            return Err(format!(
+                "stream.whip_audio_tracks contains duplicate track index {id}"
+            ));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn validate_eq_band_json_value(index: usize, value: &Value) -> Result<(), String> {
+    let obj = value.as_object().ok_or_else(|| {
+        format!("EQ band #{index} must be a JSON object")
+    })?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled" | "filter_type" | "freq_hz" | "gain_db" | "q"
+        ) {
+            return Err(format!(
+                "EQ band #{index} contains unknown field {key:?}"
+            ));
+        }
+    }
+    if let Some(enabled) = obj.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err(format!("EQ band #{index} field \"enabled\" must be a boolean"));
+        }
+    }
+    let filter_type = obj
+        .get("filter_type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("EQ band #{index} requires string field \"filter_type\""))?;
+    if !matches!(
+        filter_type,
+        "off" | "high_pass" | "low_shelf" | "peaking" | "high_shelf" | "low_pass"
+    ) {
+        return Err(format!(
+            "EQ band #{index} has unknown filter_type {filter_type:?}; use one of: off, high_pass, low_shelf, peaking, high_shelf, low_pass"
+        ));
+    }
+    let freq_hz = obj
+        .get("freq_hz")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("EQ band #{index} requires numeric field \"freq_hz\""))?;
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return Err(format!(
+            "EQ band #{index} freq_hz must be a finite number larger than zero"
+        ));
+    }
+    if let Some(gain_val) = obj.get("gain_db") {
+        let gain_db = gain_val
+            .as_f64()
+            .ok_or_else(|| format!("EQ band #{index} field \"gain_db\" must be a number"))?;
+        if !gain_db.is_finite() || !(-32.0..=32.0).contains(&gain_db) {
+            return Err(format!(
+                "EQ band #{index} gain_db must be a finite number between -32.0 and 32.0 dB"
+            ));
+        }
+    }
+    if let Some(q_val) = obj.get("q") {
+        let q = q_val
+            .as_f64()
+            .ok_or_else(|| format!("EQ band #{index} field \"q\" must be a number"))?;
+        if !q.is_finite() || q <= 0.0 {
+            return Err(format!(
+                "EQ band #{index} q must be a finite number larger than zero"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate `audio.eq_bands_json` (empty uses individual EQ band controls;
+/// otherwise a non-empty JSON array of valid parametric EQ band objects).
+pub fn validate_eq_bands_json(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("audio.eq_bands_json is not valid JSON: {e}"))?;
+    let bands = parsed.as_array().ok_or_else(|| {
+        "audio.eq_bands_json must be a JSON array of EQ band objects".to_owned()
+    })?;
+    if bands.is_empty() {
+        return Err(
+            "audio.eq_bands_json must not be an empty array; leave it blank to use default bands"
+                .to_owned(),
+        );
+    }
+    for (idx, band) in bands.iter().enumerate() {
+        validate_eq_band_json_value(idx, band)?;
+    }
+    Ok(())
+}
+
+/// Validate `audio.source_filters_json` (empty disables per-source overrides;
+/// otherwise a JSON object mapping non-empty source keys to valid filter chains).
+pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("audio.source_filters_json is not valid JSON: {e}"))?;
+    let map = parsed.as_object().ok_or_else(|| {
+        "audio.source_filters_json must be a JSON object keyed by source ID".to_owned()
+    })?;
+    let check_num = |source: &str,
+                     field: &str,
+                     val: &Value,
+                     min: f64,
+                     max: f64,
+                     strict_min: bool|
+     -> Result<(), String> {
+        let num = val.as_f64().ok_or_else(|| {
+            format!("source filter {source:?} field {field:?} must be a number")
+        })?;
+        let lower_ok = if strict_min { num > min } else { num >= min };
+        if !num.is_finite() || !lower_ok || num > max {
+            return Err(format!(
+                "source filter {source:?} field {field:?} value {num} is out of valid range"
+            ));
+        }
+        Ok(())
+    };
+    let check_bool = |source: &str, field: &str, val: &Value| -> Result<(), String> {
+        if !val.is_boolean() {
+            return Err(format!(
+                "source filter {source:?} field {field:?} must be a boolean"
+            ));
+        }
+        Ok(())
+    };
+    for (source_key, chain_val) in map {
+        if source_key.trim().is_empty() {
+            return Err("audio.source_filters_json contains an empty source key".to_owned());
+        }
+        let obj = chain_val.as_object().ok_or_else(|| {
+            format!("source filter {source_key:?} must be a JSON object")
+        })?;
+        for (field, val) in obj {
+            match field.as_str() {
+                "gain_db" => check_num(source_key, field, val, -60.0, 30.0, false)?,
+                "invert_polarity"
+                | "noise_suppression_enabled"
+                | "noise_gate_enabled"
+                | "expander_enabled"
+                | "eq_enabled"
+                | "compressor_enabled"
+                | "limiter_enabled" => check_bool(source_key, field, val)?,
+                "noise_suppression_method" => {
+                    let s = val.as_str().ok_or_else(|| {
+                        format!("source filter {source_key:?} field {field:?} must be a string")
+                    })?;
+                    if !matches!(s, "spectral_gate" | "adaptive" | "wiener") {
+                        return Err(format!(
+                            "source filter {source_key:?} has unknown noise_suppression_method {s:?}; use one of: spectral_gate, adaptive, wiener"
+                        ));
+                    }
+                }
+                "noise_suppression_level_db"
+                | "noise_gate_close_db"
+                | "noise_gate_open_db"
+                | "expander_threshold_db"
+                | "compressor_threshold_db"
+                | "limiter_ceiling_db" => check_num(source_key, field, val, -70.0, 0.0, false)?,
+                "noise_gate_attack_ms"
+                | "expander_attack_ms"
+                | "compressor_attack_ms"
+                | "limiter_attack_ms" => check_num(source_key, field, val, 0.0, 1000.0, true)?,
+                "noise_gate_hold_ms" => check_num(source_key, field, val, 0.0, 5000.0, false)?,
+                "noise_gate_release_ms"
+                | "expander_release_ms"
+                | "compressor_release_ms"
+                | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
+                "expander_preset" => {
+                    let s = val.as_str().ok_or_else(|| {
+                        format!("source filter {source_key:?} field {field:?} must be a string")
+                    })?;
+                    if !matches!(s, "expander" | "gate") {
+                        return Err(format!(
+                            "source filter {source_key:?} has unknown expander_preset {s:?}; use one of: expander, gate"
+                        ));
+                    }
+                }
+                "expander_ratio" | "compressor_ratio" => {
+                    check_num(source_key, field, val, 0.0, f64::MAX, true)?
+                }
+                "expander_output_gain_db" | "compressor_output_gain_db" => {
+                    check_num(source_key, field, val, -32.0, 32.0, false)?
+                }
+                "expander_detector" => {
+                    let s = val.as_str().ok_or_else(|| {
+                        format!("source filter {source_key:?} field {field:?} must be a string")
+                    })?;
+                    if !matches!(s, "rms" | "peak") {
+                        return Err(format!(
+                            "source filter {source_key:?} has unknown expander_detector {s:?}; use one of: rms, peak"
+                        ));
+                    }
+                }
+                "eq_bands" => {
+                    let arr = val.as_array().ok_or_else(|| {
+                        format!("source filter {source_key:?} field \"eq_bands\" must be a JSON array")
+                    })?;
+                    for (idx, band) in arr.iter().enumerate() {
+                        validate_eq_band_json_value(idx, band).map_err(|e| {
+                            format!("source filter {source_key:?}: {e}")
+                        })?;
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "source filter {source_key:?} contains unknown field {field:?}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Normalize an ISO 639-1 (2-letter) or ISO 639-2 (3-letter) language code into
+/// a lowercase 3-byte ASCII ISO 639-2 code.
+pub fn normalize_audio_language_code(tag: &str) -> Result<[u8; 3], String> {
+    let clean = tag.trim().to_ascii_lowercase();
+    let bytes = clean.as_bytes();
+    if bytes.len() == 3 && bytes.iter().all(u8::is_ascii_alphabetic) {
+        return Ok([bytes[0], bytes[1], bytes[2]]);
+    }
+    if bytes.len() == 2 && bytes.iter().all(u8::is_ascii_alphabetic) {
+        let mapped = match [bytes[0], bytes[1]] {
+            [b'e', b'n'] => *b"eng",
+            [b'e', b's'] => *b"spa",
+            [b'f', b'r'] => *b"fra",
+            [b'd', b'e'] => *b"deu",
+            [b'i', b't'] => *b"ita",
+            [b'p', b't'] => *b"por",
+            [b'j', b'a'] => *b"jpn",
+            [b'k', b'o'] => *b"kor",
+            [b'z', b'h'] => *b"zho",
+            [b'r', b'u'] => *b"rus",
+            [b'n', b'l'] => *b"nld",
+            [b'p', b'l'] => *b"pol",
+            [b's', b'v'] => *b"swe",
+            [b'n', b'o'] => *b"nor",
+            [b'd', b'a'] => *b"dan",
+            [b'f', b'i'] => *b"fin",
+            [b't', b'r'] => *b"tur",
+            [b'a', b'r'] => *b"ara",
+            [b'h', b'i'] => *b"hin",
+            [b'c', b's'] => *b"ces",
+            [b'e', b'l'] => *b"ell",
+            [b'h', b'e'] => *b"heb",
+            [b'h', b'u'] => *b"hun",
+            [b'r', b'o'] => *b"ron",
+            [b't', b'h'] => *b"tha",
+            [b'v', b'i'] => *b"vie",
+            [b'u', b'k'] => *b"ukr",
+            _ => {
+                return Err(format!(
+                    "unrecognized 2-letter ISO 639-1 language code {tag:?}; use a 3-letter ISO 639-2 code"
+                ));
+            }
+        };
+        return Ok(mapped);
+    }
+    Err(format!(
+        "audio language {tag:?} must be a 2-letter ISO 639-1 or 3-letter ISO 639-2 ASCII code"
+    ))
+}
+
+/// Parse `output.audio_track_languages`, accepting:
+/// - empty `""` (inherit from `disc.preferred_languages`),
+/// - a single language code applied to all tracks (e.g. `"jpn"` or `"ja"`),
+/// - per-track `track:lang` mappings (e.g. `"1:eng,2:jpn,3:fra"`), or
+/// - a positional comma-separated list for tracks `1..=6` (e.g. `"eng,jpn,fra"`).
+pub fn parse_audio_track_languages(
+    raw: &str,
+) -> Result<(Option<[u8; 3]>, BTreeMap<u64, [u8; 3]>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, BTreeMap::new()));
+    }
+    let tokens: Vec<&str> = trimmed.split(',').collect();
+    if tokens.len() == 1 && !tokens[0].contains(':') {
+        let code = normalize_audio_language_code(tokens[0])?;
+        return Ok((Some(code), BTreeMap::new()));
+    }
+    let has_explicit_pairs = tokens.iter().any(|t| t.contains(':'));
+    let mut map = BTreeMap::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(format!(
+                "output.audio_track_languages {raw:?} contains an empty entry"
+            ));
+        }
+        if has_explicit_pairs {
+            let Some((id_str, lang_str)) = tok.split_once(':') else {
+                return Err(format!(
+                    "output.audio_track_languages entry {tok:?} must use track:lang syntax when track IDs are specified"
+                ));
+            };
+            let tid: u64 = id_str.trim().parse().map_err(|_| {
+                format!(
+                    "output.audio_track_languages track index {id_str:?} must be an integer in 1..=6"
+                )
+            })?;
+            if !(1..=6).contains(&tid) {
+                return Err(format!(
+                    "output.audio_track_languages track index {tid} is out of range; use 1..=6"
+                ));
+            }
+            let code = normalize_audio_language_code(lang_str)?;
+            if map.insert(tid, code).is_some() {
+                return Err(format!(
+                    "output.audio_track_languages contains duplicate track index {tid}"
+                ));
+            }
+        } else {
+            let tid = (idx + 1) as u64;
+            if tid > 6 {
+                return Err(
+                    "output.audio_track_languages supports at most 6 positional tracks (1..=6)"
+                        .to_owned(),
+                );
+            }
+            let code = normalize_audio_language_code(tok)?;
+            map.insert(tid, code);
+        }
+    }
+    Ok((None, map))
+}
+
+/// Resolve the runtime ISO 639-2 language code for studio recording track `track_id` (`1..=6`),
+/// preferring `output.audio_track_languages`, then `disc.preferred_languages`, then `fallback`.
+pub fn resolve_audio_track_language(
+    reg: Option<&SettingsRegistry>,
+    track_id: u64,
+    fallback: [u8; 3],
+) -> [u8; 3] {
+    let Some(r) = reg else {
+        return fallback;
+    };
+    if let Ok(raw) = r.get_text("output.audio_track_languages") {
+        if let Ok((default_override, per_track)) = parse_audio_track_languages(&raw) {
+            if let Some(&code) = per_track.get(&track_id) {
+                return code;
+            }
+            if let Some(code) = default_override {
+                return code;
+            }
+        }
+    }
+    if let Ok(pref) = r.get_text("disc.preferred_languages") {
+        for tok in pref.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(code) = normalize_audio_language_code(t) {
+                return code;
+            }
+        }
+    }
+    fallback
+}
+
 /// The rule a value has to satisfy. Every rule names a floor or a physical
 /// fact; none of them names a ceiling the program invented.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -527,6 +925,8 @@ pub enum Rule {
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
+    /// Zero (automatic) or at least `min` (e.g., minimum pixel stride in bytes).
+    ZeroOrAtLeast(i64),
     /// A whole number inside a fixed range, where the range names a fact
     /// about what carries the value.
     BoundedInt {
@@ -547,6 +947,8 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A percentage between 0 and 100 inclusive.
+    Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
     /// A silence-detection threshold in decibels relative to full scale (-120..=0 dBFS).
@@ -559,6 +961,10 @@ pub enum Rule {
     LimiterReleaseMs,
     /// A peak-limiter look-ahead window in milliseconds ([0.0, 250.0]).
     LimiterLookaheadMs,
+    /// A dynamics hold window in milliseconds ([0.0, 5000.0]).
+    HoldTimeMs,
+    /// A signed audio stage gain adjustment in decibels ([-32.0, 32.0]).
+    GainDb,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
@@ -577,6 +983,16 @@ pub enum Rule {
     Text,
     /// An optional local output folder path (empty or free of `..` traversal and NUL bytes).
     OutputFolder,
+    /// Comma-separated unique WHIP audio track indices in `1..=6` (or empty for primary track).
+    WhipAudioTracks,
+    /// Optional JSON array of parametric EQ band definitions.
+    EqBandsJson,
+    /// Optional JSON object mapping source keys to per-source audio filter chains.
+    SourceFiltersJson,
+    /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
+    AudioTrackLanguages,
+    /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
+    RationalFrameRate,
 }
 
 impl Rule {
@@ -641,6 +1057,14 @@ impl Rule {
                 }
                 _ => Ok(()),
             },
+            Rule::ZeroOrAtLeast(min) => match value {
+                SettingValue::Int(0) => Ok(()),
+                SettingValue::Int(v) if *v >= *min => Ok(()),
+                SettingValue::Int(_) => Err(format!(
+                    "the value must be 0 (automatic) or at least {min}"
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
+            },
             Rule::BoundedInt { min, max } => match value {
                 SettingValue::Int(v) if *v < *min => Err(format!(
                     "the value must be at least {min}"
@@ -693,6 +1117,12 @@ impl Rule {
                 }
                 _ => Ok(()),
             },
+            Rule::Percentage => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
+                    Err("the percentage must be a finite number between 0 and 100".to_owned())
+                }
+                _ => Ok(()),
+            },
             Rule::SoundLevel => match value {
                 SettingValue::Float(v) if !v.is_finite() => {
                     Err("the level must be a finite number".to_owned())
@@ -738,6 +1168,18 @@ impl Rule {
             Rule::LimiterLookaheadMs => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 250.0 => {
                     Err("limiter lookahead_ms must be between 0 and 250 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::HoldTimeMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 5000.0 => {
+                    Err("hold time must be between 0 and 5000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::GainDb => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < -32.0 || *v > 32.0 => {
+                    Err("stage output gain must be between -32.0 and 32.0 dB".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -799,8 +1241,60 @@ impl Rule {
                 Some(_) => Ok(()),
                 None => Err("the value must be a path".to_owned()),
             },
+            Rule::WhipAudioTracks => match value.as_text() {
+                Some(text) => parse_whip_audio_tracks(text).map(|_| ()),
+                None => Err("stream.whip_audio_tracks must be text".to_owned()),
+            },
+            Rule::EqBandsJson => match value.as_text() {
+                Some(text) => validate_eq_bands_json(text),
+                None => Err("audio.eq_bands_json must be JSON text".to_owned()),
+            },
+            Rule::SourceFiltersJson => match value.as_text() {
+                Some(text) => validate_source_filters_json(text),
+                None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::AudioTrackLanguages => match value.as_text() {
+                Some(text) => parse_audio_track_languages(text).map(|_| ()),
+                None => Err("output.audio_track_languages must be text".to_owned()),
+            },
+            Rule::RationalFrameRate => match value.as_text() {
+                Some(text) => validate_rational_frame_rate(text),
+                None => Err("frame rate must be a rational or decimal string".to_owned()),
+            },
         }
     }
+}
+
+fn validate_rational_frame_rate(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("frame rate must not be empty".to_owned());
+    }
+    if let Some((n_str, d_str)) = trimmed.split_once('/') {
+        let num = n_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid rational frame rate {raw:?}"))?;
+        let den = d_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid rational frame rate {raw:?}"))?;
+        if num == 0 || den == 0 {
+            return Err(format!(
+                "frame rate numerator and denominator must be greater than zero (got {raw:?})"
+            ));
+        }
+        return Ok(());
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("invalid frame rate {raw:?}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!(
+            "frame rate must be a finite number greater than zero (got {raw:?})"
+        ));
+    }
+    Ok(())
 }
 
 /// The largest value a setting may hold, when the world imposes one.
@@ -1001,6 +1495,9 @@ pub const MODE_KEY: &str = "capture.mode";
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
 
+/// The name the earlier builds saved for the Standard mode.
+const LEGACY_STANDARD_MODE: &str = "basic";
+
 /// The name the earlier builds saved for the professional mode.
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
 
@@ -1084,6 +1581,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
+        Rule::Percentage => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(100.0),
+            quantity: "one hundred percent",
+        },
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
@@ -1128,6 +1629,14 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(250.0),
             quantity: "quarter-second peak limiter look-ahead buffer",
+        },
+        Rule::HoldTimeMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(5000.0),
+            quantity: "five-second dynamics hold window",
+        },
+        Rule::GainDb => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(32.0),
+            quantity: "32 dB stage output gain range",
         },
         Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(320),
@@ -1200,8 +1709,8 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Capture mode",
             ValueType::Text,
             Unit::Choice,
-            SettingValue::Text("basic".to_owned()),
-            Rule::Choice(&["basic", "professional"]),
+            SettingValue::Text("standard".to_owned()),
+            Rule::Choice(&["standard", "professional"]),
             BOTH_MODES,
             3,
         ),
@@ -1223,7 +1732,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1233,7 +1742,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1243,7 +1752,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1253,7 +1762,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1263,7 +1772,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1273,7 +1782,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("auto".to_owned()),
             Rule::Choice(&["auto", "primary"]),
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1283,7 +1792,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::FramesPerSecond,
             SettingValue::Int(30),
             Rule::Positive,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             3,
         ),
         descriptor(
@@ -1293,7 +1802,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(12),
             Rule::Positive,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1303,7 +1812,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(25),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1313,7 +1822,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.1),
             Rule::Fraction,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1323,7 +1832,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Seconds,
             SettingValue::Int(10),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1333,7 +1842,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Minutes,
             SettingValue::Int(0),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1343,7 +1852,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("none".to_owned()),
             Rule::Choice(&["none", "1080", "1440", "2160"]),
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         // The professional capture: a composed scene, encoded to a file.
@@ -1614,8 +2123,8 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
-            Rule::Choice(&["vbr", "cbr", "cqp"]),
-            PROFESSIONAL_ONLY,
+            Rule::Choice(&["vbr", "vbr_2pass", "cbr", "crf", "cqp"]),
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1625,7 +2134,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::KilobitsPerSecond,
             SettingValue::Int(0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1635,7 +2144,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(18),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1645,7 +2154,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(10),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1655,7 +2164,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(46),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         // The sound: the level, the ceiling and the limiter around it.
@@ -1834,7 +2343,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
                 "deformable_mamba",
                 "streaming_diffusion",
             ]),
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1914,7 +2423,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1924,7 +2433,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.24),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1934,7 +2443,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.25),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2191,6 +2700,98 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        descriptor(
+            "capture.audio_source",
+            "Capture audio source",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("system_loopback".to_owned()),
+            Rule::Choice(&["system_loopback", "per_application"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_mode",
+            "Per-app audio process mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(if cfg!(windows) { "include_tree" } else { "single_pid" }.to_owned()),
+            Rule::Choice(&["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.mute_speakers_while_recording",
+            "Mute speakers while recording",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.app_audio_inputs", "Application audio tracks", ValueType::Text, Unit::None,
+            SettingValue::Text("[]".to_owned()), Rule::Text, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_bit_depth", "Application PCM bit depth", ValueType::Int, Unit::None,
+            SettingValue::Int(16), Rule::BoundedInt { min: 16, max: 32 }, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_bitrate_kbps", "Application AAC bitrate (kbps)", ValueType::Int, Unit::KilobitsPerSecond,
+            SettingValue::Int(192), Rule::BoundedInt { min: 16, max: 4608 }, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_format",
+            "Per-app audio output format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("wav".to_owned()),
+            Rule::Choice(&["wav", "flac", "aac"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_sample_rate_hz",
+            "Per-app audio sample rate (0 preserves source)",
+            ValueType::Int,
+            Unit::Hertz,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_channel_layout",
+            "Per-app audio channel layout",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("source".to_owned()),
+            Rule::Choice(&[
+                "source",
+                "mono",
+                "stereo",
+                "surround_2_1",
+                "surround_3_0",
+                "surround_4_0",
+                "surround_5_0",
+                "surround_5_1",
+                "surround_7_1",
+            ]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_channels",
+            "Per-app audio channel count (0 follows layout or source)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 64 },
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     entries
@@ -2216,11 +2817,17 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
     basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
     basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
-    for key in ["capture.auto_grab", "capture.auto_crop", "capture.auto_upscale",
-                "capture.auto_start", "capture.auto_levels", "capture.auto_calculate"] {
+    for key in [
+        "capture.auto_grab",
+        "capture.auto_crop",
+        "capture.auto_upscale",
+        "capture.auto_start",
+        "capture.auto_levels",
+        "capture.auto_calculate",
+    ] {
         basic.insert(key.to_owned(), SettingValue::Bool(true));
     }
-    presets.insert(Mode::Basic, basic);
+    presets.insert(Mode::Standard, basic);
 
     let mut professional = BTreeMap::new();
     professional.insert("cap.pro.fps".to_owned(), SettingValue::Int(30));
@@ -2274,6 +2881,32 @@ impl Default for SettingsRegistry {
 /// Canonical scene collection / profile export formats advertised across
 /// settings, CLI, UI, and RPC.
 pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
+
+/// The positions the timecode burn-in may draw the clock at.
+pub const TIMECODE_SLATE_POSITIONS: [&str; 7] = [
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+    "top_center",
+    "bottom_center",
+    "center",
+];
+
+/// The ways the timecode burn-in may draw a safe area.
+pub const TIMECODE_SLATE_GUIDE_STYLES: [&str; 3] = ["outline", "corners", "crosshair"];
+
+/// The backgrounds the timecode burn-in may give a slate card.
+pub const TIMECODE_SLATE_BACKGROUNDS: [&str; 3] = ["black", "white", "grey"];
+
+/// The output bit depths the timecode burn-in, slate and safe-area guides support.
+pub const TIMECODE_SLATE_OUTPUT_DEPTHS: [&str; 5] = ["source", "8", "10", "12", "16"];
+
+/// The output video codecs the timecode burn-in supports.
+pub const TIMECODE_SLATE_CODECS: [&str; 4] = ["auto", "h264", "prores", "png"];
+
+/// The H.264 video rate-control modes the timecode burn-in supports.
+pub const TIMECODE_SLATE_RATE_CONTROLS: [&str; 5] = ["auto", "crf", "cqp", "vbr", "cbr"];
 
 /// Bounded legacy input aliases for `scene_collections.export_format` and
 /// export requests so existing `studio.json` files and scripts continue to
@@ -2401,7 +3034,7 @@ impl SettingsRegistry {
     pub fn mode(&self) -> Mode {
         self.mode_value()
             .and_then(|(value, _)| value.as_text().and_then(Mode::parse))
-            .unwrap_or(Mode::Basic)
+            .unwrap_or(Mode::Standard)
     }
 
     /// The mode value and the layer it came from.
@@ -2628,7 +3261,7 @@ impl SettingsRegistry {
             if !known {
                 return Err(RegistryError::Refused {
                     key: descriptor.key.to_owned(),
-                    reason: "the capture mode must be the basic mode or the professional mode".into(),
+                    reason: "the capture mode must be the standard mode or the professional mode".into(),
                 });
             }
             return Ok(());
@@ -2644,6 +3277,22 @@ impl SettingsRegistry {
         })?;
         if let Some(field) = descriptor.key.strip_prefix("audio_track_splitter.") {
             crate::audio_track_splitter::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("cd_rip.") {
+            crate::cd_rip::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+            crate::premiere_ingest::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
                     key: descriptor.key.to_owned(),
                     reason,
@@ -2720,7 +3369,7 @@ impl SettingsRegistry {
                 .iter()
                 .copied()
                 .find(|m| *m != self.mode())
-                .unwrap_or(Mode::Basic);
+                .unwrap_or(Mode::Standard);
             return Err(RegistryError::WrongMode {
                 key: descriptor.key.to_owned(),
                 mode: owner,
@@ -2910,7 +3559,7 @@ impl SettingsRegistry {
                 .iter()
                 .copied()
                 .find(|m| *m != self.mode())
-                .unwrap_or(Mode::Basic);
+                .unwrap_or(Mode::Standard);
             return Err(RegistryError::WrongMode {
                 key: descriptor.key.to_owned(),
                 mode: owner,
@@ -2966,6 +3615,26 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("cd_rip.") {
+                if let Err(reason) =
+                    crate::cd_rip::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                if let Err(reason) =
+                    crate::premiere_ingest::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3011,6 +3680,27 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("cd_rip.") {
+                            if let Err(reason) =
+                                crate::cd_rip::validate_default_field(field, value.to_json())
+                            {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                            if let Err(reason) = crate::premiere_ingest::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -3359,6 +4049,19 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "video.transition_color" {
+        let hex = value.as_text().unwrap_or_default();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Fade color must be RRGGBB or RRGGBBAA".into());
+        }
+    }
+    if descriptor.key == "capture.per_app_audio_bit_depth" && !matches!(value.as_int(), Some(16 | 24 | 32)) {
+        return Err("PCM bit depth must be 16, 24 or 32".into());
+    }
+    if descriptor.key == "capture.app_audio_inputs" {
+        disc_library::studio_audio_mixer::application_inputs(value.as_text().ok_or("Expected a track list")?)?;
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -3370,6 +4073,9 @@ pub fn validate_descriptor_value(
         if height != 0 && !(16..=4320).contains(&height) {
             return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
         }
+    }
+    if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+        crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -3621,6 +4327,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
+        "transport_rist",
+        "RIST transport (Simple TR-06-1 and Main TR-06-2 with RTP, RTCP NACK retransmission, jitter buffer, GRE tunneling and AES-128/256 encryption)",
+        "{}",
+    ),
+    (
         "multicam_sync",
         "Angle synchronization (second, max_lag, window, min_overlap)",
         "{}",
@@ -3638,8 +4349,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "time_remap",
-        "Time mapping (speed, curve, refinements)",
+        "Time remap (source or source_path, output, speed, direction, ramp_shape, speed_points, segments, interpolation, refinements, search_radius, window_radius, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, target_fps, cfr, bit_depth, chroma, preserve_alpha, audio_mode, audio_resync, audio_sync_offset_ms, sync_reference, accelerator)",
         r#"{"speed":1}"#,
+    ),
+    (
+        "alpha_channel_export",
+        "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
+        "{}",
     ),
     (
         "keyframe_motion",
@@ -3655,6 +4371,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "library_catalog",
         "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, source, destination, file_name, directory)",
+        "{}",
+    ),
+    (
+        "per_app_audio",
+        "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
         "{}",
     ),
     (
@@ -3675,7 +4396,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "capture_studio_widgets",
         "Capture studio and macro pad widgets (state, commands)",
-        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
+        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"fade"},"widget.disc-library.macro-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
         "layout_scaling",
@@ -3695,6 +4416,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "whep_studio",
         "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
+        "broadcast_capture",
+        "Broadcast radio discovery, live and parallel multi-station recording with automatic splitting and tagging, wish-list matching, podcast subscriptions and downloads, and scheduled station recording (action, directory_url, stream_url, station_id, station_ids, feed_url, podcast_id, output_dir, output_format, duration_seconds, auto_split, write_tags, schedule_kind, start_utc, weekdays, time_of_day)",
         r#"{}"#,
     ),
     (
@@ -3758,6 +4484,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "cd_rip",
+        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames, transfer_frames)",
+        r#"{}"#,
+    ),
+    (
+        "radio_recorder",
+        "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
+        r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -3771,6 +4507,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audiobook_hub",
         "Audiobook chapter detection, tagged chapter splitting, and chapter-marked M4B packaging",
         r#"{"output_format":"flac","silence_threshold_db":-45.0,"min_silence_seconds":1.2}"#,
+    ),
+    (
+        "premiere_ingest",
+        "Premiere ingest pre-work (status, analyze, plan, render, split, proxy; input, output, proxy_output, output_dir, frame_rate, codec, rate_control, target_bitrate, max_bitrate, crf, preset, stem_layout, proxy_scale, resource_mode)",
+        r#"{"stem_layout":"track","proxy_scale":"quarter"}"#,
     ),
     (
         "crash_safe_recover",
@@ -3798,6 +4539,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "preview_viewport",
+        "Preview viewport media/image framing, colour management, alpha compositing, safe-area guides, compare and broadcast scopes (action inspect|transform|compare|guides|scopes, source, source_a, source_b, output, frame, time_ms, timecode, fit, resampler, zoom, pan_x, pan_y, compare_mode, compare_align, tone_map, accelerator)",
+        r#"{}"#,
+    ),
+    (
+        "dvd_remote",
+        "DVD or Blu-ray virtual remote and live playback engine. Accepts directories, ISO/IMG images, or optical drives; supports inspect, status, press, jump, keymap, frame export, and native remote window control.",
+        r#"{"contract_version":2}"#,
+    ),
+    (
         "vhs_calibration",
         "Tape calibration (source, output, size, levels, setup, border, chroma, delay limit, reference, crop border)",
         r#"{}"#,
@@ -3809,7 +4560,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "legacy_intake",
-        "Legacy tape survey and demux (source or sources)",
+        "Legacy tape and container intake (probe, inspect, demux, convert, remux, batch survey, Premiere rate control and mezzanine)",
+        r#"{}"#,
+    ),
+    (
+        "radio_podcast",
+        "Streaming internet radio ICY capture with song splitting and ID3 tags, parallel multi-station capture, requested-track wishlist, podcast RSS/Atom download, and recording scheduler",
         r#"{}"#,
     ),
     (
@@ -3825,6 +4581,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "streaming_outputs",
         "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "{}",
+    ),
+    (
+        "stream_health",
+        "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
+        "{}",
+    ),
+    (
+        "jpeg2000",
+        "JPEG 2000 image and Motion JPEG 2000 video codec (probe, encode_image, decode_image, encode_video, decode_video, transcode, verify, status) across raw J2K codestreams, JP2 files, and MP4/MOV/MJ2 containers with lossless 5/3 and lossy 9/7 wavelets, alpha channels, and high bit depths",
         "{}",
     ),
     (
@@ -3847,7 +4613,14 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Offline media library NFO, cover art and Jellyfin, Plex and Kodi export (scan, read, export, extract_art or embed_art; root, source, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
         "{}",
     ),
+    (
+        "timecode_slate",
+        "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, codec, bitrate_kbps, rate_control, quality, gop, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
+        r#"{}"#,
+    ),
 ];
+
+pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
@@ -3911,8 +4684,165 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    entries.push(descriptor(
+        "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.direction", "Playback direction", ValueType::Text, Unit::Choice,
+        SettingValue::Text("forward".into()), Rule::Choice(&["forward", "reverse"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.ramp_shape", "Speed ramp curve shape", ValueType::Text, Unit::Choice,
+        SettingValue::Text("linear".into()),
+        Rule::Choice(&["linear", "bezier", "ease_in", "ease_out", "ease_in_out"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.interpolation", "Frame interpolation", ValueType::Text, Unit::Choice,
+        SettingValue::Text("motion".into()), Rule::Choice(&["motion", "blend"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_mode", "Audio time-stretch mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("phase".into()), Rule::Choice(&["phase", "wsola", "resample"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync", "Audio resynchronization mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("exact".into()), Rule::Choice(&["exact", "auto", "none"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_offset_ms", "Audio sync offset in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_max_offset_ms", "Maximum allowed audio sync offset in milliseconds (uncapped when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync_horizon_ms", "Automatic audio resync search horizon in milliseconds (full overlap when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(5000), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.container", "Video output container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "mp4", "hybrid_mp4", "fmp4", "mov", "mkv", "webm", "avi", "ts", "flv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.video_codec", "Video output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16", "vp8"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_codec", "Audio output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.rate_control", "Bitrate control mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bitrate_kbps", "Target video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.max_bitrate_kbps", "Maximum video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.qp", "Constant quantizer level", ValueType::Int, Unit::Level,
+        SettingValue::Int(18), Rule::BoundedInt { min: 0, max: 51 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.crf", "Constant rate factor", ValueType::Float, Unit::Level,
+        SettingValue::Float(18.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.passes", "Rate-control encoding passes", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::BoundedInt { min: 1, max: 2 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.target_fps", "Target constant frame rate (empty keeps source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.cfr", "Enforce constant frame rate output", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bit_depth", "Output bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.chroma", "Output chroma subsampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "420", "422", "444"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.preserve_alpha", "Preserve source alpha channel when supported", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bitrate_kbps", "Audio bitrate in kbps (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bit_depth", "Audio bit depth (zero preserves source precision)", ValueType::Int, Unit::Level,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.accelerator", "Compute route for time remap", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("prores_4444".into()),
+        Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.container", "Alpha channel export container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("mov".into()),
+        Rule::Choice(&["mov", "mkv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.alpha", "Exported colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.source_alpha", "How the source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("time_remap.search_radius", "Motion search radius (automatic by default)"),
+        ("time_remap.window_radius", "Motion window radius (automatic by default)"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Pixels,
+            SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
     for (key, label, value, rule) in [
-        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegativeU32),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
             "render.workers",
@@ -3951,6 +4881,120 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             30000,
             Rule::Positive,
         ),
+        (
+            "rist.buffer_ms",
+            "RIST jitter and retransmission buffer in milliseconds",
+            200,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.mtu",
+            "RIST RTP payload MTU in bytes",
+            1316,
+            Rule::Positive,
+        ),
+        (
+            "rist.reorder_window_packets",
+            "RIST reorder window size in packets",
+            1024,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.nack_interval_ms",
+            "RIST RTCP NACK retransmission interval in milliseconds",
+            20,
+            Rule::Positive,
+        ),
+        (
+            "rist.max_retransmits",
+            "RIST maximum retransmissions per packet (zero for unlimited)",
+            10,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.rtcp_interval_ms",
+            "RIST RTCP sender/receiver report interval in milliseconds (VSF TR-06-1: 1..=100, default 50)",
+            50,
+            Rule::BoundedInt { min: 1, max: 100 },
+        ),
+        (
+            "rist.keepalive_ms",
+            "RIST Main profile GRE keepalive interval in milliseconds (VSF TR-06-2: 1000..=10000, default 1000)",
+            1000,
+            Rule::BoundedInt { min: 1000, max: 10000 },
+        ),
+        (
+            "rist.keepalive_startup_burst",
+            "RIST Main profile startup keepalive burst count (VSF TR-06-2: 3..=10, default 3)",
+            3,
+            Rule::BoundedInt { min: 3, max: 10 },
+        ),
+        (
+            "rist.keepalive_startup_interval_ms",
+            "RIST Main profile startup keepalive burst spacing in milliseconds",
+            100,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.peer_idle_timeout_ms",
+            "RIST idle peer tunnel timeout in milliseconds (TR-06-2 default 60000; zero disables)",
+            60000,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.reassembly_max_bytes",
+            "RIST maximum buffered fragment bytes across incomplete messages (zero uncapped)",
+            16777216,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.reassembly_timeout_ms",
+            "RIST incomplete message reassembly expiration timeout in milliseconds (zero disables)",
+            5000,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.drain_ms",
+            "RIST post-send recovery drain duration in milliseconds (zero derives from buffer and retry horizon)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.timeout_ms",
+            "RIST transfer timeout in milliseconds",
+            15000,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_src_port",
+            "RIST Main profile GRE virtual source port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_dst_port",
+            "RIST Main profile GRE virtual destination port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.bandwidth_kbps",
+            "RIST transmit pacing bandwidth in kbps (zero for uncapped)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.pbkdf2_iterations",
+            "RIST Main profile PBKDF2-HMAC-SHA256 iterations (VSF TR-06-2 default 1024)",
+            1024,
+            Rule::Positive,
+        ),
+        (
+            "rist.key_rotation_packets",
+            "RIST Main profile PSK nonce rotation interval in packets (zero for sequence-wrap rotation)",
+            0,
+            Rule::NonNegative,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -3963,14 +5007,227 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    for (key, label, rule) in [
-        ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
-        ("srt.bind", "Local socket address", Rule::Text),
-        ("srt.peer", "Remote socket address", Rule::Text),
+    for (key, label, default_val, rule) in [
+        ("srt.passphrase_file", "Stream passphrase file", "", Rule::Text),
+        ("srt.bind", "Local socket address", "", Rule::Text),
+        ("srt.peer", "Remote socket address", "", Rule::Text),
         (
             "srt.role",
             "Connection role",
+            "",
             Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        (
+            "rist.profile",
+            "RIST profile (Simple TR-06-1 or Main TR-06-2)",
+            "main",
+            Rule::Choice(&["simple", "main"]),
+        ),
+        (
+            "rist.role",
+            "RIST connection role",
+            "",
+            Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        ("rist.bind", "RIST local socket address", "", Rule::Text),
+        ("rist.peer", "RIST remote socket address", "", Rule::Text),
+        (
+            "rist.encryption",
+            "RIST Main profile PSK encryption cipher",
+            "none",
+            Rule::Choice(&["none", "aes128", "aes256"]),
+        ),
+        (
+            "rist.passphrase_file",
+            "RIST Main profile passphrase file",
+            "",
+            Rule::Text,
+        ),
+        (
+            "rist.tunnel_mode",
+            "RIST Main profile GRE tunnel encapsulation",
+            "reduced_overhead",
+            Rule::Choice(&["reduced_overhead", "ipv4_udp"]),
+        ),
+        (
+            "rist.tunnel_src_ip",
+            "RIST Full Datagram inner IPv4 source address",
+            "10.255.0.1",
+            Rule::Text,
+        ),
+        (
+            "rist.tunnel_dst_ip",
+            "RIST Full Datagram inner IPv4 destination address",
+            "10.255.0.2",
+            Rule::Text,
+        ),
+        (
+            "rist.nack_mode",
+            "RIST RTCP NACK encoding mode",
+            "range",
+            Rule::Choice(&["range", "bitmask", "both"]),
+        ),
+        (
+            "rist.cname",
+            "RIST RTCP SDES CNAME identifier",
+            "disc-library",
+            Rule::Text,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(default_val.to_string()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The preview viewport reads these five when the engine assembles an
+    // operation request, so each is a live setting rather than a frozen default.
+    entries.push(descriptor(
+        "preview_viewport.default_fit_mode",
+        "Default fit mode for preview viewport framing",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("fit".into()),
+        Rule::Choice(&["fit", "fill", "actual", "aspect"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.show_safe_guides",
+        "Draw title-safe and action-safe guides in preview output",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.split_compare_ratio",
+        "Split position for a compare output as a fraction of the width",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.5),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.zoom_step_percent",
+        "Zoom percent added or removed per zoom step",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(25),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.checkerboard_alpha",
+        "Composite transparent alpha and uncovered pixels over a checkerboard grid",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.resampler",
+        "Default resampling filter for preview viewport scaling",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("lanczos".into()),
+        Rule::Choice(&["lanczos", "bicubic", "bilinear", "nearest"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.tone_map",
+        "Default HDR tone mapping policy for preview viewport display conversion",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "bt2390", "hable", "reinhard", "none"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.accelerator",
+        "Compute accelerator preference for preview viewport processing with deterministic CPU fallback",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "simd", "cpu"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_frames",
+        "Maximum cached preview frames in Standard and Performance modes (0 for byte-budget only)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(240),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_bytes",
+        "Maximum retained bytes for the preview frame cache (0 for automatic R16 memory budget)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.decode_chunk_bytes",
+        "Streaming decode I/O chunk size in bytes in Standard and Performance modes (0 for automatic headroom, or >= 6 bytes; lifted in YOLO)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(262_144),
+        Rule::ZeroOrAtLeast(6),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        (
+            "dvd_remote.auto_skip_warnings",
+            "Skip the disc structure warnings the virtual remote reports",
+            false,
+        ),
+        (
+            "dvd_remote.resume_last_position",
+            "Resume the last playback position when the virtual remote reopens a disc",
+            false,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in [
+        (
+            "dvd_remote.default_audio_language",
+            "Default audio language the virtual remote selects when a title starts",
+        ),
+        (
+            "dvd_remote.default_subtitle_language",
+            "Default subtitle language the virtual remote selects when a title starts",
         ),
     ] {
         entries.push(descriptor(
@@ -3979,11 +5236,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Text,
             Unit::None,
             SettingValue::Text(String::new()),
-            rule,
+            Rule::Text,
             BOTH_MODES,
             1,
         ));
     }
+    entries.push(descriptor(
+        "dvd_remote.repeat_delay_ms",
+        "Repeat delay of the virtual remote in milliseconds",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The caption conform runs on exact rational frame rates named by label;
     // the captions operation validates the label against the standards it
     // knows and refuses one it cannot conform to.
@@ -4099,6 +5366,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
+    // pixel-verification window and tolerance).
+    entries.push(descriptor(
+        "hardware_decode.enabled",
+        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_enabled",
+        "Enable Vulkan Video AV1 hardware decoding",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_window_frames",
+        "AV1 hardware decode verification window in frames (zero disables startup check)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_max_plane_mae",
+        "Maximum AV1 hardware verification per-plane MAE (8-bit equivalent)",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(0.25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(
@@ -4168,6 +5477,297 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The audio CD rip: the container the tracks are written in, the name
+    // they are given and the policy the rip follows when it writes them.
+    entries.push(descriptor(
+        "cd_rip.output_format",
+        "Ripped track container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("flac".into()),
+        Rule::Choice(crate::cd_rip::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.name_template",
+        "Ripped track file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.write_tags",
+        "Ripped tracks carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.write_track_sheet",
+        "A track sheet is written beside the ripped tracks",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.include_pregap",
+        "Ripped tracks include the track pregap",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.overwrite",
+        "Ripped tracks replace an existing file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.bitrate_kbps",
+        "Ripped lossy track bitrate",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::AudioBitrate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.extraction_mode",
+        "Audio CD sector extraction mode (burst or secure)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text(crate::cd_rip::secure::DEFAULT_EXTRACTION_MODE.into()),
+        Rule::Choice(crate::cd_rip::EXTRACTION_MODES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.verify_reads",
+        "Matching verification read passes required per block in secure mode",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.max_rereads",
+        "Maximum additional rereads per block on mismatch or read error",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.jitter_correction",
+        "Enable overlap-based sample-accurate jitter correction",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_JITTER_CORRECTION),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.overlap_frames",
+        "Overlapping CD-DA frames read across block boundaries for jitter alignment",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.read_offset_samples",
+        "Drive read sample offset compensation in stereo samples",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
+        Rule::BoundedInt {
+            min: i64::from(i32::MIN),
+            max: i64::from(i32::MAX),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.abort_on_unrecoverable",
+        "Fail a track if secure rereads cannot reach consensus on a block",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_ABORT_ON_UNRECOVERABLE),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.block_frames",
+        "CD-DA frames requested per read block",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.transfer_frames",
+        "CD-DA frames transferred per optical drive I/O call",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    // The Premiere ingest pre-work: the codec and the rate control the
+    // mezzanine is written with, the way the stems are cut, the size of the
+    // edit proxy and the resource mode the run works in.
+    entries.push(descriptor(
+        "premiere_ingest.preset",
+        "Ingest mezzanine preset",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422_master".into()),
+        Rule::Choice(crate::premiere_ingest::PRESET_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.codec",
+        "Ingest mezzanine codec",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422".into()),
+        Rule::Choice(crate::premiere_ingest::CODEC_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.rate_control",
+        "Ingest encoder rate control",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(crate::premiere_ingest::RATE_CONTROL_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.frame_rate",
+        "Ingest picture frame rate",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("24".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.target_bitrate",
+        "Ingest target bitrate in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.max_bitrate",
+        "Ingest peak bitrate ceiling in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.crf",
+        "Ingest constant rate factor",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(23),
+        Rule::BoundedInt {
+            min: i64::from(crate::premiere_ingest::MIN_CRF),
+            max: i64::from(crate::premiere_ingest::MAX_CRF),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.stem_layout",
+        "Ingest stem layout",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("track".into()),
+        Rule::Choice(crate::premiere_ingest::STEM_LAYOUT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.proxy_scale",
+        "Ingest edit proxy scale",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("quarter".into()),
+        Rule::Choice(crate::premiere_ingest::PROXY_SCALE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.resource_mode",
+        "Ingest resource mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(crate::premiere_ingest::RESOURCE_MODE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.workers",
+        "Ingest parallel frame workers (zero auto)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.mkv_metadata_limit_bytes",
+        "Matroska metadata read limit in bytes (zero uncapped)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -4388,6 +5988,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    entries.push(descriptor(
+        "ui.window_backend",
+        "Window surface backend (auto follows the desktop session)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Choice(&["auto", "x11", "wayland"]),
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value_type, unit, default, rule) in [
         (
             "scene_collections.directory",
@@ -4443,6 +6053,379 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "legacy_intake.default_output_container",
+        "Default output container for legacy intake conversion",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("mp4".into()),
+        Rule::Choice(&["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.default_tv_system",
+        "Default television system for legacy tape intake",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "ntsc", "pal"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.fallback_fps",
+        "Fallback frame rate for untimed legacy transport streams (rational or decimal, e.g. 25, 29.97, 30000/1001)",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("25".into()),
+        Rule::RationalFrameRate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.workers",
+        "Batch legacy intake parallel workers (zero for automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        (
+            "legacy_intake.preserve_timecode",
+            "Preserve the source timecode in legacy intake outputs",
+            true,
+        ),
+        (
+            "legacy_intake.strict_header_validation",
+            "Reject truncated or corrupt legacy tape and container headers",
+            true,
+        ),
+        (
+            "legacy_intake.demux_extract_audio",
+            "Extract source audio streams during legacy intake demux",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The timecode burn-in draws its overlays from the settings registry, so
+    // every knob the job draws with is set here and not only in the request.
+    // The gate that turns the burn-in on is not one of them: it belongs to
+    // each job and is never carried by a saved setting.
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "timecode_slate.timecode_position",
+            "Where the timecode is drawn",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("bottom_left".into()),
+            Rule::Choice(&TIMECODE_SLATE_POSITIONS),
+        ),
+        (
+            "timecode_slate.timecode_height_pct",
+            "Height of the timecode as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(8.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.timecode_box",
+            "Draw a box behind the timecode",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.timecode_opacity",
+            "How much of the timecode is painted",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(1.0),
+            Rule::Fraction,
+        ),
+        (
+            "timecode_slate.timecode_colour",
+            "Colour of the timecode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#FFFFFF".into()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_frames",
+            "Pictures of slate the job leads with",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "timecode_slate.slate_title",
+            "Headline of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_subtitle",
+            "Subtitle of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_reel",
+            "Reel of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_date",
+            "Date of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_operator",
+            "Operator of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_notes",
+            "Notes of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_background",
+            "Background of the slate card",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("black".into()),
+            Rule::Choice(&TIMECODE_SLATE_BACKGROUNDS),
+        ),
+        (
+            "timecode_slate.slate_title_pct",
+            "Height of the slate headline as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(12.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.slate_text_pct",
+            "Height of the slate detail lines as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(6.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.frame_rate_num",
+            "Numerator of the clock rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(25),
+            Rule::PositiveU32,
+        ),
+        (
+            "timecode_slate.frame_rate_den",
+            "Denominator of the clock rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+        ),
+        (
+            "timecode_slate.frame_rate_source",
+            "Take the clock rate from the source",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.drop_frame",
+            "Count the clock by the drop-frame rule",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.start_frame",
+            "Frame number the first picture carries",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "timecode_slate.start_timecode",
+            "Clock reading the first picture carries",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.safe_areas",
+            "Draw the title and action safe areas",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.action_safe_width_pct",
+            "Width of the action safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(93.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.action_safe_height_pct",
+            "Height of the action safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(93.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.title_safe_width_pct",
+            "Width of the title safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(90.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.title_safe_height_pct",
+            "Height of the title safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(80.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.guide_style",
+            "Way the safe areas are drawn",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("outline".into()),
+            Rule::Choice(&TIMECODE_SLATE_GUIDE_STYLES),
+        ),
+        (
+            "timecode_slate.guide_width_pct",
+            "Thickness of the safe areas as a share of the picture height",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(0.3),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.guide_opacity",
+            "How much of the safe areas is painted",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.85),
+            Rule::Fraction,
+        ),
+        (
+            "timecode_slate.guide_colour",
+            "Colour of the safe areas",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#00FF00".into()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.output_depth",
+            "Output bit depth for burned frames, slates and safe-area guides",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("source".into()),
+            Rule::Choice(&TIMECODE_SLATE_OUTPUT_DEPTHS),
+        ),
+        (
+            "timecode_slate.codec",
+            "Video codec for burned exports (auto, h264, prores or png)",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&TIMECODE_SLATE_CODECS),
+        ),
+        (
+            "timecode_slate.bitrate_kbps",
+            "Target video bitrate in kbps (0 = proportional auto)",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "timecode_slate.rate_control",
+            "Video rate control mode for H.264 burn-in exports",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&TIMECODE_SLATE_RATE_CONTROLS),
+        ),
+        (
+            "timecode_slate.quality",
+            "H.264 CRF or CQP quality level (0..=51, default 18)",
+            ValueType::Int,
+            Unit::Level,
+            SettingValue::Int(18),
+            Rule::BoundedInt { min: 0, max: 51 },
+        ),
+        (
+            "timecode_slate.gop",
+            "Video keyframe interval in frames (0 = rounded frame rate)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -4621,7 +6604,25 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "stream.protocol",
             "Stream transport protocol",
             "rtmps",
-            &["rtmp", "rtmps", "srt", "custom"],
+            &["rtmp", "rtmps", "srt", "rist", "custom"],
+        ),
+        (
+            "stream.video_encoder",
+            "Stream video encoder codec",
+            "h264",
+            &["auto", "h264", "hevc", "av1"],
+        ),
+        (
+            "stream.rate_control",
+            "Stream video rate control",
+            "cbr",
+            &["cbr", "vbr", "cqp", "crf", "abr"],
+        ),
+        (
+            "broadcast_capture.output_format",
+            "Broadcast capture output container",
+            "source",
+            &["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"],
         ),
         (
             "output.container",
@@ -4637,13 +6638,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "auto",
                 "h264",
                 "h264_intra",
+                "avc_intra",
                 "hevc",
                 "av1",
+                "prores",
                 "prores_proxy",
                 "prores_lt",
                 "prores_422",
+                "prores_422_hq",
                 "prores_hq",
+                "prores_4444",
+                "dnxhr_lb",
+                "dnxhr_sq",
+                "dnxhr_hq",
+                "dnxhr_hqx",
+                "dnxhr_444",
+                "dnxhd",
                 "ffv1",
+                "mjpeg",
             ],
         ),
         (
@@ -4695,6 +6707,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["mono", "stereo", "surround_2_1", "surround_4_0", "surround_5_1", "surround_7_1"],
         ),
         (
+            "audio.noise_suppression_method",
+            "Audio noise suppression algorithm",
+            "adaptive",
+            &["spectral_gate", "adaptive", "wiener"],
+        ),
+        (
+            "audio.expander_preset",
+            "Audio expander mode",
+            "expander",
+            &["expander", "gate"],
+        ),
+        (
+            "audio.expander_detector",
+            "Audio expander level detector",
+            "rms",
+            &["rms", "peak"],
+        ),
+        (
             "audio.meter_decay_rate",
             "Audio meter decay rate",
             "fast",
@@ -4711,6 +6741,78 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Live 5-stage broadcast audio restoration",
             "off",
             &["off", "voice", "broadcast", "vinyl_tape", "aggressive"],
+        ),
+        (
+            "audio.app_capture_mode",
+            "Application audio capture isolation mode",
+            "include_tree",
+            &["include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_1_source",
+            "Recording audio track 1 source",
+            "mix_program",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_2_source",
+            "Recording audio track 2 source",
+            "desktop_loopback",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_3_source",
+            "Recording audio track 3 source",
+            "microphone",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_4_source",
+            "Recording audio track 4 source",
+            "application",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_5_source",
+            "Recording audio track 5 source",
+            "disabled",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_6_source",
+            "Recording audio track 6 source",
+            "disabled",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_2_app_mode",
+            "Track 2 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_3_app_mode",
+            "Track 3 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_4_app_mode",
+            "Track 4 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_5_app_mode",
+            "Track 5 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_6_app_mode",
+            "Track 6 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
         ),
         (
             "video.filter_preset",
@@ -4752,7 +6854,23 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "video.transition_kind",
             "Default scene transition",
             "fade",
-            &["cut", "fade", "swipe", "luma_wipe"],
+            &["cut", "fade", "fade_to_color", "swipe", "slide", "luma_wipe", "stinger"],
+        ),
+        (
+            "video.transition_direction", "Swipe, slide and gradient direction", "right",
+            &["right", "left", "down", "up"],
+        ),
+        (
+            "video.transition_matte", "Stinger alpha source", "embedded",
+            &["embedded", "side_by_side", "top_bottom"],
+        ),
+        (
+            "video.transition_audio", "Stinger scene audio", "crossfade",
+            &["none", "fade_out_in", "crossfade"],
+        ),
+        (
+            "video.transition_audio_shape", "Audio fade curve", "linear",
+            &["linear", "equal_power", "smooth"],
         ),
         (
             "hotkeys.focus_behavior",
@@ -4939,6 +7057,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "cc1",
             &["cc1", "cc2", "cc3", "cc4", "708"],
         ),
+        (
+            "audio.eq_band_1_type",
+            "Parametric EQ band 1 filter type",
+            "high_pass",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_2_type",
+            "Parametric EQ band 2 filter type",
+            "peaking",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_3_type",
+            "Parametric EQ band 3 filter type",
+            "peaking",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "audio.eq_band_4_type",
+            "Parametric EQ band 4 filter type",
+            "high_shelf",
+            &["off", "high_pass", "low_shelf", "peaking", "high_shelf", "low_pass"],
+        ),
+        (
+            "stream.whip_audio_mode",
+            "WHIP audio negotiation policy (Auto negotiates multistream with RFC 7587 stereo fallback)",
+            "auto",
+            &["auto", "rfc7587_stereo", "multiopus"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4954,6 +7102,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
 
     let studio_bools: &[(&str, &str, bool)] = &[
+        ("video.transition_invert", "Reverse luma wipe", false),
         ("studio.studio_mode", "Dual Preview and Program studio mode", false),
         ("studio.confirm_stream_start", "Confirm before starting stream", false),
         ("studio.confirm_record_stop", "Confirm before stopping recording", false),
@@ -4965,14 +7114,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("broadcast_capture.auto_split", "Automatically split recorded radio streams into individual tracks", true),
+        ("broadcast_capture.write_tags", "Write playback tags on recorded radio tracks and podcast episodes", true),
+        ("broadcast_capture.track_sheet", "Write track-sheet metadata alongside split radio captures", true),
+        ("broadcast_capture.deduplicate", "Deduplicate wish-list matches and podcast downloads", true),
+        ("stream.scheduler_enabled", "Background stream recording scheduler", true),
+        ("stream.podcast_auto_sync", "Auto-download subscribed podcast episodes", true),
+        ("stream.wishlist_auto_match", "Auto-fulfill radio and podcast capture wishlist", true),
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
+        ("output.tray_replay_enabled", "Show system tray replay icon", true),
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
+        ("audio.noise_suppression_enabled", "Audio noise suppression filter", false),
         ("audio.noise_gate_enabled", "Audio noise gate filter", false),
+        ("audio.expander_enabled", "Audio downward expander filter", false),
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("audio.app_capture_enabled", "Isolate audio from a specific application process", false),
+        ("audio.auto_sync_enabled", "Waveform auto-sync against reference file", false),
         ("capture.auto_grab", "Find the playing window or game", false),
         ("capture.auto_crop", "Remove black bars on every edge", false),
         ("capture.auto_upscale", "Improve picture size without shrinking it", false),
@@ -4981,6 +7142,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("capture.auto_calculate", "Calculate recording quality from picture size and speed", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
+        ("capture.auto_split_tracks", "Automatically segment and tag captured audio tracks", false),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
         ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),
         ("nle.write_nclx_colr_atom", "Write NCLX color and aspect atoms", true),
@@ -5009,6 +7171,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
+        ("jpeg2000.signed_components", "Encode JPEG 2000 components as signed samples", false),
+        ("jpeg2000.yolo", "Lift software thread and memory throttling for JPEG 2000 encoding", false),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -5027,8 +7192,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.snap_distance_px", "Source snap distance", 10, Unit::Pixels, Rule::NonNegative),
         ("stream.reconnect_delay_sec", "Stream reconnect delay", 2, Unit::Seconds, Rule::Positive),
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
+        ("stream.video_bitrate_kbps", "Stream video bitrate", 6000, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.video_max_bitrate_kbps", "Stream peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("stream.audio_bitrate_kbps", "Stream audio bitrate", 160, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.keyframe_interval_sec", "Stream keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("broadcast_capture.duration_seconds", "Default timed radio recording duration", 60, Unit::Seconds, Rule::Positive),
+        ("broadcast_capture.max_episodes", "Default maximum podcast episodes per sync", 10, Unit::Count, Rule::Positive),
+        ("broadcast_capture.poll_interval_ms", "Unattended schedule runner poll interval", 1000, Unit::Milliseconds, Rule::Positive),
+        ("stream.scheduler_poll_secs", "Stream scheduler poll interval", 15, Unit::Seconds, Rule::Positive),
+        ("stream_health.ring_capacity", "Telemetry samples kept per destination (zero keeps every sample)", 240, Unit::Count, Rule::NonNegative),
+        ("stream_health.decision_capacity", "Decision history entries kept per destination (zero keeps every decision)", 240, Unit::Count, Rule::NonNegative),
+        ("stream_health.rungs_per_step", "Bitrate ladder rungs moved in one step", 1, Unit::Count, Rule::Positive),
+        ("stream_health.stable_samples_before_step_up", "Clean samples before the ladder steps up", 5, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_down", "Dropped frames that step the ladder down", 30, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_up", "Dropped frames that hold the ladder up", 5, Unit::Count, Rule::NonNegative),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5042,6 +7221,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
         ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("audio.app_capture_pid", "Application audio capture target process ID (zero uses window)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_2_app_pid", "Track 2 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_3_app_pid", "Track 3 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_4_app_pid", "Track 4 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_5_app_pid", "Track 5 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_6_app_pid", "Track 6 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.compressor_sidechain_track", "Compressor sidechain ducking track (zero off)", 0, Unit::Count, Rule::NonNegative),
         ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
         ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
         ("video.output_width", "Output scaled width", 1920, Unit::Pixels, Rule::PictureSize),
@@ -5050,7 +7236,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.fps_den", "Frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("video.sdr_white_nits", "SDR reference white level", 300, Unit::Nits, Rule::Positive),
         ("video.hdr_nominal_peak_nits", "HDR nominal peak luminance", 1000, Unit::Nits, Rule::Positive),
-        ("video.transition_duration_ms", "Scene transition duration", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_duration_ms", "Scene transition duration in ms (reset for automatic)", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_softness_px", "Edge softness in pixels (−1 automatic)", -1, Unit::Pixels, Rule::BoundedInt { min: -1, max: i64::from(u32::MAX) }),
+        ("video.transition_point_ms", "Stinger cut point in ms (−1 midpoint)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_media_fade_in_ms", "Overlay fade in (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_media_fade_out_ms", "Overlay fade out (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_audio_fade_out_ms", "Sound fade out in ms (−1 to cut)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_audio_fade_in_ms", "Sound fade in in ms (−1 to end)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
         ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
@@ -5061,6 +7253,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
+        ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
+        ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),
+        ("jpeg2000.tile_width", "JPEG 2000 tile width in pixels (zero single tile)", 0, Unit::Pixels, Rule::NonNegative),
+        ("jpeg2000.tile_height", "JPEG 2000 tile height in pixels (zero single tile)", 0, Unit::Pixels, Rule::NonNegative),
+        ("jpeg2000.quality_layers", "JPEG 2000 quality layers", 1, Unit::Count, Rule::Positive),
+        ("jpeg2000.guard_bits", "JPEG 2000 quantization guard bits", 2, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.workers", "JPEG 2000 parallel worker threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.fps_num", "Motion JPEG 2000 frame rate numerator", 24, Unit::FramesPerSecond, Rule::Positive),
+        ("jpeg2000.fps_den", "Motion JPEG 2000 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("jpeg2000.bit_depth", "JPEG 2000 target bit depth (zero preserves source precision)", 0, Unit::Count, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -5076,10 +7280,44 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
 
     let studio_floats: &[(&str, &str, f64, Unit, Rule)] = &[
+        ("audio.noise_suppression_level_db", "Noise suppression level", -30.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_close_db", "Noise gate close threshold", -45.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.noise_gate_attack_ms", "Noise gate attack time", 25.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.noise_gate_hold_ms", "Noise gate hold time", 200.0, Unit::Milliseconds, Rule::HoldTimeMs),
+        ("audio.noise_gate_release_ms", "Noise gate release time", 150.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.expander_threshold_db", "Expander threshold", -40.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.expander_ratio", "Expander ratio", 2.0, Unit::Ratio, Rule::Positive),
+        ("audio.expander_attack_ms", "Expander attack time", 10.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.expander_release_ms", "Expander release time", 50.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.expander_output_gain_db", "Expander output gain", 0.0, Unit::Decibels, Rule::GainDb),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+        ("audio.compressor_attack_ms", "Compressor attack time", 6.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.compressor_release_ms", "Compressor release time", 60.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.compressor_output_gain_db", "Compressor output gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_1_freq_hz", "Parametric EQ band 1 frequency", 80.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_1_gain_db", "Parametric EQ band 1 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_1_q", "Parametric EQ band 1 Q factor", 0.707, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_2_freq_hz", "Parametric EQ band 2 frequency", 250.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_2_gain_db", "Parametric EQ band 2 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_2_q", "Parametric EQ band 2 Q factor", 1.0, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_3_freq_hz", "Parametric EQ band 3 frequency", 3000.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_3_gain_db", "Parametric EQ band 3 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_3_q", "Parametric EQ band 3 Q factor", 1.2, Unit::Ratio, Rule::Positive),
+        ("audio.eq_band_4_freq_hz", "Parametric EQ band 4 frequency", 10000.0, Unit::Hertz, Rule::Positive),
+        ("audio.eq_band_4_gain_db", "Parametric EQ band 4 gain", 0.0, Unit::Decibels, Rule::GainDb),
+        ("audio.eq_band_4_q", "Parametric EQ band 4 Q factor", 0.707, Unit::Ratio, Rule::Positive),
+        ("stream_health.rtt_step_down_ms", "Round-trip time that steps the ladder down (zero does not watch it)", 250.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.rtt_step_up_ms", "Round-trip time that holds the ladder up", 120.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_down_ms", "Jitter that steps the ladder down (zero does not watch it)", 60.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_up_ms", "Jitter that holds the ladder up", 25.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.packet_loss_step_down_percent", "Packet loss percent that steps the ladder down (zero does not watch it)", 3.0, Unit::None, Rule::Percentage),
+        ("stream_health.packet_loss_step_up_percent", "Packet loss percent that holds the ladder up", 1.0, Unit::None, Rule::Percentage),
+        ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
+        ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
+        ("jpeg2000.quantization_step", "JPEG 2000 lossy base quantization step", 0.25, Unit::None, Rule::Positive),
+        ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -5101,15 +7339,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("stream_health.ladder_rungs", "Bitrate ladder rungs in kilobits per second, comma-separated", "400,800,1500,3000,6000"),
+        ("stream_health.watch", "Destinations watched for health, name=protocol;name=protocol", ""),
+        ("jpeg2000.mode", "JPEG 2000 coding mode (lossless or lossy)", "lossless"),
+        ("jpeg2000.container", "JPEG 2000 container (j2k, jp2, mp4, mov, mj2)", "jp2"),
+        ("jpeg2000.progression_order", "JPEG 2000 packet progression order (lrcp, rlcp, rpcl, pcrl, cprl)", "lrcp"),
+        ("jpeg2000.color_transform", "JPEG 2000 color transform (auto, rct, ict, none)", "auto"),
+        ("jpeg2000.output_format", "Decoded image output format (pam, png, ppm, pgm)", "pam"),
         ("output.directory", "Recording output folder", ""),
+        ("broadcast_capture.output_dir", "Broadcast radio and podcast output folder (blank uses default)", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
+        ("output.replay_directory", "Replay clip output folder", ""),
+        ("output.replay_name_pattern", "Replay clip name pattern", "{prefix}-{timestamp}"),
         ("audio.monitoring_device", "Audio monitoring output device", "Default"),
         ("audio.desktop_device_1", "Desktop audio input 1", "Default"),
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.app_capture_name", "Application audio capture target title or process name", ""),
+        ("audio.track_2_app_name", "Track 2 application audio target title or process name", ""),
+        ("audio.track_3_app_name", "Track 3 application audio target title or process name", ""),
+        ("audio.track_4_app_name", "Track 4 application audio target title or process name", ""),
+        ("audio.track_5_app_name", "Track 5 application audio target title or process name", ""),
+        ("audio.track_6_app_name", "Track 6 application audio target title or process name", ""),
+        ("audio.sync_reference_path", "Waveform auto-sync reference media path", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
@@ -5137,6 +7392,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
+        ("video.transition_color", "Fade color (RRGGBB or RRGGBBAA)", "000000"),
+        ("video.transition_luma_path", "Luma image (PNG, BMP, PPM or empty for gradient)", ""),
+        ("video.transition_stinger_path", "Stinger video (alpha AVI or paired color and matte)", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
@@ -5151,13 +7409,53 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             key,
             label,
             ValueType::Text,
-            Unit::Folder,
+            if key == "video.transition_color" { Unit::None } else { Unit::Folder },
             SettingValue::Text(default_val.to_owned()),
             Rule::Text,
             BOTH_MODES,
             2,
         ));
     }
+    entries.push(descriptor(
+        "stream.whip_audio_tracks",
+        "WHIP audio track indices (empty follows primary stream track)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::WhipAudioTracks,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "audio.eq_bands_json",
+        "Custom parametric EQ bands JSON (optional override)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::EqBandsJson,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "audio.source_filters_json",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::SourceFiltersJson,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "output.audio_track_languages",
+        "ISO 639-2 language codes for recorded audio tracks (e.g. jpn or 1:eng,2:jpn,3:fra)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::AudioTrackLanguages,
+        BOTH_MODES,
+        2,
+    ));
     entries.push(descriptor(
         "library.catalog_dir",
         "Library catalog and save journal folder (empty for default)",
@@ -5272,7 +7570,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
+        || key.starts_with("stream_health.")
         || key.starts_with("output.")
+        || key.starts_with("broadcast_capture.")
         || key.starts_with("srt.")
         || key.starts_with("captions.")
         || key.starts_with("studio.")
@@ -5284,23 +7584,37 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
+        || key.starts_with("radio.")
+        || key.starts_with("podcast.")
         || key == MODE_KEY
     {
         "broadcast_output"
-    } else if key.starts_with("audio.") || key.starts_with("video.") {
+    } else if key.starts_with("audio.")
+        || key.starts_with("video.")
+        || key.starts_with("jpeg2000.")
+        || key == "jpeg2000"
+    {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("preview_viewport.")
         || key.starts_with("slideshow.")
         || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
+        || key.starts_with("time_remap.")
+        || key == "alpha_channel_export"
+        || key.starts_with("alpha_channel_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
+        || key == "preview_viewport"
+        || key.starts_with("timecode_slate.")
     {
         "nle_color"
     } else if key.starts_with("disc.")
+        || key == "dvd_remote"
+        || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")
@@ -5312,6 +7626,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("render.")
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
+        || key.starts_with("hardware_decode.")
         || key.starts_with("network_delivery.")
         || key.starts_with("output_projector.")
     {
