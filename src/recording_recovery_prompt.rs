@@ -1450,22 +1450,25 @@ fn recover(path_str: &str) -> Result<Value, String> {
         "mp4" | "mov" => {
             // The hybrid writer's own recovery remuxes the fragments into a
             // file with the complete sample tables; a recording that holds no
-            // fragment is already in that layout and is left exactly as it
-            // is. The summary the remux returns describes the recovered file,
-            // which carries no fragment, so the decision is taken from what
-            // the recording held before the remux.
+            // fragment or no surviving media samples is left untouched and is
+            // never reported as a verified recovery.
             let held = crash_safe_mp4::inspect(path).ok();
-            crash_safe_mp4::recover(path)?;
-            let recovered = held.as_ref().is_some_and(|summary| summary.fragments > 0);
+            let had_fragments = held.as_ref().is_some_and(|summary| summary.fragments > 0);
+            let had_samples = held
+                .as_ref()
+                .is_some_and(|summary| summary.tracks.iter().any(|track| track.samples > 0));
+            let recovered = had_fragments && had_samples;
             if recovered {
+                crash_safe_mp4::recover(path)?;
                 verify_recovered(path, &before.container)?;
             }
             let after = inspect_iso(path)?;
+            let verified = recovered && after.finalized;
             json!({
                 "action": "recover",
                 "path": path_str,
                 "recovered": recovered,
-                "verified": recovered,
+                "verified": verified,
                 "container": after.container,
                 "state": if after.finalized { "finalized" } else { "partial" },
                 "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -1485,11 +1488,12 @@ fn recover(path_str: &str) -> Result<Value, String> {
             if finalized {
                 verify_recovered(path, "mkv")?;
             }
+            let verified = finalized && after.finalized;
             json!({
                 "action": "recover",
                 "path": path_str,
                 "recovered": finalized,
-                "verified": finalized,
+                "verified": verified,
                 "container": after.container,
                 "state": if after.finalized { "finalized" } else { "partial" },
                 "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -1510,11 +1514,12 @@ fn recover(path_str: &str) -> Result<Value, String> {
             if finalized {
                 verify_recovered(path, "flv")?;
             }
+            let verified = finalized && after.finalized;
             json!({
                 "action": "recover",
                 "path": path_str,
                 "recovered": finalized,
-                "verified": finalized,
+                "verified": verified,
                 "container": after.container,
                 "state": if after.finalized { "finalized" } else { "partial" },
                 "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -1549,7 +1554,9 @@ fn recover(path_str: &str) -> Result<Value, String> {
         }
     };
     let mut value = result;
-    value["journal_cleared"] = json!(note_recording_stop(path));
+    let verified = value["recovered"].as_bool() == Some(true)
+        && value["verified"].as_bool() == Some(true);
+    value["journal_cleared"] = json!(verified && note_recording_stop(path));
     Ok(value)
 }
 
@@ -2055,5 +2062,92 @@ mod tests {
         assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn unverified_recovery_retains_journal_and_default_mp4_recovers_video_and_audio() {
+        use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("default-mp4-journal");
+
+        // 1. An unrecoverable ftyp-only MP4 must not clear the journal on recover.
+        let unrecoverable = data.path.join("ftyp_only.mp4");
+        let mut ftyp = Vec::new();
+        ftyp.extend_from_slice(&24u32.to_be_bytes());
+        ftyp.extend_from_slice(b"ftyp");
+        ftyp.extend_from_slice(b"isom");
+        ftyp.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp.extend_from_slice(b"isommp41");
+        fs::write(&unrecoverable, &ftyp).unwrap();
+        let unrec_owner = Recording::start(&unrecoverable, "mp4");
+        drop(unrec_owner);
+
+        let unrec_resp = operation(&json!({"action": "recover", "path": unrecoverable})).unwrap();
+        assert_eq!(unrec_resp["recovered"], false, "{unrec_resp}");
+        assert_eq!(unrec_resp["verified"], false, "{unrec_resp}");
+        assert_eq!(unrec_resp["journal_cleared"], false, "{unrec_resp}");
+        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap();
+        assert_eq!(entries.len(), 1, "journal must keep unrecovered entry: {entries:?}");
+        assert_eq!(list().unwrap()["count"], 1);
+        operation(&json!({"action": "keep_partial", "path": unrecoverable})).unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+
+        // 2. An append-only TS recording where recover makes no verified change must also keep its journal entry.
+        let ts = data.path.join("clip.ts");
+        let mut packets = vec![0u8; 376];
+        packets[0] = 0x47;
+        packets[188] = 0x47;
+        fs::write(&ts, &packets).unwrap();
+        let ts_owner = Recording::start(&ts, "ts");
+        drop(ts_owner);
+        let ts_resp = operation(&json!({"action": "recover", "path": ts})).unwrap();
+        assert_eq!(ts_resp["recovered"], false, "{ts_resp}");
+        assert_eq!(ts_resp["verified"], false, "{ts_resp}");
+        assert_eq!(ts_resp["journal_cleared"], false, "{ts_resp}");
+        assert_eq!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(), 1);
+        operation(&json!({"action": "keep_partial", "path": ts})).unwrap();
+
+        // 3. Default RecordingContainer::Mp4 retains video and audio samples on interruption and recovers cleanly.
+        let default_mp4 = data.path.join("basic_default.mp4");
+        {
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            opts.fragment_frames = 3;
+            let mut sink = open_container(&default_mp4, opts).unwrap();
+            let pixels = vec![110u8; 64 * 48 * 4];
+            let tone: Vec<f32> = (0..1600 * 2)
+                .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+                .collect();
+            for _ in 0..8 {
+                sink.push_bgra(&pixels).unwrap();
+                sink.push_audio(&tone).unwrap();
+            }
+            // Drop without finish() to simulate an abrupt interruption.
+        }
+        let listed = list().unwrap();
+        assert_eq!(listed["count"], 1, "{listed}");
+        assert_eq!(listed["recordings"][0]["container"], "mp4", "{listed}");
+        assert_eq!(listed["recordings"][0]["state"], "partial", "{listed}");
+        assert_eq!(listed["recordings"][0]["video_track"], true, "{listed}");
+        assert_eq!(listed["recordings"][0]["audio_tracks"], 1, "{listed}");
+
+        let rec = operation(&json!({"action": "recover", "path": default_mp4})).unwrap();
+        assert_eq!(rec["recovered"], true, "{rec}");
+        assert_eq!(rec["verified"], true, "{rec}");
+        assert_eq!(rec["journal_cleared"], true, "{rec}");
+        assert_eq!(rec["state"], "finalized", "{rec}");
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert_eq!(list().unwrap()["count"], 0);
+        let bytes = fs::read(&default_mp4).unwrap();
+        assert!(!bytes.windows(4).any(|w| w == b"moof"));
+        let tracks = crate::media_pipeline::mp4::read_tracks(&default_mp4).unwrap();
+        assert!(tracks.iter().any(|t| t.is_video() && t.sizes.len() >= 6));
+        assert!(tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
     }
 }

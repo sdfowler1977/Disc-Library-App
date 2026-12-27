@@ -8,7 +8,9 @@
 //! `audio.sample_rate_hz`, `audio.bit_depth`, and `nle.*` color/aspect atoms)
 //! directly to real container writers:
 //!
-//! - `mp4`: standard ISO Base Media File Format (`ftyp` + `moov` + `mdat`)
+//! - `mp4`: crash-safe fragmented MP4 during recording (`ftyp` + `moov`/`mvex` +
+//!   durable `moof`/`mdat` fragments) finalized atomically to a standard
+//!   faststart ISO Base Media File Format (`ftyp` + `moov` + `mdat`) on clean stop
 //! - `hybrid_mp4`: crash-safe fragmented MP4 written through `crate::crash_safe_mp4`
 //!   during recording (`ftyp` + `moov`/`mvex` + durable `moof`/`mdat` fragments)
 //!   and atomically finalized to a faststart standard MP4 on clean stop
@@ -4745,7 +4747,8 @@ impl ContainerMediaSink {
 
         match options.container {
             RecordingContainer::Mp4
-                if matches!(video_coder, VideoCoder::H264(_))
+                if (!options.subtitles.is_empty() || !options.chapters.is_empty())
+                    && matches!(video_coder, VideoCoder::H264(_))
                     && !matches!(audio_coder, Some(AudioCoder::Flac(_)))
                     && !options.write_clean_aperture
                     && options.par == (1, 1)
@@ -4844,8 +4847,13 @@ impl ContainerMediaSink {
                     extra_specs,
                 ))
             }
-            RecordingContainer::Mp4 => {
-                // Standard MP4 carrying HEVC (`hvc1`), HDR PQ/HLG, or FLAC (`fLaC`): write ISO BMFF `isom` via QuickTime/ISO writer.
+            RecordingContainer::Mp4
+                if !options.subtitles.is_empty()
+                    || !options.chapters.is_empty()
+                    || matches!(video_coder, VideoCoder::PlatformAv1(_)) =>
+            {
+                // Standard MP4 carrying static subtitles/chapters or dynamically updated
+                // Platform AV1 config: write ISO BMFF `isom` via QuickTime/ISO writer.
                 Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
                     file,
                     false,
@@ -4858,10 +4866,12 @@ impl ContainerMediaSink {
                     audio_channels as u16,
                 )?))
             }
-            RecordingContainer::HybridMp4 | RecordingContainer::FragmentedMp4 => {
+            RecordingContainer::Mp4
+            | RecordingContainer::HybridMp4
+            | RecordingContainer::FragmentedMp4 => {
                 let mut tracks = Vec::with_capacity(2 + extra_audio.len());
                 let v_timescale = if options.cfr { options.fps.0 } else { 90_000 };
-                let v_track = if v_fourcc == *b"avc1" {
+                let mut v_track = if v_fourcc == *b"avc1" {
                     FragTrack::picture(
                         options.width as u32,
                         options.height as u32,
@@ -4889,11 +4899,47 @@ impl ContainerMediaSink {
                         &v_config,
                     )
                 };
+                if options.write_colr_nclx {
+                    v_track.sample_entry.extend_from_slice(&build_colr_nclx_box(
+                        options.color_primaries,
+                        options.transfer_characteristics,
+                        options.matrix_coefficients,
+                        options.full_range,
+                    ));
+                }
+                if options.write_clean_aperture {
+                    v_track.sample_entry.extend_from_slice(&build_clap_box(
+                        options.width as u32,
+                        options.height as u32,
+                    ));
+                }
+                if let Some(fiel) = build_fiel_box(&options.field_order) {
+                    v_track.sample_entry.extend_from_slice(&fiel);
+                }
+                if options.hdr_metadata_passthrough
+                    && matches!(options.transfer_characteristics, 16 | 18)
+                {
+                    v_track.sample_entry.extend_from_slice(&build_clli_box(
+                        options.hdr_nominal_peak_nits,
+                        options.sdr_white_nits,
+                    ));
+                }
+                if options.par != (1, 1) {
+                    v_track
+                        .sample_entry
+                        .extend_from_slice(&build_pasp_box(options.par.0, options.par.1));
+                }
                 tracks.push(v_track);
+                let primary_name = if options.primary_audio_name.trim().is_empty() {
+                    "Sound"
+                } else {
+                    options.primary_audio_name.as_str()
+                };
                 let mut has_audio = false;
                 if let Some(ac) = audio_coder {
                     if let Some(frag_a) = build_frag_audio_track(
                         ac,
+                        primary_name,
                         output_rate,
                         audio_channels as u16,
                         options.primary_audio_language,
@@ -4906,6 +4952,7 @@ impl ContainerMediaSink {
                 for ex in extra_audio {
                     if let Some(frag_a) = build_frag_audio_track(
                         &ex.coder,
+                        &ex.name,
                         ex.output_rate,
                         ex.audio_channels as u16,
                         ex.language,
@@ -4918,7 +4965,10 @@ impl ContainerMediaSink {
                 debug_assert!(recorder.track_count() >= 1);
                 Ok(MuxBackend::CrashSafeMp4 {
                     recorder,
-                    finalize_to_mp4: options.container == RecordingContainer::HybridMp4,
+                    finalize_to_mp4: matches!(
+                        options.container,
+                        RecordingContainer::Mp4 | RecordingContainer::HybridMp4
+                    ),
                     has_audio,
                     extra_audio_track_indices,
                 })
@@ -6477,44 +6527,31 @@ fn encode_audio_coder_packets(
 
 fn build_frag_audio_track(
     ac: &AudioCoder,
+    name: &str,
     output_rate: u32,
     audio_channels: u16,
     language: [u8; 3],
 ) -> Option<FragTrack> {
-    match ac {
+    let mut track = match ac {
         AudioCoder::Aac { asc, bitrate_bps, .. } => {
             let esds = build_esds_box(asc, *bitrate_bps);
-            Some(FragTrack::sound(
-                *b"mp4a",
-                output_rate,
-                audio_channels,
-                language,
-                &esds,
-            ))
+            FragTrack::sound(*b"mp4a", output_rate, audio_channels, language, &esds)
         }
         AudioCoder::Flac(flac) => {
             let dfla = flac.mp4_dfla_box();
-            Some(FragTrack::sound(
-                *b"fLaC",
-                output_rate,
-                audio_channels,
-                language,
-                &dfla,
-            ))
+            FragTrack::sound(*b"fLaC", output_rate, audio_channels, language, &dfla)
         }
         AudioCoder::Ac3 { .. } => {
             let sample_ac3 = ac3::generate_ac3_stream(1, ac3::Ac3Role::Main);
             let dac3 = build_dac3_box(&sample_ac3);
-            Some(FragTrack::sound(
-                *b"ac-3",
-                output_rate,
-                audio_channels,
-                language,
-                &dac3,
-            ))
+            FragTrack::sound(*b"ac-3", output_rate, audio_channels, language, &dac3)
         }
-        AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => None,
+        AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => return None,
+    };
+    if !name.trim().is_empty() {
+        track.name = name.to_owned();
     }
+    Some(track)
 }
 
 fn bgra_to_yuv420p_with_color(
@@ -8858,28 +8895,31 @@ mod tests {
             }
         }
 
-        // Simulate abrupt kill mid-recording on Hybrid MP4 (drop sink WITHOUT calling finish())!
-        let killed_path = dir.join("killed_mid_recording.mp4");
-        {
-            let opts = ContainerEncodeOptions::basic_default(
-                RecordingContainer::HybridMp4,
-                64,
-                48,
-                (30, 1),
-                800,
-                Some((48_000, 2)),
-            );
-            let mut sink = ContainerMediaSink::create(&killed_path, opts).unwrap();
-            let audio = test_tone_f32(1600, 2);
-            for f in 0..10 {
-                sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
-                sink.push_audio(&audio).unwrap();
+        // Simulate abrupt kill mid-recording on both default Standard MP4 and Hybrid MP4 (drop sink WITHOUT calling finish())!
+        for container in [RecordingContainer::Mp4, RecordingContainer::HybridMp4] {
+            let killed_path = dir.join(format!("killed_mid_recording_{}.mp4", container.key()));
+            {
+                let opts = ContainerEncodeOptions::basic_default(
+                    container,
+                    64,
+                    48,
+                    (30, 1),
+                    800,
+                    Some((48_000, 2)),
+                );
+                let mut sink = ContainerMediaSink::create(&killed_path, opts).unwrap();
+                let audio = test_tone_f32(1600, 2);
+                for f in 0..10 {
+                    sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+                    sink.push_audio(&audio).unwrap();
+                }
+                // Abrupt drop without finish()!
             }
-            // Abrupt drop without finish()!
+            let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
+            assert!(partial.fragments >= 1, "killed {container:?} must retain durable fragments");
+            assert!(partial.tracks[0].samples >= 6, "killed {container:?} must retain flushed video frames");
+            assert!(partial.tracks.get(1).is_some_and(|t| t.samples > 0), "killed {container:?} must retain flushed audio samples");
         }
-        let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
-        assert!(partial.fragments >= 1, "killed Hybrid MP4 must retain durable fragments");
-        assert!(partial.tracks[0].samples >= 6, "killed Hybrid MP4 must retain flushed frames");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

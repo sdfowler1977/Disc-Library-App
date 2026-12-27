@@ -606,6 +606,257 @@ impl Drop for Serve {
 }
 
 #[test]
+fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and_journal() {
+    let dir = scratch("basic-default-mp4-interruption");
+
+    // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
+    let mode_setting = cli(&dir, &["--settings-get", "capture.mode"]);
+    assert_eq!(mode_setting["value"].as_str(), Some("basic"), "{mode_setting}");
+    let container_setting = cli(&dir, &["--settings-get", "output.container"]);
+    assert_eq!(
+        container_setting["value"].as_str(),
+        Some("mp4"),
+        "{container_setting}"
+    );
+
+    // Build a real H.264 + AAC-LC tone media fixture so live capture carries real video and audio.
+    let source = generate_multi_audio_source(&dir, "basic_media_source.mp4", 250);
+
+    let server = Serve::start(&dir);
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
+        "basic"
+    );
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "output.container"}))["value"],
+        "mp4"
+    );
+
+    server.structured("scene_new", json!({"name": "BasicStage", "width": 64, "height": 64}));
+    server.structured(
+        "source_switch",
+        json!({"kind": "media", "id": source, "scene": "BasicStage"}),
+    );
+    let start = server.structured(
+        "capture_start",
+        json!({"name": "basic_default_interrupted", "scene": "BasicStage"}),
+    );
+    let folder = Path::new(start["output_directory"].as_str().unwrap());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let movie = loop {
+        let status = server.structured("studio_status", json!({}));
+        if status["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+            let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+            let path = PathBuf::from(markers["output"].as_str().unwrap());
+            assert_eq!(path.parent(), Some(folder));
+            if let Ok(bytes) = fs::read(&path) {
+                let frags = extract_fragment_samples(&bytes);
+                let has_video = frags.get(&1).is_some_and(|v| v.len() >= 6);
+                let has_audio = frags.get(&2).is_some_and(|a| !a.is_empty());
+                if has_video && has_audio {
+                    break path;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Basic preset default mp4 did not flush live video and audio fragments: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Abruptly kill the server without capture_stop or writer finalization.
+    drop(server);
+
+    // 1. Journal still records the interrupted default MP4 recording.
+    let journal = read_json(&dir.join("recording-recovery").join("journal.json"));
+    let entries = journal["entries"].as_array().expect("journal entries array");
+    assert_eq!(entries.len(), 1, "{journal}");
+    assert_eq!(entries[0]["path"].as_str(), Some(movie.to_str().unwrap()));
+    assert_eq!(entries[0]["container"].as_str(), Some("mp4"));
+    assert!(entries[0]["session"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 2. The interrupted file holds durable fragments carrying both video and audio samples.
+    let interrupted_bytes = fs::read(&movie).unwrap();
+    let interrupted_kinds = top_kinds(&interrupted_bytes, false);
+    assert_eq!(interrupted_kinds[0], *b"ftyp");
+    assert!(interrupted_kinds.contains(&*b"moof"), "{interrupted_kinds:?}");
+    let frag_samples = extract_fragment_samples(&interrupted_bytes);
+    let frag_video_count = frag_samples.get(&1).map_or(0, Vec::len) as u64;
+    let frag_audio_count = frag_samples.get(&2).map_or(0, Vec::len) as u64;
+    assert!(frag_video_count >= 6, "expected retained video samples, got {frag_video_count}");
+    assert!(frag_audio_count > 0, "expected retained audio samples, got {frag_audio_count}");
+
+    // 3. CLI and MCP list both report the interrupted default MP4 with video and audio tracks.
+    let listed = prompt_list(&dir);
+    assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
+    let rec_entry = &listed["recordings"][0];
+    assert_eq!(rec_entry["path"].as_str(), Some(movie.to_str().unwrap()), "{listed}");
+    assert_eq!(rec_entry["container"].as_str(), Some("mp4"), "{listed}");
+    assert_eq!(rec_entry["state"].as_str(), Some("partial"), "{listed}");
+    assert_eq!(rec_entry["orphan"].as_bool(), Some(false), "{listed}");
+    assert_eq!(rec_entry["video_track"].as_bool(), Some(true), "{listed}");
+    assert_eq!(rec_entry["audio_tracks"].as_u64(), Some(1), "{listed}");
+    let tracks_listed = rec_entry["tracks"].as_array().unwrap();
+    let listed_video = tracks_listed.iter().find(|t| t["kind"] == "video").unwrap();
+    let listed_audio = tracks_listed.iter().find(|t| t["kind"] == "audio").unwrap();
+    assert_eq!(listed_video["samples"].as_u64(), Some(frag_video_count), "{listed}");
+    assert_eq!(listed_audio["samples"].as_u64(), Some(frag_audio_count), "{listed}");
+
+    let server = Serve::start(&dir);
+    let rpc_listed = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+    assert_eq!(rpc_listed, listed);
+
+    // 4. Verified recovery finalizes to standard faststart MP4 and clears the journal.
+    let recovered = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": movie}),
+    );
+    assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(recovered["container"].as_str(), Some("mp4"), "{recovered}");
+
+    let final_bytes = fs::read(&movie).unwrap();
+    let final_kinds = top_kinds(&final_bytes, true);
+    assert_eq!(final_kinds[0], *b"ftyp");
+    assert!(!final_kinds.contains(&*b"moof"), "recovered MP4 must be standard non-fragmented MP4: {final_kinds:?}");
+    let moov_pos = final_kinds.iter().position(|k| k == b"moov").unwrap();
+    let mdat_pos = final_kinds.iter().position(|k| k == b"mdat").unwrap();
+    assert!(moov_pos < mdat_pos, "recovered MP4 must remain faststart");
+
+    let parsed = mp4::read_tracks(&movie).expect("recovered Basic MP4 parses cleanly");
+    let v_track = parsed.iter().find(|t| t.is_video()).expect("recovered video track");
+    let a_track = parsed.iter().find(|t| t.is_audio()).expect("recovered audio track");
+    assert_eq!(v_track.sizes.len() as u64, frag_video_count);
+    assert_eq!(a_track.sizes.len() as u64, frag_audio_count);
+
+    // Decode both recovered video and audio through public CLI commands.
+    let decoded_video = dir.join("basic_recovered_decoded.mp4");
+    let vf = cli(
+        &dir,
+        &[
+            "--video-filters",
+            &json!({"source": &movie, "output": &decoded_video}).to_string(),
+        ],
+    );
+    assert_eq!(vf["frames"].as_u64(), Some(frag_video_count), "{vf}");
+    let master = cli(&dir, &["--audio-master-check", movie.to_str().unwrap()]);
+    assert!(master["frames"].as_u64().unwrap_or(0) > 0, "{master}");
+    assert!(
+        master["loudness"]["sample_peak"].as_f64().unwrap_or(-120.0) > -40.0,
+        "recovered Basic MP4 audio must carry audible tone energy: {master}"
+    );
+
+    // Journal is now empty and list reports zero unfinished recordings.
+    let journal_after = read_json(&dir.join("recording-recovery").join("journal.json"));
+    assert_eq!(journal_after["entries"].as_array().unwrap().len(), 0, "{journal_after}");
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
+
+    // 5. Clean stop under the same Basic preset default mp4 produces standard faststart MP4 with no moof.
+    server.structured(
+        "capture_start",
+        json!({"name": "basic_default_clean", "scene": "BasicStage"}),
+    );
+    let clean_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        if status["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+            break;
+        }
+        assert!(std::time::Instant::now() < clean_deadline, "clean Basic capture stalled: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = server.structured("capture_stop", json!({}));
+    drop(server);
+    let clean_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    let clean_bytes = fs::read(&clean_path).unwrap();
+    let clean_kinds = top_kinds(&clean_bytes, true);
+    assert_eq!(clean_kinds[0], *b"ftyp");
+    assert!(!clean_kinds.contains(&*b"moof"), "clean Basic MP4 must finalize without moof: {clean_kinds:?}");
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
+}
+
+#[test]
+fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
+    let dir = scratch("unverified-recovery-keeps-journal");
+    let state_dir = dir.join("recording-recovery");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Write an ftyp-only MP4 (no moov, no fragments, zero recoverable media) and journal it.
+    let broken_mp4 = dir.join("broken_no_samples.mp4");
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(&24u32.to_be_bytes());
+    ftyp.extend_from_slice(b"ftyp");
+    ftyp.extend_from_slice(b"isom");
+    ftyp.extend_from_slice(&0x200u32.to_be_bytes());
+    ftyp.extend_from_slice(b"isommp41");
+    fs::write(&broken_mp4, &ftyp).unwrap();
+    fs::write(
+        state_dir.join("journal.json"),
+        json!({
+            "entries": [{
+                "session": "deadbeef0000000000000001",
+                "path": broken_mp4.to_str().unwrap(),
+                "container": "mp4",
+                "started_unix_ms": 1_700_000_000_000u64,
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // CLI recover reports recovered=false, verified=false, journal_cleared=false and keeps the journal entry.
+    let cli_resp = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": broken_mp4}).to_string(),
+        ],
+    );
+    assert_eq!(cli_resp["recovered"].as_bool(), Some(false), "{cli_resp}");
+    assert_eq!(cli_resp["verified"].as_bool(), Some(false), "{cli_resp}");
+    assert_eq!(cli_resp["journal_cleared"].as_bool(), Some(false), "{cli_resp}");
+    let journal = read_json(&state_dir.join("journal.json"));
+    assert_eq!(
+        journal["entries"].as_array().unwrap().len(),
+        1,
+        "unverified CLI recovery must not clear the journal: {journal}"
+    );
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(1));
+
+    // Served MCP recover also refuses to clear the journal when nothing was verified.
+    let server = Serve::start(&dir);
+    let rpc_resp = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": broken_mp4}),
+    );
+    assert_eq!(rpc_resp["recovered"].as_bool(), Some(false), "{rpc_resp}");
+    assert_eq!(rpc_resp["verified"].as_bool(), Some(false), "{rpc_resp}");
+    assert_eq!(rpc_resp["journal_cleared"].as_bool(), Some(false), "{rpc_resp}");
+    let journal_after_rpc = read_json(&state_dir.join("journal.json"));
+    assert_eq!(
+        journal_after_rpc["entries"].as_array().unwrap().len(),
+        1,
+        "unverified MCP recovery must not clear the journal: {journal_after_rpc}"
+    );
+
+    // Explicit keep_partial disposition clears the journal cleanly.
+    let kept = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "keep_partial", "path": broken_mp4}),
+    );
+    assert_eq!(kept["kept"].as_bool(), Some(true), "{kept}");
+    drop(server);
+    let journal_final = read_json(&state_dir.join("journal.json"));
+    assert_eq!(journal_final["entries"].as_array().unwrap().len(), 0, "{journal_final}");
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
+}
+
+#[test]
 fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
     for mode in ["crf", "cqp", "cbr"] {
         let dir = scratch(mode);

@@ -844,12 +844,15 @@ fn build_stbl(
     }
     let ctts = full_box(b"ctts", 0, 0, &ctts);
 
-    // Sync samples. A track whose every sample is a sync sample needs no box,
-    // because the absence of the box already says so.
+    // Sync samples. Video tracks carry an explicit sync-sample table so
+    // all-intra mezzanine streams (e.g. AVC-Intra) still advertise every IDR;
+    // audio tracks where every sample is independent omit the box.
     let mut stss = Vec::new();
     let mut have_stss = false;
     if let Some(found) = tables {
-        if !found.keyframes.is_empty() && found.keyframes.len() != found.sizes.len() {
+        if !found.keyframes.is_empty()
+            && (shape.handler == *b"vide" || found.keyframes.len() != found.sizes.len())
+        {
             stss.extend_from_slice(&(found.keyframes.len() as u32).to_be_bytes());
             for sample in &found.keyframes {
                 stss.extend_from_slice(&sample.to_be_bytes());

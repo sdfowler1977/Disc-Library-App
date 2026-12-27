@@ -1238,7 +1238,8 @@ pub fn start_capture_with_framing_and_container(
     };
     let out = crate::container_recording::with_container_extension(&out, container);
 
-    if container != crate::container_recording::RecordingContainer::Mp4 {
+    let use_owned_container = true;
+    if use_owned_container {
         let fps = video.fps.max(1);
         let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
         let a_fmt = audio
@@ -1257,6 +1258,11 @@ pub fn start_capture_with_framing_and_container(
         }
         opts.container = container;
         opts.cfr = cfr;
+        opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+        opts.rate_control = video.rate_control.as_str().to_owned();
+        if video.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = video.keyframe_interval_frames;
+        }
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
         let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
