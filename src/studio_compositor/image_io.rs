@@ -7,7 +7,6 @@ use std::path::Path;
 use crate::studio_compositor::R;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-const PNG_MAX_CHUNKS: usize = 8_192;
 const PNG_LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
@@ -24,10 +23,10 @@ const PNG_DISTANCE_BASE: [u16; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 
-fn image_budget_bytes() -> usize {
+fn image_budget_bytes(user_limit: Option<usize>) -> usize {
     let policy = crate::memory_budget::shared_policy();
     let ceiling = usize::try_from(policy.system_ceiling()).unwrap_or(usize::MAX);
-    ceiling.clamp(64 * 1024 * 1024, 1024 * 1024 * 1024)
+    if policy.mode.is_yolo() { ceiling } else { user_limit.map_or(ceiling, |limit| ceiling.min(limit)) }
 }
 
 fn validate_rgba_f32_budget(width: u32, height: u32, budget: usize) -> R<()> {
@@ -456,10 +455,14 @@ fn defilter(kind: u8, current: &mut [u8], previous: &[u8], bpp: usize) -> R<()> 
 /// Decode PNG bytes into straight normalized `f32` RGBA pixels, preserving
 /// full 16-bit PNG sample precision without downsampling to 8-bit.
 pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
+    decode_png_rgba_f32_with_limits(data, None, None)
+}
+
+pub fn decode_png_rgba_f32_with_limits(data: &[u8], image_limit: Option<usize>, chunk_limit: Option<usize>) -> R<(u32, u32, Vec<[f32; 4]>)> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return Err("Source image is not a PNG".to_owned());
     }
-    let budget = image_budget_bytes();
+    let budget = image_budget_bytes(image_limit);
     let mut offset = 8;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -472,8 +475,16 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
     let mut transparency = None;
     let mut compressed = Vec::new();
     let mut ended = false;
-    for _ in 0..PNG_MAX_CHUNKS {
-        if offset + 12 > data.len() {
+    let chunk_limit = if crate::memory_budget::shared_policy().mode.is_yolo() { None } else { chunk_limit };
+    let mut chunks = 0usize;
+    while offset < data.len() {
+        chunks = chunks
+            .checked_add(1)
+            .ok_or_else(|| "Source PNG chunk count overflows".to_owned())?;
+        if chunk_limit.is_some_and(|limit| chunks > limit) {
+            return Err("Source PNG exceeds the configured chunk limit".to_owned());
+        }
+        if data.len() - offset < 12 {
             return Err("Source PNG is truncated".to_owned());
         }
         let length = be_u32(&data[offset..])? as usize;
@@ -484,7 +495,11 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
             data[offset + 7],
         ];
         let name = chunk_name(&kind);
-        if offset + 12 + length > data.len() {
+        let end = offset
+            .checked_add(12)
+            .and_then(|start| start.checked_add(length))
+            .ok_or_else(|| "Source PNG chunk length overflows".to_owned())?;
+        if end > data.len() {
             return Err("Source PNG chunk is truncated".to_owned());
         }
         let payload = &data[offset + 8..offset + 8 + length];
@@ -723,6 +738,10 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
 
 /// Decode uncompressed 24/32-bit BI_RGB BMP bytes into normalized `f32` RGBA pixels.
 pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4]>)> {
+    decode_bmp_rgba_f32_with_limit(data, path, None)
+}
+
+pub fn decode_bmp_rgba_f32_with_limit(data: &[u8], path: &Path, image_limit: Option<usize>) -> R<(u32, u32, Vec<[f32; 4]>)> {
     if data.len() < 54 {
         return Err(format!("{}: BMP header is truncated", path.display()));
     }
@@ -777,7 +796,7 @@ pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4
     let height = height.unsigned_abs();
     let channels = usize::from(bpp) / 8;
     let stride = (width as usize * channels + 3) / 4 * 4;
-    validate_rgba_f32_budget(width, height, image_budget_bytes())?;
+    validate_rgba_f32_budget(width, height, image_budget_bytes(image_limit))?;
     let required = stride
         .checked_mul(height as usize)
         .and_then(|bytes| pixel_offset.checked_add(bytes))
@@ -805,4 +824,34 @@ pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4
         }
     }
     Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32_chunk(kind, payload).to_be_bytes());
+    }
+
+    #[test]
+    fn png_chunk_count_follows_input_length() {
+        let mut image = PNG_SIGNATURE.to_vec();
+        chunk(&mut image, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        for _ in 0..8_193 {
+            chunk(&mut image, b"note", &[]);
+        }
+        let raw = [0, 255, 0, 0, 255];
+        let mut zlib = vec![0x78, 0x01, 0x01, 5, 0, 0xfa, 0xff];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(&mut image, b"IDAT", &zlib);
+        chunk(&mut image, b"IEND", &[]);
+        let (width, height, pixels) = decode_png_rgba_f32(&image).unwrap();
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(pixels, vec![[1.0, 0.0, 0.0, 1.0]]);
+    }
 }

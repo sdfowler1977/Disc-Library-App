@@ -2274,6 +2274,68 @@ mod disc_playback_tests {
     }
 
     #[test]
+    fn guided_dvd_folder_selects_title_and_publishes_video_and_sound() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-dvd");
+        let root = data.path.join("Holiday");
+        let dvd = root.join("VIDEO_TS");
+        fs::create_dir_all(&dvd).unwrap();
+        let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 48, frame_count: 6, aspect: VideoAspect::Ratio4x3,
+            telecined: false, letterboxed: false, luma_level: 100,
+        });
+        let audio = crate::media_pipeline::ac3::generate_ac3_stream(
+            7, crate::media_pipeline::ac3::Ac3Role::Main);
+        let mut sectors = Vec::new();
+        for chunk in video.chunks(1900) { sectors.extend_from_slice(&sector(0xe0, chunk)); }
+        for (index, chunk) in audio.chunks_exact(crate::media_pipeline::ac3::FRAME_BYTES).enumerate() {
+            let mut data = vec![0x80, 1, 0, 1];
+            data.extend(chunk);
+            let mut packet = sector(0xbd, &data);
+            // One 1536-sample frame at 48 kHz spans 2880 DVD clock ticks.
+            let pts = index * 2880;
+            packet[23..28].copy_from_slice(&[
+                0x21, (pts >> 22) as u8, ((pts >> 14) as u8 & 0xfe) | 1,
+                (pts >> 7) as u8, ((pts << 1) as u8) | 1,
+            ]);
+            sectors.extend_from_slice(&packet);
+        }
+        let spec = VtsSpec {
+            vts_number: 1, aspect: AspectRatio::Ratio4x3, angles: 1, audio_tracks: vec![],
+            pgcs: vec![PgcSpec { chapters: 1,
+                cells: vec![CellSpec { vob_id: 1, cell_id: 1, first_sector: 0,
+                    last_sector: (sectors.len() / 2048 - 1) as u32, duration_secs: 1 }],
+                vm_commands: vec![] }],
+        };
+        fs::write(dvd.join("VIDEO_TS.IFO"), build_vmg_ifo(std::slice::from_ref(&spec), &[])).unwrap();
+        fs::write(dvd.join("VTS_01_0.IFO"), build_vts_ifo(&spec)).unwrap();
+        fs::write(dvd.join("VTS_01_1.VOB"), sectors).unwrap();
+        let out = data.path.join("saved");
+        let mut registry = crate::settings_registry::SettingsRegistry::new();
+        registry.set_user("capture.auto_upscale", crate::settings_registry::SettingValue::Bool(false)).unwrap();
+        let request = crate::guided::Request { workflow: crate::guided::Workflow::Digitize,
+            source: Some(dvd), directory: Some(out) };
+        let result = request.resolve(registry).unwrap().archive().unwrap();
+        assert_eq!(result["source_kind"],"dvd");
+        let file = Path::new(result["output"].as_str().unwrap());
+        let saved = crate::mp4_mux::probe_mp4(file).unwrap();
+        assert!(saved.tracks.iter().any(|t| t.handler == *b"vide"));
+        assert_eq!(saved.tracks.iter().filter(|t| t.handler == *b"soun").count(), 2);
+        let tracks = crate::media_pipeline::mp4::read_tracks(file).unwrap();
+        let summary: Vec<_> = tracks.iter().map(|t| (&t.codec, t.sizes.len())).collect();
+        let original = tracks.iter().find(|t| t.is_ac3).unwrap();
+        assert_eq!(original.sizes.len(), 7, "{summary:?}");
+        let mut reader = fs::File::open(file).unwrap();
+        let mut raw = Vec::new();
+        for i in 0..original.sizes.len() {
+            raw.extend(crate::media_pipeline::mp4::read_sample(&mut reader, original, i).unwrap());
+        }
+        assert_eq!(raw, audio);
+        assert!(tracks.iter().any(|t| t.codec == "mp4a" && t.sizes.len() == 11), "{summary:?}");
+        assert!(tracks.iter().any(|t| t.is_video() && t.sizes.len() == 6), "{summary:?}");
+    }
+
+    #[test]
     fn play_disc_with_subtitles_off_and_selected() {
         let _env_lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("dvd-playback");

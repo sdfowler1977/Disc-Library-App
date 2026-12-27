@@ -370,6 +370,7 @@ fn parse_video_options(
     format: Format,
     depth: u8,
     frame_count: usize,
+    tone_reservations: &mut Vec<WorkingSet>,
 ) -> R<CompositorVideoEncodeOptions> {
     let mut opts = CompositorVideoEncodeOptions::from_registry_defaults();
     opts.bit_depth = depth;
@@ -555,6 +556,8 @@ fn parse_video_options(
         let arr = tracks_val
             .as_array()
             .ok_or("audio_tracks must be an array of track descriptors")?;
+        tone_reservations.try_reserve_exact(arr.len())
+            .map_err(|e| format!("Cannot allocate audio track reservations: {e}"))?;
         let clip_secs = (frame_count as f64) * f64::from(opts.fps_den.max(1))
             / f64::from(opts.fps_num.max(1));
         for (idx, item) in arr.iter().enumerate() {
@@ -607,7 +610,14 @@ fn parse_video_options(
                     let gain_db = tobj.get("gain_db").and_then(Value::as_f64).unwrap_or(-6.0);
                     let amp = 10.0_f64.powf(gain_db.clamp(-96.0, 0.0) / 20.0);
                     let frames_n = ((dur_s * f64::from(sr)).round() as usize).max(1024);
-                    let mut samples = Vec::with_capacity(frames_n * usize::from(ch));
+                    let sample_count = frames_n.checked_mul(usize::from(ch))
+                        .ok_or_else(|| format!("audio_tracks[{idx}] sample count overflows"))?;
+                    let sample_bytes = sample_count.checked_mul(std::mem::size_of::<f32>())
+                        .ok_or_else(|| format!("audio_tracks[{idx}] sample size overflows"))?;
+                    let samples_memory = WorkingSet::reserve(sample_bytes)?;
+                    let mut samples = Vec::new();
+                    samples.try_reserve_exact(sample_count)
+                        .map_err(|e| format!("Cannot allocate audio_tracks[{idx}] samples: {e}"))?;
                     for n in 0..frames_n {
                         let t = n as f64 / f64::from(sr);
                         let v = (amp * (2.0 * std::f64::consts::PI * hz * t).sin()) as f32;
@@ -623,6 +633,7 @@ fn parse_video_options(
                         sample_rate: sr,
                         channels: ch,
                     });
+                    tone_reservations.push(samples_memory);
                 }
                 _ => {
                     return Err(format!(
@@ -885,8 +896,9 @@ fn render(object: &Object) -> R<Value> {
     if frame_count > 1 && !format.is_video() {
         return Err("Multi-frame export requires MP4 or MOV output".into());
     }
+    let mut tone_reservations = Vec::new();
     let video_opts = if format.is_video() {
-        Some(parse_video_options(object, format, depth, frame_count)?)
+        Some(parse_video_options(object, format, depth, frame_count, &mut tone_reservations)?)
     } else {
         None
     };
@@ -928,6 +940,28 @@ fn render(object: &Object) -> R<Value> {
     let width = number(object, "width", live_scene.map_or(1920, |s| s.width))?;
     let height = number(object, "height", live_scene.map_or(1080, |s| s.height))?;
     validate_still(format, width, height, depth, transparent)?;
+    // Account for the requested frame references and transition surfaces before
+    // rendering any scene. Repeated layout frames share one surface.
+    let reference_bytes = frame_count.checked_mul(std::mem::size_of::<&[[f32; 4]]>())
+        .ok_or("Frame reference size overflows")?;
+    let transition_frames = if layout == "program" && transition_to_scene.is_some() && frame_count > 1 {
+        frame_count
+    } else { 1 };
+    let surface_bytes = (width as usize).checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<Pixel>()))
+        .and_then(|n| n.checked_mul(transition_frames))
+        .ok_or("Render frame size overflows")?;
+    let _references_memory = WorkingSet::reserve(reference_bytes)?;
+    let metadata_bytes = transition_frames.checked_mul(std::mem::size_of::<Surface>())
+        .ok_or("Render frame metadata size overflows")?;
+    let _metadata_memory = WorkingSet::reserve(metadata_bytes)?;
+    let _preflight = WorkingSet::reserve(surface_bytes)?;
+    let mut frame_refs: Vec<&[[f32; 4]]> = Vec::new();
+    if format.is_video() {
+        frame_refs.try_reserve_exact(frame_count)
+            .map_err(|e| format!("Cannot allocate frame references: {e}"))?;
+    }
+    drop(_preflight);
     let supplied = document(object, "sources", "sources_file")?;
     let empty = Object::new();
     let sources = match &supplied {
@@ -980,7 +1014,10 @@ fn render(object: &Object) -> R<Value> {
                     .iter()
                     .find(|s| s.name != scene.name)
                     .unwrap_or(scene);
-                let (img2, _) = render_live_by_name(set, preview)?;
+                let (img2, miss2) = render_live_by_name(set, preview)?;
+                for m in miss2 {
+                    if !missing.contains(&m) { missing.push(m); }
+                }
                 Some(img2)
             } else {
                 None
@@ -988,7 +1025,10 @@ fn render(object: &Object) -> R<Value> {
             let panels = if layout == "multiview" {
                 let mut list = Vec::with_capacity(set.scenes.len());
                 for s in &set.scenes {
-                    let (panel, _) = render_live_by_name(set, s)?;
+                    let (panel, miss) = render_live_by_name(set, s)?;
+                    for m in miss {
+                        if !missing.contains(&m) { missing.push(m); }
+                    }
                     list.push(panel);
                 }
                 list
@@ -1061,7 +1101,10 @@ fn render(object: &Object) -> R<Value> {
                 } else {
                     index
                 };
-                let (img2, _) = render_idx(idx2)?;
+                let (img2, miss2) = render_idx(idx2)?;
+                for m in miss2 {
+                    if !missing.contains(&m) { missing.push(m); }
+                }
                 Some(img2)
             } else {
                 None
@@ -1069,7 +1112,10 @@ fn render(object: &Object) -> R<Value> {
             let panels = if layout == "multiview" {
                 let mut list = Vec::with_capacity(show.scenes.len());
                 for idx in 0..show.scenes.len() {
-                    let (panel, _) = render_idx(idx)?;
+                    let (panel, miss) = render_idx(idx)?;
+                    for m in miss {
+                        if !missing.contains(&m) { missing.push(m); }
+                    }
                     list.push(panel);
                 }
                 list
@@ -1088,7 +1134,9 @@ fn render(object: &Object) -> R<Value> {
         };
 
     // Assemble final output frame(s) based on layout, transition, and frame count.
-    let mut rendered_frames: Vec<Surface> = Vec::with_capacity(frame_count);
+    let mut rendered_frames: Vec<Surface> = Vec::new();
+    rendered_frames.try_reserve_exact(transition_frames)
+        .map_err(|e| format!("Cannot allocate render frames: {e}"))?;
     if layout == "multiview" {
         let mv = compose_layout_canvas(&work, "multiview", &multiview_panels, width, height)?;
         rendered_frames.push(mv);
@@ -1135,7 +1183,6 @@ fn render(object: &Object) -> R<Value> {
 
     let canvas_bytes = std::mem::size_of_val(rendered_frames[0].pixels.as_slice());
     let encode_receipt = if let Some(ref vopts) = video_opts {
-        let mut frame_refs: Vec<&[[f32; 4]]> = Vec::with_capacity(frame_count);
         for f in 0..frame_count {
             let surf = rendered_frames
                 .get(f)
@@ -1338,6 +1385,11 @@ fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str)
 /// or uncompressed BMP (24/32-bit), detected from its file signature.
 fn load_source_image(work: &Render, path: &Path) -> R<Surface> {
     work.check()?;
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let limit = |key: &str| registry.as_ref().and_then(|settings| settings.get_int(key).ok())
+        .filter(|value| *value > 0)
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+    let image_limit = limit("studio.image_budget_bytes");
     let mut head = [0u8; 8];
     let n = {
         let mut f = File::open(path).map_err(|e| format!("Cannot read source image: {e}"))?;
@@ -1346,13 +1398,13 @@ fn load_source_image(work: &Render, path: &Path) -> R<Surface> {
     };
     if n >= 8 && head == *b"\x89PNG\r\n\x1a\n" {
         let bytes = fs::read(path).map_err(|e| format!("Cannot read PNG source: {e}"))?;
-        let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32(&bytes)?;
+        let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32_with_limits(&bytes, image_limit, limit("studio.png_chunk_limit"))?;
         return Surface::from_pixels(work, w, h, pixels);
     }
     if n >= 2 && &head[..2] == b"BM" {
         let bytes = fs::read(path).map_err(|e| format!("Cannot read BMP source: {e}"))?;
         let (w, h, pixels) =
-            disc_library::studio_compositor::image_io::decode_bmp_rgba_f32(&bytes, path)?;
+            disc_library::studio_compositor::image_io::decode_bmp_rgba_f32_with_limit(&bytes, path, image_limit)?;
         return Surface::from_pixels(work, w, h, pixels);
     }
     ppm(work, path)
@@ -1459,6 +1511,42 @@ mod tests {
     use super::super::scene::{SourceSpec, Transform};
     use super::super::sources::SourceKind;
     use std::collections::HashMap;
+
+    #[test]
+    fn secondary_scene_gaps_are_reported_for_both_layouts() {
+        let mut preview = Scene::new("Preview", 2, 2);
+        preview.layers.push(Layer::full_canvas("Camera", camera_source(), 2, 2));
+        let set = SceneSet { scenes: vec![Scene::new("Program", 2, 2), preview], active: 0 };
+        for layout in ["studio_mode", "multiview"] {
+            let output = std::env::temp_dir().join(format!(
+                "compositor-missing-{layout}-{}-{}.ppm",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test")
+            ));
+            let request = json!({"action":"render", "show":set.to_json(), "layout":layout,
+                "output":output, "width":2, "height":2});
+            let result = render(request.as_object().unwrap()).unwrap();
+            assert_eq!(result["partial"], true);
+            assert_eq!(result["sources_without_frames"], json!(["camera:0"]));
+            std::fs::remove_file(output).unwrap();
+        }
+    }
+
+    #[test]
+    fn extreme_render_and_tone_counts_refuse_without_allocating() {
+        let set = SceneSet { scenes: vec![Scene::new("Program", 2, 2)], active: 0 };
+        let request = json!({"action":"render", "show":set.to_json(), "frames":u32::MAX,
+            "output":"unwritten.mp4", "width":1920, "height":1080, "transition_to_scene":"Program"});
+        let failure = render(request.as_object().unwrap()).unwrap_err();
+        assert!(failure.contains("Memory budget") || failure.contains("available memory"), "{failure}");
+
+        let options = json!({"audio_tracks":[{"tone_hz":440.0,
+            "sample_rate":u32::MAX,"duration_seconds":600.0,"channels":6}]});
+        let failure = parse_video_options(options.as_object().unwrap(), Format::Mp4, 8, 1, &mut Vec::new())
+            .unwrap_err();
+        assert!(failure.contains("Memory budget") || failure.contains("available memory")
+            || failure.contains("overflows"), "{failure}");
+    }
 
     fn camera_source() -> SourceSpec {
         SourceSpec {

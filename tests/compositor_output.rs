@@ -399,6 +399,9 @@ fn ingest_ready_vbr_two_pass_cbr_cqp_crf_cfr_and_mezzanine_exports() {
     assert_eq!(mov_rep["format"], "mov");
     assert_eq!(mov_rep["encode"]["mezzanine_intraframe"], true);
     assert_eq!(mov_rep["encode"]["idr_frames"], 4);
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&session.0.join("mezz.mov")).unwrap();
+    let video = tracks.iter().find(|track| track.is_video()).unwrap();
+    assert!(video.composition_offsets.iter().all(|offset| *offset == 0));
     let mov_bytes = session.read("mezz.mov");
     assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
 
@@ -1272,4 +1275,53 @@ fn compositor_r20_cpu_matrix_topology_and_color_matrix_kernel() {
             .is_some_and(|s| !s.is_empty()),
         "color matrix filter must report measured matrix/SIMD kernel tier: {rep}"
     );
+}
+
+#[test]
+fn secondary_panels_report_missing_sources_and_recover() {
+    let session = Session::new();
+    for layout in ["studio_mode", "multiview"] {
+        let mut r = request(&format!("{layout}.ppm"));
+        r["show"] = two_scene_show();
+        r["layout"] = json!(layout);
+        r["sources"] = json!({"plate_a":{"color":"ff0000"}});
+        let result = session.render(&r);
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["sources_without_frames"], json!(["plate_b"]));
+        r["sources"]["plate_b"] = json!({"color":"0000ff"});
+        let name = format!("{layout}-complete.ppm");
+        r["output"] = json!(name);
+        let complete = session.render(&r);
+        assert_eq!(complete["partial"], false);
+        assert_eq!(complete["sources_without_frames"], json!([]));
+        assert_ne!(session.read(&name), session.read(&format!("{layout}.ppm")));
+    }
+}
+
+#[test]
+fn configured_source_and_rate_limits_are_local_and_yolo_bypasses_them() {
+    let session = Session::new();
+    session.render(&request("source.png"));
+    for (key, value) in [
+        ("studio.image_budget_bytes", 128),
+        ("studio.png_chunk_limit", 1),
+        ("video.fps_limit", 24),
+    ] {
+        let set = |n| response(session.command()
+            .args(["--settings-set", &format!("{key}={n}")]).output().unwrap());
+        set(value);
+        let output = if key == "video.fps_limit" { "rate.mp4".to_owned() } else { format!("{key}.ppm") };
+        let mut r = request(&output);
+        if key == "video.fps_limit" {
+            r["fps"] = json!(480);
+        } else {
+            r["sources"]["s"] = json!({"image":"source.png"});
+        }
+        session.refuse(&r);
+        assert!(!session.0.join(&output).exists());
+        response(session.command().args(["--yolo", "--studio-compositor", "render", &r.to_string()])
+            .output().unwrap());
+        assert!(!session.read(&output).is_empty());
+        set(0);
+    }
 }

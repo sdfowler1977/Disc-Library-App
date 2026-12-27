@@ -550,28 +550,44 @@ pub fn rgba16_to_p010(rgba16: &[[u16; 4]], w: usize, h: usize, p010: &mut [u8]) 
     }
 }
 
-/// Linearly resample interleaved 16-bit stereo PCM from src_rate Hz to dst_rate Hz.
-pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
-    if src.len() < 2 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
-        return src.to_vec();
+/// Linearly resample interleaved 16-bit multichannel PCM (`1..=8` channels)
+/// from `src_rate` Hz to `dst_rate` Hz, preserving every channel independently.
+pub fn resample_multichannel_i16(
+    src: &[i16],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<i16> {
+    let ch = channels.clamp(1, 8);
+    if src.len() < ch || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        let aligned = (src.len() / ch) * ch;
+        return src[..aligned].to_vec();
     }
-    let src_frames = src.len() / 2;
+    let src_frames = src.len() / ch;
     let dst_frames = (((src_frames as u64) * (dst_rate as u64) + (src_rate as u64 / 2))
         / (src_rate as u64))
         .max(1) as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
+    let mut out = Vec::with_capacity(dst_frames * ch);
     let ratio = src_rate as f64 / dst_rate as f64;
     for i in 0..dst_frames {
         let pos = i as f64 * ratio;
         let idx = (pos as usize).min(src_frames - 1);
         let next = (idx + 1).min(src_frames - 1);
         let frac = pos - idx as f64;
-        let l = src[idx * 2] as f64 * (1.0 - frac) + src[next * 2] as f64 * frac;
-        let r = src[idx * 2 + 1] as f64 * (1.0 - frac) + src[next * 2 + 1] as f64 * frac;
-        out.push(l.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
-        out.push(r.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        let inv = 1.0 - frac;
+        let base_a = idx * ch;
+        let base_b = next * ch;
+        for c in 0..ch {
+            let v = src[base_a + c] as f64 * inv + src[base_b + c] as f64 * frac;
+            out.push(v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        }
     }
     out
+}
+
+/// Linearly resample interleaved 16-bit stereo PCM from src_rate Hz to dst_rate Hz.
+pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    resample_multichannel_i16(src, 2, src_rate, dst_rate)
 }
 
 /// Convert QPC tick delta to Media Foundation 100-nanosecond (HNS) units.
@@ -2247,5 +2263,22 @@ mod tests {
     #[test]
     fn linux_vfr_capture_drains_loopback_and_fifo_during_pause_and_resume() {
         assert_linux_capture_loop_drains_paused_audio(false);
+    }
+
+    #[test]
+    fn resample_multichannel_preserves_eight_discrete_channels() {
+        let frames_in = 441usize;
+        let mut src = Vec::with_capacity(frames_in * 8);
+        for _ in 0..frames_in {
+            for c in 0..8 {
+                src.push(((c as i16) + 1) * 1500);
+            }
+        }
+        let dst = resample_multichannel_i16(&src, 8, 44_100, 48_000);
+        assert_eq!(dst.len(), 480 * 8);
+        for c in 0..8 {
+            let expected = ((c as i16) + 1) * 1500;
+            assert!((dst[200 * 8 + c] - expected).abs() <= 1, "channel {c} drifted");
+        }
     }
 }

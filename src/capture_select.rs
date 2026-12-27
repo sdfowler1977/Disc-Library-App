@@ -1539,9 +1539,11 @@ impl CompositorVideoEncodeOptions {
         }
         if let Ok(num) = reg.get_int("video.fps_num") {
             let den = reg.get_int("video.fps_den").unwrap_or(1).max(1) as u32;
-            if num > 0 && (num as f64 / f64::from(den)) <= 240.0 {
-                opts.fps_num = num as u32;
-                opts.fps_den = den;
+            if let Ok(num) = u32::try_from(num) {
+                if num > 0 {
+                    opts.fps_num = num;
+                    opts.fps_den = den;
+                }
             }
         }
         let rounded_fps = opts.rounded_fps();
@@ -1628,12 +1630,13 @@ impl CompositorVideoEncodeOptions {
         if self.fps_num == 0 || self.fps_den == 0 {
             return Err("Frame rate numerator and denominator must be positive".into());
         }
-        let fps_val = f64::from(self.fps_num) / f64::from(self.fps_den);
-        if !fps_val.is_finite() || fps_val <= 0.0 || fps_val > 240.0 {
-            return Err(format!(
-                "Frame rate {}/{} must be positive and at most 240 fps",
-                self.fps_num, self.fps_den
-            ));
+        if let Ok(registry) = crate::engine_cli::runtime_settings() {
+            if let Ok(limit) = registry.get_int("video.fps_limit") {
+                if limit > 0 && !crate::memory_budget::shared_policy().mode.is_yolo()
+                    && !rate_within_limit(self.fps_num, self.fps_den, limit as u64) {
+                    return Err(format!("Frame rate exceeds configured {limit} fps limit"));
+                }
+            }
         }
         if self.keyframe_interval == 0 {
             return Err("keyframe_interval must be positive".into());
@@ -1876,6 +1879,10 @@ impl CompositorVideoEncodeOptions {
     }
 }
 
+fn rate_within_limit(numerator: u32, denominator: u32, limit: u64) -> bool {
+    limit == 0 || u128::from(numerator) <= u128::from(limit) * u128::from(denominator)
+}
+
 /// Truthful measured receipt produced by `encode_compositor_video` after
 /// probing the written MP4/MOV sample tables, codec headers, and bitrate windows.
 #[derive(Clone, Debug)]
@@ -2041,18 +2048,18 @@ fn read_wav_f32(path: &Path) -> R<(u32, u16, Vec<f32>)> {
     Ok((sample_rate.max(8_000), channels.clamp(1, 6), samples))
 }
 
-fn load_audio_track_f32(track: &CompositorAudioTrackInput) -> R<(u32, u16, Vec<f32>)> {
+fn load_audio_track_f32(track: &CompositorAudioTrackInput) -> R<(u32, u16, std::borrow::Cow<'_, [f32]>)> {
     if let Some(ref samples) = track.samples_f32 {
         if samples.is_empty() {
             return Err(format!("Audio track {:?} holds no samples", track.name));
         }
-        return Ok((track.sample_rate.max(8_000), track.channels.clamp(1, 6), samples.clone()));
+        return Ok((track.sample_rate.max(8_000), track.channels.clamp(1, 6), std::borrow::Cow::Borrowed(samples)));
     }
     let path = track
         .path
         .as_deref()
         .ok_or_else(|| format!("Audio track {:?} names no source path or samples", track.name))?;
-    read_wav_f32(path)
+    read_wav_f32(path).map(|(rate, channels, samples)| (rate, channels, std::borrow::Cow::Owned(samples)))
 }
 
 fn yuv_matrix_kr_kb(color_space: &str) -> (f64, f64) {
@@ -2061,6 +2068,22 @@ fn yuv_matrix_kr_kb(color_space: &str) -> (f64, f64) {
         "bt2020_pq" | "bt2020_hlg" => (0.2627, 0.0593),
         _ => (0.2126, 0.0722),
     }
+}
+
+fn plane_buffer<T: Default + Clone>(count: usize) -> R<Vec<T>> {
+    let mut plane = Vec::new();
+    plane.try_reserve_exact(count)
+        .map_err(|e| format!("Cannot allocate video plane: {e}"))?;
+    plane.resize(count, T::default());
+    Ok(plane)
+}
+
+fn widen_plane(samples: &[u8]) -> R<Vec<u16>> {
+    let mut plane = plane_buffer(samples.len())?;
+    for (dst, src) in plane.iter_mut().zip(samples) {
+        *dst = u16::from(*src);
+    }
+    Ok(plane)
 }
 
 /// Convert normalized `f32` RGBA directly to 8-bit planar YUV 4:2:0 using the
@@ -2072,14 +2095,14 @@ fn rgba_f32_to_yuv420p8(
     height: usize,
     color_space: &str,
     full_range: bool,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let (kr, kb) = yuv_matrix_kr_kb(color_space);
     let kg = 1.0 - kr - kb;
     let cw = width / 2;
     let ch = height / 2;
-    let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; cw * ch];
-    let mut cr = vec![0u8; cw * ch];
+    let mut y = plane_buffer(width * height)?;
+    let mut cb = plane_buffer(cw * ch)?;
+    let mut cr = plane_buffer(cw * ch)?;
     let (y_off, y_scale, y_lo, y_hi) = if full_range {
         (0.0, 255.0, 0.0, 255.0)
     } else {
@@ -2115,7 +2138,7 @@ fn rgba_f32_to_yuv420p8(
                 .clamp(c_lo, c_hi) as u8;
         }
     }
-    (y, cb, cr)
+    Ok((y, cb, cr))
 }
 
 /// Convert normalized `f32` RGBA directly to 10-bit planar YUV 4:2:0 (`[0..=1023]`)
@@ -2126,14 +2149,14 @@ fn rgba_f32_to_yuv420p10(
     height: usize,
     color_space: &str,
     full_range: bool,
-) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
     let (kr, kb) = yuv_matrix_kr_kb(color_space);
     let kg = 1.0 - kr - kb;
     let cw = width / 2;
     let ch = height / 2;
-    let mut y = vec![0u16; width * height];
-    let mut cb = vec![0u16; cw * ch];
-    let mut cr = vec![0u16; cw * ch];
+    let mut y = plane_buffer(width * height)?;
+    let mut cb = plane_buffer(cw * ch)?;
+    let mut cr = plane_buffer(cw * ch)?;
     let (y_off, y_scale, y_lo, y_hi) = if full_range {
         (0.0, 1023.0, 0.0, 1023.0)
     } else {
@@ -2169,7 +2192,7 @@ fn rgba_f32_to_yuv420p10(
                 .clamp(c_lo, c_hi) as u16;
         }
     }
-    (y, cb, cr)
+    Ok((y, cb, cr))
 }
 
 /// Convert normalized `f32` RGBA directly into Apple QuickTime `b64a`
@@ -2388,6 +2411,17 @@ pub fn encode_compositor_video(
     }
     let w = width as usize;
     let h = height as usize;
+    // Both video encoders retain the converted planes for the entire clip.
+    // HEVC stores even eight-bit input in sixteen-bit elements.
+    let plane_bytes = match options.codec.as_str() {
+        "b64a" => Some(0),
+        "hevc" | "hevc_intra" => count.checked_mul(3),
+        _ => count.checked_add(count / 2),
+    }.ok_or("Video plane size overflow")?;
+    let retained = plane_bytes.checked_add(std::mem::size_of::<[Vec<u8>; 3]>())
+        .and_then(|bytes| bytes.checked_mul(frames_pixels.len()))
+        .ok_or("Video frame storage overflow")?;
+    let _plane_memory = disc_library::memory_budget::WorkingSet::reserve(retained)?;
     let rounded_fps = options.rounded_fps();
     let (primaries, transfer, matrix) = options.color_nclx();
 
@@ -2437,13 +2471,15 @@ pub fn encode_compositor_video(
             encode_hevc_1pass, encode_hevc_2pass, HevcEncoderConfig, HevcFramePlanes,
             HevcRateControlMode,
         };
-        let mut hevc_frames = Vec::with_capacity(frames_pixels.len());
+        let mut hevc_frames = Vec::new();
+        hevc_frames.try_reserve_exact(frames_pixels.len())
+            .map_err(|e| format!("Cannot allocate video frames: {e}"))?;
         if options.bit_depth == 10 {
             pixel_format = "yuv420p10le";
             for pixels in frames_pixels {
                 check()?;
                 let (y, u, v) =
-                    rgba_f32_to_yuv420p10(pixels, w, h, &options.color_space, options.full_range);
+                    rgba_f32_to_yuv420p10(pixels, w, h, &options.color_space, options.full_range)?;
                 hevc_frames.push(HevcFramePlanes { y, u, v });
             }
         } else {
@@ -2451,8 +2487,8 @@ pub fn encode_compositor_video(
             for pixels in frames_pixels {
                 check()?;
                 let (y, u, v) =
-                    rgba_f32_to_yuv420p8(pixels, w, h, &options.color_space, options.full_range);
-                hevc_frames.push(HevcFramePlanes::from_u8(&y, &u, &v));
+                    rgba_f32_to_yuv420p8(pixels, w, h, &options.color_space, options.full_range)?;
+                hevc_frames.push(HevcFramePlanes { y: widen_plane(&y)?, u: widen_plane(&u)?, v: widen_plane(&v)? });
             }
         }
 
@@ -2524,7 +2560,9 @@ pub fn encode_compositor_video(
         b_frames_encoded = report.b_frames;
     } else {
         pixel_format = "yuv420p";
-        let mut yuv_frames = Vec::with_capacity(frames_pixels.len());
+        let mut yuv_frames = Vec::new();
+        yuv_frames.try_reserve_exact(frames_pixels.len())
+            .map_err(|e| format!("Cannot allocate video frames: {e}"))?;
         for pixels in frames_pixels {
             check()?;
             yuv_frames.push(rgba_f32_to_yuv420p8(
@@ -2533,7 +2571,7 @@ pub fn encode_compositor_video(
                 h,
                 &options.color_space,
                 options.full_range,
-            ));
+            )?);
         }
 
         let mut hcfg = H264EncoderConfig::new(w, h, rounded_fps, options.bitrate_kbps.max(1));
@@ -2604,7 +2642,7 @@ pub fn encode_compositor_video(
                 for (idx, (y, u, v)) in yuv_frames.iter().enumerate() {
                     check()?;
                     let pts_us = (idx as u64).saturating_mul(1_000_000) / u64::from(rounded_fps);
-                    let emitted = encoder.encode_picture(&topology, y, u, v, pts_us, idx == 0);
+                    let emitted = encoder.try_encode_picture(&topology, y, u, v, pts_us, idx == 0)?;
                     for (frame, _) in emitted {
                         qp_samples.push(frame.qp_used);
                         writer.write_video_sample_at(
@@ -2614,7 +2652,7 @@ pub fn encode_compositor_video(
                         )?;
                     }
                 }
-                for (frame, _) in encoder.flush_pictures(&topology) {
+                for (frame, _) in encoder.try_flush_pictures(&topology)? {
                     qp_samples.push(frame.qp_used);
                     writer.write_video_sample_at(
                         &frame.avcc_sample,
@@ -2628,7 +2666,7 @@ pub fn encode_compositor_video(
                     let pts_us = (idx as u64).saturating_mul(1_000_000) / u64::from(rounded_fps);
                     let force_key = idx == 0 || mezzanine;
                     let (compressed, _) =
-                        encoder.encode_yuv420p(&topology, y, u, v, pts_us, force_key);
+                        encoder.try_encode_yuv420p(&topology, y, u, v, pts_us, force_key)?;
                     qp_samples.push(compressed.qp_used);
                     writer.write_video_sample_at(
                         &compressed.avcc_sample,
@@ -2874,6 +2912,21 @@ pub fn write_capture_output(path: &Path, frame: &GrabbedFrame, screen: &str) -> 
     Ok(format.name())
 }
 
+pub(crate) fn jpeg_basis() -> [[f64; 8]; 8] {
+    let mut cos = [[0.0f64; 8]; 8];
+    for u in 0..8 {
+        let alpha = if u == 0 {
+            (1.0f64 / 8.0).sqrt()
+        } else {
+            0.5
+        };
+        for x in 0..8 {
+            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
+        }
+    }
+    cos
+}
+
 /// Encode top-down BGRA as a genuine 24-bit uncompressed Windows BMP.
 fn encode_bmp(frame: &GrabbedFrame) -> Vec<u8> {
     let w = frame.width as usize;
@@ -2964,7 +3017,7 @@ fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
 // Genuine baseline YCbCr 4:4:4 JPEG encoder (ISO/IEC 10918-1 Annex K)
 // ---------------------------------------------------------------------------
 
-const JPEG_ZIGZAG: [usize; 64] = [
+pub(crate) const JPEG_ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
     20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
     59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
@@ -3168,7 +3221,7 @@ fn encode_jpeg_block(
 }
 
 /// Encode top-down BGRA as a genuine baseline YCbCr 4:4:4 JFIF JPEG.
-fn encode_jpeg(frame: &GrabbedFrame, check: &dyn Fn() -> R<()>) -> R<Vec<u8>> {
+pub(crate) fn encode_jpeg(frame: &GrabbedFrame, check: &dyn Fn() -> R<()>) -> R<Vec<u8>> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let q_lum = scaled_quant_zigzag(&JPEG_STD_LUM_QUANT, 90);
@@ -3178,15 +3231,7 @@ fn encode_jpeg(frame: &GrabbedFrame, check: &dyn Fn() -> R<()>) -> R<Vec<u8>> {
     let ac_lum = build_huffman_codes(&JPEG_AC_LUM_BITS, &JPEG_AC_LUM_VALS);
     let ac_chr = build_huffman_codes(&JPEG_AC_CHR_BITS, &JPEG_AC_CHR_VALS);
 
-    let mut cos = [[0.0f64; 8]; 8];
-    for u in 0..8 {
-        let alpha = if u == 0 { (1.0f64 / 8.0).sqrt() } else { 0.5 };
-        for x in 0..8 {
-            cos[u][x] =
-                alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
-        }
-    }
-
+    let cos = jpeg_basis();
     let mut out = Vec::new();
     out.try_reserve_exact(1024)
         .map_err(|e| format!("JPEG allocation failed: {e}"))?;
@@ -4158,6 +4203,19 @@ fn truncate(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_rate_is_not_limited_to_240_fps() {
+        let options = CompositorVideoEncodeOptions {
+            fps_num: 480,
+            fps_den: 1,
+            ..Default::default()
+        };
+        assert!(options.validate_for_format(CaptureOutputFormat::Mov).is_ok());
+        assert!(rate_within_limit(480, 1, 0));
+        assert!(!rate_within_limit(480, 1, 240));
+        assert!(rate_within_limit(480, 2, 240));
+    }
 
     #[test]
     fn still_geometry_refuses_silent_truncation() {

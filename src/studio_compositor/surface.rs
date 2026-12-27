@@ -408,11 +408,14 @@ impl ComputeReport {
 /// Includes CPU topology, OS-reported GPUs/NPUs, unified memory flags, and
 /// any already-verified compute probe results.
 pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
-    let memory = memory_budget::measure();
+    let mut memory = memory_budget::measure_system();
     let caps = cpu_vector_matrix_caps();
     let cached = disc_os_ffi::compute::cached_probe();
     let os_accels = disc_os_ffi::accel::accelerators();
-    let mut unified = cfg!(target_arch = "aarch64") || memory.unified;
+    memory_budget::measure_accelerators_from(&mut memory, &os_accels);
+    let unified = memory.unified && cached.as_ref().is_none_or(|probe| {
+        probe.devices.iter().all(|device| device.unified)
+    });
     let mut cpu_formats = vec!["f32", "u16", "u8"];
     if caps.matrix_os_enabled {
         cpu_formats.push("bf16");
@@ -446,11 +449,7 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                 "gpu" => probe.gpu.is_ok(),
                 _ => false,
             };
-            let is_unified = dev.dedicated_bytes.unwrap_or(0) == 0
-                && dev.shared_bytes.unwrap_or(0) > 0;
-            if is_unified {
-                unified = true;
-            }
+            let is_unified = dev.unified;
             if seen_ids.insert(full_id.clone()) {
                 out.push(DiscoveredDevice {
                     id: full_id,
@@ -461,7 +460,7 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                     dedicated_bytes: dev.dedicated_bytes,
                     shared_bytes: dev.shared_bytes,
                     unified: is_unified,
-                    coherency_domain: if is_unified { "coherent_unified" } else { "discrete_pcie" },
+                    coherency_domain: if is_unified { "coherent_unified" } else { "unconfirmed_or_discrete" },
                     numeric_formats: if dev.backend == "npu" {
                         vec!["f16", "i8"]
                     } else {
@@ -472,9 +471,6 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
         }
     }
     for acc in os_accels {
-        if acc.unified {
-            unified = true;
-        }
         let backend = match acc.device.kind {
             disc_os_ffi::accel::Kind::Gpu => "gpu",
             disc_os_ffi::accel::Kind::Npu => "npu",
@@ -493,7 +489,7 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                 dedicated_bytes: (acc.device_bytes > 0).then_some(acc.device_bytes),
                 shared_bytes: (acc.shared_bytes > 0).then_some(acc.shared_bytes),
                 unified: acc.unified,
-                coherency_domain: if acc.unified { "coherent_unified" } else { "discrete_pcie" },
+                coherency_domain: if acc.unified { "coherent_unified" } else { "unconfirmed_or_discrete" },
                 numeric_formats: if backend == "npu" {
                     vec!["f16", "i8"]
                 } else {
@@ -501,10 +497,6 @@ pub fn discover_compute_devices() -> (Vec<DiscoveredDevice>, bool) {
                 },
             });
         }
-    }
-    if let Some(cpu_entry) = out.first_mut() {
-        cpu_entry.unified = unified;
-        cpu_entry.coherency_domain = if unified { "coherent_unified" } else { "cpu_cache_coherent" };
     }
     (out, unified)
 }
@@ -719,8 +711,7 @@ impl<'a> Render<'a> {
         let pick_gpu = |exact: Option<&str>| {
             if report.gpu.is_ok() {
                 find_dev("gpu", exact).map(|d| {
-                    let unified =
-                        d.dedicated_bytes.unwrap_or(0) == 0 && d.shared_bytes.unwrap_or(0) > 0;
+                    let unified = d.unified;
                     (false, format!("gpu:{}", d.id), d.name.clone(), unified)
                 })
             } else {
@@ -730,8 +721,7 @@ impl<'a> Render<'a> {
         let pick_npu = |exact: Option<&str>| {
             if !require_f32_precision && report.npu.is_ok() {
                 find_dev("npu", exact).map(|d| {
-                    let unified =
-                        d.dedicated_bytes.unwrap_or(0) == 0 && d.shared_bytes.unwrap_or(0) > 0;
+                    let unified = d.unified;
                     (true, format!("npu:{}", d.id), d.name.clone(), unified)
                 })
             } else {
@@ -773,7 +763,7 @@ impl<'a> Render<'a> {
 
     /// Produce a truthful R4/R16/R20 measured compute receipt for this render.
     pub fn compute_report(&self, canvas_bytes: usize) -> ComputeReport {
-        let (mut devices, mut unified) = discover_compute_devices();
+        let (mut devices, host_unified) = discover_compute_devices();
         let guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref probe) = guard.probed_report {
             for dev in &probe.devices {
@@ -783,12 +773,10 @@ impl<'a> Render<'a> {
                     "gpu" => probe.gpu.is_ok(),
                     _ => false,
                 };
-                let is_unified =
-                    dev.dedicated_bytes.unwrap_or(0) == 0 && dev.shared_bytes.unwrap_or(0) > 0;
-                if is_unified {
-                    unified = true;
-                }
+                let is_unified = dev.unified;
                 if let Some(existing) = devices.iter_mut().find(|d| d.id == full_id) {
+                    existing.unified = is_unified;
+                    existing.coherency_domain = if is_unified { "coherent_unified" } else { "unconfirmed_or_discrete" };
                     existing.verified = verified;
                     existing.available = verified;
                 } else {
@@ -804,7 +792,7 @@ impl<'a> Render<'a> {
                         coherency_domain: if is_unified {
                             "coherent_unified"
                         } else {
-                            "discrete_pcie"
+                            "unconfirmed_or_discrete"
                         },
                         numeric_formats: if dev.backend == "npu" {
                             vec!["f16", "i8"]
@@ -817,6 +805,14 @@ impl<'a> Render<'a> {
         }
 
         let cpu_isa = detected_cpu_isa();
+        // A shared adapter does not make a separate discrete execution free.
+        let unified = if guard.executions.is_empty() {
+            host_unified && devices.iter().all(|device| device.unified)
+        } else {
+            guard.executions.iter().all(|exec| {
+                devices.iter().any(|d| d.id == exec.device && d.unified)
+            })
+        };
         let has_gpu_exec = guard.executions.iter().any(|e| e.backend == "gpu");
         let has_npu_exec = guard.executions.iter().any(|e| e.backend == "npu");
         let engine: String = match (has_gpu_exec, has_npu_exec) {
@@ -1324,7 +1320,7 @@ impl Surface {
                         transfer_bytes,
                         precision: if use_npu { "f16" } else { "f32" },
                     },
-                    ((src_plane_len + dst_plane_len) * size_of::<f32>()) as u64,
+                    if unified { 0 } else { ((src_plane_len + dst_plane_len) * size_of::<f32>()) as u64 },
                 );
                 Ok(Some(out))
             }
@@ -1418,7 +1414,7 @@ impl Surface {
                         transfer_bytes,
                         precision: if use_npu { "f16" } else { "f32" },
                     },
-                    tensor_bytes as u64,
+                    transfer_bytes,
                 );
                 Ok(Some(out))
             }
@@ -1960,6 +1956,11 @@ mod tests {
         let report = render.compute_report(std::mem::size_of_val(surface.pixels.as_slice()));
         let doc = report.to_json();
         assert!(doc["engine"].as_str().unwrap().starts_with("cpu"));
+        let (devices, unified) = discover_compute_devices();
+        assert_eq!(unified, memory_budget::measure().unified && devices.iter().skip(1).all(|d| d.unified));
+        assert_eq!(devices[0].unified, unified);
+        assert_eq!(doc["residency"]["unified_memory"], unified);
+        assert_eq!(doc["residency"]["counted_once"], unified);
         assert_eq!(doc["requested_accelerator"], "cpu");
         assert_eq!(doc["worker_budget"], 2);
         assert!(doc["devices_discovered"].as_array().unwrap().iter().any(|d| d["id"] == "cpu"));

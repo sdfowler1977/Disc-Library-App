@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:da7978621dc483ae20482be669a766ae907880369d21447f6f4f879d27cc2dec",
+  "content_digest": "sha256:fb64c5ae8d4ef77bd55a874ee71558444afa31f96ca12de484852b5832f0f4c7",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -34,6 +34,7 @@
     "audio_mastering": {"label":"Audio mastering","fields":["source:path","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","target_lufs:float","ceiling_db:float","limit:bool","arrangement:choice:source|mono|stereo|surround_five|surround_seven","low_frequency:choice:drop|to_surround|to_front","cleanup:bool","rumble_cutoff_hz:float","hum_frequency_hz:float","presence_frequency_hz:float","presence_gain_db:float","click_threshold:float","gate_threshold:float","gate_ratio:float","gate_attack_ms:float","gate_release_ms:float","bitrate_kbps:uint"]},
     "audio_route": {"label":"Audio routing","fields":["sources:list:source.path|track.uint|bus.uint|gain_db.float|pan.float|mute.bool","buses:list:name.text|channels.uint|gain_db.float|destination.choice:output,monitor|mute.bool","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","stems_dir:path","stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","bitrate_kbps:uint"]},
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
+    "dvd_remote": {"label":"Virtual remote","actions":["inspect","press","jump","keymap","status","frame","window","unload"],"fields":["source:path","button:text","alias:text","keymap:choice:load|apply","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint","output:path","window:choice:open|status|close","hidden:bool","contract_version:uint","default_audio_language:text","default_subtitle_language:text","auto_skip_warnings:bool","resume_last_position:bool","repeat_delay_ms:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "crash_safe_recover": {"label":"Crash-safe recover","fields":["path:path"]},
     "capture_start": {"label":"Recording start","fields":["name:text","scene:text"]},
@@ -53,6 +54,10 @@
     "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
     "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint","polls:uint","confirmations:uint","duration_ms:uint","auto_eject:bool","paused:bool"]},
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
+    "photo_slideshow": {
+      "label":"Photo slideshow",
+      "fields":["folder:path","images:list:path.path|duration_ms.uint","output:path","soundtrack:path","fit:choice:fill|fit","controls:choice:auto|professional","duration_ms:uint","transition:choice:crossfade|cut|wipe|slide|dip","transition_ms:uint","motion:choice:gentle|still|manual","zoom_start:uint","zoom_end:uint","pan_x:int","pan_y:int","width:uint","height:uint","fps:uint","denominator:uint","codec:choice:auto|h264|prores","container:choice:auto|mp4|mov","fade_in_ms:uint","fade_out_ms:uint"]
+    },
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
@@ -122,11 +127,16 @@
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
     },
-    "studio_compositor": {"label":"Studio compositor","actions":["status","render"],"fields":["show_file:path","scene:text","output:path","sources_file:path","width:uint","height:uint","bit_depth:uint","frames:uint","fps:uint","cfr:bool","codec:choice:h264|h264_intra|hevc|hevc_intra|b64a","rate_control:choice:vbr|cbr|cqp|crf|lossless","passes:uint","bitrate_kbps:uint","max_bitrate_kbps:uint","qp:uint","profile:choice:baseline|main|main10|high|mezzanine","color_space:choice:bt709|bt601|bt2020_pq|bt2020_hlg","layout:choice:program|studio_mode|multiview","transition:choice:cut|fade|swipe|slide|luma_wipe","transition_to_scene:text","audio_source:path","accelerator:choice:auto|cpu|gpu|npu"]},
+    "studio_compositor": {"label":"Studio compositor","actions":["status","render"],"fields":["show:json","show_file:path","scene:text","output:path","sources:json","sources_file:path","width:uint","height:uint","transparent:bool","bit_depth:uint","cancel_file:path","frames:uint","fps:uint","fps_num:uint","fps_den:uint","cfr:bool","frame_durations_ms:json","codec:choice:h264|h264_intra|hevc|hevc_intra|b64a","rate_control:choice:vbr|cbr|cqp|crf|lossless","passes:uint","bitrate_kbps:uint","max_bitrate_kbps:uint","qp:uint","crf:uint","keyframe_interval:uint","b_frames:uint","profile:choice:baseline|main|main10|high|mezzanine","color_space:choice:bt709|bt601|bt2020_pq|bt2020_hlg","full_range:bool","layout:choice:program|studio_mode|multiview","transition:choice:cut|fade|swipe|slide|luma_wipe","transition_to_scene:text","transition_progress:float","audio_source:path","audio_tracks:json","audio_bitrate_kbps:uint","audio_resync:json","accelerator:choice:auto|cpu|gpu|npu"]},
     "radio_podcast": {
       "label": "Radio & podcast capture",
       "actions": ["status", "add_station", "remove_station", "list_stations", "discover_stations", "record_station", "record_parallel", "subscribe_podcast", "remove_podcast", "list_podcasts", "fetch_feed", "download_episode", "sync_podcasts", "schedule_add", "schedule_list", "schedule_remove", "schedule_due", "schedule_run_due"],
       "fields": ["id:text", "station_id:text", "station_ids:text", "podcast_id:text", "name:text", "url:text", "feed_url:text", "directory_url:text", "import_discovered:bool", "query:text", "genre:text", "country:text", "language:text", "codec:text", "bitrate_kbps:uint", "min_bitrate_kbps:uint", "icy_metadata:bool", "auto_download:bool", "max_episodes:uint", "episode_index:uint", "guid:text", "output_dir:path", "output_format:choice:auto|mp3|aac|m4a|ogg|opus|flac|wav|raw", "duration_seconds:uint", "max_bytes:uint", "split_tracks:bool", "skip_ads:bool", "ad_keywords:text", "min_track_bytes:uint", "max_workers:uint", "target_kind:choice:station|podcast", "target_id:text", "mode:choice:once|daily|weekly", "start_epoch_s:uint", "time_of_day_utc:text", "weekdays:text", "enabled:bool", "now_epoch_s:uint", "store_path:path"]
+    },
+    "color_scopes": {
+      "label": "Colour grading",
+      "actions": ["measure", "grade", "export_lut"],
+      "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
     },
     "radio_hub": {
       "label": "Internet radio",

@@ -407,9 +407,46 @@ impl Default for StudioSettings {
     }
 }
 
+/// Resolved once per recording from the shared settings registry. Source
+/// selection and framing belong to this session, never to the saved scenes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaptureAutomation {
+    pub grab: bool,
+    pub crop: bool,
+    pub upscale: bool,
+    pub start: bool,
+    pub levels: bool,
+    pub calculate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuidedInput {
+    Screen,
+    Tape,
+    #[cfg(windows)]
+    Deck {
+        video: disc_os_ffi::capture_devices::CameraInfo,
+        sound: disc_os_ffi::capture_devices::CameraInfo,
+    },
+    Media(std::path::PathBuf),
+}
+
+impl GuidedInput {
+    pub fn is_tape(&self) -> bool {
+        match self {
+            Self::Tape => true,
+            #[cfg(windows)]
+            Self::Deck { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// Every persisted choice of the unified capture engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineSettings {
+    pub automation: CaptureAutomation,
+    pub guided: Option<GuidedInput>,
     pub ai_enabled: bool,
     pub basic: BasicSettings,
     pub studio: StudioSettings,
@@ -418,6 +455,8 @@ pub struct EngineSettings {
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
+            automation: CaptureAutomation::default(),
+            guided: None,
             ai_enabled: true,
             basic: BasicSettings::default(),
             studio: StudioSettings::default(),
@@ -730,7 +769,7 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422 or prores_422_hq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {

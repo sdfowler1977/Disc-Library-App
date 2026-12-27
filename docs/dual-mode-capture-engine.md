@@ -7,6 +7,58 @@ See **[../BUILD_PLAN.md](../BUILD_PLAN.md)** for the full workspace build plan a
 
 One unified pure-Rust capture and broadcast engine with two operating modes—**Basic / Standard Mode** (automated, streamlined controls) and **Professional Studio Mode** (multi-scene broadcast studio with granular controls)—plus **Window / Direct Capture**, all sharing one stop path, one unified Live VSR upscaler, one hardware-accelerated encoding pipeline, and zero external binaries.
 
+## Standard Auto guided recording
+
+Open **Capture** in Basic mode. **Save a VHS tape or DVD** looks for a loaded DVD,
+a single recording in the configured intake folder, an open tape preview or a
+recognized Windows analog adapter with its own sound input. Use **Choose file**
+to select a recording directly. If candidates are ambiguous, choose the source
+instead of letting the app pick a tape or sound device arbitrarily.
+
+* DVD intake uses the feature selected by the disc scanner, adaptive MPEG field
+  processing and the local conversion queue. The disc clock keeps the picture
+  and sound together. For AC-3 DVDs, the movie includes a restored listening
+  track and a copy of the synchronized disc track. MP2 audio is cleaned during
+  its existing conversion.
+* Tape files use the VHS restoration pipeline, including line timing correction,
+  field reconstruction and sound cleanup. Live adapters and tape preview windows
+  feed the Studio recorder. The latter uses desktop audio, so mute unrelated apps.
+* **Record a game, podcast or stream** uses the active window, playback title
+  hints and window size, excluding the app itself. The primary display is the
+  fallback. Turn off **Auto grab** to use the monitor picker and region.
+  **Auto-start** waits for sustained picture changes or sound. Cancelling while
+  waiting opens no movie. Bar detection uses several frames, trims each edge
+  independently and fixes the output size before opening the writer.
+* Guided recordings are local. They do not activate saved broadcast destinations
+  or replace the saved scene collection. The Professional toolbar controls the
+  same automation on the current scene, with manual controls still available.
+
+The six shared settings are `capture.auto_grab`, `capture.auto_crop`,
+`capture.auto_upscale`, `capture.auto_start`, `capture.auto_levels` and
+`capture.auto_calculate`. They default on for guided Basic sessions and off
+in Professional. Explicit choices survive mode changes. Automatic scaling
+aims for at least 1080 lines and preserves larger pictures. The resource profile
+controls scheduling and memory use independently of recording quality.
+
+```text
+disc-library --guided digitize
+disc-library --guided digitize --source D:\VIDEO_TS --directory C:\Movies
+disc-library --guided record --duration-ms 30000
+disc-library --guided record --source C:\Movies\playback.mp4
+disc-library --settings-set capture.auto_start=false
+disc-library --settings-describe
+```
+
+For live sources press Enter to stop or use `--duration-ms` to bound the entire
+session, including time spent waiting. A movie supplied to `record` plays on
+the Studio clock with its own soundtrack. The CLI prints a JSON receipt.
+
+The RPC tool `guided_start` takes `workflow` (`digitize` or `record`) and
+optional `source` and `directory` paths. Files and DVD jobs return the saved
+output when done. A live start returns `state=starting`. Read
+`studio_status.capture` to check for `waiting` and the frame count. Call
+`capture_stop` to collect the saved path or a recording error.
+
 ## Engine Module Map
 
 | Module | Ownership |
@@ -55,7 +107,9 @@ The other supported show format, `scene-collection`, stores `format`, `name`, `p
 
 Provide one of `show_file` and `show` (an inline object or JSON text). Optional `sources_file` or inline `sources` maps source IDs to objects such as `{"image":"plate.png"}` or `{"color":"#e07028ff"}`. Source images accept binary P6 PPM (8 or 16 bit), PNG (8 or 16 bit with full channel precision), and uncompressed 24/32-bit BMP. Hex RGB and RGBA accept two or four digits per channel. Explicit inputs override saved render preferences, including a saved file when an inline object is supplied. Tool calls accept direct fields or an `input` envelope.
 
-The result identifies missing visible sources, including nested sources, in `sources_without_frames`. When that list is nonempty, `partial` is true. Check it before using an export as a finished picture. Hidden and fully transparent layers do not require frames.
+The result identifies missing visible sources, including nested sources and every preview or multiview panel, in `sources_without_frames`. When that list is nonempty, `partial` is true. Check it before using an export as a finished picture. Hidden and fully transparent layers do not require frames.
+
+The Settings panel, CLI, RPC and MCP expose `studio.image_budget_bytes`, `studio.png_chunk_limit` and `video.fps_limit`. Zero leaves each limit unset. A positive value sets a per-image decoded byte budget, a per-PNG chunk count or a maximum rational frame rate. For example, `disc-library --settings-set video.fps_limit=480` permits rates through 480 fps. Standard and Performance modes also enforce the active memory budget. YOLO ignores all three optional limits. Invalid formats, arithmetic overflow and allocation failures still stop the affected export.
 
 PNG accepts transparency. PNG and PPM accept 8 or 16 bits per channel. BMP and JPEG use 8 bits. MP4 and QuickTime MOV exports support single-frame and multi-frame constant frame rate (`cfr`, rational `fps_num`/`fps_den`), `h264`, edit-ready intraframe mezzanine `h264_intra` and `hevc_intra`, real VBR 1-pass and 2-pass with target (`bitrate_kbps`) and peak (`max_bitrate_kbps`) limits, CBR, CQP, CRF, lossless, colourimetry (`bt709`, `bt601`, `bt2020_pq`, `bt2020_hlg`), multi-track AAC audio (`audio_source` / `audio_tracks`), and lossless or GCC-PHAT reference audio resynchronization (`audio_resync`). Scene transitions (`cut`, `fade`, `swipe`, `slide`, `luma_wipe`) and `program`, `studio_mode`, and `multiview` layouts render on the same floating-point surface pipeline. Live scene composition preserves 16-bit RGBA precision end-to-end into 10-bit P010 hardware encoders. CPU workers are bounded across concurrent threads and processes, and eligible spatial kernels dispatch to verified GPU/NPU accelerators by default with measured execution and fallback receipts (`compute`). JPEG dimensions must fit 16 bits and MP4/MOV requires even extents from 16 through 65534 pixels. The compositor refuses existing destinations, including aliases of input media. Choose a fresh path for each take. To cancel an operation, name a currently absent `cancel_file` and create it to request cancellation. A cancellation or memory refusal leaves the destination unpublished. Standard and Performance enforce the active memory policy. YOLO lifts software limits while retaining allocation checks and format constraints.
 
