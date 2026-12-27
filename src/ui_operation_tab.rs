@@ -17,13 +17,6 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
         .flatten()
         .filter_map(OperationValue::as_str)
         .collect();
-    if kind == "dvd_nav" {
-        match key {
-            "actions" => items.push("menu_picture"),
-            "fields" => items.extend(MENU_FIELDS),
-            _ => {}
-        }
-    }
     if kind == "audio_track_splitter" && key == "fields" {
         let mut expanded = Vec::with_capacity(items.len() + AUDIO_TRACK_SPLITTER_TAG_FIELDS.len());
         for spec in items {
@@ -4711,8 +4704,22 @@ impl OperationPanel {
                 fields.retain(|f| !matches!(f.split(':').next(), Some("zoom_start" | "zoom_end" | "pan_x" | "pan_y")));
             }
         } else if self.kind == "dvd_nav" {
-            fields.retain(|field| matches!(*field, "source:path" | "output:path")
-                || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "menu_picture" => {
+                        matches!(key, "source" | "output")
+                            || MENU_FIELDS
+                                .iter()
+                                .any(|spec| spec.split(':').next() == Some(key))
+                    }
+                    "subpicture_png" => matches!(key, "packet" | "palette" | "output"),
+                    "advance" => matches!(key, "source" | "millis"),
+                    "open_menu" => matches!(key, "source" | "menu_title" | "menu_number" | "button"),
+                    "play" => matches!(key, "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                    _ => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                }
+            });
         } else if self.kind == "dvd_remote" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or_default();
@@ -7079,7 +7086,13 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if compact_actions {
+            if self.operation.kind == "dvd_nav" {
+                let cols = 4usize;
+                let gap = 8;
+                let usable = (width - 48).max(560);
+                let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
+                (cols, bw, 38, bw + gap, 46)
+            } else if compact_actions {
                 let usable = (width - 48).max(560);
                 let cols = ((usable + 6) / 110).clamp(5, 10) as usize;
                 let gap = 6;
@@ -7096,6 +7109,20 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("dvd_nav", "play") => "Play DVD",
+                ("dvd_nav", "next_chapter") => "Next chapter",
+                ("dvd_nav", "previous_chapter") => "Previous chapter",
+                ("dvd_nav", "next_angle") => "Next angle",
+                ("dvd_nav", "previous_angle") => "Previous angle",
+                ("dvd_nav", "next_audio") => "Next audio",
+                ("dvd_nav", "previous_audio") => "Previous audio",
+                ("dvd_nav", "next_subtitle") => "Next subtitle",
+                ("dvd_nav", "previous_subtitle") => "Previous subtitle",
+                ("dvd_nav", "subtitles_off") => "Subtitles off",
+                ("dvd_nav", "advance") => "Advance time",
+                ("dvd_nav", "open_menu") => "Open menu",
+                ("dvd_nav", "menu_picture") => "DVD menu",
+                ("dvd_nav", "subpicture_png") => "Subtitle image",
                 ("output_projector", "targets") => "Targets",
                 ("dvd_remote", "inspect") => "Inspect",
                 ("dvd_remote", "press") => "Press",
@@ -8836,6 +8863,54 @@ mod operation_tests {
         assert_eq!(playback["title"], 1);
         assert!(playback.get("state").is_none());
     }
+    #[test]
+    fn dvd_actions_keep_full_size_targets_and_send_only_consumed_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("dvd-actions");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dvd_nav").unwrap();
+        app.operation.source = "/disc".into();
+        app.operation.output = "/movie.mp4".into();
+        app.draw(&mut canvas);
+        for action in widget_list("dvd_nav", "actions") {
+            let target = format!("op:action:{action}");
+            let hit = app.hits.iter().find(|hit| hit.action == target).expect("DVD action target");
+            assert!(hit.w >= 200 && hit.h >= 38, "{target}: {}x{}", hit.w, hit.h);
+            assert!(hit.x >= 0 && hit.x + hit.w <= 1200, "{target}");
+        }
+        app.action("op:action:previous_subtitle").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:field:output"));
+        let nav: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(nav["action"], "previous_subtitle");
+        assert!(nav.get("output").is_none());
+        app.action("op:action:open_menu").unwrap();
+        let menu: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(menu.get("output").is_none());
+        app.action("op:action:play").unwrap();
+        let play: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(play["output"], "/movie.mp4");
+
+        let mut scaled = Canvas::new_scaled(3840, 2160, 2.0);
+        app.draw(&mut scaled);
+        app.focus = usize::MAX;
+        let mut reached = std::collections::BTreeSet::new();
+        for _ in 0..app.hits.len() {
+            assert!(keyboard_target(&mut app, 9, false).is_none());
+            let index = keyboard_target(&mut app, 13, false).unwrap();
+            assert_eq!(keyboard_target(&mut app, 32, false), Some(index));
+            let hit = &app.hits[index];
+            if let Some(action) = hit.action.strip_prefix("op:action:") {
+                assert!(hit.w >= 200 && hit.y + hit.h <= 1080);
+                reached.insert(action.to_owned());
+            }
+        }
+        for action in widget_list("dvd_nav", "actions") {
+            assert!(reached.contains(action), "unreachable DVD action {action}");
+        }
+    }
     use super::*;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {
@@ -9046,6 +9121,12 @@ mod operation_tests {
         assert_eq!(payload["timecode"]["rate"], "24");
         assert_eq!(payload["timecode"]["hours"], 1);
         assert_eq!(payload["track_name"], "Picture");
+        for flat_key in crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS {
+            assert!(
+                payload.get(*flat_key).is_none(),
+                "GUI nested timecode payload must not include flat {flat_key}: {payload}"
+            );
+        }
         app.action("op:kind:motion_graphics").unwrap();
         app.action("op:list:layers").unwrap();
         for (name, value) in [("title","Caption"),("start_frame","2"),("end_frame","8"),("start_x","10"),("start_y","20"),("end_x","30"),("end_y","40"),("start_opacity","0.2"),("end_opacity","1")] {
@@ -13851,5 +13932,91 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn interchange_atoms_gui_requests_work_with_saved_single_form_defaults_on_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("interchange-gui-timecode");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 200
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Save flat timecode + nested pixel aspect ratio defaults via the Settings tab,
+        // and verify mixed nested/flat defaults are rejected without altering studio.json.
+        let mut app = App::new(start(true));
+        app.action(
+            r#"cfg:set:interchange_atoms:{"timecode_rate":"24","timecode_hours":1,"pixel_aspect_ratio":{"horizontal":4,"vertical":3}}"#,
+        )
+        .unwrap();
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        assert!(app
+            .action(
+                r#"cfg:set:interchange_atoms:{"timecode":{"rate":"24","hours":1},"timecode_hours":2}"#,
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&studio_path).unwrap(), saved_bytes);
+
+        // 1. GUI request omitting timecode/PAR inherits the saved single forms cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:interchange_atoms").unwrap();
+        let inherited = data.path.join("gui-inherited.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(inherited.to_str().unwrap());
+        app.action("op:field:track_name").unwrap();
+        app.input("Inherited");
+        let payload = app.operation.payload().unwrap();
+        let res = crate::engine_cli::gui_operation("interchange_atoms", &payload).unwrap();
+        assert_eq!(res["atoms"]["timecode"]["rate"], "24");
+        assert_eq!(res["atoms"]["timecode"]["hours"], 1);
+        assert_eq!(res["horizontal"], 4);
+        assert_eq!(res["vertical"], 3);
+        assert_eq!(res["atoms"]["track_name"], "Inherited");
+
+        // 2. GUI request setting nested timecode + flat horizontal/vertical overrides
+        // the saved alternate forms cleanly without colliding into a mixed-form error.
+        let overridden = data.path.join("gui-overridden.mp4");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:interchange_atoms").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(movie.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(overridden.to_str().unwrap());
+        app2.action("op:choice:timecode_rate:29.97").unwrap();
+        app2.action("op:field:timecode_hours").unwrap();
+        app2.input("2");
+        app2.action("op:field:horizontal").unwrap();
+        app2.input("16");
+        app2.action("op:field:vertical").unwrap();
+        app2.input("9");
+        let payload2 = app2.operation.payload().unwrap();
+        let res2 = crate::engine_cli::gui_operation("interchange_atoms", &payload2).unwrap();
+        assert_eq!(res2["atoms"]["timecode"]["rate"], "29.97");
+        assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
+        assert_eq!(res2["horizontal"], 16);
+        assert_eq!(res2["vertical"], 9);
     }
 }

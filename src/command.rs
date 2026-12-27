@@ -98,6 +98,25 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 }
 
 pub fn cli(a: &[String]) -> R<String> {
+    // Development declarations and their digests are diagnostics. Ordinary
+    // calls use embedded controls and validate their actual operation inputs.
+    if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
+        crate::capture_studio_widgets::diagnose_shipped_declarations()
+            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+        disc_library::studio_shell::validate_shipped_studio_shell()
+            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
+        disc_library::hdr_replay_widgets::validate_shipped_declarations()
+            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
+        crate::codec_widgets::validate_shipped_codec_declarations()
+            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+        crate::monitor_picker::diagnose_shipped_declaration()
+            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        crate::restore_widgets::validate_shipped_restore_declarations()
+            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
+        crate::scaling_widgets::validate_shipped_scaling_declarations()
+            .map_err(|e| format!("display scale declaration: {e}"))?;
+        return Ok("Widget declarations verified".to_owned());
+    }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
