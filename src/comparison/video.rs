@@ -2217,9 +2217,6 @@ impl AnnexAvc {
     fn new() -> Self {
         Self::default()
     }
-    fn resident_bytes(&self) -> u64 {
-        self.units.bytes.capacity() as u64 + self.picture.resident_bytes()
-    }
     fn feed(
         &mut self,
         path: &Path,

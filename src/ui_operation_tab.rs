@@ -6382,18 +6382,50 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "ab_compare" {
-                self.operation.fields.insert("alignment".into(), "frame".into());
-                self.operation.fields.insert("reference".into(), "first".into());
                 let settings = crate::engine_cli::runtime_settings()?;
+                let mut effective_alignment = "frame".to_owned();
+                let mut effective_reference = "first".to_owned();
                 let mut effective_metrics = false;
                 if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
                     if origin != crate::settings_registry::Origin::BuiltInDefault {
                         if let Some(raw) = defaults.as_text() {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                                if let Some(a) = parsed["alignment"]
+                                    .as_str()
+                                    .filter(|v| matches!(*v, "frame" | "time"))
+                                {
+                                    effective_alignment = a.to_owned();
+                                }
+                                if let Some(r) = parsed["reference"]
+                                    .as_str()
+                                    .filter(|v| matches!(*v, "first" | "second"))
+                                {
+                                    effective_reference = r.to_owned();
+                                }
                                 if let Some(m) = parsed["metrics"].as_bool() {
                                     effective_metrics = m;
                                 }
                             }
+                        }
+                    }
+                }
+                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.alignment") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(a) = saved
+                            .as_text()
+                            .filter(|v| matches!(*v, "frame" | "time"))
+                        {
+                            effective_alignment = a.to_owned();
+                        }
+                    }
+                }
+                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.reference") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(r) = saved
+                            .as_text()
+                            .filter(|v| matches!(*v, "first" | "second"))
+                        {
+                            effective_reference = r.to_owned();
                         }
                     }
                 }
@@ -6405,12 +6437,34 @@ impl App {
                     }
                 }
                 if let Ok(Some((_, raw))) =
+                    crate::overrides::studio_environment("ab_compare.alignment")
+                {
+                    let trimmed = raw.trim();
+                    if matches!(trimmed, "frame" | "time") {
+                        effective_alignment = trimmed.to_owned();
+                    }
+                }
+                if let Ok(Some((_, raw))) =
+                    crate::overrides::studio_environment("ab_compare.reference")
+                {
+                    let trimmed = raw.trim();
+                    if matches!(trimmed, "first" | "second") {
+                        effective_reference = trimmed.to_owned();
+                    }
+                }
+                if let Ok(Some((_, raw))) =
                     crate::overrides::studio_environment("ab_compare.metrics")
                 {
                     if let Ok(parsed) = raw.trim().parse::<bool>() {
                         effective_metrics = parsed;
                     }
                 }
+                self.operation
+                    .fields
+                    .insert("alignment".into(), effective_alignment);
+                self.operation
+                    .fields
+                    .insert("reference".into(), effective_reference);
                 self.operation
                     .bool_defaults
                     .insert("metrics".into(), effective_metrics);
@@ -6566,6 +6620,10 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "ab_compare" && matches!(field, "reference" | "alignment") {
+                self.operation.ab_pair = None;
+                crate::comparison::clear_preview();
+            }
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
@@ -12706,7 +12764,7 @@ mod operation_tests {
         // Persist BOTH composite `ab_compare` defaults and child `ab_compare.*` overrides.
         crate::engine_cli::settings_command(&[
             "--settings-set".to_owned(),
-            "ab_compare={\"mode\":\"heatmap\",\"split_ratio\":0.2,\"difference_gain\":4.0,\"metrics\":true}".to_owned(),
+            "ab_compare={\"mode\":\"heatmap\",\"reference\":\"second\",\"alignment\":\"time\",\"split_ratio\":0.2,\"difference_gain\":4.0,\"metrics\":true}".to_owned(),
         ])
         .expect("save composite ab_compare defaults");
         crate::engine_cli::settings_command(&[
@@ -12719,6 +12777,16 @@ mod operation_tests {
             "ab_compare.metrics=true".to_owned(),
         ])
         .expect("save child ab_compare.metrics");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.reference=second".to_owned(),
+        ])
+        .expect("save child ab_compare.reference");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.alignment=time".to_owned(),
+        ])
+        .expect("save child ab_compare.alignment");
 
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -12733,6 +12801,29 @@ mod operation_tests {
         app.action("op:kind:ab_compare").unwrap();
         app.draw(&mut canvas);
 
+        // Operations form exposes clickable alignment and reference controls and reflects saved settings.
+        for expected_hit in [
+            "op:choice:alignment:frame",
+            "op:choice:alignment:time",
+            "op:choice:reference:first",
+            "op:choice:reference:second",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == expected_hit),
+                "Operations tab must expose {expected_hit} button"
+            );
+        }
+        assert_eq!(
+            app.operation.field("alignment"),
+            "time",
+            "GUI should reflect saved ab_compare.alignment=time"
+        );
+        assert_eq!(
+            app.operation.field("reference"),
+            "second",
+            "GUI should reflect saved ab_compare.reference=second"
+        );
+
         // Toggle default reflects persisted metrics=true so a single click turns it off.
         assert!(
             app.operation.effective_bool("metrics"),
@@ -12745,9 +12836,10 @@ mod operation_tests {
         app.input(second.to_str().unwrap());
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
-        // Explicitly select split_vertical, split_ratio=0.75, and toggle metrics OFF;
-        // leave difference_gain untouched so saved composite default (4.0) still applies.
+        // Explicitly select split_vertical, reference=first, split_ratio=0.75, and toggle metrics OFF;
+        // leave alignment and difference_gain untouched so saved defaults (`time`, 4.0) still apply.
         app.action("op:choice:mode:split_vertical").unwrap();
+        app.action("op:choice:reference:first").unwrap();
         app.action("op:field:split_ratio").unwrap();
         app.input("0.75");
         app.action("op:toggle:metrics").unwrap();
@@ -12762,6 +12854,16 @@ mod operation_tests {
             resp["mode"].as_str(),
             Some("split_vertical"),
             "explicit GUI mode must override saved ab_compare and ab_compare.mode: {resp}"
+        );
+        assert_eq!(
+            resp["reference"].as_str(),
+            Some("first"),
+            "explicit GUI reference must override saved ab_compare.reference=second: {resp}"
+        );
+        assert_eq!(
+            resp["alignment"].as_str(),
+            Some("time"),
+            "untouched GUI alignment must inherit saved ab_compare.alignment=time: {resp}"
         );
         assert!(
             (resp["split_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-9,

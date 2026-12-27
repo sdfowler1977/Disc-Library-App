@@ -4088,7 +4088,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "ab_compare",
         "A/B Comparison (side-by-side, split, difference and heatmap picture comparison with quality metrics)",
-        r#"{"mode":"side_by_side","split_ratio":0.5,"difference_gain":1.0,"metrics":false}"#,
+        r#"{"mode":"side_by_side","reference":"first","alignment":"frame","split_ratio":0.5,"difference_gain":1.0,"metrics":false}"#,
     ),
     (
         "keyframe_motion",
@@ -4303,6 +4303,8 @@ pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, SettingValue::Text("side_by_side".into()), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, SettingValue::Text("first".into()), Rule::Choice(&["first", "second"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.alignment", "A/B comparison frame pairing: align video inputs by frame index or presentation time", ValueType::Text, Unit::Choice, SettingValue::Text("frame".into()), Rule::Choice(&["frame", "time"]), BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.split_ratio", "Split position: the fraction of the picture showing the first input", ValueType::Float, Unit::Fraction, SettingValue::Float(0.5), Rule::Fraction, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.difference_gain", "Amplification applied to the pixel difference in difference and heatmap views", ValueType::Float, Unit::None, SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.metrics", "Write a JSON metrics summary beside the comparison output", ValueType::Bool, Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2));

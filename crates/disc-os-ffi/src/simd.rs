@@ -326,9 +326,9 @@ pub fn reduce_rgb8_band(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8Red
 /// Runtime-dispatched RGB24 -> BGRA32 row conversion with opaque alpha (255).
 pub fn rgb24_to_bgra_row(src_rgb: &[u8], dst_bgra: &mut [u8]) {
     let pixels = (src_rgb.len() / 3).min(dst_bgra.len() / 4);
-    let mut done = 0usize;
     #[cfg(target_arch = "aarch64")]
-    {
+    let done = {
+        let mut done = 0usize;
         if std::arch::is_aarch64_feature_detected!("neon") && pixels >= 16 {
             // SAFETY: NEON detected at runtime; `chunks * 48 <= src_rgb.len()` and `chunks * 64 <= dst_bgra.len()`.
             unsafe {
@@ -345,7 +345,10 @@ pub fn rgb24_to_bgra_row(src_rgb: &[u8], dst_bgra: &mut [u8]) {
                 done = chunks * 16;
             }
         }
-    }
+        done
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0usize;
     for x in done..pixels {
         dst_bgra[x * 4] = src_rgb[x * 3 + 2];
         dst_bgra[x * 4 + 1] = src_rgb[x * 3 + 1];

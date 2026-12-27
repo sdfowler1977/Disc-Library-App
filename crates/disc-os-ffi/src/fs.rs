@@ -4,36 +4,18 @@ use std::path::Path;
 /// Stable Windows file identity from an open handle, independent of path reuse.
 #[cfg(windows)]
 pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use crate::win_kernel::{ByHandleFileInformation, GetFileInformationByHandle};
     use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct FileTime { low: u32, high: u32 }
-    #[repr(C)]
-    struct Info {
-        attributes: u32,
-        created: FileTime,
-        accessed: FileTime,
-        written: FileTime,
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
-    }
-    let mut info = Info {
-        attributes: 0, created: FileTime { low: 0, high: 0 },
-        accessed: FileTime { low: 0, high: 0 }, written: FileTime { low: 0, high: 0 },
-        volume: 0, size_high: 0, size_low: 0, links: 0, index_high: 0, index_low: 0,
-    };
+
+    let mut info = ByHandleFileInformation::zeroed();
     // SAFETY: the file remains open and `info` is a valid writable Win32 structure.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
-    Some((info.volume, (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
+    Some((
+        info.volume_serial_number,
+        (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    ))
 }
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;

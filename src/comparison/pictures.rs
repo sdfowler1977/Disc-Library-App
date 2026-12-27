@@ -472,22 +472,16 @@ impl Sources {
         let mut b_path = path_of(input, "second")?;
         reject_parent_dir(&a_path, "source")?;
         reject_parent_dir(&b_path, "second")?;
-        let reverse = match input
-            .get("reference")
-            .and_then(Value::as_str)
-            .unwrap_or("first")
-        {
-            "first" => false,
-            "second" => true,
+        let reverse = match input.get("reference") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if s == "first" => false,
+            Some(Value::String(s)) if s == "second" => true,
             _ => return Err("Invalid comparison reference".into()),
         };
-        let timed = match input
-            .get("alignment")
-            .and_then(Value::as_str)
-            .unwrap_or("frame")
-        {
-            "frame" => false,
-            "time" => true,
+        let timed = match input.get("alignment") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if s == "frame" => false,
+            Some(Value::String(s)) if s == "time" => true,
             _ => return Err("Invalid comparison alignment".into()),
         };
         if reverse {

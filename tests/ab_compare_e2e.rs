@@ -864,10 +864,12 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(wrapped["additionalProperties"],false);
     assert_eq!(wrapped["properties"]["alignment"],properties["alignment"]);
 
-    // All 5 ab_compare settings keys must report category "nle_color" via settings_get.
+    // All core ab_compare settings keys must report category "nle_color" via settings_get.
     for key in [
         "ab_compare",
         "ab_compare.mode",
+        "ab_compare.reference",
+        "ab_compare.alignment",
         "ab_compare.split_ratio",
         "ab_compare.difference_gain",
         "ab_compare.metrics",
@@ -1019,6 +1021,8 @@ fn saved_settings_drive_the_operation_and_describe() {
     let rows = described.as_array().unwrap();
     for (key, readers) in [
         ("ab_compare.mode", 2u64),
+        ("ab_compare.reference", 2),
+        ("ab_compare.alignment", 2),
         ("ab_compare.split_ratio", 2),
         ("ab_compare.difference_gain", 2),
         ("ab_compare.metrics", 2),
@@ -1058,6 +1062,38 @@ fn saved_settings_drive_the_operation_and_describe() {
         "the saved metrics switch writes the summary"
     );
 
+    // Saved reference and alignment child keys drive real comparison geometry and pairing.
+    let ref_scratch = scratch_dir("saved-ref-align");
+    let rdir = ref_scratch.path();
+    let small = rdir.join("small.png");
+    let large = rdir.join("large.png");
+    let small_rgb = vec![40u8; 16 * 12 * 3];
+    let large_rgb = vec![180u8; 24 * 18 * 3];
+    fs::write(&small, make_png(16, 12, &small_rgb)).unwrap();
+    fs::write(&large, make_png(24, 18, &large_rgb)).unwrap();
+
+    run_json(rdir, &["--settings-set", "ab_compare.reference=second"]);
+    run_json(rdir, &["--settings-set", "ab_compare.alignment=time"]);
+    assert_eq!(
+        run_json(rdir, &["--settings-get", "ab_compare.reference"])["value"],
+        "second"
+    );
+    assert_eq!(
+        run_json(rdir, &["--settings-get", "ab_compare.alignment"])["value"],
+        "time"
+    );
+    let child_out = rdir.join("saved_ref.png");
+    let child_res = comparison(&small, &large, &child_out, json!({"mode": "difference"}));
+    assert_eq!(child_res["reference"], "second");
+    assert_eq!(child_res["alignment"], "time");
+    assert_eq!(child_res["dimension_alignment"]["reference_dimensions"], json!([24, 18]));
+    assert_eq!(child_res["dimension_alignment"]["resampled_input"], "first");
+    assert_eq!(png_dimensions(&child_out), (24, 18));
+
+    // Invalid child reference/alignment values are rejected without corrupting saved state.
+    assert!(!run_refused(rdir, &["--settings-set", "ab_compare.reference=third"]).is_empty());
+    assert!(!run_refused(rdir, &["--settings-set", "ab_compare.alignment=seconds"]).is_empty());
+
     // A saved composite default replaces the built-in defaults wholesale.
     let composite = scratch_dir("saved-composite");
     let cdir = composite.path();
@@ -1069,12 +1105,14 @@ fn saved_settings_drive_the_operation_and_describe() {
         cdir,
         &[
             "--settings-set",
-            "ab_compare={\"mode\":\"difference\",\"difference_gain\":3.0}",
+            "ab_compare={\"mode\":\"difference\",\"reference\":\"second\",\"alignment\":\"time\",\"difference_gain\":3.0}",
         ],
     );
     let out = cdir.join("composite.png");
     let result = comparison(&cfirst, &csecond, &out, json!({}));
     assert_eq!(result["mode"], "difference");
+    assert_eq!(result["reference"], "second");
+    assert_eq!(result["alignment"], "time");
     assert_eq!(number(&result["difference_gain"]), 3.0);
     assert_eq!(number(&result["split_ratio"]), 0.5, "untouched keys keep their defaults");
     assert_eq!(result["metrics"]["identical_frames"], 0);
@@ -1497,6 +1535,10 @@ fn composite_ab_compare_defaults_reject_invalid_values_before_saving() {
         r#"ab_compare={"mode":"bogus","split_ratio":99,"difference_gain":-5,"unknown":1}"#,
         r#"ab_compare={"mode":"bogus"}"#,
         r#"ab_compare={"mode":null}"#,
+        r#"ab_compare={"reference":"third"}"#,
+        r#"ab_compare={"reference":null}"#,
+        r#"ab_compare={"alignment":"seconds"}"#,
+        r#"ab_compare={"alignment":null}"#,
         r#"ab_compare={"split_ratio":1.5}"#,
         r#"ab_compare={"split_ratio":-0.1}"#,
         r#"ab_compare={"split_ratio":"0.5"}"#,

@@ -1885,6 +1885,18 @@ fn validate_ab_compare_option_fields(
     fields: &serde_json::Map<String, Value>,
     allow_null: bool,
 ) -> R<()> {
+    for (field, choices) in [
+        ("reference", &["first", "second"][..]),
+        ("alignment", &["frame", "time"][..]),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null())
+                && !val.as_str().is_some_and(|s| choices.contains(&s))
+            {
+                return Err(format!("Invalid comparison {field}"));
+            }
+        }
+    }
     if let Some(mode) = fields.get("mode") {
         if !(allow_null && mode.is_null()) {
             mode.as_str()
@@ -2030,24 +2042,31 @@ fn validate_ab_compare_option_fields(
     Ok(())
 }
 
+const AB_COMPARE_SAVED_FIELDS: &[&str] = &[
+    "reference",
+    "alignment",
+    "mode",
+    "split_ratio",
+    "difference_gain",
+    "metrics",
+    "video_codec",
+    "rate_control",
+    "multipass",
+    "video_bitrate_kbps",
+    "max_bitrate_kbps",
+    "qp_crf",
+    "cfr",
+    "keyframe_interval",
+    "preset",
+    "profile",
+];
+
 fn validate_ab_compare_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
-    const SAVED_FIELDS: &[&str] = &[
-        "mode",
-        "split_ratio",
-        "difference_gain",
-        "metrics",
-        "video_codec",
-        "rate_control",
-        "multipass",
-        "video_bitrate_kbps",
-        "max_bitrate_kbps",
-        "qp_crf",
-        "cfr",
-        "keyframe_interval",
-        "preset",
-        "profile",
-    ];
-    reject_unknown_fields(&Value::Object(values.clone()), "ab_compare", SAVED_FIELDS)?;
+    reject_unknown_fields(
+        &Value::Object(values.clone()),
+        "ab_compare",
+        AB_COMPARE_SAVED_FIELDS,
+    )?;
     validate_ab_compare_option_fields(values, false)
 }
 
@@ -6049,7 +6068,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
                 }
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
-                "ab_compare" => &["mode", "split_ratio", "difference_gain", "metrics"],
+                "ab_compare" => AB_COMPARE_SAVED_FIELDS,
                 "restore_presets" => &[
                     "default_preset",
                     "target_height",

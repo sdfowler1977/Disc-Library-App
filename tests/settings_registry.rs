@@ -1521,6 +1521,8 @@ fn ab_compare_and_child_keys_map_to_nle_color_category() {
     for key in [
         "ab_compare",
         "ab_compare.mode",
+        "ab_compare.reference",
+        "ab_compare.alignment",
         "ab_compare.split_ratio",
         "ab_compare.difference_gain",
         "ab_compare.metrics",
@@ -1535,6 +1537,8 @@ fn ab_compare_and_child_keys_map_to_nle_color_category() {
             "{key} must belong to the nle_color Settings category"
         );
     }
+    assert_eq!(registry.get_text("ab_compare.reference").unwrap(), "first");
+    assert_eq!(registry.get_text("ab_compare.alignment").unwrap(), "frame");
 }
 
 #[test]
