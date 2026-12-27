@@ -324,6 +324,7 @@ impl FrameSource for ColorSource {
 /// a page's sound must never stall the mix on a rate the studio does not hold.
 fn stereo_48k_pcm(audio: &PageAudio) -> Vec<i16> {
     let channels = audio.channels;
+    if channels == 0 || audio.sample_rate == 0 { return Vec::new(); }
     let frames = audio.samples.len() / channels;
     if channels == 0 || frames == 0 {
         return Vec::new();
@@ -389,6 +390,7 @@ pub struct WebPageFrameSource {
     clock: Arc<AtomicU64>,
     picture: Frame,
     rendered_at: Instant,
+    pending: Option<Receiver<R<(Frame, Option<Vec<i16>>)>>>,
     audio: Option<Vec<i16>>,
     audio_at: u64,
 }
@@ -409,56 +411,73 @@ impl WebPageFrameSource {
             clock,
             picture,
             rendered_at: Instant::now(),
+            pending: None,
             audio,
             audio_at: 0,
         })
     }
 
-    fn rerender(&mut self) -> R<()> {
-        let page = crate::web_page::render(&self.request)?;
-        self.picture = Frame::from_bgra(
-            self.request.width,
-            self.request.height,
-            self.clock.load(Ordering::Relaxed),
-            page.bgra,
-        )?;
-        self.rendered_at = Instant::now();
-        let next = page.audio.as_ref().map(stereo_48k_pcm);
-        let restart = match (&self.audio, &next) {
-            (Some(old), Some(new)) => old != new,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        self.audio = next;
-        if restart {
-            self.audio_at = 0;
+    // A single outstanding fetch per source. Never join a slow worker on
+    // the capture thread. A failed fetch leaves the last frame and audio live.
+    fn refresh(&mut self) {
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("page refresh worker stopped".into()),
+            };
+            self.pending = None;
+            self.rendered_at = Instant::now();
+            match result {
+                Ok((frame, audio)) => {
+                    self.picture = frame;
+                    if self.audio != audio {
+                        self.audio = audio;
+                        self.audio_at = 0;
+                    }
+                }
+                Err(error) => eprintln!("Web page refresh failed: {error}"),
+            }
+        } else if self.request.refresh_ms != 0
+            && self.rendered_at.elapsed() >= Duration::from_millis(self.request.refresh_ms)
+        {
+            let request = self.request.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            match thread::Builder::new().spawn(move || {
+                let result = crate::web_page::render(&request).and_then(|page| {
+                    let frame = Frame::from_bgra(page.width, page.height, 0, page.bgra)?;
+                    Ok((frame, page.audio.as_ref().map(stereo_48k_pcm)))
+                });
+                let _ = tx.send(result);
+            }) {
+                Ok(_) => self.pending = Some(rx),
+                Err(error) => {
+                    self.rendered_at = Instant::now();
+                    eprintln!("Cannot start page refresh: {error}");
+                }
+            }
         }
-        Ok(())
     }
 }
 
 impl FrameSource for WebPageFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        self.refresh();
         let pts = self.clock.load(Ordering::Relaxed);
-        if self.request.refresh_ms > 0
-            && self.rendered_at.elapsed().as_millis() >= self.request.refresh_ms as u128
-        {
-            self.rerender()?;
-        }
         let mut frame = self.picture.clone();
         frame.pts_ms = pts;
         Ok(Some(frame))
     }
 
     fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
-        let Some(audio) = self.audio.clone() else {
+        let Some(audio) = self.audio.as_ref() else {
             return Ok(None);
         };
         if audio.is_empty() || pts_ms <= self.audio_at {
             return Ok(None);
         }
-        let start = ((self.audio_at * 48) / 1000 * 2).min(audio.len() as u64) as usize;
-        let end = ((pts_ms * 48) / 1000 * 2).min(audio.len() as u64) as usize;
+        let start = self.audio_at.saturating_mul(96).min(audio.len() as u64) as usize;
+        let end = pts_ms.saturating_mul(96).min(audio.len() as u64) as usize;
         self.audio_at = pts_ms;
         Ok(Some(super::super::analysis::AudioChunk {
             sample_rate: 48_000,
@@ -860,5 +879,34 @@ mod tests {
             assert!(!source.id.is_empty());
             assert!(!source.name.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn web_page_refresh_survives_failure_and_recovers() {
+    let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
+    let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
+    write("red");
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut source = WebPageFrameSource::open(WebPageRequest {
+        url:path.display().to_string(), width:8, height:8, refresh_ms:1, ..Default::default()
+    },clock.clone()).unwrap();
+    let first = source.picture.clone();
+    for (color,changed) in [("",false),("blue",true)] {
+        if changed { write(color); } else { std::fs::write(&path,b"broken").unwrap(); }
+        source.rendered_at = Instant::now() - Duration::from_secs(1);
+        clock.store(42,Ordering::Relaxed);
+        let frame = source.read_frame().unwrap().unwrap();
+        assert_eq!(frame.pts_ms,42);
+        assert_eq!(frame.bgra,first.bgra);
+        assert!(source.pending.is_some());
+        let start = Instant::now();
+        while source.pending.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+            source.read_frame().unwrap();
+        }
+        assert_eq!(source.picture.bgra != first.bgra,changed);
     }
 }

@@ -17,8 +17,10 @@
 //! element is decoded and carried with the picture so the studio mixer can
 //! route it.
 
+mod network;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -140,10 +142,10 @@ impl WebPageRequest {
             url,
             ..Self::default()
         };
-        request.width = optional_u32(object, "width", DEFAULT_WIDTH, 1, 7680)?;
-        request.height = optional_u32(object, "height", DEFAULT_HEIGHT, 1, 4320)?;
-        request.fps = optional_u32(object, "fps", DEFAULT_FPS, 1, 240)?;
-        request.refresh_ms = optional_u64(object, "refresh_ms", 0, 0, 86_400_000)?;
+        request.width = positive_u32(object, "width", DEFAULT_WIDTH)?;
+        request.height = positive_u32(object, "height", DEFAULT_HEIGHT)?;
+        request.fps = positive_u32(object, "fps", DEFAULT_FPS)?;
+        request.refresh_ms = optional_u64(object, "refresh_ms", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -222,47 +224,19 @@ pub fn scene_source_request(
     WebPageRequest::from_value(&Value::Object(object))
 }
 
-fn optional_u32(
-    object: &Map<String, Value>,
-    key: &str,
-    fallback: u32,
-    low: u32,
-    high: u32,
-) -> R<u32> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(fallback),
-        Some(value) => {
-            let parsed = value
-                .as_u64()
-                .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
-            let parsed = u32::try_from(parsed)
-                .map_err(|_| format!("A web page source {key} must fit in 32 bits"))?;
-            if parsed < low || parsed > high {
-                return Err(format!("A web page source {key} must lie between {low} and {high}"));
-            }
-            Ok(parsed)
-        }
+fn positive_u32(object: &Map<String, Value>, key: &str, fallback: u32) -> R<u32> {
+    let value = optional_u64(object, key, fallback.into())?;
+    if value == 0 {
+        return Err(format!("A web page source {key} must be positive"));
     }
+    u32::try_from(value).map_err(|_| format!("A web page source {key} must fit in 32 bits"))
 }
 
-fn optional_u64(
-    object: &Map<String, Value>,
-    key: &str,
-    fallback: u64,
-    low: u64,
-    high: u64,
-) -> R<u64> {
+fn optional_u64(object: &Map<String, Value>, key: &str, fallback: u64) -> R<u64> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(fallback),
-        Some(value) => {
-            let parsed = value
-                .as_u64()
-                .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
-            if parsed < low || parsed > high {
-                return Err(format!("A web page source {key} must lie between {low} and {high}"));
-            }
-            Ok(parsed)
-        }
+        Some(value) => value.as_u64()
+            .ok_or_else(|| format!("A web page source {key} must be a nonnegative whole number")),
     }
 }
 
@@ -271,7 +245,7 @@ fn optional_u64(
 // ---------------------------------------------------------------------------
 
 /// One colour with its alpha, held as the 8-bit shares a picture carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -2315,16 +2289,46 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-/// Undo the zlib wrapper and the compressed blocks inside it.
-fn inflate(data: &[u8]) -> R<Vec<u8>> {
-    if data.len() < 2 {
+// The transport retains its existing response safety limit. Image memory
+// follows the active host policy and the exact scanline geometry.
+const RESOURCE_BYTES: usize = 64 * 1024 * 1024;
+fn image_workspace() -> usize {
+    let policy = crate::memory_budget::shared_system_policy();
+    let available = policy.capacity.system_available;
+    let limit = if available == 0 { policy.system_ceiling() } else {
+        policy.system_ceiling().min(available.saturating_sub(policy.effective_reserve()))
+    };
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|e| format!("picture allocation: {e}"))?;
+    values.resize(len, T::default());
+    Ok(values)
+}
+
+fn image_size(count: usize, scratch: usize, available: usize) -> R<usize> {
+    count.checked_mul(std::mem::size_of::<Rgba>())
+        .and_then(|n| n.checked_add(scratch))
+        .filter(|&n| n <= available)
+        .ok_or_else(|| "decoded picture exceeds the page memory budget".into())
+}
+
+/// Every block shares the same exact remaining scanline allowance.
+fn inflate(zlib: &[u8], expected: usize) -> R<Vec<u8>> {
+    if zlib.len() < 6 {
         return Err("a compressed stream is too short to inflate".to_string());
     }
-    if data[0] >> 4 != 8 || (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 != 0 {
+    let (data, trailer) = zlib.split_at(zlib.len() - 4);
+    if data[0] & 15 != 8 || data[0] >> 4 > 7 || data[1] & 0x20 != 0
+        || u16::from_be_bytes([data[0], data[1]]) % 31 != 0
+    {
         return Err("a compressed stream does not carry a zlib header".to_string());
     }
     let mut reader = BitReader::new(data, 2);
     let mut out = Vec::new();
+    out.try_reserve_exact(expected).map_err(|e| format!("PNG scanlines: {e}"))?;
     loop {
         let final_block = reader.bits(1)? == 1;
         let kind = reader.bits(2)?;
@@ -2336,6 +2340,13 @@ fn inflate(data: &[u8]) -> R<Vec<u8>> {
                 }
                 let length =
                     u16::from_le_bytes([data[reader.position], data[reader.position + 1]]) as usize;
+                let inverse = u16::from_le_bytes([data[reader.position + 2], data[reader.position + 3]]);
+                if usize::from(!inverse) != length {
+                    return Err("a stored block has a corrupt length".into());
+                }
+                if length > expected - out.len() {
+                    return Err("PNG stored block exceeds scanlines".into());
+                }
                 reader.position += 4;
                 if reader.position + length > data.len() {
                     return Err("a stored block runs past the stream".to_string());
@@ -2345,17 +2356,28 @@ fn inflate(data: &[u8]) -> R<Vec<u8>> {
             }
             1 => {
                 let (literals, distances) = fixed_codes();
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+                inflate_block(&mut reader, &mut out, &literals, &distances, expected)?;
             }
             2 => {
                 let (literals, distances) = read_dynamic_codes(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+                inflate_block(&mut reader, &mut out, &literals, &distances, expected)?;
             }
             _ => return Err("a compressed block carries an unknown type".to_string()),
         }
         if final_block {
             break;
         }
+    }
+    if out.len() != expected || reader.position != data.len() {
+        return Err("PNG compressed data does not match the declared scanlines".into());
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &out {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    if (b << 16 | a) != read_u32_be(trailer, 0) {
+        return Err("PNG zlib checksum mismatch".into());
     }
     Ok(out)
 }
@@ -2424,10 +2446,12 @@ fn inflate_block(
     out: &mut Vec<u8>,
     literals: &HuffmanCode,
     distances: &HuffmanCode,
+    expected: usize,
 ) -> R<()> {
     loop {
         let symbol = literals.decode(reader)?;
         match symbol {
+            0..=255 if out.len() == expected => return Err("PNG literal exceeds scanlines".into()),
             0..=255 => out.push(symbol as u8),
             256 => return Ok(()),
             other => {
@@ -2453,6 +2477,9 @@ fn inflate_block(
                 if distance > out.len() {
                     return Err("a compressed stream copies from before its own start".to_string());
                 }
+                if length as usize > expected - out.len() {
+                    return Err("PNG back-reference exceeds scanlines".into());
+                }
                 let start = out.len() - distance;
                 for offset in 0..usize::try_from(length).map_err(|_| {
                     "a compressed stream names an impossible length".to_string()
@@ -2477,6 +2504,10 @@ fn read_u32_be(bytes: &[u8], at: usize) -> u32 {
 /// Undo the PNG signature, read its chunks, and turn its scanlines into one
 /// picture. Every filter this format carries is undone here.
 pub fn decode_png(bytes: &[u8]) -> R<Picture> {
+    png_with_budget(bytes, image_workspace())
+}
+
+fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if bytes.len() < 8 || bytes[..8] != SIGNATURE {
         return Err("a PNG picture does not carry the PNG signature".to_string());
@@ -2497,14 +2528,14 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
         let end = start
             .checked_add(length)
             .ok_or_else(|| "a PNG chunk names an impossible length".to_string())?;
-        if end + 4 > bytes.len() {
+        if end > bytes.len().saturating_sub(4) {
             return Err("a PNG chunk runs past the end of the file".to_string());
         }
         let data = &bytes[start..end];
         match kind {
             b"IHDR" => {
-                if length < 13 {
-                    return Err("a PNG header chunk is too short".to_string());
+                if position != 8 || length != 13 || data[10] != 0 || data[11] != 0 {
+                    return Err("invalid PNG header".to_string());
                 }
                 width = read_u32_be(data, 0);
                 height = read_u32_be(data, 4);
@@ -2513,7 +2544,7 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
                 interlace = data[12];
             }
             b"PLTE" => {
-                if length % 3 != 0 {
+                if length % 3 != 0 || length > 3 * 256 {
                     return Err("a PNG palette does not hold whole entries".to_string());
                 }
                 palette = data
@@ -2543,7 +2574,10 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
                     transparency = Some([0, 0, 0, data[1]]);
                 }
             }
-            b"IDAT" => compressed.extend_from_slice(data),
+            b"IDAT" => {
+                compressed.try_reserve(data.len()).map_err(|e| format!("PNG data: {e}"))?;
+                compressed.extend_from_slice(data);
+            }
             _ => {}
         }
         position = end + 4;
@@ -2576,25 +2610,23 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
     if compressed.is_empty() {
         return Err("a PNG picture carries no image data".to_string());
     }
-    let raw = inflate(&compressed)?;
     let bytes_per_pixel = (channels as usize) * usize::from(depth) / 8;
     let stride = (width as usize)
         .checked_mul(bytes_per_pixel)
         .ok_or_else(|| "a PNG picture names an impossible stride".to_string())?;
-    let row_length = stride + 1;
-    if raw.len() < row_length * height as usize {
-        return Err(format!(
-            "a PNG picture holds {} bytes and needs {} for {}x{} at {}-bit samples",
-            raw.len(),
-            row_length * height as usize,
-            width,
-            height,
-            depth
-        ));
-    }
-    let mut previous = vec![0u8; stride];
-    let mut current = vec![0u8; stride];
-    let mut pixels = vec![Rgba::transparent(); width as usize * height as usize];
+    let row_length = stride.checked_add(1).ok_or("PNG row length overflow")?;
+    let expected = row_length.checked_mul(height as usize).ok_or("PNG scanline size overflow")?;
+    let count = (width as usize).checked_mul(height as usize).ok_or("PNG pixel count overflow")?;
+    let scratch = stride.checked_mul(2).and_then(|n| n.checked_add(expected))
+        .ok_or("PNG workspace overflow")?;
+    let required = image_size(count, scratch, available)?;
+    let _lease = crate::memory_budget::reserve_dispatch(
+        &crate::memory_budget::shared_system_policy(), required as u64, None,
+    )?;
+    let raw = inflate(&compressed, expected)?;
+    let mut previous = buffer::<u8>(stride)?;
+    let mut current = buffer::<u8>(stride)?;
+    let mut pixels = buffer::<Rgba>(count)?;
     for row in 0..height as usize {
         let base = row * row_length;
         let filter = raw[base];
@@ -2664,12 +2696,8 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
                 // Sixteen-bit samples are held big endian; the high byte is the
                 // share the picture shows.
                 let mut widened = [0u8; 4];
-                for channel in 0..bytes_per_pixel.min(4) {
-                    widened[channel] = if channel % 2 == 0 {
-                        sample[channel]
-                    } else {
-                        0
-                    };
+                for (channel, value) in sample.chunks_exact(2).enumerate() {
+                    widened[channel] = value[0];
                 }
                 match color_type {
                     0 => Rgba::new(widened[0], widened[0], widened[0], 255),
@@ -2693,6 +2721,10 @@ pub fn decode_png(bytes: &[u8]) -> R<Picture> {
 /// Read an uncompressed Windows bitmap. The rows run bottom up and are padded
 /// to a whole number of four-byte words.
 pub fn decode_bmp(bytes: &[u8]) -> R<Picture> {
+    bmp_with_budget(bytes, image_workspace())
+}
+
+fn bmp_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
     if bytes.len() < 54 || &bytes[..2] != b"BM" {
         return Err("a bitmap does not carry the bitmap signature".to_string());
     }
@@ -2728,8 +2760,16 @@ pub fn decode_bmp(bytes: &[u8]) -> R<Picture> {
     let width = usize::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?;
     let height = usize::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?;
     let bytes_per_pixel = (bpp as usize) / 8;
-    let stride = (width * bytes_per_pixel + 3) / 4 * 4;
-    let mut pixels = vec![Rgba::transparent(); width * height];
+    let stride = width.checked_mul(bytes_per_pixel)
+        .and_then(|n| n.checked_add(3)).ok_or("bitmap stride overflow")? & !3;
+    stride.checked_mul(height).and_then(|n| n.checked_add(data_offset))
+        .filter(|&end| end <= bytes.len()).ok_or("truncated or oversized bitmap")?;
+    let count = width.checked_mul(height).ok_or("bitmap pixel count overflow")?;
+    let required = image_size(count, 0, available)?;
+    let _lease = crate::memory_budget::reserve_dispatch(
+        &crate::memory_budget::shared_system_policy(), required as u64, None,
+    )?;
+    let mut pixels = buffer::<Rgba>(count)?;
     for row in 0..height {
         let source = height - 1 - row;
         let base = data_offset + source * stride;
@@ -2759,11 +2799,15 @@ fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
 
 /// Decode the picture a document or a source names, from the bytes it holds.
 pub fn decode_picture(bytes: &[u8]) -> R<Picture> {
+    picture_with_budget(bytes, image_workspace())
+}
+
+fn picture_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
-        return decode_png(bytes);
+        return png_with_budget(bytes, available);
     }
     if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return decode_bmp(bytes);
+        return bmp_with_budget(bytes, available);
     }
     if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
         return Err(
@@ -2796,6 +2840,9 @@ pub fn resolve_reference(base: &str, reference: &str) -> String {
     {
         return reference.to_string();
     }
+    if network::remote(base) {
+        return crate::stream_ingest::resolve_url(base, reference).unwrap_or_default();
+    }
     if reference.starts_with('/') {
         return match base.find("://") {
             Some(scheme_end) => {
@@ -2819,6 +2866,20 @@ pub fn resolve_reference(base: &str, reference: &str) -> String {
 
 /// Read the bytes one document, picture or sound names. A local path, a
 /// `file://` URL and an `http(s)://` URL all reach the same reader.
+fn child_resource(base: &str, url: &str) -> R<Vec<u8>> {
+    if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+        if network::remote(base.trim()) {
+            use crate::stream_ingest::ParsedUrl;
+            if !network::remote(url) || !ParsedUrl::parse(base)?.origin().eq_ignore_ascii_case(&ParsedUrl::parse(url)?.origin()) {
+                return Err("Blocked local or cross-origin page resource".into());
+            }
+        } else if base.trim().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+            return Err("Inline pages require inline resources".into());
+        }
+    }
+    load_resource(url)
+}
+
 pub fn load_resource(url: &str) -> R<Vec<u8>> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -2826,7 +2887,7 @@ pub fn load_resource(url: &str) -> R<Vec<u8>> {
     }
     let lowered = trimmed.to_ascii_lowercase();
     if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        return crate::stream_ingest::fetch_url(trimmed, &[], FETCH_TIMEOUT);
+        return network::fetch(trimmed);
     }
     if let Some(path) = trimmed.strip_prefix("file://") {
         let path = path.strip_prefix("localhost").unwrap_or(path);
@@ -2905,7 +2966,10 @@ impl PageAudio {
 /// Decode the sound one element names. A sound this renderer cannot carry is
 /// reported rather than played as silence.
 pub fn load_audio(url: &str) -> R<PageAudio> {
-    let bytes = load_resource(url)?;
+    decode_audio(url, load_resource(url)?)
+}
+
+fn decode_audio(url: &str, bytes: Vec<u8>) -> R<PageAudio> {
     let path = PathBuf::from(url.trim());
     let lowered = url.to_ascii_lowercase();
     let decoded = if lowered.ends_with(".flac") {
@@ -2938,7 +3002,7 @@ struct LayoutBox {
     children: Vec<LayoutChild>,
     /// The picture a replaced element or a bare picture carries, drawn in the
     /// content box when this box stands for the picture itself.
-    picture: Option<Picture>,
+    picture: Option<Rc<Picture>>,
 }
 
 /// One child of a laid out box: a block or a run of inline content.
@@ -2974,7 +3038,7 @@ enum Fragment {
         style: ComputedStyle,
     },
     Picture {
-        picture: Picture,
+        picture: Rc<Picture>,
         x: f64,
         width: f64,
         height: f64,
@@ -3136,7 +3200,7 @@ fn layout_element(
     element: &Element,
     containing: Rect,
     styles: &BTreeMap<usize, ComputedStyle>,
-    pictures: &BTreeMap<String, Picture>,
+    pictures: &BTreeMap<String, Rc<Picture>>,
     font: &Font,
     base: &str,
     warnings: &mut Vec<String>,
@@ -3326,7 +3390,7 @@ fn append_inline_element(
     builder: &mut InlineBuilder,
     element: &Element,
     styles: &BTreeMap<usize, ComputedStyle>,
-    pictures: &BTreeMap<String, Picture>,
+    pictures: &BTreeMap<String, Rc<Picture>>,
     base: &str,
     warnings: &mut Vec<String>,
 ) {
@@ -3346,7 +3410,7 @@ fn append_inline_element(
         let picture = source
             .as_ref()
             .and_then(|source| pictures.get(source).cloned())
-            .unwrap_or_else(|| Picture::solid(0, 0, Rgba::transparent()));
+            .unwrap_or_else(|| Rc::new(Picture::solid(0, 0, Rgba::transparent())));
         let width = element
             .attribute("width")
             .and_then(|value| parse_length(value, style.font_size))
@@ -3584,9 +3648,9 @@ fn paint_picture(
     // pixel, so the image is never a single flat colour pretending to be
     // itself.
     let first_row = (y.floor() as i64).max(0);
-    let last_row = ((y + height).ceil() as i64).max(first_row);
+    let last_row = ((y + height).ceil() as i64).min(i64::from(painter.surface().height()));
     let first_column = (x.floor() as i64).max(0);
-    let last_column = ((x + width).ceil() as i64).max(first_column);
+    let last_column = ((x + width).ceil() as i64).min(i64::from(painter.surface().width()));
     let scale_x = picture.width as f64 / width;
     let scale_y = picture.height as f64 / height;
     for row in first_row..last_row {
@@ -3723,14 +3787,13 @@ impl RenderedPage {
     /// Write the picture as a portable pixmap, the lossless picture this
     /// renderer writes beside the pixels it composites.
     pub fn write_pixmap(&self, path: &Path) -> std::io::Result<()> {
-        let mut out = Vec::with_capacity(15 + self.bgra.len());
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
+        use std::io::{BufWriter, Write};
+        let mut out = BufWriter::new(disc_os_ffi::fs::create_exclusive_output(path)?);
+        writeln!(out, "P6\n{} {}\n255", self.width, self.height)?;
         for chunk in self.bgra.chunks_exact(4) {
-            out.push(chunk[2]);
-            out.push(chunk[1]);
-            out.push(chunk[0]);
+            out.write_all(&[chunk[2], chunk[1], chunk[0]])?;
         }
-        std::fs::write(path, out)
+        out.flush()
     }
 }
 
@@ -3748,53 +3811,25 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
     if request.fps == 0 {
         return Err("A web page source must name a frame rate".to_string());
     }
+    if refreshes == 0 {
+        return Err("The web page refresh count must be positive".into());
+    }
     let mut warnings = Vec::new();
     let mut last_bytes: Option<Vec<u8>> = None;
     let mut changes = 0usize;
     let mut reads = 0usize;
     let mut page = None;
-    for _ in 0..refreshes.max(1) {
+    for _ in 0..refreshes {
         reads += 1;
         let bytes = load_resource(&request.url)?;
         if last_bytes.as_ref().is_some_and(|held| *held != bytes) {
             changes += 1;
         }
-        last_bytes = Some(bytes.clone());
-        page = Some(draw_page(request, &bytes, &mut warnings)?);
+        let drawn = draw_page(request, &bytes, &mut warnings)?;
+        last_bytes = Some(bytes);
+        page = Some(drawn);
     }
-    let mut page = page.unwrap_or_else(|| {
-        draw_page(request, &Vec::new(), &mut warnings).unwrap_or_else(|error| {
-            RenderedPage {
-                width: request.width,
-                height: request.height,
-                fps: request.fps,
-                transparent: request.transparent,
-                refresh_ms: request.refresh_ms,
-                refreshes: reads,
-                document_changes: changes,
-                bgra: vec![0; request.width as usize * request.height as usize * 4],
-                document: DocumentReport {
-                    source: request.url.clone(),
-                    kind: "empty".into(),
-                    title: String::new(),
-                    bytes: 0,
-                    elements: 0,
-                    stylesheets: 0,
-                    rules: 0,
-                    declarations: 0,
-                    boxes: 0,
-                    pictures: Vec::new(),
-                    media: Vec::new(),
-                    unknown_elements: Vec::new(),
-                    scripts: 0,
-                },
-                audio: None,
-                supported: SUPPORTED.iter().map(|entry| entry.to_string()).collect(),
-                unsupported: UNSUPPORTED.iter().map(|entry| entry.to_string()).collect(),
-                warnings: vec![error],
-            }
-        })
-    });
+    let mut page = page.ok_or("No page was rendered")?;
     page.refreshes = reads;
     page.document_changes = changes;
     page.warnings.extend(warnings);
@@ -3808,6 +3843,15 @@ fn draw_page(
 ) -> R<RenderedPage> {
     let width = request.width;
     let height = request.height;
+    let canvas_bytes = u64::from(width).checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<Pixel>() as u64 + 4))
+        .filter(|&n| n <= isize::MAX as u64).ok_or("page canvas size overflow")?;
+    let _lease = crate::memory_budget::reserve_dispatch(
+        &crate::memory_budget::shared_system_policy(), canvas_bytes, None,
+    )?;
+    if canvas_bytes > image_workspace() as u64 {
+        return Err("Page canvas exceeds available memory".into());
+    }
     let surface = Surface::new(width, height)
         .map_err(|error| format!("the page surface could not be opened: {error}"))?;
     let options = RenderOptions::new(TOLERANCE, TOLERANCE)
@@ -3818,7 +3862,8 @@ fn draw_page(
         .font("default")
         .ok_or_else(|| "the product lettering holds no default font".to_string())?;
 
-    let mut pictures: BTreeMap<String, Picture> = BTreeMap::new();
+    let mut pictures: BTreeMap<String, Rc<Picture>> = BTreeMap::new();
+    let mut available = image_workspace();
     let mut picture_reports = Vec::new();
     let mut media_reports = Vec::new();
     let mut audio: Option<PageAudio> = None;
@@ -3833,24 +3878,8 @@ fn draw_page(
             decoded: true,
             reason: String::new(),
         };
-        pictures.insert(request.url.clone(), picture.clone());
-        picture_reports.push(report.clone());
-        let mut report_document = DocumentReport {
-            source: request.url.clone(),
-            kind: "picture".into(),
-            title: String::new(),
-            bytes: bytes.len(),
-            elements: 1,
-            stylesheets: 0,
-            rules: 0,
-            declarations: 0,
-            boxes: 1,
-            pictures: vec![report],
-            media: Vec::new(),
-            unknown_elements: Vec::new(),
-            scripts: 0,
-        };
-        let _ = &mut report_document;
+        pictures.insert(request.url.clone(), Rc::new(picture));
+        picture_reports.push(report);
         Document {
             root: Element::new("#document"),
             title: String::new(),
@@ -3866,7 +3895,7 @@ fn draw_page(
     let mut stylesheets = document.stylesheets.clone();
     for href in document.stylesheet_hrefs.clone() {
         let resolved = resolve_reference(&request.url, &href);
-        match load_resource(&resolved) {
+        match child_resource(&request.url, &resolved) {
             Ok(sheet) => stylesheets.push(String::from_utf8_lossy(&sheet).to_string()),
             Err(error) => warnings.push(format!("the stylesheet {resolved} was not read: {error}")),
         }
@@ -3910,7 +3939,7 @@ fn draw_page(
     }
     for (source, element, is_media) in wanted {
         if is_media {
-            match load_audio(&source) {
+            match child_resource(&request.url, &source).and_then(|bytes| decode_audio(&source, bytes)) {
                 Ok(decoded) => {
                     media_reports.push(MediaReport {
                         source: source.clone(),
@@ -3936,9 +3965,11 @@ fn draw_page(
             }
             continue;
         }
-        match load_resource(&source).and_then(|bytes| decode_picture(&bytes)) {
+        match child_resource(&request.url, &source).and_then(|bytes| picture_with_budget(&bytes, available)) {
             Ok(picture) => {
-                pictures.insert(source.clone(), picture.clone());
+                available -= picture.pixels.len() * std::mem::size_of::<Rgba>();
+                let picture = Rc::new(picture);
+                pictures.insert(source.clone(), Rc::clone(&picture));
                 picture_reports.push(PictureReport {
                     source: source.clone(),
                     width: picture.width,
@@ -3967,9 +3998,8 @@ fn draw_page(
         .unwrap_or_default();
     let (page, boxes) = if bare_picture {
         let picture = pictures
-            .get(&request.url.clone())
-            .cloned()
-            .unwrap_or_else(|| Picture::solid(width, height, Rgba::transparent()));
+            .remove(&request.url)
+            .ok_or("Missing decoded picture")?;
         (
             LayoutBox {
                 rect: Rect::new(0.0, 0.0, width as f64, height as f64),
@@ -4015,7 +4045,8 @@ fn draw_page(
         paint_box(&mut painter, font, &page, 1.0);
     }
 
-    let mut bgra = Vec::with_capacity(surface.pixels().len() * 4);
+    let mut bgra = Vec::new();
+    bgra.try_reserve_exact(surface.pixels().len() * 4).map_err(|e| format!("page pixels: {e}"))?;
     for pixel in surface.pixels() {
         let alpha = pixel.a;
         if alpha == 0 {
@@ -4163,9 +4194,8 @@ pub fn operation(value: &Value) -> R<Value> {
         "status" => Ok(status()),
         "inspect" => {
             let request = WebPageRequest::from_value(value)?;
-            let bytes = load_resource(&request.url)?;
             let page = render(&request)?;
-            let mut report = json!({
+            let report = json!({
                 "format": DOCUMENT_FORMAT,
                 "action": "inspect",
                 "source": page.document.source,
@@ -4197,24 +4227,15 @@ pub fn operation(value: &Value) -> R<Value> {
                 "unsupported": page.unsupported,
                 "warnings": page.warnings,
             });
-            if let Some(map) = report.as_object_mut() {
-                map.insert("bytes".into(), json!(bytes.len()));
-            }
             Ok(report)
         }
         "render" => {
             let request = WebPageRequest::from_value(value)?;
-            let refreshes = match object.get("refreshes") {
-                None | Some(Value::Null) => 1u64,
-                Some(value) => {
-                    let count = value
-                        .as_u64()
-                        .ok_or("The web page refresh count must be a whole number")?;
-                    if count == 0 || count > 600 {
-                        return Err("The web page refresh count must lie between 1 and 600".into());
-                    }
-                    count
-                }
+            let refreshes = optional_u64(object, "refreshes", 1)?;
+            let destination = match object.get("output") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.trim().is_empty() => Some(Path::new(path)),
+                _ => return Err("The web page output must be a nonempty path".into()),
             };
             let page = render_with_refreshes(&request, refreshes)?;
             let mut output = json!({
@@ -4263,9 +4284,8 @@ pub fn operation(value: &Value) -> R<Value> {
                 "unsupported": page.unsupported,
                 "warnings": page.warnings,
             });
-            if let Some(path) = object.get("output").and_then(Value::as_str) {
-                let path = PathBuf::from(path);
-                page.write_pixmap(&path)
+            if let Some(path) = destination {
+                page.write_pixmap(path)
                     .map_err(|error| format!("writing {}: {error}", path.display()))?;
                 if let Some(map) = output.as_object_mut() {
                     map.insert("written".into(), json!(path.display().to_string()));
@@ -4402,7 +4422,9 @@ mod tests {
         let low = json!({ "url": "data:text/html,hi", "width": 0 });
         assert!(WebPageRequest::from_value(&low).is_err());
         let high = json!({ "url": "data:text/html,hi", "width": 99_999 });
-        assert!(WebPageRequest::from_value(&high).is_err());
+        assert_eq!(WebPageRequest::from_value(&high).unwrap().width, 99_999);
+        let overflow = json!({ "url": "data:text/html,hi", "width": u64::MAX });
+        assert!(WebPageRequest::from_value(&overflow).is_err());
         let good = json!({ "url": "data:text/html,hi", "width": 1024 });
         assert!(WebPageRequest::from_value(&good).is_ok());
     }
@@ -4411,5 +4433,20 @@ mod tests {
     fn a_request_needs_a_url() {
         let value = json!({ "width": 1024 });
         assert!(WebPageRequest::from_value(&value).is_err());
+    }
+    #[test]
+    fn compressed_scanline_limits_and_remote_boundaries() {
+        let compressed = &[120,156,99,248,207,192,240,31,0,5,0,1,255];
+        assert_eq!(inflate(compressed, 5).unwrap(), [0,255,0,0,255]);
+        assert!(inflate(compressed, 4).is_err());
+        assert!(inflate(&[120,156,237,193,1,13,0,0,0,194,160,247,79,109,15,7,20,0,0,0,240,110,16,0,0,1], 5).is_err());
+        assert!(inflate(&[120,1,1,6,0,249,255,0,0,0,0,0,0,0,6,0,1], 5).is_err());
+        let base = "https://example.org/index.html";
+        for url in ["file:///etc/hosts","http://127.0.0.1","https://example.org:444/path"] {
+            assert!(child_resource(base,url).is_err());
+        }
+        for url in ["http://127.0.0.1","http://[::1]","http://[::ffff:127.0.0.1]","https://169.254.169.254","http://10.1.2.3"] {
+            assert!(load_resource(url).unwrap_err().contains("public network"));
+        }
     }
 }

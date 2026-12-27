@@ -529,11 +529,11 @@ fn invalid_requests_are_refused() {
     // Geometry and rate outside their range.
     for (field, value) in [
         ("width", json!(0)),
-        ("width", json!(99_999)),
+        ("width", json!(u64::MAX)),
         ("height", json!(0)),
         ("fps", json!(0)),
-        ("fps", json!(999)),
-        ("refresh_ms", json!(86_400_001)),
+        ("fps", json!(-1)),
+        ("refresh_ms", json!(-1)),
     ] {
         let error = web_page::operation(&json!({
             "action": "render",
@@ -1009,4 +1009,61 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
     assert_eq!(rpc_pixmap, cli_pixmap, "the served and command line pixmaps agree");
 
     drop(server);
+}
+#[test]
+fn exclusive_output_and_resource_isolation() {
+    let dir = scratch_dir("publication");
+    let page = write_page(&dir);
+    let export = |path: &Path| web_page::operation(&json!({
+        "action":"render","url":page,"width":8,"height":8,"output":path
+    }));
+    let target = dir.join("existing");
+    std::fs::write(&target, b"original").unwrap();
+    assert!(export(&target).is_err());
+    std::fs::create_dir(dir.join("child")).unwrap();
+    assert!(export(&dir.join("child/../new")).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&target, dir.join("link")).unwrap();
+        symlink(&dir, dir.join("alias")).unwrap();
+        assert!(export(&dir.join("link")).is_err());
+        assert!(export(&dir.join("alias/child/new")).is_err());
+    }
+    assert_eq!(std::fs::read(target).unwrap(), b"original");
+    let bmp = write_bmp(&dir);
+    let url = format!("data:text/html,<body><img src='file://{}'></body>", bmp.display());
+    let report = web_page::operation(&json!({"action":"inspect","url":url,"width":8,"height":8})).unwrap();
+    assert_eq!(report["pictures"][0]["decoded"], false);
+    export(&dir.join("safe.ppm")).unwrap();
+}
+
+#[test]
+fn saved_large_page_settings_build_a_scene() {
+    let mut registry = SettingsRegistry::new();
+    for (name,n) in [("width",99999),("height",4321),("fps",999),("refresh_ms",86400001)] {
+        registry.set_user(&format!("web_page.{name}"), SettingValue::Int(n)).unwrap();
+    }
+    let r = web_page::scene_source_request("page.html",1,1,Some(&registry)).unwrap();
+    assert_eq!((r.width,r.height,r.fps,r.refresh_ms),(99999,4321,999,86400001));
+}
+
+#[test]
+fn compressed_png_pixel_and_oversized_header() {
+    let mut request = WebPageRequest {
+        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
+        width: 1, height: 1, ..Default::default()
+    };
+    assert_eq!(web_page::render(&request).unwrap().bgra, [0, 0, 255, 255]);
+    request.url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUn////9/////CAYAAAAUyQtmAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into();
+    assert!(web_page::render(&request).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tray_ioctl_rejects_a_regular_file_without_altering_it() {
+    let path = write_page(&scratch_dir("tray"));
+    let original = std::fs::read(&path).unwrap();
+    assert!(disc_os_ffi::fs::eject_tray(&path).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }

@@ -127,6 +127,23 @@ impl TlsStream {
         }
     }
 
+    /// Verify the named peer on a caller-connected socket. The caller may
+    /// pin a vetted address without losing SNI or resolving the name again.
+    pub fn from_tcp(host: &str, socket: std::net::TcpStream) -> Result<Self, String> {
+        let name = host.trim_start_matches('[').trim_end_matches(']');
+        #[cfg(windows)]
+        let inner = win_schannel::SchannelStream::from_tcp(name, socket)?;
+        #[cfg(target_os = "linux")]
+        let inner = system_tls::LinuxTlsStream::from_tcp(name, socket)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        { Ok(Self { inner }) }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (name, socket);
+            Err("Native TLS stream is not available in this build".into())
+        }
+    }
+
     /// Gracefully send a TLS close_notify and shut down the send half of the
     /// underlying TCP connection.
     pub fn shutdown(&mut self) {
@@ -389,6 +406,10 @@ mod win_schannel {
                 .set_write_timeout(Some(timeout))
                 .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
 
+            Self::from_tcp(clean_host, socket)
+        }
+
+        pub(super) fn from_tcp(clean_host: &str, socket: TcpStream) -> Result<Self, String> {
             let pkg = wide("Microsoft Unified Security Protocol Provider");
             let mut cred_data = SchannelCred {
                 dw_version: SCHANNEL_CRED_VERSION,
@@ -1802,6 +1823,10 @@ mod system_tls {
             socket
                 .set_write_timeout(Some(timeout))
                 .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
+            Self::from_tcp(clean_host, socket)
+        }
+
+        pub(super) fn from_tcp(clean_host: &str, socket: TcpStream) -> Result<Self, String> {
             let conn = Connection::open_host(&socket, clean_host)?;
             Ok(Self {
                 conn: Some(conn),

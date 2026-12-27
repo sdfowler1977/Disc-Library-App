@@ -540,11 +540,15 @@ fn fetch_http_plain(
         .map_err(|e| format!("Resolve {}:{}: {e}", parsed.host, parsed.port))?
         .next()
         .ok_or_else(|| format!("Host {} resolved to no addresses", parsed.host))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Connect {}:{}: {e}", parsed.host, parsed.port))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    http_exchange(stream, parsed, headers, max_bytes, false)
+}
+
+pub(crate) fn http_exchange(mut stream: impl Read + Write, parsed: &ParsedUrl, headers: &[(String,String)], max_bytes: usize, strict: bool) -> R<(u16, Vec<(String,String)>, Vec<u8>)> {
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
         parsed.path, parsed.host, parsed.port
@@ -568,7 +572,7 @@ fn fetch_http_plain(
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e) if !strict && (e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut) => {
                 break;
             }
             Err(e) => return Err(format!("HTTP read failed: {e}")),
@@ -602,14 +606,17 @@ fn fetch_http_plain(
     }
     let body_raw = &raw[sep + 4..];
     let body = if chunked {
-        decode_http_chunked(body_raw)?
+        decode_http_chunked(body_raw, strict)?
     } else {
         body_raw.to_vec()
     };
+    if strict && (body.len() > max_bytes || resp_headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("content-length") && v.parse::<usize>().ok() != Some(body.len()))) {
+        return Err("Incomplete or oversized HTTP response".into());
+    }
     Ok((code, resp_headers, body))
 }
 
-fn decode_http_chunked(raw: &[u8]) -> R<Vec<u8>> {
+fn decode_http_chunked(raw: &[u8], strict: bool) -> R<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < raw.len() {
@@ -626,16 +633,19 @@ fn decode_http_chunked(raw: &[u8]) -> R<Vec<u8>> {
             .map_err(|_| format!("Invalid HTTP chunk size: {size_line:?}"))?;
         i += rel_end + 2;
         if size == 0 {
-            break;
+            return Ok(out);
         }
         let end = i.saturating_add(size).min(raw.len());
+        if strict && (end - i != size || raw.get(end..end + 2) != Some(b"\r\n")) {
+            return Err("Truncated HTTP chunk".into());
+        }
         out.extend_from_slice(&raw[i..end]);
         i = end;
         if raw.get(i..i + 2) == Some(b"\r\n") {
             i += 2;
         }
     }
-    Ok(out)
+    if strict { Err("Missing final HTTP chunk".into()) } else { Ok(out) }
 }
 
 /// Fetch `url` over HTTP or OS-native verified HTTPS (following up to 5 redirects).
