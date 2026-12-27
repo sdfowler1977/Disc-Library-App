@@ -268,13 +268,15 @@ pub fn convert_batch(
         ));
     }
     let total = files.len();
+    let planned_outputs =
+        crate::conversion_profiles::batch_output_paths(&files, dst_dir, format.extension());
     let mut report = BatchConvertReport::default();
-    for (idx, src) in files.iter().enumerate() {
+    for (idx, (src, planned)) in files.iter().zip(planned_outputs.into_iter()).enumerate() {
         let stem = src
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("converted");
-        let mut out = dst_dir.join(format!("{stem}.{}", format.extension()));
+        let mut out = planned;
         if out == *src {
             out = dst_dir.join(format!("{stem}-converted.{}", format.extension()));
         }
@@ -2436,12 +2438,13 @@ fn write_m4a_from_pcm(
     };
     let mut writer = mp4::Mp4Writer::create(
         path,
-        16,
-        16,
+        0,
+        0,
         1,
         &media_pipeline::metadata::playback_tags(&mtags),
         &[],
     )?;
+    writer.set_brand(mp4::Mp4Brand::M4a);
     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", out_sr, out_ch, asc));
     for s in &encoded {
         writer.set_audio_frame_samples(aidx, 1024);
@@ -2620,12 +2623,13 @@ fn convert_audio_only(
                     };
                     let mut writer = mp4::Mp4Writer::create(
                         &req.output,
-                        16,
-                        16,
+                        0,
+                        0,
                         1,
                         &media_pipeline::metadata::playback_tags(&mtags),
                         &[],
                     )?;
+                    writer.set_brand(mp4::Mp4Brand::M4a);
                     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
                         "Audio",
                         *b"eng",

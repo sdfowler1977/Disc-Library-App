@@ -17,13 +17,6 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
         .flatten()
         .filter_map(OperationValue::as_str)
         .collect();
-    if kind == "dvd_nav" {
-        match key {
-            "actions" => items.push("menu_picture"),
-            "fields" => items.extend(MENU_FIELDS),
-            _ => {}
-        }
-    }
     if kind == "audio_track_splitter" && key == "fields" {
         let mut expanded = Vec::with_capacity(items.len() + AUDIO_TRACK_SPLITTER_TAG_FIELDS.len());
         for spec in items {
@@ -1103,6 +1096,377 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
                 "Engine {name}: {status}  ·  VRAM: {mem_label}  ·  Vector width: {vector}  ·  Workgroup: {wg}"
             ),
         );
+    }
+    lines
+}
+
+fn health_rung_line(rungs: &OperationValue) -> String {
+    let rungs = rungs.as_array().map_or(&[][..], Vec::as_slice);
+    if rungs.is_empty() {
+        return "no rungs set".to_owned();
+    }
+    let rates = rungs
+        .iter()
+        .filter_map(OperationValue::as_u64)
+        .map(|rate| format!("{rate}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{rates} kbps")
+}
+
+fn health_reading_line(sample: &OperationValue) -> String {
+    let sources = sample
+        .get("measurement_sources")
+        .and_then(OperationValue::as_object);
+    let origin_tag = |key: &str| match sources
+        .and_then(|map| map.get(key))
+        .and_then(OperationValue::as_str)
+    {
+        Some("local_estimate") => " (local est.)",
+        Some("receiver_measured") => " (rx)",
+        _ => "",
+    };
+    let fmt_f = |key: &str, prec: usize, suffix: &str| match sample[key].as_f64() {
+        Some(v) => format!("{v:.prec$}{suffix}{}", origin_tag(key)),
+        None => "n/a".to_owned(),
+    };
+    let fmt_u = |key: &str, suffix: &str| match sample[key].as_u64() {
+        Some(v) => format!("{v}{suffix}{}", origin_tag(key)),
+        None => "n/a".to_owned(),
+    };
+    format!(
+        "RTT {}  ·  jitter {}  ·  loss {}  ·  {}  ·  {} dropped frames  ·  buffer {}",
+        fmt_f("rtt_ms", 1, " ms"),
+        fmt_f("jitter_ms", 1, " ms"),
+        fmt_f("packet_loss_percent", 2, "%"),
+        fmt_f("bitrate_kbps", 0, " kbps"),
+        fmt_u("dropped_frames", ""),
+        fmt_f("send_buffer_percent", 0, "%")
+    )
+}
+
+fn health_ladder_line(destination: &OperationValue) -> String {
+    let step = destination["rungs_per_step"].as_u64().unwrap_or(1);
+    format!(
+        "Ladder: rung {} of {}  ·  {} kbps  ·  step {}  ·  {} step-downs, {} step-ups",
+        destination["rung"].as_u64().unwrap_or(0) + 1,
+        destination["rungs"].as_array().map_or(0, |rungs| rungs.len() as u64),
+        destination["kbps"].as_u64().unwrap_or(0),
+        step,
+        destination["step_downs"].as_u64().unwrap_or(0),
+        destination["step_ups"].as_u64().unwrap_or(0)
+    )
+}
+
+fn health_decision_lines(decision: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = decision["action"].as_str().unwrap_or("");
+    if action == "unchanged" {
+        return lines;
+    }
+    let verb = if action == "stepped_down" {
+        "Stepped down"
+    } else {
+        "Stepped up"
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{verb}: {} -> {} kbps on sample {}",
+            decision["kbps_before"].as_u64().unwrap_or(0),
+            decision["kbps_after"].as_u64().unwrap_or(0),
+            decision["sequence"].as_u64().unwrap_or(0)
+        ),
+    );
+    for reason in decision["reasons"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if let Some(reason) = reason.as_str() {
+            push_wrapped(&mut lines, format!("  {reason}"));
+        }
+    }
+    lines
+}
+
+fn health_thresholds_lines(thresholds: &OperationValue, watched: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let read = |key: &str| thresholds[key].as_f64().unwrap_or(0.0);
+    let count = |key: &str| thresholds[key].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Step down at RTT {:.1} ms, jitter {:.1} ms, loss {:.2}%, {} dropped frames, buffer {:.0}%",
+            read("rtt_step_down_ms"),
+            read("jitter_step_down_ms"),
+            read("packet_loss_step_down_percent"),
+            count("dropped_frames_step_down"),
+            read("send_buffer_step_down_percent")
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Step up only below RTT {:.1} ms, jitter {:.1} ms, loss {:.2}%, {} dropped frames, buffer {:.0}% after {} clean readings",
+            read("rtt_step_up_ms"),
+            read("jitter_step_up_ms"),
+            read("packet_loss_step_up_percent"),
+            count("dropped_frames_step_up"),
+            read("send_buffer_step_up_percent"),
+            count("stable_samples_before_step_up")
+        ),
+    );
+    let watched = watched.as_array().map_or(&[][..], Vec::as_slice);
+    let watched = if watched.is_empty() {
+        "none".to_owned()
+    } else {
+        watched
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    push_wrapped(&mut lines, format!("Watched quantities: {watched}"));
+    lines
+}
+
+fn health_status_destination_lines(destination: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let count = |key: &str| destination[key].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{}  ·  {}  ·  {} of {} readings  ·  rung {} at {} kbps",
+            destination["name"].as_str().unwrap_or(""),
+            destination["protocol"].as_str().unwrap_or(""),
+            count("samples"),
+            if destination["uncapped"].as_bool().unwrap_or(false) {
+                "uncapped".to_owned()
+            } else {
+                format!("{}", count("ring_capacity"))
+            },
+            count("rung") + 1,
+            count("kbps")
+        ),
+    );
+    if let Some(url) = destination["url"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("  Ingest: {url}"));
+    }
+    if let Some(latest) = destination["latest"].as_object() {
+        push_wrapped(
+            &mut lines,
+            format!("  {}", health_reading_line(&OperationValue::Object(latest.clone()))),
+        );
+    }
+    let advisories = destination["advisories"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    match destination["healthy"].as_bool() {
+        Some(true) => push_wrapped(&mut lines, "  Healthy".to_owned()),
+        Some(false) => {
+            push_wrapped(&mut lines, "  Unhealthy".to_owned());
+            for advisory in advisories {
+                if let Some(advisory) = advisory.as_str() {
+                    push_wrapped(&mut lines, format!("    {advisory}"));
+                }
+            }
+        }
+        None => push_wrapped(&mut lines, "  No reading held".to_owned()),
+    }
+    lines
+}
+
+/// Turn a stream health result into the lines the operations page shows.
+fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "watch" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Watching {} over {}",
+                    response["destination"].as_str().unwrap_or(""),
+                    response["protocol"].as_str().unwrap_or("")
+                ),
+            );
+            if let Some(url) = response["url"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Ingest: {url}"));
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Ladder rungs: {}  ·  Ring holds {} readings",
+                    health_rung_line(&response["rungs"]),
+                    response["ring_capacity"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "unwatch" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Stopped watching {}  ·  {} destinations left",
+                    response["destination"].as_str().unwrap_or(""),
+                    response["destination_count"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "sample" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Sample {} of {} on {}",
+                    response["sample"]["sequence"].as_u64().unwrap_or(0),
+                    response["destination"].as_str().unwrap_or(""),
+                    response["protocol"].as_str().unwrap_or("")
+                ),
+            );
+            if let Some(sample) = response["sample"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    health_reading_line(&OperationValue::Object(sample.clone())),
+                );
+            }
+            if let Some(decision) = response["decision"].as_object() {
+                lines.extend(health_decision_lines(&OperationValue::Object(decision.clone())));
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} kbps",
+                    health_ladder_line(response),
+                    response["kbps"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "ladder" | "reset" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}: {}",
+                    response["destination"].as_str().unwrap_or(""),
+                    health_ladder_line(response)
+                ),
+            );
+        }
+        "thresholds" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Levels for {}:",
+                    response["destination"].as_str().unwrap_or("")
+                ),
+            );
+            lines.extend(health_thresholds_lines(
+                &response["thresholds"],
+                &response["watched_metrics"],
+            ));
+        }
+        "evaluate" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Evaluated {} readings on {}",
+                    response["samples_read"].as_u64().unwrap_or(0),
+                    response["destination"].as_str().unwrap_or("")
+                ),
+            );
+            if response["decisions"].as_array().map_or(true, Vec::is_empty) {
+                push_wrapped(&mut lines, "No decisions taken".to_owned());
+            }
+            for decision in response["decisions"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                lines.extend(health_decision_lines(decision));
+            }
+            push_wrapped(&mut lines, health_ladder_line(response));
+        }
+        "window" => {
+            let samples = response["samples"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if samples.is_empty() {
+                push_wrapped(&mut lines, "No readings held".to_owned());
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{} readings on {}  ·  ring holds {}{}",
+                        samples.len(),
+                        response["protocol"].as_str().unwrap_or(""),
+                        if response["uncapped"].as_bool().unwrap_or(false) {
+                            "everything".to_owned()
+                        } else {
+                            format!("{}", response["ring_capacity"].as_u64().unwrap_or(0))
+                        },
+                        if response["uncapped"].as_bool().unwrap_or(false) {
+                            String::new()
+                        } else {
+                            " readings".to_owned()
+                        }
+                    ),
+                );
+                for sample in samples {
+                    push_wrapped(&mut lines, health_reading_line(sample));
+                }
+            }
+        }
+        "protocol" => {
+            let protocols = response["protocols"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if protocols.is_empty() {
+                push_wrapped(&mut lines, "No readings held".to_owned());
+            }
+            for protocol in protocols {
+                let legs = protocol["destinations"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}: {} destination(s)  ·  {}",
+                        protocol["protocol"].as_str().unwrap_or(""),
+                        legs.len(),
+                        if protocol["healthy"].as_bool().unwrap_or(false) {
+                            "healthy"
+                        } else {
+                            "needs attention"
+                        }
+                    ),
+                );
+                for leg in legs {
+                    let name = leg["destination"].as_str().unwrap_or("");
+                    if let Some(sample) = leg["sample"].as_object() {
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "  {name}  ·  {}",
+                                health_reading_line(&OperationValue::Object(sample.clone()))
+                            ),
+                        );
+                    }
+                    for advisory in leg["verdict"]["advisories"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                    {
+                        if let Some(advisory) = advisory.as_str() {
+                            push_wrapped(&mut lines, format!("    {advisory}"));
+                        }
+                    }
+                }
+            }
+        }
+        "clear" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Cleared the readings of {}  ·  0 readings held",
+                    response["destination"].as_str().unwrap_or("")
+                ),
+            );
+        }
+        "status" => {
+            let destinations = response["destinations"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if destinations.is_empty() {
+                push_wrapped(&mut lines, "No destinations watched".to_owned());
+            }
+            for destination in destinations {
+                lines.extend(health_status_destination_lines(destination));
+            }
+        }
+        other => push_wrapped(&mut lines, format!("Stream health: {other}")),
     }
     lines
 }
@@ -4434,6 +4798,12 @@ fn operation_result_lines(
             }
             return Some((lines, "Conversion profiles"));
         }
+        if kind == "stream_health" {
+            let lines = format_stream_health_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -4514,6 +4884,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "color_scopes"
                 | "streaming_outputs"
+                | "stream_health"
                 | "recording_pause"
                 | "scene_collections"
                 | "audio_loudness"
@@ -4734,8 +5105,22 @@ impl OperationPanel {
                 fields.retain(|f| !matches!(f.split(':').next(), Some("zoom_start" | "zoom_end" | "pan_x" | "pan_y")));
             }
         } else if self.kind == "dvd_nav" {
-            fields.retain(|field| matches!(*field, "source:path" | "output:path")
-                || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "menu_picture" => {
+                        matches!(key, "source" | "output")
+                            || MENU_FIELDS
+                                .iter()
+                                .any(|spec| spec.split(':').next() == Some(key))
+                    }
+                    "subpicture_png" => matches!(key, "packet" | "palette" | "output"),
+                    "advance" => matches!(key, "source" | "millis"),
+                    "open_menu" => matches!(key, "source" | "menu_title" | "menu_number" | "button"),
+                    "play" => matches!(key, "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                    _ => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                }
+            });
         } else if self.kind == "dvd_remote" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or_default();
@@ -4913,6 +5298,62 @@ impl OperationPanel {
                     "load" | "validate" => key == "profile",
                     "apply" => key != "name",
                     "export" => matches!(key, "source" | "output" | "start_frame" | "markers"),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "stream_health" {
+            // Each stream health action reads its own fields, and the engine
+            // refuses a field the action does not accept. The panel shows and
+            // sends exactly the set the chosen action reads.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "protocol" => matches!(key, "destination"),
+                    "unwatch" => matches!(key, "destination"),
+                    "watch" => matches!(
+                        key,
+                        "destination"
+                            | "protocol"
+                            | "url"
+                            | "rungs"
+                            | "rungs_per_step"
+                            | "ring_capacity"
+                            | "decision_capacity"
+                    ),
+                    "sample" => matches!(
+                        key,
+                        "destination"
+                            | "rtt_ms"
+                            | "jitter_ms"
+                            | "packet_loss_percent"
+                            | "bitrate_kbps"
+                            | "dropped_frames"
+                            | "send_buffer_percent"
+                            | "frames_sent"
+                            | "bytes_sent"
+                            | "recorded_at_ms"
+                    ),
+                    "ladder" => matches!(
+                        key,
+                        "destination" | "rungs" | "rungs_per_step" | "decision_capacity"
+                    ),
+                    "thresholds" => matches!(
+                        key,
+                        "destination"
+                            | "rtt_step_down_ms"
+                            | "rtt_step_up_ms"
+                            | "jitter_step_down_ms"
+                            | "jitter_step_up_ms"
+                            | "packet_loss_step_down_percent"
+                            | "packet_loss_step_up_percent"
+                            | "dropped_frames_step_down"
+                            | "dropped_frames_step_up"
+                            | "send_buffer_step_down_percent"
+                            | "send_buffer_step_up_percent"
+                            | "stable_samples_before_step_up"
+                    ),
+                    "evaluate" | "window" => matches!(key, "destination" | "window"),
+                    "clear" | "reset" => matches!(key, "destination"),
                     _ => false,
                 }
             });
@@ -5112,6 +5553,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "captions"
                 | "streaming_outputs"
+                | "stream_health"
                 | "conversion_profiles"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -5925,6 +6367,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "stream_health"
             {
                 "status"
             } else if value == "dvd_remote" {
@@ -6719,6 +7162,8 @@ impl App {
                             format_captions_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
+                        } else if self.operation.kind == "stream_health" {
+                            format_stream_health_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -7115,7 +7560,13 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if compact_actions {
+            if self.operation.kind == "dvd_nav" {
+                let cols = 4usize;
+                let gap = 8;
+                let usable = (width - 48).max(560);
+                let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
+                (cols, bw, 38, bw + gap, 46)
+            } else if compact_actions {
                 let usable = (width - 48).max(560);
                 let cols = ((usable + 6) / 110).clamp(5, 10) as usize;
                 let gap = 6;
@@ -7132,6 +7583,20 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("dvd_nav", "play") => "Play DVD",
+                ("dvd_nav", "next_chapter") => "Next chapter",
+                ("dvd_nav", "previous_chapter") => "Previous chapter",
+                ("dvd_nav", "next_angle") => "Next angle",
+                ("dvd_nav", "previous_angle") => "Previous angle",
+                ("dvd_nav", "next_audio") => "Next audio",
+                ("dvd_nav", "previous_audio") => "Previous audio",
+                ("dvd_nav", "next_subtitle") => "Next subtitle",
+                ("dvd_nav", "previous_subtitle") => "Previous subtitle",
+                ("dvd_nav", "subtitles_off") => "Subtitles off",
+                ("dvd_nav", "advance") => "Advance time",
+                ("dvd_nav", "open_menu") => "Open menu",
+                ("dvd_nav", "menu_picture") => "DVD menu",
+                ("dvd_nav", "subpicture_png") => "Subtitle image",
                 ("output_projector", "targets") => "Targets",
                 ("dvd_remote", "inspect") => "Inspect",
                 ("dvd_remote", "press") => "Press",
@@ -8872,6 +9337,54 @@ mod operation_tests {
         assert_eq!(playback["title"], 1);
         assert!(playback.get("state").is_none());
     }
+    #[test]
+    fn dvd_actions_keep_full_size_targets_and_send_only_consumed_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("dvd-actions");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dvd_nav").unwrap();
+        app.operation.source = "/disc".into();
+        app.operation.output = "/movie.mp4".into();
+        app.draw(&mut canvas);
+        for action in widget_list("dvd_nav", "actions") {
+            let target = format!("op:action:{action}");
+            let hit = app.hits.iter().find(|hit| hit.action == target).expect("DVD action target");
+            assert!(hit.w >= 200 && hit.h >= 38, "{target}: {}x{}", hit.w, hit.h);
+            assert!(hit.x >= 0 && hit.x + hit.w <= 1200, "{target}");
+        }
+        app.action("op:action:previous_subtitle").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:field:output"));
+        let nav: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(nav["action"], "previous_subtitle");
+        assert!(nav.get("output").is_none());
+        app.action("op:action:open_menu").unwrap();
+        let menu: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(menu.get("output").is_none());
+        app.action("op:action:play").unwrap();
+        let play: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(play["output"], "/movie.mp4");
+
+        let mut scaled = Canvas::new_scaled(3840, 2160, 2.0);
+        app.draw(&mut scaled);
+        app.focus = usize::MAX;
+        let mut reached = std::collections::BTreeSet::new();
+        for _ in 0..app.hits.len() {
+            assert!(keyboard_target(&mut app, 9, false).is_none());
+            let index = keyboard_target(&mut app, 13, false).unwrap();
+            assert_eq!(keyboard_target(&mut app, 32, false), Some(index));
+            let hit = &app.hits[index];
+            if let Some(action) = hit.action.strip_prefix("op:action:") {
+                assert!(hit.w >= 200 && hit.y + hit.h <= 1080);
+                reached.insert(action.to_owned());
+            }
+        }
+        for action in widget_list("dvd_nav", "actions") {
+            assert!(reached.contains(action), "unreachable DVD action {action}");
+        }
+    }
     use super::*;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {
@@ -9082,6 +9595,12 @@ mod operation_tests {
         assert_eq!(payload["timecode"]["rate"], "24");
         assert_eq!(payload["timecode"]["hours"], 1);
         assert_eq!(payload["track_name"], "Picture");
+        for flat_key in crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS {
+            assert!(
+                payload.get(*flat_key).is_none(),
+                "GUI nested timecode payload must not include flat {flat_key}: {payload}"
+            );
+        }
         app.action("op:kind:motion_graphics").unwrap();
         app.action("op:list:layers").unwrap();
         for (name, value) in [("title","Caption"),("start_frame","2"),("end_frame","8"),("start_x","10"),("start_y","20"),("end_x","30"),("end_y","40"),("start_opacity","0.2"),("end_opacity","1")] {
@@ -12471,6 +12990,403 @@ mod operation_tests {
     }
 
     #[test]
+    fn stream_health_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("stream-health-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        assert!(
+            operation_names().contains(&"stream_health"),
+            "stream_health must be listed in Operations"
+        );
+        app.action("op:kind:stream_health").unwrap();
+        assert_eq!(app.operation.kind, "stream_health");
+        assert_eq!(app.operation.action, "status");
+
+        // Every action the .dzv3 declaration names must be reachable from the
+        // panel, and every action the panel offers must be one the declaration
+        // names. The two surfaces are the same list, not two lists.
+        let declared: Vec<String> = operation_widget()["controls"]["stream_health"]["actions"]
+            .as_array()
+            .expect("stream_health actions")
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert!(!declared.is_empty());
+        for action in &declared {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action.as_str());
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action.as_str());
+        }
+
+        // Each action reads its own fields. The panel shows and sends exactly
+        // the set the engine accepts for that action, and nothing another
+        // action's fields leak across the switch.
+        let expect_fields = |app: &App, action: &str, expected: &[&str]| {
+            let shown: Vec<&str> = app
+                .operation
+                .visible_fields()
+                .iter()
+                .filter_map(|spec| spec.split(':').next())
+                .collect();
+            assert_eq!(
+                shown, expected,
+                "stream_health/{action} shows the wrong fields"
+            );
+        };
+        app.action("op:action:status").unwrap();
+        expect_fields(&app, "status", &["destination"]);
+        app.action("op:action:watch").unwrap();
+        expect_fields(
+            &app,
+            "watch",
+            &[
+                "destination",
+                "protocol",
+                "url",
+                "rungs",
+                "rungs_per_step",
+                "ring_capacity",
+                "decision_capacity",
+            ],
+        );
+        app.action("op:field:destination").unwrap();
+        app.input("stage");
+        app.action("op:choice:protocol:srt").unwrap();
+        app.action("op:field:url").unwrap();
+        app.input("srt://127.0.0.1:9000");
+        let watch_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            watch_payload,
+            serde_json::json!({
+                "action": "watch",
+                "destination": "stage",
+                "protocol": "srt",
+                "url": "srt://127.0.0.1:9000"
+            })
+        );
+        app.action("op:action:ladder").unwrap();
+        expect_fields(
+            &app,
+            "ladder",
+            &["destination", "rungs", "rungs_per_step", "decision_capacity"],
+        );
+        app.action("op:field:rungs_per_step").unwrap();
+        app.input("2");
+        app.action("op:field:decision_capacity").unwrap();
+        app.input("120");
+        let ladder_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            ladder_payload,
+            serde_json::json!({
+                "action": "ladder",
+                "destination": "stage",
+                "rungs_per_step": 2,
+                "decision_capacity": 120
+            })
+        );
+        app.action("op:action:sample").unwrap();
+        expect_fields(
+            &app,
+            "sample",
+            &[
+                "destination",
+                "rtt_ms",
+                "jitter_ms",
+                "packet_loss_percent",
+                "bitrate_kbps",
+                "dropped_frames",
+                "send_buffer_percent",
+                "frames_sent",
+                "bytes_sent",
+                "recorded_at_ms",
+            ],
+        );
+        app.action("op:action:thresholds").unwrap();
+        expect_fields(
+            &app,
+            "thresholds",
+            &[
+                "destination",
+                "rtt_step_down_ms",
+                "rtt_step_up_ms",
+                "jitter_step_down_ms",
+                "jitter_step_up_ms",
+                "packet_loss_step_down_percent",
+                "packet_loss_step_up_percent",
+                "dropped_frames_step_down",
+                "dropped_frames_step_up",
+                "send_buffer_step_down_percent",
+                "send_buffer_step_up_percent",
+                "stable_samples_before_step_up",
+            ],
+        );
+        app.action("op:action:evaluate").unwrap();
+        expect_fields(&app, "evaluate", &["destination", "window"]);
+
+        // The formatter must read the real backend response shapes and never
+        // leak raw JSON or an unwrapped line into the panel.
+        let assert_clean = |lines: Vec<String>, label: &str| {
+            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+        };
+
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "status",
+                "destinations": [],
+                "destination_count": 0,
+                "ring_capacity": 240,
+                "uncapped": false,
+                "thresholds": crate::stream_health::AbrThresholds::default().to_json()
+            })),
+            "status with no destination",
+        );
+        let one_dest_lines = format_stream_health_lines(&serde_json::json!({
+            "action": "status",
+            "destinations": [{
+                "name": "stage",
+                "protocol": "srt",
+                "url": "srt://127.0.0.1:9000",
+                "samples": 3,
+                "samples_recorded": 3,
+                "ring_capacity": 240,
+                "uncapped": false,
+                "rung": 2,
+                "rungs": [400, 800, 1500, 3000, 6000],
+                "kbps": 800,
+                "step_downs": 1,
+                "step_ups": 0,
+                "stable_samples": 0,
+                "latest": {
+                    "sequence": 3,
+                    "protocol": "srt",
+                    "rtt_ms": 310.0,
+                    "jitter_ms": null,
+                    "packet_loss_percent": 4.2,
+                    "bitrate_kbps": 800.0,
+                    "dropped_frames": 41,
+                    "send_buffer_percent": 91.0,
+                    "frames_sent": 900,
+                    "bytes_sent": 90000,
+                    "measurement_sources": {
+                        "rtt_ms": "receiver_measured",
+                        "jitter_ms": null,
+                        "packet_loss_percent": "receiver_measured",
+                        "bitrate_kbps": "local_estimate",
+                        "dropped_frames": "local_estimate",
+                        "send_buffer_percent": "local_estimate",
+                        "delivery": "local_estimate"
+                    },
+                    "recorded_at_ms": 1200
+                },
+                "healthy": false,
+                "advisories": ["the retransmission budget is exhausted"],
+                "thresholds": crate::stream_health::AbrThresholds::default().to_json()
+            }],
+            "destination_count": 1,
+            "ring_capacity": 240,
+            "uncapped": false,
+            "thresholds": crate::stream_health::AbrThresholds::default().to_json()
+        }));
+        let one_dest_joined = one_dest_lines.join("\n");
+        assert!(
+            one_dest_joined.contains("(rx)")
+                && one_dest_joined.contains("(local est.)")
+                && one_dest_joined.contains("jitter n/a"),
+            "status formatter must distinguish receiver measurements, local estimates, and n/a: {one_dest_joined}"
+        );
+        assert_clean(one_dest_lines, "status with one destination");
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "watch",
+                "destination": "stage",
+                "protocol": "srt",
+                "url": "srt://127.0.0.1:9000",
+                "rungs": [400, 800, 1500, 3000, 6000],
+                "ring_capacity": 240
+            })),
+            "watch",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "unwatch",
+                "destination": "stage",
+                "destination_count": 0
+            })),
+            "unwatch",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "sample",
+                "destination": "stage",
+                "protocol": "srt",
+                "sample": {
+                    "sequence": 3,
+                    "protocol": "srt",
+                    "rtt_ms": 310.0,
+                    "jitter_ms": 71.0,
+                    "packet_loss_percent": 4.2,
+                    "bitrate_kbps": 800.0,
+                    "dropped_frames": 41,
+                    "send_buffer_percent": 91.0,
+                    "frames_sent": 900,
+                    "bytes_sent": 90000,
+                    "recorded_at_ms": 1200
+                },
+                "decision": {
+                    "sequence": 3,
+                    "action": "stepped_down",
+                    "rung_before": 2,
+                    "rung_after": 3,
+                    "kbps_before": 800,
+                    "kbps_after": 400,
+                    "reasons": ["round-trip time 310.0 ms is at or above 250.0 ms"]
+                },
+                "rung": 3,
+                "kbps": 400
+            })),
+            "sample",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "ladder",
+                "destination": "stage",
+                "rungs": [400, 800, 1500, 3000, 6000],
+                "rung": 1,
+                "kbps": 400
+            })),
+            "ladder",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "thresholds",
+                "destination": "stage",
+                "thresholds": crate::stream_health::AbrThresholds::default().to_json(),
+                "watched_metrics": ["rtt_ms", "jitter_ms"]
+            })),
+            "thresholds",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "evaluate",
+                "destination": "stage",
+                "samples_read": 2,
+                "decisions": [{
+                    "sequence": 2,
+                    "action": "unchanged",
+                    "rung_before": 1,
+                    "rung_after": 1,
+                    "kbps_before": 400,
+                    "kbps_after": 400,
+                    "reasons": []
+                }],
+                "rung": 1,
+                "rungs": [400, 800, 1500, 3000, 6000],
+                "kbps": 400,
+                "step_downs": 0,
+                "step_ups": 0
+            })),
+            "evaluate",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "window",
+                "destination": "stage",
+                "protocol": "srt",
+                "ring_capacity": 240,
+                "uncapped": false,
+                "samples": [{
+                    "sequence": 1,
+                    "protocol": "srt",
+                    "rtt_ms": 40.0,
+                    "jitter_ms": 2.0,
+                    "packet_loss_percent": 0.0,
+                    "bitrate_kbps": 3000.0,
+                    "dropped_frames": 0,
+                    "send_buffer_percent": 20.0,
+                    "frames_sent": 300,
+                    "bytes_sent": 30000,
+                    "recorded_at_ms": 100
+                }]
+            })),
+            "window",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "window",
+                "destination": "stage",
+                "protocol": "srt",
+                "ring_capacity": 0,
+                "uncapped": true,
+                "samples": []
+            })),
+            "empty window",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "protocol",
+                "protocols": [{
+                    "protocol": "srt",
+                    "legs": 1,
+                    "healthy": false,
+                    "destinations": [{
+                        "destination": "stage",
+                        "verdict": {
+                            "protocol": "srt",
+                            "healthy": false,
+                            "advisories": ["the retransmission budget is exhausted"]
+                        },
+                        "sample": {
+                            "sequence": 3,
+                            "protocol": "srt",
+                            "rtt_ms": 310.0,
+                            "jitter_ms": 71.0,
+                            "packet_loss_percent": 4.2,
+                            "bitrate_kbps": 800.0,
+                            "dropped_frames": 41,
+                            "send_buffer_percent": 91.0,
+                            "frames_sent": 900,
+                            "bytes_sent": 90000,
+                            "recorded_at_ms": 1200
+                        }
+                    }]
+                }]
+            })),
+            "protocol",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "clear",
+                "destination": "stage",
+                "samples": 0
+            })),
+            "clear",
+        );
+        assert_clean(
+            format_stream_health_lines(&serde_json::json!({
+                "action": "reset",
+                "destination": "stage",
+                "rung": 0,
+                "kbps": 400
+            })),
+            "reset",
+        );
+    }
+
+    #[test]
     fn format_scene_collections_lines_renders_neutral_labels_and_zero_raw_json() {
         let samples = vec![
             serde_json::json!({
@@ -13858,5 +14774,91 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn interchange_atoms_gui_requests_work_with_saved_single_form_defaults_on_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("interchange-gui-timecode");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 200
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Save flat timecode + nested pixel aspect ratio defaults via the Settings tab,
+        // and verify mixed nested/flat defaults are rejected without altering studio.json.
+        let mut app = App::new(start(true));
+        app.action(
+            r#"cfg:set:interchange_atoms:{"timecode_rate":"24","timecode_hours":1,"pixel_aspect_ratio":{"horizontal":4,"vertical":3}}"#,
+        )
+        .unwrap();
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        assert!(app
+            .action(
+                r#"cfg:set:interchange_atoms:{"timecode":{"rate":"24","hours":1},"timecode_hours":2}"#,
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&studio_path).unwrap(), saved_bytes);
+
+        // 1. GUI request omitting timecode/PAR inherits the saved single forms cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:interchange_atoms").unwrap();
+        let inherited = data.path.join("gui-inherited.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(inherited.to_str().unwrap());
+        app.action("op:field:track_name").unwrap();
+        app.input("Inherited");
+        let payload = app.operation.payload().unwrap();
+        let res = crate::engine_cli::gui_operation("interchange_atoms", &payload).unwrap();
+        assert_eq!(res["atoms"]["timecode"]["rate"], "24");
+        assert_eq!(res["atoms"]["timecode"]["hours"], 1);
+        assert_eq!(res["horizontal"], 4);
+        assert_eq!(res["vertical"], 3);
+        assert_eq!(res["atoms"]["track_name"], "Inherited");
+
+        // 2. GUI request setting nested timecode + flat horizontal/vertical overrides
+        // the saved alternate forms cleanly without colliding into a mixed-form error.
+        let overridden = data.path.join("gui-overridden.mp4");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:interchange_atoms").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(movie.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(overridden.to_str().unwrap());
+        app2.action("op:choice:timecode_rate:29.97").unwrap();
+        app2.action("op:field:timecode_hours").unwrap();
+        app2.input("2");
+        app2.action("op:field:horizontal").unwrap();
+        app2.input("16");
+        app2.action("op:field:vertical").unwrap();
+        app2.input("9");
+        let payload2 = app2.operation.payload().unwrap();
+        let res2 = crate::engine_cli::gui_operation("interchange_atoms", &payload2).unwrap();
+        assert_eq!(res2["atoms"]["timecode"]["rate"], "29.97");
+        assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
+        assert_eq!(res2["horizontal"], 16);
+        assert_eq!(res2["vertical"], 9);
     }
 }

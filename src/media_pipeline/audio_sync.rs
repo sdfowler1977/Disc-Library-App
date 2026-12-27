@@ -865,13 +865,39 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
     if ext == "wav" {
         return decode_wav_corr_window(path, start_sec, window_sec);
     }
+    if ext == "flac" {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Cannot read FLAC '{}': {e}", path.display()))?;
+        let track = crate::audio_codecs::flac::decode_flac(&bytes)?;
+        let ch = track.channels.max(1);
+        let sr = track.sample_rate.max(1);
+        let total_frames = track.frames();
+        if total_frames == 0 {
+            return Err("FLAC file holds no audio samples".into());
+        }
+        let total_dur_sec = total_frames as f64 / f64::from(sr);
+        let start_frame = ((start_sec.max(0.0) * f64::from(sr)).floor() as usize).min(total_frames);
+        let max_frames = (window_sec * f64::from(sr)).ceil() as usize;
+        let end_frame = start_frame.saturating_add(max_frames).min(total_frames);
+        let mut mono = Vec::with_capacity(end_frame.saturating_sub(start_frame));
+        for frame in start_frame..end_frame {
+            let mut sum = 0.0f64;
+            for c in 0..ch {
+                sum += f64::from(track.samples[frame * ch + c]);
+            }
+            mono.push(sum / ch as f64);
+        }
+        return Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec));
+    }
     if ext == "ac3" {
         let raw = std::fs::read(path)
             .map_err(|e| format!("Cannot read AC-3 '{}': {e}", path.display()))?;
         return decode_ac3_bytes_window(&raw, start_sec, window_sec);
     }
     let kind = source::detect(path).ok();
-    if matches!(kind, Some(source::SourceKind::Mp4)) || matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+    if matches!(kind, Some(source::SourceKind::Mp4))
+        || matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a")
+    {
         return decode_mp4_corr_window(path, start_sec, window_sec);
     }
     if matches!(kind, Some(source::SourceKind::ProgramStream))
@@ -881,7 +907,7 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
         return decode_ac3_bytes_window(&synced.bytes, start_sec, window_sec);
     }
     Err(format!(
-        "Unsupported audio reference format '{}' (supported: .mp4, .mpg, .vob, .ac3, .wav)",
+        "Unsupported audio reference format '{}' (supported: .mp4, .mov, .m4a, .mpg, .vob, .ac3, .wav, .flac)",
         path.display()
     ))
 }

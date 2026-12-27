@@ -490,16 +490,14 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
                 return Err("No convertible sources in folder".into());
             }
             sources.sort();
+            let planned_outputs = batch_output_paths(&sources, output, &p.container);
             let mut results = vec![];
             let mut errors = vec![];
-            for (i, path) in sources.iter().enumerate() {
-                let out = output
-                    .join(path.file_name().unwrap())
-                    .with_extension(&p.container);
+            for (i, (path, out)) in sources.iter().zip(planned_outputs.iter()).enumerate() {
                 let label = path.file_name().unwrap().to_string_lossy();
                 progress(i as f32 / sources.len() as f32, label.to_string())?;
                 let mut cancel = None;
-                let result = transcode::run(path, &out, &p, &req, |f| {
+                let result = transcode::run(path, out, &p, &req, |f| {
                     let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
                     if let Err(e) = &r {
                         cancel = Some(e.clone());
@@ -520,6 +518,98 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
         }
         _ => Err(format!("Unknown conversion profile action {action:?}")),
     }
+}
+
+/// Build deterministic, collision-safe batch output paths inside `output_dir`.
+///
+/// Inputs whose stems are unique within the batch keep `<stem>.<container>` so
+/// existing output names remain unchanged and re-running into the same folder
+/// refuses to overwrite existing files. When two or more batch inputs map to
+/// the same case-insensitive stem (for example `clip.mp4` and `clip.mkv`, or
+/// `clip.mp4` and `clip.wav`), each colliding input is deterministically
+/// disambiguated with its sanitized lowercase source extension (`clip-mp4.mov`,
+/// `clip-mkv.mov`). Secondary collisions (such as a sibling `clip-mp4.ts` or
+/// case-only filename variants on case-sensitive filesystems) are resolved
+/// deterministically so every source maps to a unique path.
+pub(crate) fn batch_output_paths(
+    sources: &[PathBuf],
+    output_dir: &Path,
+    container: &str,
+) -> Vec<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+
+    let mut stems = Vec::with_capacity(sources.len());
+    let mut exts = Vec::with_capacity(sources.len());
+    for src in sources {
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("converted")
+            .to_owned();
+        let ext_raw = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext: String = ext_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        let ext = if ext.is_empty() {
+            "src".to_owned()
+        } else {
+            ext
+        };
+        stems.push(stem);
+        exts.push(ext);
+    }
+
+    let mut candidates = stems.clone();
+    let mut has_ext_suffix = vec![false; sources.len()];
+
+    loop {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for cand in &candidates {
+            *counts.entry(cand.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+        let mut changed = false;
+        for i in 0..candidates.len() {
+            if counts[&candidates[i].to_ascii_lowercase()] > 1 && !has_ext_suffix[i] {
+                candidates[i] = format!("{}-{}", stems[i], exts[i]);
+                has_ext_suffix[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Resolve any remaining case-folded collision (for example `Clip.mp4` and
+    // `clip.mp4` on a case-sensitive filesystem) using a deterministic hash of
+    // the exact source filename.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for cand in &candidates {
+        *counts.entry(cand.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for i in 0..candidates.len() {
+        if counts[&candidates[i].to_ascii_lowercase()] > 1 {
+            let exact = sources[i]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let digest = Sha256::digest(exact.as_bytes());
+            let tag = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+            candidates[i] = format!("{}-{tag}", candidates[i]);
+        }
+    }
+
+    candidates
+        .into_iter()
+        .map(|stem| output_dir.join(format!("{stem}.{container}")))
+        .collect()
 }
 
 #[cfg(test)]
@@ -598,5 +688,54 @@ mod tests {
             );
             assert_eq!(fs::read(&src).unwrap(), clip);
         }
+    }
+
+    #[test]
+    fn batch_output_paths_disambiguates_collisions_deterministically() {
+        let out_dir = Path::new("edits");
+        // Unique stems stay untouched so existing names and overwrite protection are preserved.
+        let unique = vec![PathBuf::from("in/first.mp4"), PathBuf::from("in/second.mp4")];
+        assert_eq!(
+            batch_output_paths(&unique, out_dir, "mov"),
+            vec![PathBuf::from("edits/first.mov"), PathBuf::from("edits/second.mov")]
+        );
+
+        // Same stem with different extensions disambiguates deterministically by extension,
+        // including secondary collisions with an existing `<stem>-<ext>` file.
+        let colliding = vec![
+            PathBuf::from("in/clip-mp4.ts"),
+            PathBuf::from("in/clip.mkv"),
+            PathBuf::from("in/clip.mp4"),
+            PathBuf::from("in/clip.wav"),
+            PathBuf::from("in/unique.flac"),
+        ];
+        let planned = batch_output_paths(&colliding, out_dir, "mov");
+        assert_eq!(
+            planned,
+            vec![
+                PathBuf::from("edits/clip-mp4-ts.mov"),
+                PathBuf::from("edits/clip-mkv.mov"),
+                PathBuf::from("edits/clip-mp4.mov"),
+                PathBuf::from("edits/clip-wav.mov"),
+                PathBuf::from("edits/unique.mov"),
+            ]
+        );
+        // Deterministic across repeated runs.
+        assert_eq!(planned, batch_output_paths(&colliding, out_dir, "mov"));
+
+        // Case-insensitive collisions (e.g. Windows/macOS) and case-only duplicates
+        // both yield unique case-folded output names.
+        let case_mixed = vec![
+            PathBuf::from("in/Clip.mp4"),
+            PathBuf::from("in/clip.mkv"),
+            PathBuf::from("in/clip.mp4"),
+        ];
+        let case_out = batch_output_paths(&case_mixed, out_dir, "mov");
+        let lowered: std::collections::HashSet<String> = case_out
+            .iter()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        assert_eq!(lowered.len(), 3, "{case_out:?}");
+        assert_eq!(case_out, batch_output_paths(&case_mixed, out_dir, "mov"));
     }
 }

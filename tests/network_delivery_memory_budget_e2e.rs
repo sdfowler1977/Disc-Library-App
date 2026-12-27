@@ -365,6 +365,49 @@ fn conversion_profiles_served_ingest_and_scoped_errors() {
         "overrides":{"target_kbps":20000,"max_kbps":1000}})).contains("max_kbps"));
     assert!(server.rpc("settings.describe", json!({})).is_array());
     assert_eq!(server.call(method, json!({"action":"list"}))["saved"], json!(["daily"]));
+
+    // Mixed audio-only WAV + colliding video extensions over served MCP/RPC.
+    let batch_in = scratch.path().join("mixed_in");
+    let batch_out = scratch.path().join("mixed_out");
+    fs::create_dir_all(&batch_in).unwrap();
+    fs::copy(&src, batch_in.join("clip.m2v")).unwrap();
+    fs::copy(&movie, batch_in.join("clip.mov")).unwrap();
+    // Write a genuine 16-bit stereo RIFF WAV (48 kHz, 0.2 s tone).
+    let frames = 9_600usize;
+    let data_bytes = (frames * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() * 32767.0)
+            .round() as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(batch_in.join("clip.wav"), &wav).unwrap();
+
+    let batch = server.call(
+        method,
+        json!({"action":"apply","profile":"daily","source":batch_in,"output":batch_out}),
+    );
+    assert_eq!(
+        (batch["converted"].as_u64(), batch["failed"].as_u64()),
+        (Some(3), Some(0)),
+        "MCP mixed colliding batch must convert all 3 files: {batch}"
+    );
+    assert!(batch_out.join("clip-m2v.mov").is_file());
+    assert!(batch_out.join("clip-mov.mov").is_file());
+    assert!(batch_out.join("clip-wav.mov").is_file());
 }
 
 #[test]

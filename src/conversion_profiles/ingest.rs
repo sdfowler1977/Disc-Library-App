@@ -303,25 +303,42 @@ impl Sequence {
             clock.nominal
         );
         let tc=format!("<timecode>{rate}<string>{}</string><frame>{}</frame><displayformat>{display}</displayformat></timecode>",clock.tc(self.start),self.start);
+        let audio_only = self.width == 0 || self.height == 0;
         let picture=format!("<samplecharacteristics>{rate}<width>{}</width><height>{}</height><fielddominance>none</fielddominance></samplecharacteristics>",self.width,self.height);
         let mut audio = String::new();
+        for track in &self.tracks {
+            write!(audio,"<audio><samplecharacteristics><samplerate>{}</samplerate></samplecharacteristics><channelcount>{}</channelcount></audio>",track.sample_rate,track.channels).unwrap();
+        }
         let mut tracks = String::new();
         let mut index = 0;
         for track in &self.tracks {
             let label = xml(&track.name);
-            write!(audio,"<audio><samplecharacteristics><samplerate>{}</samplerate></samplecharacteristics><channelcount>{}</channelcount></audio>",track.sample_rate,track.channels).unwrap();
             for _ in 0..track.channels {
                 index += 1;
-                write!(tracks,r#"<track><clipitem id="audio-{index}"><name>{label}</name>{rate}<duration>{frames}</duration><start>0</start><end>{frames}</end><in>0</in><out>{frames}</out><file id="media"/><sourcetrack><mediatype>audio</mediatype><trackindex>{index}</trackindex></sourcetrack></clipitem></track>"#).unwrap();
+                let file_ref = if audio_only && index == 1 {
+                    format!(r#"<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{frames}</duration><media>{audio}</media></file>"#)
+                } else {
+                    r#"<file id="media"/>"#.to_owned()
+                };
+                write!(tracks,r#"<track><clipitem id="audio-{index}"><name>{label}</name>{rate}<duration>{frames}</duration><start>0</start><end>{frames}</end><in>0</in><out>{frames}</out>{file_ref}<sourcetrack><mediatype>audio</mediatype><trackindex>{index}</trackindex></sourcetrack></clipitem></track>"#).unwrap();
             }
         }
-        let mut doc = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let mut doc = if audio_only {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE xmeml>
+<xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{frames}</duration>{rate}{tc}
+<media>"#
+            )
+        } else {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE xmeml>
 <xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{frames}</duration>{rate}{tc}
 <media><video><format>{picture}</format><track><clipitem id="video"><name>{name}</name><duration>{frames}</duration>{rate}<start>0</start><end>{frames}</end><in>0</in><out>{frames}</out>
 <file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{frames}</duration><media><video>{picture}</video>{audio}</media></file></clipitem></track></video>"#
-        );
+            )
+        };
         if !tracks.is_empty() {
             write!(doc, "<audio>{tracks}</audio>").unwrap();
         }
@@ -340,9 +357,15 @@ impl Sequence {
             writeln!(doc,"<marker><name>{}</name><comment>{comment}</comment><in>{}</in><out>{out}</out></marker>",xml(&m.label),m.frame).unwrap();
         }
         doc.push_str("</sequence></xmeml>\n");
-        let manifest = json!({"media":media,"rate":clock.fps,"timebase":clock.nominal,"ntsc":clock.fps.1==1001,
-            "display_format":display,"start_frame":self.start,"start_timecode":clock.tc(self.start),
-            "duration_frames":frames,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt});
+        let manifest = if audio_only {
+            json!({"media":media,"media_kind":"audio","rate":clock.fps,"timebase":clock.nominal,"ntsc":clock.fps.1==1001,
+                "display_format":display,"start_frame":self.start,"start_timecode":clock.tc(self.start),
+                "duration_frames":frames,"size":Value::Null,"markers":entries,"stems":self.tracks,"delivery":receipt})
+        } else {
+            json!({"media":media,"rate":clock.fps,"timebase":clock.nominal,"ntsc":clock.fps.1==1001,
+                "display_format":display,"start_frame":self.start,"start_timecode":clock.tc(self.start),
+                "duration_frames":frames,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt})
+        };
         Ok((
             doc,
             serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,

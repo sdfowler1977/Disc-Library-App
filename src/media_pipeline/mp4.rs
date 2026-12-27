@@ -870,7 +870,7 @@ impl Mp4Writer {
         };
         let first_audio_id: u32 = if has_video { 2 } else { 1 };
         let active_subs = self.subtitles.iter().filter(|s| !s.sizes.is_empty()).count();
-        let next_track_id = (2 + order.len() + active_subs) as u32;
+        let next_track_id = first_audio_id + (order.len() + active_subs) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -3076,6 +3076,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             | b".mp2"
             | b".mp3"
             | b"alac"
+            | b"fLaC"
             | b"lpcm"
             | b"sowt"
             | b"twos"
@@ -3128,7 +3129,27 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
-        if &code == b"alac" {
+        if &code == b"fLaC" {
+            let found = find_child_box(body, child_offset, b"dfLa")
+                .or_else(|| find_child_box(body, 28, b"dfLa"));
+            if let Some(raw) = found {
+                let blocks = if raw.len() > 4 { &raw[4..] } else { raw };
+                avcc_record = Vec::with_capacity(4 + blocks.len());
+                avcc_record.extend_from_slice(b"fLaC");
+                avcc_record.extend_from_slice(blocks);
+                if blocks.len() >= 22 {
+                    let sr_ch_bps = u32::from_be_bytes([blocks[14], blocks[15], blocks[16], blocks[17]]);
+                    let flac_sr = sr_ch_bps >> 12;
+                    let flac_ch = ((sr_ch_bps >> 9) & 0x7) + 1;
+                    if flac_sr > 0 {
+                        sample_rate = flac_sr;
+                    }
+                    if flac_ch > 0 {
+                        channels = flac_ch as u16;
+                    }
+                }
+            }
+        } else if &code == b"alac" {
             let found = find_child_box(body, child_offset, b"alac")
                 .or_else(|| {
                     find_child_box(body, child_offset, b"wave")

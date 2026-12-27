@@ -462,10 +462,25 @@ fn open_mp4_audio_stream(
     let name = track.name.clone();
     let language = track.language;
     if export {
+        let rate = track.sample_rate.max(1);
+        let total_frames = if track.duration_ticks > 0 && track.timescale > 0 {
+            ((u128::from(track.duration_ticks) * u128::from(rate)) / u128::from(track.timescale))
+                as usize
+        } else if track.codec == "mp4a" {
+            track.sizes.len().saturating_mul(1024)
+        } else if track.is_ac3 {
+            track.sizes.len().saturating_mul(1536)
+        } else if let Ok(bps) = pcm_bytes_per_sample(&track.codec) {
+            let fb = (bps * usize::from(track.channels.max(1))) as u64;
+            let bytes: u64 = track.sizes.iter().map(|&s| u64::from(s)).sum();
+            (bytes / fb.max(1)) as usize
+        } else {
+            0
+        };
         return Ok(AudioTrackStream {
-            sample_rate: track.sample_rate,
-            channels: usize::from(track.channels),
-            total_frames: 0,
+            sample_rate: rate,
+            channels: usize::from(track.channels.max(1)),
+            total_frames,
             language,
             name,
             backing: AudioBacking::MetadataOnly,
@@ -586,6 +601,34 @@ fn open_mp4_audio_stream(
             backing: AudioBacking::Mp4Direct {
                 path: path.to_path_buf(),
                 track: track.clone(),
+                skip_frames: skip,
+            },
+        });
+    }
+
+    if track.codec == "fLaC" {
+        let mut writer: Option<PcmSpoolWriter> = None;
+        let mut rate = track.sample_rate.max(1);
+        for i in 0..track.sizes.len() {
+            let pkt = mp4::read_sample(file, track, i)?;
+            let decoded =
+                disc_library::audio_codecs::flac::decode_flac_packets(&track.avcc_record, &[pkt])?;
+            rate = decoded.sample_rate;
+            if writer.is_none() {
+                writer = Some(PcmSpoolWriter::create(decoded.channels)?);
+            }
+            writer.as_mut().unwrap().write_samples(&decoded.samples)?;
+        }
+        let spool = writer.ok_or("Empty FLAC track")?.finish()?;
+        let skip = compute_skip(rate, spool.total_frames)?;
+        return Ok(AudioTrackStream {
+            sample_rate: rate,
+            channels: spool.channels,
+            total_frames: spool.total_frames - skip,
+            language,
+            name,
+            backing: AudioBacking::Spool {
+                spool,
                 skip_frames: skip,
             },
         });
@@ -941,6 +984,7 @@ impl MkvAudioCollector {
 }
 
 enum Pictures {
+    None,
     Movie(mp4::Mp4Track),
     MpegElementary,
     MpegPs,
@@ -964,8 +1008,387 @@ struct Source {
     delays: Vec<i64>,
 }
 
+fn read_file_head(path: &Path, max_len: usize) -> R<Vec<u8>> {
+    let mut f = File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
+    let mut buf = vec![0u8; max_len];
+    let mut filled = 0usize;
+    while filled < max_len {
+        let n = f
+            .read(&mut buf[filled..])
+            .map_err(|e| format!("Read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn audio_only_source(audio: Vec<AudioTrackStream>, delays: Vec<i64>) -> R<Source> {
+    if audio.is_empty() {
+        return Err("Source contains no audio tracks".into());
+    }
+    let dur_ms = audio
+        .iter()
+        .zip(delays.iter().copied().chain(std::iter::repeat(0)))
+        .map(|(t, d)| {
+            let base = if t.sample_rate > 0 {
+                (u128::from(t.total_frames as u64) * 1000) / u128::from(t.sample_rate)
+            } else {
+                0
+            };
+            (base as i128 + i128::from(d)).max(1) as u64
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    Ok(Source {
+        video: Pictures::None,
+        width: 0,
+        height: 0,
+        rate: (30, 1),
+        scale: 1000,
+        ends: vec![dur_ms],
+        audio,
+        delays,
+    })
+}
+
+fn read_wav_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        File::open(path).map_err(|e| format!("Open WAV {}: {e}", path.display()))?,
+    );
+    let mut riff = [0u8; 12];
+    reader
+        .read_exact(&mut riff)
+        .map_err(|_| "Truncated RIFF WAVE header")?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Err("Invalid RIFF WAVE header".into());
+    }
+    let mut fmt_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_len = None;
+    loop {
+        let mut hdr = [0u8; 8];
+        match reader.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Read WAV chunk {}: {e}", path.display())),
+        }
+        let id = [hdr[0], hdr[1], hdr[2], hdr[3]];
+        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if &id == b"fmt " {
+            let mut body = vec![0u8; usize::try_from(sz).map_err(|_| "WAV fmt chunk too large")?];
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| format!("Read WAV fmt {}: {e}", path.display()))?;
+            if body.len() < 16 {
+                return Err("WAV fmt chunk is truncated".into());
+            }
+            fmt_tag = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+            if fmt_tag == 0xFFFE && body.len() >= 26 {
+                fmt_tag = u16::from_le_bytes([body[24], body[25]]);
+            }
+            if (sz & 1) == 1 {
+                let _ = reader.seek(SeekFrom::Current(1));
+            }
+        } else if &id == b"data" {
+            data_len = Some(sz);
+            break;
+        } else {
+            let skip = sz.saturating_add(sz & 1);
+            reader
+                .seek(SeekFrom::Current(
+                    i64::try_from(skip).map_err(|_| "WAV chunk size overflow")?,
+                ))
+                .map_err(|e| format!("Skip WAV chunk {}: {e}", path.display()))?;
+        }
+    }
+    let data_bytes = data_len.ok_or("WAV file has no data chunk")?;
+    if channels == 0 || sample_rate == 0 {
+        return Err("WAV file has incomplete fmt chunk".into());
+    }
+    let (codec, bps): (&str, usize) = match (fmt_tag, bits_per_sample) {
+        (1, 16) => ("sowt", 2),
+        (1, 24) => ("in24", 3),
+        (1, 32) => ("in32", 4),
+        (3, 32) => ("fl32", 4),
+        _ => {
+            return Err(format!(
+                "Unsupported WAV format tag {fmt_tag} ({bits_per_sample}-bit)"
+            ));
+        }
+    };
+    let ch = usize::from(channels);
+    let frame_bytes = bps * ch;
+    let usable_bytes = (data_bytes / frame_bytes as u64) * frame_bytes as u64;
+    let total_frames = usize::try_from(usable_bytes / frame_bytes as u64)
+        .map_err(|_| "WAV track length overflow")?;
+    if total_frames == 0 {
+        return Err("WAV file has no audio samples".into());
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| check_text(s).is_ok())
+        .unwrap_or("Audio")
+        .to_owned();
+    if export {
+        return Ok(AudioTrackStream {
+            sample_rate,
+            channels: ch,
+            total_frames,
+            language: *b"und",
+            name,
+            backing: AudioBacking::MetadataOnly,
+        });
+    }
+    let mut writer = PcmSpoolWriter::create(ch)?;
+    let block_bytes = (65_536 / frame_bytes).max(1) * frame_bytes;
+    let mut raw = vec![0u8; block_bytes];
+    let mut carry = 0usize;
+    let mut pcm = Vec::with_capacity(block_bytes / bps);
+    let mut remaining = usable_bytes;
+    while remaining > 0 {
+        let want = (remaining as usize).min(block_bytes - carry);
+        let n = reader
+            .read(&mut raw[carry..carry + want])
+            .map_err(|e| format!("Read WAV samples {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        remaining -= n as u64;
+        let total = carry + n;
+        let aligned = (total / frame_bytes) * frame_bytes;
+        if aligned > 0 {
+            pcm.clear();
+            decode_pcm_bytes(codec, true, &raw[..aligned], &mut pcm)?;
+            writer.write_samples(&pcm)?;
+        }
+        carry = total - aligned;
+        if carry > 0 {
+            raw.copy_within(aligned..total, 0);
+        }
+    }
+    let spool = writer.finish()?;
+    if spool.total_frames == 0 {
+        return Err("WAV file has no decodable audio samples".into());
+    }
+    Ok(AudioTrackStream {
+        sample_rate,
+        channels: spool.channels,
+        total_frames: spool.total_frames,
+        language: *b"und",
+        name,
+        backing: AudioBacking::Spool {
+            spool,
+            skip_frames: 0,
+        },
+    })
+}
+
+fn read_flac_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
+    let bytes = fs::read(path).map_err(|e| format!("Read FLAC {}: {e}", path.display()))?;
+    let tr = disc_library::audio_codecs::flac::decode_flac(&bytes)?;
+    let frames = tr.frames();
+    if frames == 0 || tr.channels == 0 || tr.sample_rate == 0 {
+        return Err("FLAC file contains no audio samples".into());
+    }
+    let name = if check_text(&tr.name).is_ok() {
+        tr.name
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| check_text(s).is_ok())
+            .unwrap_or("Audio")
+            .to_owned()
+    };
+    if export {
+        return Ok(AudioTrackStream {
+            sample_rate: tr.sample_rate,
+            channels: tr.channels,
+            total_frames: frames,
+            language: tr.language,
+            name,
+            backing: AudioBacking::MetadataOnly,
+        });
+    }
+    let mut writer = PcmSpoolWriter::create(tr.channels)?;
+    writer.write_samples(&tr.samples)?;
+    let spool = writer.finish()?;
+    Ok(AudioTrackStream {
+        sample_rate: tr.sample_rate,
+        channels: spool.channels,
+        total_frames: spool.total_frames,
+        language: tr.language,
+        name,
+        backing: AudioBacking::Spool {
+            spool,
+            skip_frames: 0,
+        },
+    })
+}
+
+fn read_ac3_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
+    let mut file =
+        BufReader::with_capacity(64 * 1024, File::open(path).map_err(|e| e.to_string())?);
+    let mut pending = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut dec = ac3::Ac3PcmDecoder::new();
+    let mut writer: Option<PcmSpoolWriter> = None;
+    let mut pcm = Vec::new();
+    let mut sample_rate = 0u32;
+    let mut channels = 0usize;
+    let mut total_frames = 0usize;
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n > 0 {
+            pending.extend_from_slice(&chunk[..n]);
+        }
+        loop {
+            let mut pos = 0usize;
+            let mut progressed = false;
+            while pos + 7 <= pending.len() {
+                if let Some(info) = ac3::parse_frame_header(&pending[pos..]) {
+                    if pos + info.frame_bytes <= pending.len() {
+                        if export {
+                            sample_rate = info.sample_rate;
+                            channels = usize::from(info.channels);
+                            total_frames += 1536;
+                        } else {
+                            pcm.clear();
+                            let (sr, ch) = dec.decode_syncframes_f32(
+                                &pending[pos..pos + info.frame_bytes],
+                                &mut pcm,
+                            )?;
+                            sample_rate = sr;
+                            channels = ch;
+                            if writer.is_none() {
+                                writer = Some(PcmSpoolWriter::create(ch)?);
+                            }
+                            writer.as_mut().unwrap().write_samples(&pcm)?;
+                        }
+                        pending.drain(..pos + info.frame_bytes);
+                        progressed = true;
+                        break;
+                    }
+                    break;
+                }
+                pos += 1;
+            }
+            if !progressed {
+                if pos > 0 && pos < pending.len() {
+                    pending.drain(..pos);
+                }
+                break;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| check_text(s).is_ok())
+        .unwrap_or("Audio")
+        .to_owned();
+    if export {
+        if total_frames == 0 || sample_rate == 0 || channels == 0 {
+            return Err("Empty or invalid AC-3 audio stream".into());
+        }
+        return Ok(AudioTrackStream {
+            sample_rate,
+            channels,
+            total_frames,
+            language: *b"und",
+            name,
+            backing: AudioBacking::MetadataOnly,
+        });
+    }
+    let spool = writer
+        .ok_or("Empty or invalid AC-3 audio stream")?
+        .finish()?;
+    Ok(AudioTrackStream {
+        sample_rate,
+        channels: spool.channels,
+        total_frames: spool.total_frames,
+        language: *b"und",
+        name,
+        backing: AudioBacking::Spool {
+            spool,
+            skip_frames: 0,
+        },
+    })
+}
+
 fn read_source(path: &Path, export: bool) -> R<Source> {
-    let kind = source::detect(path)?;
+    let head = read_file_head(path, 16)?;
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        let track = read_wav_audio_stream(path, export)?;
+        return audio_only_source(vec![track], vec![0]);
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        let track = read_flac_audio_stream(path, export)?;
+        return audio_only_source(vec![track], vec![0]);
+    }
+    let kind = match source::detect(path) {
+        Ok(k) => k,
+        Err(detect_err) => {
+            let is_known_audio = (head.len() >= 12
+                && &head[0..4] == b"FORM"
+                && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC"))
+                || (head.len() >= 4 && &head[0..4] == b"OggS")
+                || head.starts_with(b"ID3")
+                || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0);
+            if is_known_audio {
+                let prog = crate::audio_io::read_media(path)?;
+                if !prog.has_video() && !prog.audio.is_empty() {
+                    let mut streams = Vec::with_capacity(prog.audio.len());
+                    for (idx, tr) in prog.audio.into_iter().enumerate() {
+                        let frames = tr.frames();
+                        let name = if check_text(&tr.name).is_ok() {
+                            tr.name
+                        } else {
+                            format!("Audio {}", idx + 1)
+                        };
+                        let backing = if export {
+                            AudioBacking::MetadataOnly
+                        } else {
+                            let mut w = PcmSpoolWriter::create(tr.channels)?;
+                            w.write_samples(&tr.samples)?;
+                            AudioBacking::Spool {
+                                spool: w.finish()?,
+                                skip_frames: 0,
+                            }
+                        };
+                        streams.push(AudioTrackStream {
+                            sample_rate: tr.sample_rate,
+                            channels: tr.channels,
+                            total_frames: frames,
+                            language: tr.language,
+                            name,
+                            backing,
+                        });
+                    }
+                    let delays = vec![0; streams.len()];
+                    return audio_only_source(streams, delays);
+                }
+            }
+            return Err(detect_err);
+        }
+    };
+    if kind == source::SourceKind::Ac3Elementary {
+        let track = read_ac3_audio_stream(path, export)?;
+        return audio_only_source(vec![track], vec![0]);
+    }
     if kind == source::SourceKind::Mpeg2Elementary {
         let info = source::probe(path)?;
         let mut file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
@@ -1060,10 +1483,19 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
     }
     if kind == source::SourceKind::Mp4 {
         let mut tracks = mp4::read_tracks(path)?;
-        let pos = tracks
-            .iter()
-            .position(|t| t.is_video())
-            .ok_or("No video track")?;
+        let Some(pos) = tracks.iter().position(|t| t.is_video() && !t.sizes.is_empty()) else {
+            let sound: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            if sound.is_empty() {
+                return Err("No video or audio track".into());
+            }
+            let delays: Vec<i64> = sound.iter().map(|t| t.start_delay_ms as i64).collect();
+            let mut file = File::open(path).map_err(|e| e.to_string())?;
+            let audio = sound
+                .iter()
+                .map(|t| open_mp4_audio_stream(path, &mut file, t, export))
+                .collect::<R<Vec<_>>>()?;
+            return audio_only_source(audio, delays);
+        };
         let v = tracks.remove(pos);
         if v.timescale == 0
             || v.sizes.is_empty()
@@ -1115,7 +1547,7 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
         let mut video_pts: Vec<(u64, Option<u64>)> = Vec::new();
         let mut audio_collectors: Vec<MkvAudioCollector> = Vec::new();
         let mut collectors_init = false;
-        let (_dur_ms, tracks, _) = mkv::stream_mkv_file(path, |all_tracks, blk| {
+        let (dur_ms, tracks, _) = mkv::stream_mkv_file(path, |all_tracks, blk| {
             if !collectors_init {
                 video_track = all_tracks.iter().find(|t| t.track_type == 1).cloned();
                 for t in all_tracks.iter().filter(|t| t.track_type == 2) {
@@ -1139,9 +1571,36 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
             }
             Ok(())
         })?;
-        let vt = video_track
-            .or_else(|| tracks.into_iter().find(|t| t.track_type == 1))
-            .ok_or("Matroska file has no video track")?;
+        let Some(vt) = video_track.or_else(|| tracks.into_iter().find(|t| t.track_type == 1)) else {
+            if audio_collectors.is_empty() {
+                return Err("Matroska file has no video or audio track".into());
+            }
+            let audio = if export {
+                audio_collectors
+                    .into_iter()
+                    .map(|c| {
+                        let est_frames = ((u128::from(dur_ms.max(1)) * u128::from(c.sample_rate))
+                            / 1000)
+                            .max(1) as usize;
+                        AudioTrackStream {
+                            sample_rate: c.sample_rate,
+                            channels: c.channels,
+                            total_frames: est_frames,
+                            language: c.track.language,
+                            name: c.track.name,
+                            backing: AudioBacking::MetadataOnly,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                audio_collectors
+                    .into_iter()
+                    .map(|c| c.finish())
+                    .collect::<R<Vec<_>>>()?
+            };
+            let delays = vec![0; audio.len()];
+            return audio_only_source(audio, delays);
+        };
         if video_pts.is_empty() || vt.width == 0 || vt.height == 0 {
             return Err("Matroska file has no video pictures".into());
         }
@@ -1226,8 +1685,13 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
 }
 
 impl Source {
+    fn is_audio_only(&self) -> bool {
+        matches!(self.video, Pictures::None)
+    }
+
     fn pictures(&self, path: &Path, mut emit: impl FnMut(usize, Picture<'_>) -> R<()>) -> R<()> {
         match &self.video {
+            Pictures::None => Ok(()),
             Pictures::MpegElementary => {
                 let mut file =
                     BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
@@ -1664,6 +2128,9 @@ pub(super) fn run(
     }
     progress(0.)?;
     let source = read_source(src, export)?;
+    if source.is_audio_only() {
+        return run_audio_only(src, out, p, req, &source, export, sidecars, &xml, &manifest, progress);
+    }
     let (w, h) = (source.width, source.height);
     if w == 0 || h == 0 || source.ends.is_empty() {
         return Err("No video pictures in source".into());
@@ -1832,6 +2299,198 @@ pub(super) fn run(
         let (doc, json) = seq.render(media, &receipt)?;
         publication.write(&xml, &doc)?;
         publication.write(&manifest, &json)?;
+        receipt["xml"] = json!(xml);
+        receipt["manifest"] = json!(manifest);
+    }
+    progress(1.)?;
+    publication.created.clear();
+    Ok(receipt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audio_only(
+    src: &Path,
+    out: &Path,
+    p: &Profile,
+    req: &Request,
+    source: &Source,
+    export: bool,
+    sidecars: bool,
+    xml: &Path,
+    manifest: &Path,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<Value> {
+    let media = if export { src } else { out };
+    let clock = Clock::new(p.cfr.unwrap_or(source.rate), p.drop_frame)?;
+    let estimate = req
+        .reference
+        .as_deref()
+        .map(|path| audio_sync::estimate_sync_against_reference(src, path))
+        .transpose()?;
+    let offset = p
+        .audio_offset_ms
+        .saturating_add(estimate.as_ref().map_or(0, |a| a.offset_ms));
+    let drift = f64::from(p.drift_ppm) + estimate.as_ref().map_or(0., |a| a.drift_ppm);
+    if !drift.is_finite() || (1.0 + drift / 1_000_000.0) <= 0.0 {
+        return Err("Audio drift produces a non-positive playback clock".into());
+    }
+    let tracks = routes(source, p, offset, export)?;
+    if tracks.is_empty() {
+        return Err("No audio tracks in source".into());
+    }
+    let mut track_out_frames = Vec::with_capacity(tracks.len());
+    let mut timeline_secs = 0.0f64;
+    for t in &tracks {
+        let input = &source.audio[t.source_track - 1];
+        let delay = (t.offset_ms as f64 * f64::from(t.sample_rate) / 1000.0).round();
+        let slope = f64::from(input.sample_rate)
+            / (f64::from(t.sample_rate) * (1.0 + drift / 1_000_000.0));
+        let raw_frames = if export && input.total_frames == 0 {
+            f64::from(t.sample_rate)
+        } else {
+            (input.total_frames as f64 / slope) + delay
+        };
+        if !raw_frames.is_finite() || raw_frames <= 0.0 {
+            return Err("Audio offset trims the entire audio track".into());
+        }
+        let count = raw_frames.round().max(1.0) as usize;
+        let secs = count as f64 / f64::from(t.sample_rate.max(1));
+        if secs > timeline_secs {
+            timeline_secs = secs;
+        }
+        track_out_frames.push(count);
+    }
+    if tracks.len() > 1 {
+        for (i, t) in tracks.iter().enumerate() {
+            let aligned = (timeline_secs * f64::from(t.sample_rate.max(1)))
+                .round()
+                .max(1.0) as usize;
+            if aligned > track_out_frames[i] {
+                track_out_frames[i] = aligned;
+            }
+        }
+    }
+    let timeline_ms = (timeline_secs * 1000.0).round().max(1.0) as u64;
+    let frames = clock.frame(timeline_ms, 1000)?.max(1);
+    if frames > u64::from(u32::MAX)
+        || req.start_frame.checked_add(frames).is_none()
+        || req.start_frame > u64::from(u32::MAX)
+    {
+        return Err("Timeline exceeds XML frame range".into());
+    }
+    let markers = ingest::markers(
+        src,
+        &crate::file_convert::read_source_chapters(src),
+        clock,
+        &req.markers,
+        frames,
+    )?;
+    let seq = Sequence {
+        clock,
+        frames,
+        start: req.start_frame,
+        width: 0,
+        height: 0,
+        markers,
+        tracks,
+    };
+    let mut publication = Publication::default();
+    let measured = if export {
+        None
+    } else {
+        let mut opts = p.options(0, 0, clock)?;
+        opts.chapters = ingest::chapters(&seq.markers, clock);
+        for (i, track) in seq.tracks.iter().enumerate() {
+            let lang = source.audio[track.source_track - 1].language;
+            if i == 0 {
+                opts.audio_format = Some((track.sample_rate, track.channels));
+                opts.primary_audio_name = track.name.clone();
+                opts.primary_audio_language = lang;
+            } else {
+                opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+                    name: track.name.clone(),
+                    language: lang,
+                    sample_rate: track.sample_rate,
+                    channels: track.channels,
+                });
+            }
+        }
+        let mut sink = ContainerMediaSink::create_audio_only(out, opts)?;
+        publication.created.push(out.to_owned());
+        let mut cursors = open_cursors(source, &seq)?;
+        let total_work: usize = track_out_frames.iter().sum::<usize>().max(1);
+        let mut done_work = 0usize;
+        for (i, ((t, cursor), &end_frames)) in seq
+            .tracks
+            .iter()
+            .zip(cursors.iter_mut())
+            .zip(track_out_frames.iter())
+            .enumerate()
+        {
+            let input = &source.audio[t.source_track - 1];
+            let delay = (t.offset_ms as f64 * f64::from(t.sample_rate) / 1000.0).round();
+            let slope = f64::from(input.sample_rate)
+                / (f64::from(t.sample_rate) * (1.0 + drift / 1_000_000.0));
+            let mut block = Vec::with_capacity(4096 * t.channels);
+            for j in 0..end_frames {
+                let pos = (j as f64 - delay) * slope;
+                if pos < 0.0 || pos >= input.total_frames as f64 {
+                    block.resize(block.len() + t.channels, 0.0);
+                } else {
+                    let at = pos as usize;
+                    let next = (at + 1).min(input.total_frames - 1);
+                    cursor.ensure_pair(at, next)?;
+                    let f = (pos - at as f64) as f32;
+                    for &ch in &t.source_channels {
+                        let a = cursor.sample(at, ch);
+                        let b = cursor.sample(next, ch);
+                        block.push(a + (b - a) * f);
+                    }
+                }
+                if block.len() == 4096 * t.channels || j + 1 == end_frames {
+                    let chunk_frames = block.len() / t.channels.max(1);
+                    if i == 0 {
+                        sink.push_audio(&block)?;
+                    } else {
+                        sink.push_extra_audio(i - 1, &block)?;
+                    }
+                    block.clear();
+                    done_work = done_work.saturating_add(chunk_frames);
+                    progress(0.96 * (done_work as f32 / total_work as f32))?;
+                }
+            }
+        }
+        drop(cursors);
+        Some(sink.finish_with_telemetry()?)
+    };
+    let mut receipt = json!({
+        "media": media,
+        "media_kind": "audio",
+        "frames": frames,
+        "rate": clock.fps,
+        "source_frames": 0,
+        "source_clock": source.scale,
+        "source_ticks": timeline_ms,
+        "audio_frames": track_out_frames[0],
+        "audio_sample_rate": seq.tracks[0].sample_rate,
+        "audio_channels": seq.tracks[0].channels,
+        "marker_count": seq.markers.len(),
+        "stems": seq.tracks,
+        "audio_offset_ms": offset,
+        "drift_ppm": drift,
+        "sync": estimate.map(|e| e.to_json()),
+        "scene_detection_applied": false
+    });
+    if let Some(measured) = measured {
+        receipt["profile"] = json!(p);
+        receipt["passes_executed"] = json!(measured.passes_executed);
+        receipt["pass1_frames_analyzed"] = json!(measured.pass1_frames_analyzed);
+        receipt["achieved_kbps"] = json!(measured.achieved_bitrate_kbps);
+    }
+    if sidecars {
+        let (doc, json) = seq.render(media, &receipt)?;
+        publication.write(xml, &doc)?;
+        publication.write(manifest, &json)?;
         receipt["xml"] = json!(xml);
         receipt["manifest"] = json!(manifest);
     }

@@ -432,3 +432,308 @@ fn conversion_profiles_reads_back_dnxhr_avdh_and_streams_mkv_and_uncapped_settin
     let mkv_rt_tracks = mp4::read_tracks(&from_mkv).unwrap();
     assert_eq!((mkv_rt_tracks[0].timescale, mkv_rt_tracks[0].sample_delta), (25000, 1001));
 }
+
+fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, freq_l: f64, freq_r: f64, frames: usize) {
+    let mut pcm = Vec::with_capacity(frames * usize::from(channels));
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sample_rate);
+        let l = (0.35 * (2.0 * std::f64::consts::PI * freq_l * t).sin() * 32767.0).round() as i16;
+        pcm.push(l);
+        if channels > 1 {
+            let r = (0.35 * (2.0 * std::f64::consts::PI * freq_r * t).sin() * 32767.0).round() as i16;
+            pcm.push(r);
+        }
+    }
+    let data_bytes = (pcm.len() * 2) as u32;
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in pcm {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, buf).unwrap();
+}
+
+fn write_test_flac(path: &Path, sample_rate: u32, frames: usize, freq_l: f64, freq_r: f64) {
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sample_rate);
+        samples.push((0.3 * (2.0 * std::f64::consts::PI * freq_l * t).sin()) as f32);
+        samples.push((0.3 * (2.0 * std::f64::consts::PI * freq_r * t).sin()) as f32);
+    }
+    let track = disc_library::audio_codecs::PcmTrack::new(sample_rate, 2, samples);
+    let flac_bytes = disc_library::audio_codecs::flac::encode_flac(&track).unwrap();
+    fs::write(path, flac_bytes).unwrap();
+}
+
+fn write_test_m4a(path: &Path, sample_rate: u32, frames: usize, freq: f64) {
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sample_rate);
+        let s = (0.3 * (2.0 * std::f64::consts::PI * freq * t).sin() * 32767.0).round() as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    let enc = disc_library::media_pipeline::aac::AacEncoder::new(sample_rate, 2, 192);
+    let asc = enc.audio_specific_config();
+    let encoded = enc.encode_pcm(&pcm, 0);
+    let mut writer = Mp4Writer::create(path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(mp4::Mp4Brand::M4a);
+    let aidx = writer.add_audio(AudioTrackSpec::aac("Podcast", *b"eng", sample_rate, 2, asc));
+    for pkt in &encoded {
+        writer.set_audio_frame_samples(aidx, 1024);
+        writer.write_audio_sample(aidx, &pkt.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn write_test_ac3(path: &Path, frames: usize, freq: f64) {
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / 48_000.0;
+        let s = (0.35 * (2.0 * std::f64::consts::PI * freq * t).sin()) as f32;
+        samples.push(s);
+        samples.push(s * 0.8);
+    }
+    let bytes = ac3::encode_pcm(&samples, 2, 48_000, 192).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn conversion_profiles_mixed_folder_converts_real_wav_flac_m4a_ac3_and_video() {
+    let d = Scratch::new("mixed-audio-video");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+
+    movie(&incoming.join("video.mp4"));
+    write_test_wav(&incoming.join("voice.wav"), 48_000, 2, 440.0, 660.0, 12_000);
+    write_test_flac(&incoming.join("music.flac"), 48_000, 12_000, 520.0, 780.0);
+    write_test_m4a(&incoming.join("podcast.m4a"), 48_000, 12_288, 330.0);
+    write_test_ac3(&incoming.join("surround.ac3"), 12_288, 600.0);
+
+    // 1. Edit profile (MOV + 24-bit PCM + sidecars) on mixed video + audio folder.
+    let edit_out = d.0.join("out-edit");
+    let r_edit = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": edit_out
+    }));
+    assert_eq!(
+        (r_edit["converted"].as_u64(), r_edit["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "edit mixed batch must convert all 5 files: {r_edit}"
+    );
+    // Video file preserves video + audio behavior.
+    let v_tracks = mp4::read_tracks(&edit_out.join("video.mov")).unwrap();
+    assert!(v_tracks.iter().any(|t| t.is_video() && t.codec == "apch"));
+    assert!(v_tracks.iter().any(|t| t.is_audio()));
+
+    // Every audio-only input produced a valid audio-only MOV with 24-bit PCM and clean audio-only XML.
+    for stem in ["voice", "music", "podcast", "surround"] {
+        let mov = edit_out.join(format!("{stem}.mov"));
+        let tracks = mp4::read_tracks(&mov).unwrap_or_else(|e| panic!("{stem}.mov: {e}"));
+        assert!(
+            tracks.iter().all(|t| !t.is_video()),
+            "{stem}.mov must not carry a bogus video track"
+        );
+        assert_eq!(tracks.len(), 1, "{stem}.mov");
+        assert_eq!(tracks[0].codec, "in24", "{stem}.mov");
+        assert_eq!(tracks[0].channels, 2, "{stem}.mov");
+        let raw = mp4::read_sample_range(
+            &mut fs::File::open(&mov).unwrap(),
+            &tracks[0],
+            0..tracks[0].sizes.len(),
+        )
+        .unwrap();
+        assert!(raw.iter().any(|&b| b != 0), "{stem}.mov PCM must contain real audio");
+
+        let xml = fs::read_to_string(mov.with_extension("xml")).unwrap();
+        assert!(xml.contains("<xmeml version=\"5\">") && xml.contains("<audio>"), "{stem} xml");
+        assert!(!xml.contains("<video>"), "{stem} audio-only xml must not emit 0x0 video");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(mov.with_extension("ingest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["media_kind"], "audio", "{stem} manifest");
+        assert!(manifest["size"].is_null(), "{stem} manifest size");
+    }
+
+    // 2. Share profile (MP4 + AAC) on mixed video + audio folder.
+    let share_out = d.0.join("out-share");
+    let r_share = d.action(json!({
+        "action": "apply",
+        "profile": "share",
+        "source": incoming,
+        "output": share_out
+    }));
+    assert_eq!(
+        (r_share["converted"].as_u64(), r_share["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "share mixed batch must convert all 5 files: {r_share}"
+    );
+    for stem in ["voice", "music", "podcast", "surround"] {
+        let mp4_path = share_out.join(format!("{stem}.mp4"));
+        let tracks = mp4::read_tracks(&mp4_path).unwrap();
+        assert!(tracks.iter().all(|t| !t.is_video()), "{stem}.mp4");
+        assert_eq!(tracks.len(), 1, "{stem}.mp4");
+        assert_eq!(tracks[0].codec, "mp4a", "{stem}.mp4");
+        assert!(!tracks[0].sizes.is_empty(), "{stem}.mp4");
+    }
+
+    // 3. Archive profile (MKV + PCM) on mixed video + audio folder.
+    let archive_out = d.0.join("out-archive");
+    let r_archive = d.action(json!({
+        "action": "apply",
+        "profile": "archive",
+        "source": incoming,
+        "output": archive_out
+    }));
+    assert_eq!(
+        (r_archive["converted"].as_u64(), r_archive["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "archive mixed batch must convert all 5 files: {r_archive}"
+    );
+    for stem in ["voice", "music", "podcast", "surround"] {
+        let mkv_path = archive_out.join(format!("{stem}.mkv"));
+        let mkv = disc_library::media_pipeline::mkv::read_mkv_media(&mkv_path).unwrap();
+        assert!(mkv.tracks.iter().all(|t| t.track_type != 1), "{stem}.mkv");
+        assert_eq!(mkv.tracks.len(), 1, "{stem}.mkv");
+        assert_eq!(mkv.tracks[0].codec_id, "A_PCM/INT/LIT", "{stem}.mkv");
+        assert!(!mkv.blocks.is_empty(), "{stem}.mkv");
+    }
+
+    // 4. Readback of audio-only MOV with multi-stem routing, offset, AC-3 codec override, and audio-only export.
+    let stemmed = d.0.join("stemmed.mov");
+    let r_stem = d.action(json!({
+        "action": "apply",
+        "source": edit_out.join("voice.mov"),
+        "output": stemmed,
+        "overrides": {
+            "sidecars": false,
+            "stems": [
+                {"name": "Left", "track": 1, "channels": [1]},
+                {"name": "RightDelayed", "track": 1, "channels": [2], "offset_ms": 25}
+            ]
+        }
+    }));
+    assert_eq!(r_stem["media_kind"], "audio", "{r_stem}");
+    let stem_tracks = mp4::read_tracks(&stemmed).unwrap();
+    assert_eq!(stem_tracks.len(), 2);
+    assert_eq!((stem_tracks[0].channels, stem_tracks[1].channels), (1, 1));
+
+    let ac3_mp4 = d.0.join("music_ac3.mp4");
+    let r_ac3 = d.action(json!({
+        "action": "apply",
+        "profile": "share",
+        "source": incoming.join("music.flac"),
+        "output": ac3_mp4,
+        "overrides": {"audio_codec": "ac3", "audio_bitrate_kbps": 192}
+    }));
+    assert_eq!(r_ac3["media_kind"], "audio", "{r_ac3}");
+    let ac3_tracks = mp4::read_tracks(&ac3_mp4).unwrap();
+    assert_eq!(ac3_tracks.len(), 1);
+    assert!(ac3_tracks[0].is_ac3);
+
+    let wav_export_out = d.0.join("voice_sidecar.xml");
+    let r_exp = d.action(json!({
+        "action": "export",
+        "source": incoming.join("voice.wav"),
+        "output": wav_export_out,
+        "markers": [{"kind": "chapter", "frame": 1, "label": "Verse"}]
+    }));
+    assert_eq!(r_exp["media_kind"], "audio", "{r_exp}");
+    let exp_xml = fs::read_to_string(&wav_export_out).unwrap();
+    assert!(exp_xml.contains("<name>Verse</name>") && !exp_xml.contains("<video>"));
+}
+
+#[test]
+fn conversion_profiles_batch_collision_safe_naming_distinguishes_inputs_and_never_overwrites() {
+    let d = Scratch::new("batch-collisions");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+
+    // Two videos with the same stem (`clip.mp4` and `clip.mkv`), plus an audio file
+    // sharing the same stem (`clip.wav`), plus a secondary-collision file (`clip-mp4.ac3`),
+    // plus a unique file (`solo.mp4`).
+    movie(&incoming.join("clip.mp4"));
+    d.action(json!({
+        "action": "apply",
+        "profile": "archive",
+        "source": incoming.join("clip.mp4"),
+        "output": incoming.join("clip.mkv")
+    }));
+    write_test_wav(&incoming.join("clip.wav"), 48_000, 2, 440.0, 440.0, 9_600);
+    write_test_ac3(&incoming.join("clip-mp4.ac3"), 9_216, 880.0);
+    fs::copy(incoming.join("clip.mp4"), incoming.join("solo.mp4")).unwrap();
+
+    let dst = d.0.join("edits");
+    let r = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": dst
+    }));
+    assert_eq!(
+        (r["converted"].as_u64(), r["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "all colliding and non-colliding inputs must convert: {r}"
+    );
+
+    let out_mp4 = dst.join("clip-mp4.mov");
+    let out_mkv = dst.join("clip-mkv.mov");
+    let out_wav = dst.join("clip-wav.mov");
+    let out_ac3 = dst.join("clip-mp4-ac3.mov");
+    let out_solo = dst.join("solo.mov");
+    for path in [&out_mp4, &out_mkv, &out_wav, &out_ac3, &out_solo] {
+        assert!(path.is_file(), "missing {}", path.display());
+        assert!(path.with_extension("xml").is_file(), "missing xml for {}", path.display());
+        assert!(
+            path.with_extension("ingest.json").is_file(),
+            "missing manifest for {}",
+            path.display()
+        );
+    }
+    assert!(!dst.join("clip.mov").exists(), "ambiguous clip.mov must not be written");
+    assert!(mp4::read_tracks(&out_mp4).unwrap().iter().any(|t| t.is_video()));
+    assert!(mp4::read_tracks(&out_mkv).unwrap().iter().any(|t| t.is_video()));
+    assert!(mp4::read_tracks(&out_wav).unwrap().iter().all(|t| !t.is_video()));
+    assert!(mp4::read_tracks(&out_ac3).unwrap().iter().all(|t| !t.is_video()));
+
+    // Non-overwrite check: preserve existing disambiguated outputs on re-run,
+    // while allowing a missing sibling (`clip-mkv.mov`) to be created cleanly.
+    let mp4_before = fs::read(&out_mp4).unwrap();
+    let wav_before = fs::read(&out_wav).unwrap();
+    let ac3_before = fs::read(&out_ac3).unwrap();
+    let solo_before = fs::read(&out_solo).unwrap();
+    fs::remove_file(&out_mkv).unwrap();
+    fs::remove_file(out_mkv.with_extension("xml")).unwrap();
+    fs::remove_file(out_mkv.with_extension("ingest.json")).unwrap();
+
+    let rerun = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": dst
+    }));
+    assert_eq!(
+        (rerun["converted"].as_u64(), rerun["failed"].as_u64()),
+        (Some(1), Some(4)),
+        "rerun must only create missing clip-mkv.mov and refuse overwriting the other 4: {rerun}"
+    );
+    assert!(out_mkv.is_file());
+    assert_eq!(fs::read(&out_mp4).unwrap(), mp4_before);
+    assert_eq!(fs::read(&out_wav).unwrap(), wav_before);
+    assert_eq!(fs::read(&out_ac3).unwrap(), ac3_before);
+    assert_eq!(fs::read(&out_solo).unwrap(), solo_before);
+}

@@ -99,6 +99,28 @@ fn conversion_profiles_editor_runs_a_movie_and_all_tabs_fit() {
     assert!(fs::read_to_string(src.with_extension("xml"))
         .unwrap()
         .contains("<name>Game start</name>"));
+
+    // Verify GUI Batch profiles editor also converts an audio-only WAV file end-to-end.
+    let wav = data.path.join("voice.wav");
+    let pcm: Vec<i32> = (0..4800 * 2)
+        .map(|i| ((i as f64 * 0.05).sin() * 10_000.0).round() as i32)
+        .collect();
+    crate::file_convert::write_wav(&wav, 48_000, 2, 16, &pcm).unwrap();
+    app.action("lib:edit:convert-src").unwrap();
+    app.input(wav.to_str().unwrap());
+    app.action("lib:convert-profile:goal:edit").unwrap();
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.lib.note.starts_with("Done") && app.lib.note.contains("Audio"),
+        "expected audio completion status, got: {}",
+        app.lib.note
+    );
+    assert!(wav.with_extension("mov").is_file());
 }
 
 #[derive(Default)]
@@ -398,6 +420,16 @@ impl App {
                         ))
                     } else if let Some(count) = r["converted"].as_u64() {
                         Ok(format!("{count} files converted"))
+                    } else if r["media_kind"].as_str() == Some("audio") {
+                        Ok(format!(
+                            "Audio {} Hz · {} ch · {}",
+                            r["audio_sample_rate"],
+                            r["audio_channels"],
+                            r["xml"]
+                                .as_str()
+                                .or_else(|| r["media"].as_str())
+                                .unwrap_or_default()
+                        ))
                     } else {
                         Ok(format!(
                             "{} frames · {}",

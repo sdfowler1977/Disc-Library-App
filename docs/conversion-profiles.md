@@ -1,6 +1,6 @@
 # Batch conversion and Premiere Pro ingest
 
-Open **Universal File & Audio Converter → Batch profiles**. Pick a file or folder, choose a goal under **Standard Auto**, and check the suggested output path. **Convert now** runs the same profile for every supported file in the selected folder. File processing is nonrecursive, in sorted path order. Each failed file has a separate error. Existing movies and companions are protected.
+Open **Universal File & Audio Converter → Batch profiles**. Pick a file or folder, choose a goal under **Standard Auto**, and check the suggested output path. **Convert now** runs the same profile for every supported video and audio file (`.mp4`, `.m4v`, `.mov`, `.mkv`, `.m2ts`, `.ts`, `.mts`, `.mpg`, `.mpeg`, `.vob`, `.m2v`, `.wav`, `.flac`, `.m4a`, `.ac3`) in the selected folder. Audio-only inputs convert through the profile engine into audio-only outputs in the profile container using the profile's audio codec, bit depth, sample rate, stem routing, timing offsets, and sidecar settings. File processing is nonrecursive, in sorted path order. When multiple inputs in a batch share the same stem across different extensions (such as `clip.mp4` and `clip.mkv`), deterministic collision-safe names (`clip-mp4.mov`, `clip-mkv.mov`) distinguish each output while still protecting any existing outputs on disk. Each failed file has a separate error. Existing movies and companions are protected.
 
 | Goal | Profile ID | Delivery |
 | --- | --- | --- |
