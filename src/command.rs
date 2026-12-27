@@ -533,14 +533,14 @@ pub fn cli(a: &[String]) -> R<String> {
      let out = raw_out;
      let video = crate::screen_capture::settings::video_settings(
          &settings,
-         crate::screen_capture::engine::EngineMode::Basic,
+         crate::screen_capture::engine::EngineMode::Standard,
          0,
          0,
          disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
      );
      let audio = crate::screen_capture::settings::audio_tracks(
          &settings,
-         crate::screen_capture::engine::EngineMode::Basic,
+         crate::screen_capture::engine::EngineMode::Standard,
      );
      let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
      let handle = crate::capture::start_capture_with_container(

@@ -1095,6 +1095,12 @@ fn the_operations_widget_carries_the_operation() {
         document["controls"]["stream_health"].is_object(),
         "merging master preserves stream_health in the operations widget"
     );
+    for master_control in ["timecode_slate", "legacy_intake", "radio_podcast"] {
+        assert!(
+            document["controls"][master_control].is_object(),
+            "merging master preserves {master_control} in the operations widget"
+        );
+    }
     assert_eq!(entry["label"], json!("Caption burn-in"));
     let actions = entry["actions"].as_array().unwrap();
     for action in [
@@ -1966,4 +1972,69 @@ fn production_studio_recording_burns_live_captions_through_packet_sink_onto_real
     // Cleanly stop the live caption session.
     let stopped = server.structured("caption_burn_in", json!({"action": "live_stop"}));
     assert_eq!(stopped["was_active"], json!(true));
+}
+
+#[test]
+fn burning_into_mp4_honors_low_requested_bitrate_without_silent_floor() {
+    let dir = scratch("low-bitrate-mp4-burn");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+    let output_low = dir.join("burned_24kbps.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": output_low.to_str().unwrap(),
+            "fill_color": "#FFFFFF",
+            "position": "bottom",
+            "font_size": 14,
+            "bitrate_kbps": 24,
+        }),
+    );
+    assert_eq!(receipt["action"], json!("burn"));
+    assert_eq!(receipt["output_format"], json!("mp4"));
+    assert_eq!(receipt["burned"], json!(true));
+    assert_eq!(receipt["video_samples"], json!(VIDEO_FRAMES as u64));
+    assert_eq!(receipt["sha256"], sha256_hex(&fs::read(&output_low).unwrap()));
+
+    let tracks = mp4::read_tracks(&output_low).expect("low-bitrate burned MP4 reads back");
+    let video_track = tracks.iter().find(|t| t.is_video()).expect("video track");
+    assert_eq!(video_track.width, VIDEO_WIDTH);
+    assert_eq!(video_track.height, VIDEO_HEIGHT);
+    assert_eq!(video_track.sizes.len(), VIDEO_FRAMES);
+    assert!(
+        tracks.iter().any(|t| t.is_audio()),
+        "low-bitrate burned MP4 preserves source audio track"
+    );
+
+    let mut mp4_file = fs::File::open(&output_low).unwrap();
+    let mut decoder = h264::BaselineH264Decoder::from_avcc(&video_track.avcc_record)
+        .expect("low-bitrate burned H.264 decoder initializes");
+    let mut bright_frame0 = 0usize;
+    let mut bright_frame25 = 0usize;
+    for idx in 0..=25 {
+        let sample = mp4::read_sample(&mut mp4_file, video_track, idx).unwrap();
+        let decoded = decoder.decode_avcc_sample(&sample).unwrap();
+        if idx == 0 || idx == 25 {
+            let mut count = 0usize;
+            for row in 60..decoded.height {
+                for col in 0..decoded.width {
+                    if decoded.y[row * decoded.width + col] >= 180 {
+                        count += 1;
+                    }
+                }
+            }
+            if idx == 0 {
+                bright_frame0 = count;
+            } else {
+                bright_frame25 = count;
+            }
+        }
+    }
+    assert!(
+        bright_frame25 > bright_frame0 + 10,
+        "low-bitrate burned MP4 frame at 1000 ms must carry burned caption pixels (frame0={bright_frame0}, frame25={bright_frame25})"
+    );
 }

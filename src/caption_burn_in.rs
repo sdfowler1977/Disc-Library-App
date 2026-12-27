@@ -2018,6 +2018,26 @@ fn burn_movie(
     })
 }
 
+fn burn_mp4_encoder_config(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: Option<u32>,
+    total_bytes: u64,
+    total_frames: usize,
+) -> crate::media_pipeline::h264::H264EncoderConfig {
+    let target_bitrate = bitrate_kbps.unwrap_or_else(|| {
+        let secs = (total_frames as f64 / f64::from(fps.max(1))).max(0.1);
+        (((total_bytes as f64 * 8.0) / secs / 1000.0).round() as u32).max(1_000)
+    });
+    crate::media_pipeline::h264::H264EncoderConfig::new(
+        width as usize,
+        height as usize,
+        fps,
+        target_bitrate,
+    )
+}
+
 /// Burn captions into every decoded frame of a recording, encode to H.264 MP4
 /// using the product's in-house encoder, carry supported source audio tracks
 /// through unchanged, and optionally embed the MP4 `sbtl`/`tx3g` timed-text
@@ -2036,7 +2056,7 @@ fn burn_mp4(
     }
     use crate::legacy_footage::hevc::dec::HvccStreamDecoder;
     use crate::media_pipeline::color;
-    use crate::media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+    use crate::media_pipeline::h264::{BaselineH264Decoder, RealH264Encoder};
     use crate::media_pipeline::mp4;
 
     let tracks = mp4::read_tracks(video_path)?;
@@ -2059,11 +2079,8 @@ fn burn_mp4(
     if total_frames == 0 {
         return Err("The video carries no frames".into());
     }
-    let target_bitrate = bitrate_kbps.unwrap_or_else(|| {
-        let total_bytes: u64 = video_track.sizes.iter().map(|&s| u64::from(s)).sum();
-        let secs = (total_frames as f64 / f64::from(fps)).max(0.1);
-        (((total_bytes as f64 * 8.0) / secs / 1000.0).round() as u32).max(1_000)
-    });
+    let total_bytes: u64 = video_track.sizes.iter().map(|&s| u64::from(s)).sum();
+    let enc_cfg = burn_mp4_encoder_config(width, height, fps, bitrate_kbps, total_bytes, total_frames);
 
     let mut avc = None;
     let mut hevc = None;
@@ -2097,7 +2114,6 @@ fn burn_mp4(
     order.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
 
     let topology = crate::media_pipeline::active_topology(yolo);
-    let enc_cfg = H264EncoderConfig::new(width as usize, height as usize, fps, target_bitrate.max(64));
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
 
     let tags = crate::media_pipeline::MediaTags::default();
@@ -5522,5 +5538,18 @@ mod tests {
         assert!(vtt.contains("ON AIR"), "VTT sidecar must contain ON AIR: {vtt}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_mp4_encoder_config_passes_requested_bitrate_through_without_floor() {
+        for requested in [0u32, 1, 16, 24, 32, 48, 63, 64, 800, 12_000] {
+            let cfg = burn_mp4_encoder_config(320, 180, 25, Some(requested), 50_000, 25);
+            assert_eq!(
+                cfg.bitrate_kbps, requested,
+                "requested bitrate_kbps={requested} must pass through unchanged"
+            );
+        }
+        let auto = burn_mp4_encoder_config(320, 180, 25, None, 250_000, 25);
+        assert_eq!(auto.bitrate_kbps, 2_000);
     }
 }
