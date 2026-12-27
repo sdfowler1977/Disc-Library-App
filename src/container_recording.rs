@@ -227,7 +227,7 @@ impl RecordingVideoCodec {
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, prores_4444, prores_4444_xq, ffv1, or mjpeg)"
             )),
         }
     }
@@ -8221,6 +8221,8 @@ impl MatroskaWriter {
                 b"apco" => b"ProRes 422 Proxy".as_slice(),
                 b"apcs" => b"ProRes 422 LT".as_slice(),
                 b"apch" => b"ProRes 422 HQ".as_slice(),
+                b"ap4h" => b"ProRes 4444".as_slice(),
+                b"ap4x" => b"ProRes 4444 XQ".as_slice(),
                 _ => b"ProRes 422".as_slice(),
             };
             name[0] = label.len() as u8;

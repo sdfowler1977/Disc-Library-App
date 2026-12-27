@@ -101,6 +101,50 @@ impl ProResProfile {
     }
 }
 
+/// Map a mezzanine ProRes profile onto the unified SMPTE RDD 36 codec profile.
+fn unified_prores_profile(
+    profile: ProResProfile,
+) -> crate::media_pipeline::prores::ProResProfile {
+    use crate::media_pipeline::prores::ProResProfile as Unified;
+    match profile {
+        ProResProfile::Proxy => Unified::Proxy,
+        ProResProfile::Lt => Unified::Lt,
+        ProResProfile::Standard => Unified::Standard,
+        ProResProfile::Hq => Unified::Hq,
+        ProResProfile::Yuv4444 => Unified::Yuv4444,
+        ProResProfile::Yuv4444Xq => Unified::Yuv4444Xq,
+    }
+}
+
+/// Build the unified SMPTE RDD 36 encoder for a mezzanine profile, colour
+/// description and quality tier.
+fn unified_prores_encoder(
+    width: usize,
+    height: usize,
+    profile: ProResProfile,
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+) -> crate::media_pipeline::prores::ProResEncoder {
+    crate::media_pipeline::prores::ProResEncoder::new(
+        width,
+        height,
+        unified_prores_profile(profile),
+    )
+    .with_quality(profile.default_qscale())
+    .with_color(crate::media_pipeline::prores::ProResColorInfo {
+        primaries,
+        transfer,
+        matrix,
+        interlace_mode: 0,
+    })
+}
+
+/// True when a picture can be coded by the unified macroblock-aligned codec.
+fn unified_codec_geometry_ok(width: usize, height: usize) -> bool {
+    width >= 16 && height >= 16 && width % 2 == 0 && height % 2 == 0
+}
+
 /// SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) profile selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnxProfile {
@@ -636,6 +680,13 @@ pub fn encode_prores_yuv420p(
         return Err("ProRes encoder received truncated chroma planes".into());
     }
 
+    // 4:4:4 profiles are coded by the unified SMPTE RDD 36 codec, which keeps
+    // chroma at full picture resolution and can carry a coded alpha plane.
+    if profile.is_444() && unified_codec_geometry_ok(width, height) {
+        return unified_prores_encoder(width, height, profile, primaries, transfer, matrix)
+            .encode_yuv420p_checked(y, u, v);
+    }
+
     // Upsample 8-bit 4:2:0 to 10-bit 4:2:2 (or 4:4:4 for ProRes 4444).
     let is_444 = profile.is_444();
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
@@ -682,6 +733,22 @@ pub fn encode_prores_rgba16(
 ) -> Result<Vec<u8>, String> {
     if rgba16.len() < width * height * 4 {
         return Err("ProRes encoder received truncated RGBA16 buffer".into());
+    }
+    // 4:4:4 profiles are coded by the unified SMPTE RDD 36 codec: full
+    // resolution chroma with a coded alpha plane beside the colour components.
+    if profile.is_444() && unified_codec_geometry_ok(width, height) {
+        let enc = unified_prores_encoder(width, height, profile, primaries, transfer, matrix);
+        return if has_alpha {
+            enc.encode_rgba16(rgba16)
+        } else {
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for i in 0..(width * height) {
+                rgb.push(rgba16[i * 4]);
+                rgb.push(rgba16[i * 4 + 1]);
+                rgb.push(rgba16[i * 4 + 2]);
+            }
+            enc.encode_rgb16(&rgb)
+        };
     }
     let is_444 = profile.is_444();
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
@@ -1033,6 +1100,64 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
     decode_prores_frame_within_budget(bytes, 0)
 }
 
+/// Decode one 4:4:4 mezzanine frame with the unified SMPTE RDD 36 codec.
+///
+/// The unified codec decodes luma, chroma and an optional coded alpha plane as
+/// 16-bit planes before the RGBA16 conversion, so the memory budget is checked
+/// against that footprint before anything is allocated.
+fn decode_prores_4444_unified(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("Mezzanine frame dimensions overflow")?;
+    let plane_bytes = pixels
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
+        .ok_or("Mezzanine 4:4:4 plane size overflow")?;
+    let rgba16_bytes = pixels
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
+        .ok_or("Mezzanine RGBA16 output size overflow")?;
+    let rgb8_bytes = pixels
+        .checked_mul(3)
+        .ok_or("Mezzanine RGB8 display buffer size overflow")?;
+    let needed = plane_bytes
+        .checked_add(rgba16_bytes)
+        .and_then(|v| v.checked_add(rgb8_bytes))
+        .and_then(|v| v.checked_add(resident_bytes))
+        .ok_or("Mezzanine decode total memory footprint overflow")?;
+    let budget = crate::memory_budget::shared_status();
+    if !budget.mode.is_yolo() && (needed as u64) > budget.headroom_system {
+        return Err(format!(
+            "Preview mezzanine decode needs {needed} bytes ({width}x{height}), exceeding the available memory budget ({} bytes in {} mode)",
+            budget.headroom_system,
+            budget.mode.label()
+        ));
+    }
+    let decoded = crate::media_pipeline::prores::decode_prores_frame(bytes)?;
+    let rgba16 = crate::media_pipeline::prores::decoded_to_rgba16(&decoded)?;
+    Ok(DecodedMezzanineFrame {
+        width: width as u32,
+        height: height as u32,
+        rgba16,
+        bit_depth: 12,
+        has_alpha: decoded.alpha10.is_some(),
+        codec: "prores_4444".to_owned(),
+        primaries: if primaries == 0 { 1 } else { primaries },
+        transfer: if transfer == 0 { 1 } else { transfer },
+        matrix: if matrix == 0 { 1 } else { matrix },
+        full_range: false,
+        interlaced: decoded.color.interlace_mode != 0,
+    })
+}
+
 /// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame into full 16-bit RGBA,
 /// accounting for `resident_bytes` already resident in memory against the active
 /// R16 Standard / Performance / YOLO memory ceiling before allocating decoded planes.
@@ -1067,6 +1192,27 @@ pub fn decode_prores_frame_within_budget(
     let matrix = hdr[16];
     let alpha_type = hdr[17] & 0x0F;
     let flags = hdr[19];
+
+    // Two layouts code a 4:4:4 frame. The unified SMPTE RDD 36 codec writes an
+    // 8-byte slice header for 4:4:4 and a 10-byte header for 4:4:4:4, while the
+    // earlier mezzanine writer wrote a 6-byte header and an 8-byte header
+    // carrying a raw 16-bit alpha payload. The slice header size names the
+    // layout, so a frame is only ever opened by the reader that wrote it.
+    if is_444 {
+        let unified_header = if alpha_type == 1 || alpha_type == 2 { 10 } else { 8 };
+        let layout = crate::media_pipeline::prores::first_slice_header_size(bytes);
+        if layout.is_none() || layout == Some(unified_header) {
+            return decode_prores_4444_unified(
+                bytes,
+                width,
+                height,
+                primaries,
+                transfer,
+                matrix,
+                resident_bytes,
+            );
+        }
+    }
 
     let mut qmat_luma = [4u8; 64];
     let mut qmat_chroma = [4u8; 64];
@@ -2128,9 +2274,24 @@ mod tests {
             encode_prores_rgba16(&rgba16, w, h, true, ProResProfile::Yuv4444, 1, 1, 1).unwrap();
         let dec_4444 = decode_prores_frame(&encoded_4444).unwrap();
         assert!(dec_4444.has_alpha);
-        assert_eq!(dec_4444.rgba16[0 * 4 + 3], 0);
-        assert_eq!(dec_4444.rgba16[10 * 4 + 3], 32_768);
-        assert_eq!(dec_4444.rgba16[20 * 4 + 3], 65_535);
+        // The alpha plane is a coded 10-bit plane, so every sample comes
+        // back within a few alpha codes of the source.
+        let alpha_at = |x: usize| i32::from(dec_4444.rgba16[x * 4 + 3]);
+        assert!(
+            (alpha_at(0) - 0).abs() <= 512,
+            "the uncovered column must stay near zero (got {})",
+            alpha_at(0)
+        );
+        assert!(
+            (alpha_at(10) - 32_768).abs() <= 512,
+            "the half-covered column must stay near half scale (got {})",
+            alpha_at(10)
+        );
+        assert!(
+            (alpha_at(20) - 65_535).abs() <= 512,
+            "the covered column must stay near full scale (got {})",
+            alpha_at(20)
+        );
     }
 
     #[test]

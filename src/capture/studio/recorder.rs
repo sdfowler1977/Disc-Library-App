@@ -6667,7 +6667,16 @@ fn open_recording(
     let codec_lc = settings.studio.video_codec.trim().to_ascii_lowercase();
     let needs_owned_codec = matches!(
         codec_lc.as_str(),
-        "av1" | "prores" | "prores_422" | "prores_hq" | "prores_422_hq" | "avc_intra" | "h264_intra" | "mjpeg"
+        "av1"
+            | "prores"
+            | "prores_422"
+            | "prores_hq"
+            | "prores_422_hq"
+            | "prores_4444"
+            | "prores_4444_xq"
+            | "avc_intra"
+            | "h264_intra"
+            | "mjpeg"
     );
     let multipass_enabled = registry
         .as_ref()

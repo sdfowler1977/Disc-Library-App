@@ -2903,7 +2903,14 @@ pub const TIMECODE_SLATE_BACKGROUNDS: [&str; 3] = ["black", "white", "grey"];
 pub const TIMECODE_SLATE_OUTPUT_DEPTHS: [&str; 5] = ["source", "8", "10", "12", "16"];
 
 /// The output video codecs the timecode burn-in supports.
-pub const TIMECODE_SLATE_CODECS: [&str; 4] = ["auto", "h264", "prores", "png"];
+pub const TIMECODE_SLATE_CODECS: [&str; 6] = [
+    "auto",
+    "h264",
+    "prores",
+    "prores_4444",
+    "prores_4444_xq",
+    "png",
+];
 
 /// The H.264 video rate-control modes the timecode burn-in supports.
 pub const TIMECODE_SLATE_RATE_CONTROLS: [&str; 5] = ["auto", "crf", "cqp", "vbr", "cbr"];
@@ -6026,6 +6033,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_422_hq",
                 "prores_hq",
                 "prores_4444",
+                "prores_4444_xq",
                 "dnxhr_lb",
                 "dnxhr_sq",
                 "dnxhr_hq",
