@@ -64,7 +64,7 @@ fn idct_1d(src: &[i32], dst: &mut [i16], n: usize, shift: i32) {
 /// For 8-bit HEVC:
 /// - Vertical 1D pass shifts right by 7 (`+ 64`).
 /// - Horizontal 1D pass shifts right by `20 - 8 = 12` (`+ 2048`).
-pub(super) fn inverse_transform_2d(
+pub fn inverse_transform_2d(
     coeffs: &mut [i16],
     log2_size: usize,
     use_dst4: bool,
@@ -139,7 +139,7 @@ pub(super) fn inverse_transform_2d(
 /// Build reference arrays (`top[0..2*n]`, `left[0..2*n]`, `top_left`) and predict an `n x n`
 /// block into `plane` at `(x0, y0)` with stride `stride`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn intra_predict_block(
+pub fn intra_predict_block(
     plane: &mut [u8],
     stride: usize,
     pic_w: usize,
@@ -410,7 +410,7 @@ fn fetch_clamped(plane: &[u8], w: usize, h: usize, x: i32, y: i32) -> i32 {
 /// Interpolate a `bw x bh` luma block at quarter-pel motion vector `(mv_x, mv_y)` into
 /// 14-bit unsigned-scaled intermediate buffer `dst` (row stride = `bw`, scale = 64x).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn mc_luma_pred(
+pub fn mc_luma_pred(
     ref_y: &[u8],
     pic_w: usize,
     pic_h: usize,
@@ -506,7 +506,7 @@ pub(super) fn mc_luma_pred(
 /// Interpolate a `bw x bh` chroma block at eighth-pel motion vector `(mv_x, mv_y)` (in luma
 /// quarter-pel units -> 1/8 chroma pel units for 4:2:0) into 14-bit intermediate buffer `dst`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn mc_chroma_pred(
+pub fn mc_chroma_pred(
     ref_c: &[u8],
     cw: usize,
     ch: usize,
@@ -592,7 +592,7 @@ pub(super) fn mc_chroma_pred(
 
 /// Write uni-predicted inter samples (with optional explicit weighting) into `dst`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_uni_pred(
+pub fn write_uni_pred(
     dst: &mut [u8],
     stride: usize,
     x0: usize,
@@ -639,7 +639,7 @@ pub(super) fn write_uni_pred(
 
 /// Write bi-predicted inter samples (with optional explicit weighting) into `dst`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_bi_pred(
+pub fn write_bi_pred(
     dst: &mut [u8],
     stride: usize,
     x0: usize,
@@ -701,23 +701,23 @@ pub(super) fn write_bi_pred(
 
 /// Per-4x4-block metadata needed by the deblocking filter.
 #[derive(Clone, Copy, Default)]
-pub(super) struct DeblockBlockInfo {
-    pub(super) is_intra: bool,
-    pub(super) cbf_luma: bool,
-    pub(super) qp_y: i8,
-    pub(super) bypass_lf: bool,
-    pub(super) pred_l0: bool,
-    pub(super) pred_l1: bool,
-    pub(super) poc_l0: i32,
-    pub(super) poc_l1: i32,
-    pub(super) mv_l0: [i16; 2],
-    pub(super) mv_l1: [i16; 2],
-    pub(super) slice_addr: u32,
-    pub(super) tile_id: u16,
-    pub(super) deblock_disabled: bool,
-    pub(super) beta_off_div2: i8,
-    pub(super) tc_off_div2: i8,
-    pub(super) lf_across_slices: bool,
+pub struct DeblockBlockInfo {
+    pub is_intra: bool,
+    pub cbf_luma: bool,
+    pub qp_y: i8,
+    pub bypass_lf: bool,
+    pub pred_l0: bool,
+    pub pred_l1: bool,
+    pub poc_l0: i32,
+    pub poc_l1: i32,
+    pub mv_l0: [i16; 2],
+    pub mv_l1: [i16; 2],
+    pub slice_addr: u32,
+    pub tile_id: u16,
+    pub deblock_disabled: bool,
+    pub beta_off_div2: i8,
+    pub tc_off_div2: i8,
+    pub lf_across_slices: bool,
 }
 
 fn compute_bs(p: &DeblockBlockInfo, q: &DeblockBlockInfo, is_tu_edge: bool) -> u8 {
@@ -914,7 +914,7 @@ fn filter_chroma_edge_2(
 
 /// Apply HEVC in-loop deblocking filter (vertical edges then horizontal edges on the 8x8 grid).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn deblock_picture(
+pub fn deblock_picture(
     sps: &HevcSps,
     pps: &HevcPps,
     y_plane: &mut [u8],
@@ -1076,16 +1076,16 @@ pub(super) fn deblock_picture(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct SaoCompParams {
-    pub(super) type_idx: u8, // 0=off, 1=BO, 2=EO
-    pub(super) band_pos: u8,
-    pub(super) eo_class: u8,
-    pub(super) offsets: [i8; 4], // signed offsets for indices 0..4
+pub struct SaoCompParams {
+    pub type_idx: u8, // 0=off, 1=BO, 2=EO
+    pub band_pos: u8,
+    pub eo_class: u8,
+    pub offsets: [i8; 4], // signed offsets for indices 0..4
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct CtuSaoParams {
-    pub(super) comp: [SaoCompParams; 3],
+pub struct CtuSaoParams {
+    pub comp: [SaoCompParams; 3],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1173,7 +1173,7 @@ fn apply_sao_ctb_plane(
     }
 }
 
-pub(super) fn apply_sao_picture(
+pub fn apply_sao_picture(
     sps: &HevcSps,
     y_plane: &mut [u8],
     u_plane: &mut [u8],

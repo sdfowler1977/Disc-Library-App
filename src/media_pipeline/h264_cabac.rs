@@ -491,6 +491,24 @@ impl CabacEncoder {
         self.out
     }
 
+    /// Complete the arithmetic-coded stream so the emitted bytes stand alone.
+    ///
+    /// A decoder stops reading at the last meaningful bin of the slice, so the
+    /// value of the padding is free. This emits the settled bits of the
+    /// encoder interval and finishes the partial byte, leaving a byte-aligned
+    /// tail that a following decoder never has to read past.
+    pub fn flush(&mut self) {
+        self.put_bit(((self.low >> 9) & 1) as u8);
+        self.write_raw_bit(((self.low >> 8) & 1) as u8);
+        while self.bits_outstanding > 0 {
+            self.write_raw_bit(0);
+            self.bits_outstanding -= 1;
+        }
+        while self.cur_bits != 0 {
+            self.write_raw_bit(0);
+        }
+    }
+
     #[inline]
     pub fn bit_count(&self) -> usize {
         self.out.len() * 8 + usize::from(self.cur_bits) + self.bits_outstanding as usize

@@ -54,6 +54,8 @@ pub mod media_pipeline {
     pub mod analysis;
     #[path = "audio_sync.rs"]
     pub mod audio_sync;
+    #[path = "av1.rs"]
+    pub mod av1;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -70,7 +72,8 @@ pub mod media_pipeline {
     pub mod h264_cabac;
     #[path = "h264_deblock.rs"]
     pub mod h264_deblock;
-    pub use crate::hevc_root::hevc;
+    #[path = "hevc.rs"]
+    pub mod hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
     #[path = "metadata.rs"]
@@ -107,6 +110,8 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vp9.rs"]
+    pub mod vp9;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};

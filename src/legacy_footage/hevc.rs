@@ -11,6 +11,16 @@ mod dsp;
 mod syntax;
 mod tables;
 
+// The in-process software HEVC encoder in `media_pipeline::hevc` is authored
+// against this decoder's own DSP and tables so the encoder's reconstruction is
+// bit-identical to the decoder's. These re-exports are that seam.
+pub use dsp::{intra_predict_block, inverse_transform_2d};
+pub use tables::{
+    ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y,
+    DIAG_SCAN_4X4_X, DIAG_SCAN_4X4_Y, HORIZ_SCAN_2X2_X, HORIZ_SCAN_2X2_Y, HORIZ_SCAN_4X4_X,
+    HORIZ_SCAN_4X4_Y, HEVC_CONTEXT_COUNT, IDCT_MATRIX_32, LEVEL_SCALE, SIG_CTX_MAP,
+};
+
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,

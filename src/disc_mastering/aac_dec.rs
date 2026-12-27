@@ -6,7 +6,8 @@
 //! decoded audio with zero frame drops and bounded O(DPB) streaming memory.
 
 use super::cdda::DecodedPcm;
-use crate::media_pipeline::{aac_lc, ac3, h264, hevc, mp2, mp4};
+use crate::hevc_root::hevc;
+use crate::media_pipeline::{aac_lc, ac3, h264, mp2, mp4};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
