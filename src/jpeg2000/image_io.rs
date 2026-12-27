@@ -4,8 +4,10 @@
 //! - PGM (`P5`): 1-component grayscale, 1..=16 bit precision.
 //! - PPM (`P6`): 3-component RGB, 1..=16 bit precision.
 //! - PAM (`P7`): arbitrary component counts (1, 2, 3, 4, N), alpha, 1..=16 bit precision.
-//! - PNG: 8-bit & 16-bit Grayscale, Grayscale+Alpha, RGB, RGBA (metadata-free
-//!   write via stored-zlib; full RFC 1951 inflate + scanline unfiltering on read).
+//! - PNG: Grayscale (1/2/4/8/16-bit), Grayscale+Alpha (8/16-bit), RGB (8/16-bit),
+//!   RGBA (8/16-bit), and Indexed-color (color type 3, 1/2/4/8-bit) including
+//!   `PLTE` + `tRNS` palette transparency (metadata-free write via stored-zlib;
+//!   full RFC 1951 inflate + scanline unfiltering on read).
 
 use std::fs;
 use std::path::Path;
@@ -72,21 +74,29 @@ pub fn write_image_file(path: &Path, image: &J2kImage) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sample_at(comp: &Component, x: usize, y: usize) -> i32 {
+fn sample_at(comp: &Component, x: usize, y: usize) -> i64 {
     let cx = (x / comp.xrsiz).min(comp.width.saturating_sub(1));
     let cy = (y / comp.yrsiz).min(comp.height.saturating_sub(1));
     comp.samples[cy * comp.width + cx]
 }
 
 #[inline]
-fn to_unsigned_u16(val: i32, bit_depth: u8, signed: bool) -> u16 {
+fn to_unsigned_u16(val: i64, bit_depth: u8, signed: bool) -> u16 {
+    let bd = bit_depth.clamp(1, 38);
     let shifted = if signed {
-        val + (1i32 << (bit_depth.saturating_sub(1)))
+        val.saturating_add(1i64 << (bd - 1))
     } else {
         val
     };
-    let max_v = ((1u32 << bit_depth) - 1) as i32;
-    shifted.clamp(0, max_v) as u16
+    let max_v = (1i64 << bd) - 1;
+    let clamped = shifted.clamp(0, max_v) as u64;
+    if bd <= 16 {
+        clamped as u16
+    } else {
+        // Rescale >16-bit samples smoothly into 16-bit raster output without overflow.
+        let max_u = max_v as u128;
+        ((clamped as u128 * 65535u128 + (max_u / 2)) / max_u) as u16
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,14 +164,14 @@ fn decode_pnm(data: &[u8]) -> Result<J2kImage, String> {
         ));
     }
     let payload = &data[pos..pos + expected];
-    let mut planes = vec![vec![0i32; w * h]; nc];
+    let mut planes = vec![vec![0i64; w * h]; nc];
     for i in 0..(w * h) {
         for c in 0..nc {
             let off = (i * nc + c) * bytes_per_sample;
             let v = if bytes_per_sample == 1 {
-                payload[off] as i32
+                payload[off] as i64
             } else {
-                u16::from_be_bytes([payload[off], payload[off + 1]]) as i32
+                u16::from_be_bytes([payload[off], payload[off + 1]]) as i64
             };
             planes[c][i] = v;
         }
@@ -198,7 +208,7 @@ pub fn encode_ppm(image: &J2kImage) -> Result<Vec<u8>, String> {
     }
     let bd = image.components[..3]
         .iter()
-        .map(|c| c.bit_depth)
+        .map(|c| c.bit_depth.min(16))
         .max()
         .unwrap_or(8);
     let maxval = (1u32 << bd) - 1;
@@ -226,7 +236,7 @@ pub fn encode_pgm(image: &J2kImage) -> Result<Vec<u8>, String> {
         return Err("image has no components".into());
     }
     let comp = &image.components[0];
-    let maxval = (1u32 << comp.bit_depth) - 1;
+    let maxval = (1u32 << comp.bit_depth.min(16)) - 1;
     let two_bytes = maxval > 255;
     let mut out = format!("P5\n{} {}\n{}\n", image.width, image.height, maxval).into_bytes();
     out.reserve(image.width * image.height * if two_bytes { 2 } else { 1 });
@@ -297,14 +307,14 @@ fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
         return Err("truncated PAM payload".into());
     }
     let payload = &data[pos..pos + expected];
-    let mut planes = vec![vec![0i32; w * h]; depth];
+    let mut planes = vec![vec![0i64; w * h]; depth];
     for i in 0..(w * h) {
         for c in 0..depth {
             let off = (i * depth + c) * bps;
             planes[c][i] = if bps == 1 {
-                payload[off] as i32
+                payload[off] as i64
             } else {
-                u16::from_be_bytes([payload[off], payload[off + 1]]) as i32
+                u16::from_be_bytes([payload[off], payload[off + 1]]) as i64
             };
         }
     }
@@ -350,7 +360,7 @@ pub fn encode_pam(image: &J2kImage) -> Result<Vec<u8>, String> {
     if nc == 0 {
         return Err("image has no components".into());
     }
-    let bd = image.max_bit_depth();
+    let bd = image.max_bit_depth().min(16);
     let maxval = (1u32 << bd) - 1;
     let bps = if maxval > 255 { 2usize } else { 1usize };
     let tupltype = match (nc, image.has_alpha()) {
@@ -451,7 +461,7 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
             ))
         }
     };
-    let max_bd = image.max_bit_depth();
+    let max_bd = image.max_bit_depth().min(16);
     let png_depth: u8 = if max_bd > 8 { 16 } else { 8 };
     let bps = (png_depth / 8) as usize;
     let mut raw = Vec::with_capacity(image.height * (1 + image.width * nc * bps));
@@ -460,16 +470,17 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
         for x in 0..image.width {
             for comp in &image.components {
                 let v = to_unsigned_u16(sample_at(comp, x, y), comp.bit_depth, comp.signed);
+                let eff_bd = comp.bit_depth.min(16);
                 if png_depth == 8 {
-                    let scaled = if comp.bit_depth < 8 {
-                        ((v as u32 * 255) / ((1u32 << comp.bit_depth) - 1)) as u8
+                    let scaled = if eff_bd < 8 {
+                        ((v as u32 * 255) / ((1u32 << eff_bd) - 1)) as u8
                     } else {
                         v as u8
                     };
                     raw.push(scaled);
                 } else {
                     // Store exact value in 16-bit big-endian (left-shifted if < 16 with sBIT)
-                    let shift = 16 - comp.bit_depth;
+                    let shift = 16 - eff_bd;
                     let scaled = v << shift;
                     raw.extend_from_slice(&scaled.to_be_bytes());
                 }
@@ -483,8 +494,8 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
     ihdr.extend_from_slice(&(image.height as u32).to_be_bytes());
     ihdr.extend_from_slice(&[png_depth, color_type, 0, 0, 0]);
     push_png_chunk(&mut out, b"IHDR", &ihdr);
-    if image.components.iter().any(|c| c.bit_depth != png_depth) {
-        let sbit: Vec<u8> = image.components.iter().map(|c| c.bit_depth).collect();
+    if image.components.iter().any(|c| c.bit_depth.min(16) != png_depth) {
+        let sbit: Vec<u8> = image.components.iter().map(|c| c.bit_depth.min(16)).collect();
         push_png_chunk(&mut out, b"sBIT", &sbit);
     }
     push_png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
@@ -492,7 +503,9 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Decodes a non-interlaced 8-bit or 16-bit PNG (Gray, GrayAlpha, RGB, RGBA).
+/// Decodes a non-interlaced PNG (Grayscale 1/2/4/8/16-bit, GrayAlpha 8/16-bit,
+/// RGB 8/16-bit, RGBA 8/16-bit, and Indexed color type 3 1/2/4/8-bit including
+/// `PLTE` + `tRNS` palette transparency).
 pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("invalid PNG signature".into());
@@ -503,6 +516,8 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
     let mut bit_depth = 0u8;
     let mut color_type = 0u8;
     let mut sbit: Vec<u8> = Vec::new();
+    let mut plte: Option<Vec<u8>> = None;
+    let mut trns: Option<Vec<u8>> = None;
     let mut idat = Vec::new();
 
     while pos + 12 <= data.len() {
@@ -526,6 +541,8 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
                     return Err("interlaced PNG input is not supported".into());
                 }
             }
+            b"PLTE" => plte = Some(body.to_vec()),
+            b"tRNS" => trns = Some(body.to_vec()),
             b"sBIT" => sbit = body.to_vec(),
             b"IDAT" => idat.extend_from_slice(body),
             b"IEND" => break,
@@ -534,65 +551,202 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
         pos += 12 + len;
     }
 
-    if w == 0 || h == 0 || (bit_depth != 8 && bit_depth != 16) {
-        return Err(format!("unsupported PNG dimensions or bit depth {bit_depth}"));
+    if w == 0 || h == 0 {
+        return Err("invalid PNG dimensions (zero width or height)".into());
     }
-    let nc = match color_type {
+
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        4 => matches!(bit_depth, 8 | 16),
+        6 => matches!(bit_depth, 8 | 16),
+        _ => return Err(format!("unsupported PNG color type {color_type}")),
+    };
+    if !valid_depth {
+        return Err(format!(
+            "unsupported PNG bit depth {bit_depth} for color type {color_type}"
+        ));
+    }
+
+    let raw = inflate_zlib(&idat)?;
+
+    // Color type 3: Indexed-color (1, 2, 4, or 8-bit palette indices + optional tRNS alpha).
+    if color_type == 3 {
+        let palette = plte.ok_or("indexed PNG (color type 3) is missing required PLTE chunk")?;
+        if palette.is_empty() || palette.len() % 3 != 0 || palette.len() > 256 * 3 {
+            return Err(format!(
+                "invalid PNG PLTE chunk length {} (must be a non-zero multiple of 3 up to 768)",
+                palette.len()
+            ));
+        }
+        let num_entries = palette.len() / 3;
+        if let Some(ref alpha_table) = trns {
+            if alpha_table.len() > num_entries {
+                return Err(format!(
+                    "PNG tRNS chunk length {} exceeds PLTE entry count {num_entries}",
+                    alpha_table.len()
+                ));
+            }
+        }
+        let bpp = 1usize;
+        let row_bytes = (w * bit_depth as usize).div_ceil(8);
+        if raw.len() < h * (1 + row_bytes) {
+            return Err("truncated decompressed indexed PNG scanlines".into());
+        }
+        let has_alpha = trns.is_some();
+        let nc = if has_alpha { 4usize } else { 3usize };
+        let mut prev = vec![0u8; row_bytes];
+        let mut cur = vec![0u8; row_bytes];
+        let mut planes = vec![vec![0i64; w * h]; nc];
+
+        for y in 0..h {
+            let ftype = raw[y * (1 + row_bytes)];
+            let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
+            unfilter_png_row(ftype, src, &prev, &mut cur, bpp)?;
+            for x in 0..w {
+                let idx = match bit_depth {
+                    8 => cur[x] as usize,
+                    4 => ((cur[x / 2] >> (4 * (1 - (x & 1)))) & 0x0F) as usize,
+                    2 => ((cur[x / 4] >> (2 * (3 - (x & 3)))) & 0x03) as usize,
+                    1 => ((cur[x / 8] >> (7 - (x & 7))) & 0x01) as usize,
+                    _ => unreachable!(),
+                };
+                if idx >= num_entries {
+                    return Err(format!(
+                        "indexed PNG pixel ({x},{y}) references palette entry {idx}, but PLTE has {num_entries}"
+                    ));
+                }
+                let p_off = idx * 3;
+                planes[0][y * w + x] = palette[p_off] as i64;
+                planes[1][y * w + x] = palette[p_off + 1] as i64;
+                planes[2][y * w + x] = palette[p_off + 2] as i64;
+                if let Some(ref alpha_table) = trns {
+                    planes[3][y * w + x] = alpha_table.get(idx).copied().unwrap_or(255) as i64;
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+
+        let components = planes
+            .into_iter()
+            .enumerate()
+            .map(|(i, samples)| Component {
+                width: w,
+                height: h,
+                bit_depth: 8,
+                signed: false,
+                xrsiz: 1,
+                yrsiz: 1,
+                role: if has_alpha && i == 3 {
+                    ChannelRole::Alpha
+                } else {
+                    ChannelRole::Color((i + 1) as u16)
+                },
+                samples,
+            })
+            .collect();
+        return Ok(J2kImage {
+            width: w,
+            height: h,
+            components,
+            color_space: ColorSpace::Srgb,
+        });
+    }
+
+    let raw_nc = match color_type {
         0 => 1usize,
         2 => 3usize,
         4 => 2usize,
         6 => 4usize,
-        _ => return Err(format!("unsupported PNG color type {color_type}")),
+        _ => unreachable!(),
     };
-    let raw = inflate_zlib(&idat)?;
-    let bps = (bit_depth / 8) as usize;
-    let bpp = nc * bps;
-    let row_bytes = w * bpp;
+    let bits_per_pixel = raw_nc * (bit_depth as usize);
+    let bpp = bits_per_pixel.div_ceil(8).max(1);
+    let row_bytes = (w * bits_per_pixel).div_ceil(8);
     if raw.len() < h * (1 + row_bytes) {
         return Err("truncated decompressed PNG scanlines".into());
     }
 
+    // Optional single-color transparency (tRNS) on Grayscale (0) or RGB (2).
+    let gray_trns_key: Option<i64> = if color_type == 0 {
+        trns.as_ref()
+            .filter(|t| t.len() >= 2)
+            .map(|t| u16::from_be_bytes([t[0], t[1]]) as i64)
+    } else {
+        None
+    };
+    let rgb_trns_key: Option<[i64; 3]> = if color_type == 2 {
+        trns.as_ref().filter(|t| t.len() >= 6).map(|t| {
+            [
+                u16::from_be_bytes([t[0], t[1]]) as i64,
+                u16::from_be_bytes([t[2], t[3]]) as i64,
+                u16::from_be_bytes([t[4], t[5]]) as i64,
+            ]
+        })
+    } else {
+        None
+    };
+    let synth_alpha = gray_trns_key.is_some() || rgb_trns_key.is_some();
+    let out_nc = raw_nc + usize::from(synth_alpha);
+
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
-    let mut planes = vec![vec![0i32; w * h]; nc];
+    let mut planes = vec![vec![0i64; w * h]; out_nc];
+    let max_sample = (1i64 << bit_depth) - 1;
 
     for y in 0..h {
         let ftype = raw[y * (1 + row_bytes)];
         let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
-        for i in 0..row_bytes {
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            cur[i] = match ftype {
-                0 => src[i],
-                1 => src[i].wrapping_add(a),
-                2 => src[i].wrapping_add(b),
-                3 => src[i].wrapping_add((((a as u16) + (b as u16)) / 2) as u8),
-                4 => src[i].wrapping_add(paeth(a, b, c)),
-                _ => return Err(format!("invalid PNG filter type {ftype}")),
-            };
-        }
-        for x in 0..w {
-            for c in 0..nc {
-                let off = x * bpp + c * bps;
-                let mut v = if bps == 1 {
-                    cur[off] as i32
-                } else {
-                    u16::from_be_bytes([cur[off], cur[off + 1]]) as i32
+        unfilter_png_row(ftype, src, &prev, &mut cur, bpp)?;
+        if bit_depth < 8 {
+            // Sub-byte grayscale (color type 0, bit_depth 1/2/4).
+            for x in 0..w {
+                let raw_v = match bit_depth {
+                    4 => ((cur[x / 2] >> (4 * (1 - (x & 1)))) & 0x0F) as i64,
+                    2 => ((cur[x / 4] >> (2 * (3 - (x & 3)))) & 0x03) as i64,
+                    1 => ((cur[x / 8] >> (7 - (x & 7))) & 0x01) as i64,
+                    _ => unreachable!(),
                 };
-                if let Some(&sb) = sbit.get(c) {
-                    if sb > 0 && sb < bit_depth {
-                        v >>= bit_depth - sb;
-                    }
+                planes[0][y * w + x] = raw_v;
+                if let Some(key) = gray_trns_key {
+                    planes[1][y * w + x] = if raw_v == key { 0 } else { max_sample };
                 }
-                planes[c][y * w + x] = v;
+            }
+        } else {
+            let bps = (bit_depth / 8) as usize;
+            for x in 0..w {
+                let mut rgb_raw = [0i64; 3];
+                for c in 0..raw_nc {
+                    let off = x * bpp + c * bps;
+                    let raw_v = if bps == 1 {
+                        cur[off] as i64
+                    } else {
+                        u16::from_be_bytes([cur[off], cur[off + 1]]) as i64
+                    };
+                    if c < 3 {
+                        rgb_raw[c] = raw_v;
+                    }
+                    let mut v = raw_v;
+                    if let Some(&sb) = sbit.get(c) {
+                        if sb > 0 && sb < bit_depth {
+                            v >>= bit_depth - sb;
+                        }
+                    }
+                    planes[c][y * w + x] = v;
+                }
+                if let Some(key) = gray_trns_key {
+                    planes[1][y * w + x] = if rgb_raw[0] == key { 0 } else { max_sample };
+                } else if let Some(key) = rgb_trns_key {
+                    planes[3][y * w + x] = if rgb_raw == key { 0 } else { max_sample };
+                }
             }
         }
         std::mem::swap(&mut prev, &mut cur);
     }
 
-    let has_alpha = color_type == 4 || color_type == 6;
-    let color_space = if nc <= 2 {
+    let has_alpha = color_type == 4 || color_type == 6 || synth_alpha;
+    let color_space = if out_nc <= 2 {
         ColorSpace::Grayscale
     } else {
         ColorSpace::Srgb
@@ -601,12 +755,15 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
         .into_iter()
         .enumerate()
         .map(|(i, samples)| {
-            let bd = sbit
-                .get(i)
-                .copied()
-                .filter(|&b| b > 0 && b <= bit_depth)
-                .unwrap_or(bit_depth);
-            let role = if has_alpha && i + 1 == nc {
+            let bd = if synth_alpha && i + 1 == out_nc {
+                bit_depth
+            } else {
+                sbit.get(i)
+                    .copied()
+                    .filter(|&b| b > 0 && b <= bit_depth)
+                    .unwrap_or(bit_depth)
+            };
+            let role = if has_alpha && i + 1 == out_nc {
                 ChannelRole::Alpha
             } else {
                 ChannelRole::Color((i + 1) as u16)
@@ -630,6 +787,29 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
         components,
         color_space,
     })
+}
+
+fn unfilter_png_row(
+    ftype: u8,
+    src: &[u8],
+    prev: &[u8],
+    cur: &mut [u8],
+    bpp: usize,
+) -> Result<(), String> {
+    for i in 0..src.len() {
+        let a = if i >= bpp { cur[i - bpp] } else { 0 };
+        let b = prev[i];
+        let c = if i >= bpp { prev[i - bpp] } else { 0 };
+        cur[i] = match ftype {
+            0 => src[i],
+            1 => src[i].wrapping_add(a),
+            2 => src[i].wrapping_add(b),
+            3 => src[i].wrapping_add((((a as u16) + (b as u16)) / 2) as u8),
+            4 => src[i].wrapping_add(paeth(a, b, c)),
+            _ => return Err(format!("invalid PNG filter type {ftype}")),
+        };
+    }
+    Ok(())
 }
 
 #[inline]

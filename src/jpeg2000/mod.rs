@@ -4,9 +4,10 @@
 //! Covers:
 //! - Lossless 5/3 reversible and lossy 9/7 irreversible encoding and decoding
 //! - Raw J2K codestreams, JP2 files, and Motion JPEG 2000 in MP4 / MOV / MJ2
-//! - Multiple components, alpha channels (`cdef`), and high bit depths (1..=16)
+//! - Multiple components, alpha channels (`cdef`), and high bit depths (1..=38)
 //! - Clean playback-only output: zero watermarks, geodata, or encoder strings
 //! - Runtime-configurable operational parameters across CLI, RPC/MCP, settings, and UI
+//! - R16 Standard / Performance / YOLO memory-budgeted execution and streaming verification
 
 pub mod codec;
 pub mod codestream;
@@ -14,20 +15,30 @@ pub mod image_io;
 pub mod jp2;
 pub mod mjp2;
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Map, Value};
 
-use crate::media_pipeline::metadata::verify_clean_metadata;
+use crate::media_pipeline::metadata::{
+    verify_clean_metadata, FORBIDDEN_MP4_BOXES, FORBIDDEN_STRINGS,
+};
+use crate::memory_budget::{self, ResourceMode, UNBOUNDED_CEILING, YOLO_DELIVERY_CHUNK_BYTES};
 
 pub use codec::tier2::ProgressionOrder;
 pub use codestream::{
-    decode_codestream, encode_codestream, probe_codestream, ChannelRole, CodestreamEncodeParams,
-    CodestreamInfo, ColorSpace, ColorTransformMode, Component, J2kImage, WaveletKind,
+    count_codestream_com_markers_stream, decode_codestream, decode_codestream_with_stats,
+    encode_codestream, encode_codestream_with_stats, probe_codestream, probe_codestream_stream,
+    ChannelRole, CodestreamEncodeParams, CodestreamExecStats, CodestreamInfo, ColorSpace,
+    ColorTransformMode, Component, J2kImage, WaveletKind,
 };
 pub use image_io::{read_image_bytes, read_image_file, write_image_file};
-pub use jp2::{decode_jp2_or_j2k, encode_jp2, is_j2k_codestream, is_jp2, probe_jp2};
+pub use jp2::{
+    decode_jp2_or_j2k, decode_jp2_or_j2k_with_stats, encode_jp2, encode_jp2_with_stats,
+    is_j2k_codestream, is_jp2, parse_jp2h, probe_jp2, Jp2HeaderInfo,
+};
 pub use mjp2::{
     encode_frames_to_mjp2, is_isobmff_video, Mjp2Container, Mjp2ProbeInfo, Mjp2Reader, Mjp2Writer,
 };
@@ -263,8 +274,8 @@ pub fn config_from_request(fields: &Map<String, Value>, base: &Jpeg2000Config) -
         cfg.fps_den = v as u32;
     }
     if let Some(v) = fields.get("bit_depth").and_then(Value::as_u64) {
-        if v > 16 {
-            return Err(format!("bit_depth {v} must be 0 (preserve) or 1..=16"));
+        if v > 38 {
+            return Err(format!("bit_depth {v} must be 0 (preserve) or 1..=38"));
         }
         cfg.bit_depth = v as u8;
     }
@@ -276,6 +287,90 @@ pub fn config_from_request(fields: &Map<String, Value>, base: &Jpeg2000Config) -
     }
     cfg.encode.validate()?;
     Ok(cfg)
+}
+
+/// Resource-budgeted batch plan for Motion JPEG 2000 video encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoBatchPlan {
+    pub resource_mode: ResourceMode,
+    pub workers: usize,
+    pub batch_size: usize,
+    pub per_frame_working_bytes: u64,
+    pub memory_budget_bytes: u64,
+    pub memory_budget_capped: bool,
+    pub io_buffer_bytes: usize,
+}
+
+/// Conservative estimate of peak resident working memory (samples + DWT plane +
+/// Tier-1/codestream scratch) required per in-flight video frame.
+pub fn estimate_frame_working_bytes(width: usize, height: usize, components: usize) -> u64 {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let samples = pixels.saturating_mul(components.max(1) as u64);
+    // 8 bytes i64 sample plane + 8 bytes i64/f64 DWT working plane + 4 bytes scratch/codestream
+    samples.saturating_mul(20).max(64 * 1024)
+}
+
+/// Computes a deterministic video frame-batching plan honoring R16 resource modes
+/// (`Standard` = 50% RAM ceiling & bounded workers/IO; `Performance` = raised
+/// RAM ceiling & larger batch/IO; `Yolo` = lifts all software memory, worker,
+/// batch, and I/O budget caps).
+pub fn compute_video_batch_plan(
+    per_frame_working_bytes: u64,
+    total_frames: usize,
+    params: &CodestreamEncodeParams,
+) -> VideoBatchPlan {
+    let policy = params.budget_policy();
+    let mode = policy.mode;
+    let workers = params.effective_workers();
+    let frame_bytes = per_frame_working_bytes.max(64 * 1024);
+    let ceiling = policy.system_ceiling();
+    let total_frames_clamped = total_frames.max(1);
+
+    if mode.is_yolo() || ceiling == UNBOUNDED_CEILING {
+        let io_buf = if mode.is_yolo() {
+            YOLO_DELIVERY_CHUNK_BYTES
+        } else {
+            memory_budget::delivery_chunk_bytes(&policy, 1 << 20)
+        };
+        let batch_size = if mode.is_yolo() {
+            total_frames_clamped
+        } else {
+            total_frames_clamped.min(workers.saturating_mul(2)).max(1)
+        };
+        return VideoBatchPlan {
+            resource_mode: mode,
+            workers,
+            batch_size,
+            per_frame_working_bytes: frame_bytes,
+            memory_budget_bytes: UNBOUNDED_CEILING,
+            memory_budget_capped: false,
+            io_buffer_bytes: io_buf,
+        };
+    }
+
+    let max_by_memory = (ceiling / frame_bytes).max(1) as usize;
+    let (concurrency_cap, io_buf) = match mode {
+        ResourceMode::Standard => (workers.max(1), 256 * 1024),
+        ResourceMode::Performance => (
+            workers.saturating_mul(2).max(1),
+            memory_budget::delivery_chunk_bytes(&policy, 1 << 20),
+        ),
+        ResourceMode::Yolo => (total_frames_clamped, YOLO_DELIVERY_CHUNK_BYTES),
+    };
+    let batch_size = max_by_memory
+        .min(concurrency_cap)
+        .min(total_frames_clamped)
+        .max(1);
+
+    VideoBatchPlan {
+        resource_mode: mode,
+        workers,
+        batch_size,
+        per_frame_working_bytes: frame_bytes,
+        memory_budget_bytes: ceiling,
+        memory_budget_capped: true,
+        io_buffer_bytes: io_buf,
+    }
 }
 
 /// Rescales image component bit depth/signedness only when explicitly requested
@@ -301,14 +396,14 @@ pub fn apply_precision_policy(image: &mut J2kImage, bit_depth: u8, signed: bool)
             };
             let new_off = if signed { 1i64 << (target_bd - 1) } else { 0 };
             for s in &mut comp.samples {
-                let u = ((*s as i64) + old_off).clamp(0, old_max as i64) as f64;
+                let u = (*s + old_off).clamp(0, old_max as i64) as f64;
                 let scaled = (u * new_max / old_max).round() as i64;
-                *s = (scaled - new_off) as i32;
+                *s = scaled - new_off;
             }
             comp.bit_depth = target_bd;
             comp.signed = signed;
         } else if signed != comp.signed {
-            let half = 1i32 << (comp.bit_depth - 1);
+            let half = 1i64 << (comp.bit_depth - 1);
             if signed {
                 for s in &mut comp.samples {
                     *s -= half;
@@ -398,42 +493,298 @@ pub fn compare_images(orig: &J2kImage, test: &J2kImage) -> Result<Value, String>
     }))
 }
 
+/// Streams a file in bounded 256 KiB overlapping chunks to verify that none of
+/// `FORBIDDEN_STRINGS` appear anywhere in the file (constant O(256 KiB) memory).
+fn stream_scan_forbidden_strings(path: &Path) -> Result<Option<String>, String> {
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let max_needle = FORBIDDEN_STRINGS
+        .iter()
+        .map(|n| n.len())
+        .max()
+        .unwrap_or(0);
+    let overlap = max_needle.saturating_sub(1);
+    const CHUNK_SIZE: usize = 256 * 1024;
+    let mut buf = vec![0u8; overlap + CHUNK_SIZE];
+    let mut carry = 0usize;
+
+    loop {
+        let n = file
+            .read(&mut buf[carry..carry + CHUNK_SIZE])
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let valid_len = carry + n;
+        for needle in FORBIDDEN_STRINGS {
+            if buf[..valid_len].windows(needle.len()).any(|w| w == *needle) {
+                return Ok(Some(format!(
+                    "forbidden metadata/encoder string found: {}",
+                    String::from_utf8_lossy(needle)
+                )));
+            }
+        }
+        if overlap > 0 {
+            let keep = valid_len.min(overlap);
+            let start = valid_len - keep;
+            buf.copy_within(start..valid_len, 0);
+            carry = keep;
+        } else {
+            carry = 0;
+        }
+    }
+    Ok(None)
+}
+
+/// Streams top-level ISO BMFF / QuickTime boxes via `Seek`, skipping `mdat`
+/// payloads and checking all metadata/container boxes recursively for forbidden
+/// provenance boxes and non-zero timestamps.
+fn stream_verify_isobmff_boxes(path: &Path) -> Result<Vec<String>, String> {
+    const CONTAINER_BOXES: &[&[u8; 4]] = &[
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"dinf", b"mvex", b"moof",
+        b"traf", b"mfra", b"sinf", b"schi",
+    ];
+    const TIMESTAMP_BOXES: &[&[u8; 4]] = &[b"mvhd", b"tkhd", b"mdhd"];
+
+    fn check_box_tree(bytes: &[u8], start: usize, end: usize, violations: &mut Vec<String>) {
+        let mut pos = start;
+        while pos + 8 <= end {
+            let sz32 =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            let tag: [u8; 4] = [
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ];
+            let (hlen, blen) = match sz32 {
+                1 => {
+                    if pos + 16 > end {
+                        return;
+                    }
+                    let sz64 = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+                    (16usize, sz64 as usize)
+                }
+                0 => (8usize, end - pos),
+                n => (8usize, n as usize),
+            };
+            if blen < hlen || pos + blen > end {
+                return;
+            }
+            let body = &bytes[pos + hlen..pos + blen];
+            if FORBIDDEN_MP4_BOXES.contains(&&tag) {
+                violations.push(format!(
+                    "forbidden MP4 metadata box found: {:?}",
+                    String::from_utf8_lossy(&tag)
+                ));
+            }
+            if TIMESTAMP_BOXES.contains(&&tag) && body.len() >= 12 {
+                let (ct, mt) = if body[0] == 1 && body.len() >= 20 {
+                    (
+                        u64::from_be_bytes(body[4..12].try_into().unwrap()),
+                        u64::from_be_bytes(body[12..20].try_into().unwrap()),
+                    )
+                } else {
+                    (
+                        u64::from(u32::from_be_bytes(body[4..8].try_into().unwrap())),
+                        u64::from(u32::from_be_bytes(body[8..12].try_into().unwrap())),
+                    )
+                };
+                if ct != 0 || mt != 0 {
+                    violations.push(format!(
+                        "non-zero MP4 {} timestamps: creation={ct} mod={mt}",
+                        String::from_utf8_lossy(&tag)
+                    ));
+                }
+            }
+            let is_meta = tag == *b"meta";
+            if CONTAINER_BOXES.contains(&&tag) || is_meta {
+                let child_start = pos + hlen + usize::from(is_meta) * 4;
+                if child_start < pos + blen {
+                    check_box_tree(bytes, child_start, pos + blen, violations);
+                }
+            }
+            pos += blen;
+        }
+    }
+
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    let mut violations = Vec::new();
+    let mut pos = 0u64;
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek failed: {e}"))?;
+        let mut hdr = [0u8; 16];
+        let rlen = if pos + 16 <= file_len { 16 } else { 8 };
+        file.read_exact(&mut hdr[..rlen])
+            .map_err(|e| format!("read box header failed: {e}"))?;
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let tag: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hlen, blen) = if sz32 == 0 {
+            (8u64, file_len - pos)
+        } else if sz32 == 1 && rlen >= 16 {
+            (16u64, u64::from_be_bytes(hdr[8..16].try_into().unwrap()))
+        } else {
+            (8u64, sz32)
+        };
+        if blen < hlen || pos + blen > file_len {
+            break;
+        }
+        if FORBIDDEN_MP4_BOXES.contains(&&tag) {
+            violations.push(format!(
+                "forbidden MP4 metadata box found: {:?}",
+                String::from_utf8_lossy(&tag)
+            ));
+        }
+        // Skip media payload boxes (`mdat`, `free`, `skip`, `wide`) completely; only
+        // inspect small metadata/container boxes (e.g. `moov`, `udta`, `meta`).
+        if &tag != b"mdat" && &tag != b"free" && &tag != b"skip" && &tag != b"wide" {
+            let is_container = CONTAINER_BOXES.contains(&&tag) || tag == *b"meta";
+            if is_container && blen <= 64 * 1024 * 1024 {
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(|e| format!("seek box failed: {e}"))?;
+                let mut box_buf = vec![0u8; blen as usize];
+                file.read_exact(&mut box_buf)
+                    .map_err(|e| format!("read box failed: {e}"))?;
+                check_box_tree(&box_buf, 0, box_buf.len(), &mut violations);
+            }
+        }
+        pos += blen;
+    }
+
+    Ok(violations)
+}
+
+/// Streams top-level JP2 boxes via `Seek`, returning `(Jp2HeaderInfo, codestream_range)`
+/// without loading the `jp2c` codestream payload into memory.
+fn stream_inspect_jp2(path: &Path) -> Result<(Jp2HeaderInfo, (u64, u64)), String> {
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    let mut pos = 0u64;
+    let mut header: Option<Jp2HeaderInfo> = None;
+    let mut cs_range: Option<(u64, u64)> = None;
+    let mut provenance = false;
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek failed: {e}"))?;
+        let mut hdr = [0u8; 16];
+        let rlen = if pos + 16 <= file_len { 16 } else { 8 };
+        file.read_exact(&mut hdr[..rlen])
+            .map_err(|e| format!("JP2 box header read failed: {e}"))?;
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let tag: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (hlen, blen) = if sz32 == 0 {
+            (8u64, file_len - pos)
+        } else if sz32 == 1 && rlen >= 16 {
+            (16u64, u64::from_be_bytes(hdr[8..16].try_into().unwrap()))
+        } else {
+            (8u64, sz32)
+        };
+        if blen < hlen || pos + blen > file_len {
+            return Err(format!(
+                "invalid JP2 box '{}' size {blen} at offset {pos}",
+                String::from_utf8_lossy(&tag)
+            ));
+        }
+        match &tag {
+            b"jp2h" => {
+                let body_len = (blen - hlen) as usize;
+                file.seek(SeekFrom::Start(pos + hlen))
+                    .map_err(|e| format!("seek jp2h failed: {e}"))?;
+                let mut body = vec![0u8; body_len];
+                file.read_exact(&mut body)
+                    .map_err(|e| format!("read jp2h failed: {e}"))?;
+                header = Some(parse_jp2h(&body)?);
+            }
+            b"jp2c" => {
+                if cs_range.is_none() {
+                    cs_range = Some((pos + hlen, pos + blen));
+                }
+            }
+            b"xml " | b"uuid" | b"uinf" | b"url " | b"ulst" => {
+                provenance = true;
+            }
+            _ => {}
+        }
+        pos += blen;
+    }
+
+    let mut hdr = header.ok_or("JP2 file missing jp2h header box")?;
+    hdr.has_provenance_boxes = provenance;
+    let range = cs_range.ok_or("JP2 file missing jp2c codestream box")?;
+    Ok((hdr, range))
+}
+
 /// Checks whether a finished J2K, JP2, or Motion JPEG 2000 file contains zero
 /// watermarks, geodata, encoder strings, or provenance timestamps.
+///
+/// Operates in streaming O(1) memory via bounded chunk scans and box/marker
+/// seeking — never reads the entire output file into RAM.
 pub fn verify_output_clean(path: &Path) -> Result<Value, String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let file_len = meta.len();
+    let mut f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut head = [0u8; 32];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let head = &head[..n];
+
     let mut violations = Vec::new();
 
-    if let Err(e) = verify_clean_metadata(&bytes) {
-        violations.push(e);
+    // 1. Stream-scan for forbidden encoder/tool strings in 256 KiB overlapping chunks.
+    if let Some(found) = stream_scan_forbidden_strings(path)? {
+        violations.push(found);
     }
-    if is_j2k_codestream(&bytes) {
-        let info = probe_codestream(&bytes)?;
-        if info.comment_markers > 0 {
-            violations.push(format!(
-                "codestream contains {} COM marker(s)",
-                info.comment_markers
-            ));
+
+    // 2. Format-specific streaming structural & provenance checks (zero full-file read).
+    if is_j2k_codestream(head) {
+        let com_count = count_codestream_com_markers_stream(&mut f, 0, file_len)?;
+        if com_count > 0 {
+            violations.push(format!("codestream contains {com_count} COM marker(s)"));
         }
-    } else if is_jp2(&bytes) {
-        let info = probe_jp2(&bytes)?;
-        if info.jp2_header.has_provenance_boxes {
+    } else if is_jp2(head) {
+        let (jp2_hdr, (cs_start, cs_end)) = stream_inspect_jp2(path)?;
+        if jp2_hdr.has_provenance_boxes {
             violations.push("JP2 file contains xml/uuid/uinf provenance boxes".into());
         }
-        if info.codestream.comment_markers > 0 {
+        let com_count = count_codestream_com_markers_stream(&mut f, cs_start, cs_end)?;
+        if com_count > 0 {
+            violations.push(format!("JP2 codestream contains {com_count} COM marker(s)"));
+        }
+    } else if is_isobmff_video(head) {
+        for v in stream_verify_isobmff_boxes(path)? {
+            if !violations.contains(&v) {
+                violations.push(v);
+            }
+        }
+        let mut reader = Mjp2Reader::open(path)?;
+        if reader.has_provenance {
+            violations.push(
+                "MP4/MOV container contains provenance boxes or non-zero timestamps".into(),
+            );
+        }
+        let com_count = reader.count_frame_com_markers()?;
+        if com_count > 0 {
             violations.push(format!(
-                "JP2 codestream contains {} COM marker(s)",
-                info.codestream.comment_markers
+                "Motion JPEG 2000 frame codestreams contain {com_count} COM marker(s)"
             ));
         }
-    } else if is_isobmff_video(&bytes) {
-        let mut reader = Mjp2Reader::open(path)?;
-        let info = reader.probe()?;
-        if info.has_provenance {
-            violations.push("MP4/MOV container contains provenance boxes or non-zero timestamps".into());
-        }
-        if info.first_frame.comment_markers > 0 {
-            violations.push("Motion JPEG 2000 frame codestream contains COM markers".into());
+    } else if file_len <= 4 * 1024 * 1024 {
+        // Fallback for small non-J2K containers (AVI/ASF/MKV) if audited via this helper.
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if let Err(e) = verify_clean_metadata(&bytes) {
+            if !violations.contains(&e) {
+                violations.push(e);
+            }
         }
     }
 
@@ -443,12 +794,15 @@ pub fn verify_output_clean(path: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Probes any J2K codestream, JP2 file, or Motion JPEG 2000 MP4/MOV/MJ2 file.
+/// Probes any J2K codestream, JP2 file, or Motion JPEG 2000 MP4/MOV/MJ2 file
+/// using streaming header inspection (never reads full media payloads into RAM).
 pub fn probe_path(path: &Path) -> Result<Value, String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    let mut f = fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file_len = meta.len();
+    let mut f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut head = [0u8; 32];
-    let n = std::io::Read::read(&mut f, &mut head)
+    let n = f
+        .read(&mut head)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let head = &head[..n];
 
@@ -471,7 +825,7 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
             "kind": "motion_jpeg2000",
             "container": info.major_brand,
             "sample_entry": info.sample_entry_fourcc,
-            "bytes": meta.len(),
+            "bytes": file_len,
             "width": info.width,
             "height": info.height,
             "frames": info.frame_count,
@@ -504,12 +858,10 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
         }));
     }
 
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if is_jp2(&bytes) {
-        let info = probe_jp2(&bytes)?;
-        let cs = &info.codestream;
-        let has_alpha = info
-            .jp2_header
+    if is_jp2(head) {
+        let (jp2_hdr, (cs_start, cs_end)) = stream_inspect_jp2(path)?;
+        let cs = probe_codestream_stream(&mut f, cs_start, cs_end)?;
+        let has_alpha = jp2_hdr
             .channel_defs
             .iter()
             .any(|c| c.channel_type == 1 || c.channel_type == 2)
@@ -518,11 +870,11 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
         return Ok(json!({
             "kind": "jp2",
             "container": "jp2",
-            "bytes": bytes.len(),
+            "bytes": file_len,
             "width": cs.width,
             "height": cs.height,
             "frames": 1,
-            "color_space": info.jp2_header.color_space.as_str(),
+            "color_space": jp2_hdr.color_space.as_str(),
             "has_alpha": has_alpha,
             "wavelet": cs.wavelet.as_str(),
             "lossless": cs.wavelet == WaveletKind::Reversible53,
@@ -543,16 +895,16 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
                 "xrsiz": c.xrsiz,
                 "yrsiz": c.yrsiz
             })).collect::<Vec<_>>(),
-            "metadata_clean": !info.jp2_header.has_provenance_boxes && cs.comment_markers == 0
+            "metadata_clean": !jp2_hdr.has_provenance_boxes && cs.comment_markers == 0
         }));
     }
 
-    if is_j2k_codestream(&bytes) {
-        let cs = probe_codestream(&bytes)?;
+    if is_j2k_codestream(head) {
+        let cs = probe_codestream_stream(&mut f, 0, file_len)?;
         return Ok(json!({
             "kind": "j2k",
             "container": "j2k",
-            "bytes": bytes.len(),
+            "bytes": file_len,
             "width": cs.width,
             "height": cs.height,
             "frames": 1,
@@ -600,34 +952,40 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
     let cfg = config_from_request(fields, base_config)?;
 
     match action {
-        "status" => Ok(json!({
-            "action": "status",
-            "mode": if cfg.encode.lossless { "lossless" } else { "lossy" },
-            "wavelet": if cfg.encode.lossless { "5-3-reversible" } else { "9-7-irreversible" },
-            "container": cfg.container,
-            "decomposition_levels": cfg.encode.decomposition_levels,
-            "codeblock_width": cfg.encode.codeblock_width,
-            "codeblock_height": cfg.encode.codeblock_height,
-            "tile_width": cfg.encode.tile_width,
-            "tile_height": cfg.encode.tile_height,
-            "progression_order": cfg.encode.progression_order.as_str(),
-            "quality_layers": cfg.encode.quality_layers,
-            "quantization_step": cfg.encode.quantization_step,
-            "compression_ratio": cfg.encode.compression_ratio,
-            "color_transform": cfg.encode.color_transform.as_str(),
-            "guard_bits": cfg.encode.guard_bits,
-            "workers": cfg.encode.effective_workers(),
-            "workers_setting": cfg.encode.workers,
-            "yolo": cfg.encode.yolo,
-            "fps_num": cfg.fps_num,
-            "fps_den": cfg.fps_den,
-            "bit_depth": cfg.bit_depth,
-            "signed_components": cfg.signed_components,
-            "output_format": cfg.output_format,
-            "supported_containers": ["j2k", "jp2", "mp4", "mov", "mj2"],
-            "supported_progression_orders": ["lrcp", "rlcp", "rpcl", "pcrl", "cprl"],
-            "supported_bit_depths": "1..=16"
-        })),
+        "status" => {
+            let policy = cfg.encode.budget_policy();
+            let ceiling = policy.system_ceiling();
+            Ok(json!({
+                "action": "status",
+                "mode": if cfg.encode.lossless { "lossless" } else { "lossy" },
+                "wavelet": if cfg.encode.lossless { "5-3-reversible" } else { "9-7-irreversible" },
+                "container": cfg.container,
+                "decomposition_levels": cfg.encode.decomposition_levels,
+                "codeblock_width": cfg.encode.codeblock_width,
+                "codeblock_height": cfg.encode.codeblock_height,
+                "tile_width": cfg.encode.tile_width,
+                "tile_height": cfg.encode.tile_height,
+                "progression_order": cfg.encode.progression_order.as_str(),
+                "quality_layers": cfg.encode.quality_layers,
+                "quantization_step": cfg.encode.quantization_step,
+                "compression_ratio": cfg.encode.compression_ratio,
+                "color_transform": cfg.encode.color_transform.as_str(),
+                "guard_bits": cfg.encode.guard_bits,
+                "workers": cfg.encode.effective_workers(),
+                "workers_setting": cfg.encode.workers,
+                "yolo": cfg.encode.is_yolo(),
+                "resource_mode": policy.mode.key(),
+                "memory_budget_bytes": if ceiling == UNBOUNDED_CEILING { json!("uncapped") } else { json!(ceiling) },
+                "fps_num": cfg.fps_num,
+                "fps_den": cfg.fps_den,
+                "bit_depth": cfg.bit_depth,
+                "signed_components": cfg.signed_components,
+                "output_format": cfg.output_format,
+                "supported_containers": ["j2k", "jp2", "mp4", "mov", "mj2"],
+                "supported_progression_orders": ["lrcp", "rlcp", "rpcl", "pcrl", "cprl"],
+                "supported_bit_depths": "1..=38"
+            }))
+        }
 
         "probe" => {
             let source = Path::new(require_path_field(fields, "source")?);
@@ -640,7 +998,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
         "encode_image" => {
             let source = Path::new(require_path_field(fields, "source")?);
             let output = Path::new(require_path_field(fields, "output")?);
-            let mut image = read_image_file(source, cfg.encode.effective_workers())?;
+            let workers_requested = cfg.encode.effective_workers();
+            let mut image = read_image_file(source, workers_requested)?;
             apply_precision_policy(&mut image, cfg.bit_depth, cfg.signed_components);
 
             let out_ext = output
@@ -654,10 +1013,10 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 .map(|c| c == "j2k")
                 .unwrap_or_else(|| matches!(out_ext.as_str(), "j2k" | "j2c" | "jpc"));
 
-            let encoded = if want_j2k {
-                encode_codestream(&image, &cfg.encode)?
+            let (encoded, stats) = if want_j2k {
+                encode_codestream_with_stats(&image, &cfg.encode)?
             } else {
-                encode_jp2(&image, &cfg.encode)?
+                encode_jp2_with_stats(&image, &cfg.encode)?
             };
             if let Some(parent) = output.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -681,7 +1040,12 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 "bit_depth": image.max_bit_depth(),
                 "has_alpha": image.has_alpha(),
                 "bytes": encoded.len(),
-                "workers": cfg.encode.effective_workers(),
+                "workers": stats.workers_used,
+                "workers_requested": workers_requested,
+                "tiles": stats.tiles,
+                "codeblocks": stats.codeblocks,
+                "resource_mode": cfg.encode.effective_resource_mode().key(),
+                "yolo": cfg.encode.is_yolo(),
                 "metadata_clean": clean["clean"]
             }))
         }
@@ -689,9 +1053,10 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
         "decode_image" => {
             let source = Path::new(require_path_field(fields, "source")?);
             let output = Path::new(require_path_field(fields, "output")?);
+            let workers_requested = cfg.encode.effective_workers();
             let bytes =
                 fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-            let image = decode_jp2_or_j2k(&bytes, cfg.encode.effective_workers())?;
+            let (image, stats) = decode_jp2_or_j2k_with_stats(&bytes, workers_requested)?;
             write_image_file(output, &image)?;
             let out_len = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
             Ok(json!({
@@ -704,7 +1069,11 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 "bit_depth": image.max_bit_depth(),
                 "has_alpha": image.has_alpha(),
                 "color_space": image.color_space.as_str(),
-                "bytes": out_len
+                "bytes": out_len,
+                "workers": stats.workers_used,
+                "workers_requested": workers_requested,
+                "tiles": stats.tiles,
+                "codeblocks": stats.codeblocks
             }))
         }
 
@@ -719,55 +1088,113 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 return Err("no input frames found for Motion JPEG 2000 video encoding".into());
             }
 
-            // Stream frames in bounded batches (preserving precision and avoiding full-video buffering!).
-            let mut writer = Mjp2Writer::create(output, container, cfg.fps_num, cfg.fps_den)?;
-            let workers = cfg.encode.effective_workers();
-            let batch_size = if workers > 1 { workers * 2 } else { 1 };
-            let mut per_frame_params = cfg.encode.clone();
-            if workers > 1 && frame_paths.len() > 1 {
-                per_frame_params.workers = 1;
-            }
-            let mut width = 0usize;
-            let mut height = 0usize;
-            let mut components = 0usize;
-            let mut bit_depth = 0u8;
-            let mut has_alpha = false;
+            // Read first frame to size the memory-budgeted batch plan accurately.
+            let mut first_img = read_image_file(&frame_paths[0], 1)?;
+            apply_precision_policy(&mut first_img, cfg.bit_depth, cfg.signed_components);
+            let width = first_img.width;
+            let height = first_img.height;
+            let components = first_img.components.len();
+            let bit_depth = first_img.max_bit_depth();
+            let has_alpha = first_img.has_alpha();
 
-            for batch in frame_paths.chunks(batch_size) {
-                let mut loaded = Vec::with_capacity(batch.len());
-                for p in batch {
-                    let mut img = read_image_file(p, 1)?;
-                    apply_precision_policy(&mut img, cfg.bit_depth, cfg.signed_components);
-                    if width == 0 {
-                        width = img.width;
-                        height = img.height;
-                        components = img.components.len();
-                        bit_depth = img.max_bit_depth();
-                        has_alpha = img.has_alpha();
+            let frame_working_bytes = estimate_frame_working_bytes(width, height, components);
+            let plan = compute_video_batch_plan(frame_working_bytes, frame_paths.len(), &cfg.encode);
+
+            let mut writer = Mjp2Writer::create_with_buffer_size(
+                output,
+                container,
+                cfg.fps_num,
+                cfg.fps_den,
+                plan.io_buffer_bytes,
+            )?;
+
+            let mut first_opt = Some(first_img);
+            let mut max_workers_used = 1usize;
+
+            let mut frame_cursor = 0usize;
+            while frame_cursor < frame_paths.len() {
+                let batch_end = (frame_cursor + plan.batch_size).min(frame_paths.len());
+                let batch_len = batch_end - frame_cursor;
+                let mut loaded = Vec::with_capacity(batch_len);
+                for idx in frame_cursor..batch_end {
+                    if idx == 0 {
+                        loaded.push(first_opt.take().unwrap());
+                    } else {
+                        let mut img = read_image_file(&frame_paths[idx], 1)?;
+                        apply_precision_policy(&mut img, cfg.bit_depth, cfg.signed_components);
+                        loaded.push(img);
                     }
-                    loaded.push(img);
                 }
 
                 let encoded_batch: Vec<Result<Vec<u8>, String>> =
-                    if loaded.len() > 1 && workers > 1 {
-                        let mut results: Vec<Option<Result<Vec<u8>, String>>> =
+                    if loaded.len() > 1 && plan.workers > 1 {
+                        let frame_threads = plan.workers.min(loaded.len());
+                        let inner_workers = (plan.workers / frame_threads).max(1);
+                        let mut per_frame_params = cfg.encode.clone();
+                        per_frame_params.workers = inner_workers;
+
+                        let next_idx = AtomicUsize::new(0);
+                        let active_frame_threads = AtomicUsize::new(0);
+                        let mut results: Vec<Option<Result<(Vec<u8>, CodestreamExecStats), String>>> =
                             (0..loaded.len()).map(|_| None).collect();
                         let p_ref = &per_frame_params;
+
                         std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(loaded.len());
-                            for (i, frame) in loaded.iter().enumerate() {
-                                handles.push(scope.spawn(move || (i, encode_codestream(frame, p_ref))));
+                            let mut handles = Vec::with_capacity(frame_threads);
+                            for _ in 0..frame_threads {
+                                let next_ref = &next_idx;
+                                let active_ref = &active_frame_threads;
+                                let loaded_ref = &loaded;
+                                handles.push(scope.spawn(move || {
+                                    let mut local = Vec::new();
+                                    let mut ran = false;
+                                    loop {
+                                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        if i >= loaded_ref.len() {
+                                            break;
+                                        }
+                                        ran = true;
+                                        local.push((
+                                            i,
+                                            encode_codestream_with_stats(&loaded_ref[i], p_ref),
+                                        ));
+                                    }
+                                    if ran {
+                                        active_ref.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    local
+                                }));
                             }
                             for h in handles {
-                                let (i, r) = h.join().expect("video frame encode worker panicked");
-                                results[i] = Some(r);
+                                for (i, r) in h.join().expect("video frame encode worker panicked") {
+                                    results[i] = Some(r);
+                                }
                             }
                         });
-                        results.into_iter().map(|r| r.unwrap()).collect()
+
+                        let mut max_inner = 1usize;
+                        let flat: Vec<Result<Vec<u8>, String>> = results
+                            .into_iter()
+                            .map(|r| {
+                                r.unwrap().map(|(bytes, stats)| {
+                                    max_inner = max_inner.max(stats.workers_used);
+                                    bytes
+                                })
+                            })
+                            .collect();
+                        let active = active_frame_threads.load(Ordering::Relaxed).max(1);
+                        let batch_peak = active.saturating_mul(max_inner).min(plan.workers).max(1);
+                        max_workers_used = max_workers_used.max(batch_peak);
+                        flat
                     } else {
                         loaded
                             .iter()
-                            .map(|f| encode_codestream(f, &cfg.encode))
+                            .map(|f| {
+                                encode_codestream_with_stats(f, &cfg.encode).map(|(b, s)| {
+                                    max_workers_used = max_workers_used.max(s.workers_used);
+                                    b
+                                })
+                            })
                             .collect()
                     };
 
@@ -775,6 +1202,7 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                     let cs = cs_res?;
                     writer.write_encoded_frame(frame, &cs)?;
                 }
+                frame_cursor = batch_end;
             }
 
             let frame_count = writer.finish()?;
@@ -794,7 +1222,17 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 "bit_depth": bit_depth,
                 "has_alpha": has_alpha,
                 "bytes": out_bytes,
-                "workers": workers,
+                "workers": max_workers_used,
+                "workers_requested": plan.workers,
+                "batch_size": plan.batch_size,
+                "resource_mode": plan.resource_mode.key(),
+                "yolo": plan.resource_mode.is_yolo(),
+                "memory_budget_bytes": if plan.memory_budget_capped {
+                    json!(plan.memory_budget_bytes)
+                } else {
+                    json!("uncapped")
+                },
+                "io_buffer_bytes": plan.io_buffer_bytes,
                 "metadata_clean": clean["clean"]
             }))
         }
@@ -828,7 +1266,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 ));
             }
 
-            let workers = cfg.encode.effective_workers();
+            let workers_requested = cfg.encode.effective_workers();
+            let mut max_workers_used = 1usize;
             let mut written_files = Vec::with_capacity(end - start);
             let mut width = 0usize;
             let mut height = 0usize;
@@ -836,7 +1275,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let mut components = 0usize;
 
             for idx in start..end {
-                let img = reader.decode_frame(idx, workers)?;
+                let (img, stats) = reader.decode_frame_with_stats(idx, workers_requested)?;
+                max_workers_used = max_workers_used.max(stats.workers_used);
                 if width == 0 {
                     width = img.width;
                     height = img.height;
@@ -858,6 +1298,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 "height": height,
                 "components": components,
                 "bit_depth": bit_depth,
+                "workers": max_workers_used,
+                "workers_requested": workers_requested,
                 "output_format": cfg.output_format,
                 "files": written_files
             }))

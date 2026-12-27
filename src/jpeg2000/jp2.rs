@@ -5,8 +5,8 @@
 //! encoder strings, watermarks, or geodata.
 
 use super::codestream::{
-    decode_codestream, encode_codestream, probe_codestream, ChannelRole, CodestreamEncodeParams,
-    CodestreamInfo, ColorSpace, Component, J2kImage,
+    decode_codestream_with_stats, encode_codestream_with_stats, probe_codestream, ChannelRole,
+    CodestreamEncodeParams, CodestreamExecStats, CodestreamInfo, ColorSpace, Component, J2kImage,
 };
 
 /// 12-byte JP2 signature box (`jP  ` + `\r\n\x87\n`).
@@ -48,7 +48,7 @@ pub struct Jp2HeaderInfo {
 pub struct PaletteInfo {
     pub num_entries: usize,
     pub bit_depths: Vec<(u8, bool)>,
-    pub table: Vec<Vec<i32>>, // [entry][col]
+    pub table: Vec<Vec<i64>>, // [entry][col]
 }
 
 /// Combined probe info for a JP2 file.
@@ -306,9 +306,9 @@ pub fn parse_jp2h(payload: &[u8]) -> Result<Jp2HeaderInfo, String> {
                                 }
                                 pos += nbytes;
                                 let sample = if signed && bd < 64 && (v & (1u64 << (bd - 1))) != 0 {
-                                    (v as i64 - (1i64 << bd)) as i32
+                                    (v as i64) - (1i64 << bd)
                                 } else {
-                                    v as i32
+                                    v as i64
                                 };
                                 row.push(sample);
                             }
@@ -392,11 +392,13 @@ pub fn unwrap_jp2_or_j2k(data: &[u8]) -> Result<(Option<Jp2HeaderInfo>, &[u8]), 
     Ok((header, cs))
 }
 
-/// Encodes a `J2kImage` into a complete, clean ISO/IEC 15444-1 JP2 file.
-/// Writes only `jP  `, `ftyp`, `jp2h` (`ihdr`, optional `bpcc`, `colr`, optional `cdef`),
-/// and `jp2c`. Zero watermarks, geodata, XML, UUID, or encoder strings.
-pub fn encode_jp2(image: &J2kImage, params: &CodestreamEncodeParams) -> Result<Vec<u8>, String> {
-    let codestream = encode_codestream(image, params)?;
+/// Encodes a `J2kImage` into a complete, clean ISO/IEC 15444-1 JP2 file,
+/// returning both the JP2 bytes and measured execution statistics.
+pub fn encode_jp2_with_stats(
+    image: &J2kImage,
+    params: &CodestreamEncodeParams,
+) -> Result<(Vec<u8>, CodestreamExecStats), String> {
+    let (codestream, stats) = encode_codestream_with_stats(image, params)?;
     let mut out = Vec::with_capacity(128 + codestream.len());
     out.extend_from_slice(&JP2_SIGNATURE);
 
@@ -413,14 +415,24 @@ pub fn encode_jp2(image: &J2kImage, params: &CodestreamEncodeParams) -> Result<V
 
     // jp2c codestream box
     write_box(&mut out, b"jp2c", &codestream);
-    Ok(out)
+    Ok((out, stats))
+}
+
+/// Encodes a `J2kImage` into a complete, clean ISO/IEC 15444-1 JP2 file.
+/// Writes only `jP  `, `ftyp`, `jp2h` (`ihdr`, optional `bpcc`, `colr`, optional `cdef`),
+/// and `jp2c`. Zero watermarks, geodata, XML, UUID, or encoder strings.
+pub fn encode_jp2(image: &J2kImage, params: &CodestreamEncodeParams) -> Result<Vec<u8>, String> {
+    encode_jp2_with_stats(image, params).map(|(bytes, _)| bytes)
 }
 
 /// Decodes a JP2 file, `jp2c` box, or raw J2K codestream into a `J2kImage`,
-/// applying `colr`, `cdef`, and `pclr`/`cmap` palette expansion if present.
-pub fn decode_jp2_or_j2k(data: &[u8], workers: usize) -> Result<J2kImage, String> {
+/// returning both the decoded image and measured execution statistics.
+pub fn decode_jp2_or_j2k_with_stats(
+    data: &[u8],
+    workers: usize,
+) -> Result<(J2kImage, CodestreamExecStats), String> {
     let (header, cs) = unwrap_jp2_or_j2k(data)?;
-    let mut img = decode_codestream(cs, workers)?;
+    let (mut img, stats) = decode_codestream_with_stats(cs, workers)?;
     if let Some(hdr) = header {
         // Apply palette expansion if pclr + cmap present.
         if let (Some(pal), false) = (hdr.palette.as_ref(), hdr.cmap.is_empty()) {
@@ -480,7 +492,13 @@ pub fn decode_jp2_or_j2k(data: &[u8], workers: usize) -> Result<J2kImage, String
             }
         }
     }
-    Ok(img)
+    Ok((img, stats))
+}
+
+/// Decodes a JP2 file, `jp2c` box, or raw J2K codestream into a `J2kImage`,
+/// applying `colr`, `cdef`, and `pclr`/`cmap` palette expansion if present.
+pub fn decode_jp2_or_j2k(data: &[u8], workers: usize) -> Result<J2kImage, String> {
+    decode_jp2_or_j2k_with_stats(data, workers).map(|(img, _)| img)
 }
 
 /// Probes a JP2 file (both JP2 header boxes and underlying codestream header).

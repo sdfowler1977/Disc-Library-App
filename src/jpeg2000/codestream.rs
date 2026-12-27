@@ -1,17 +1,22 @@
 //! ITU-T T.800 (ISO/IEC 15444-1) JPEG 2000 codestream encoder and decoder.
 //!
 //! Supports lossless (5/3 reversible + RCT) and lossy (9/7 irreversible + ICT),
-//! 1..=16 bit unsigned and signed components, arbitrary component counts (gray,
+//! 1..=38 bit unsigned and signed components, arbitrary component counts (gray,
 //! gray+alpha, RGB, RGBA, multi-spectral), optional chroma subsampling, single
 //! and multi-tile images, all 5 progression orders (LRCP, RLCP, RPCL, PCRL, CPRL),
 //! multiple quality layers with PCRD-opt rate allocation, and multicore CPU
-//! execution with deterministic output assembly.
+//! execution across tiles, components, and independent code-blocks with
+//! deterministic output assembly and truthful worker reporting.
 //!
 //! Writes only playback-essential markers (SOC, SIZ, COD, optional COC, QCD,
 //! optional QCC, SOT, SOD, EOC). Never writes COM encoder strings, watermarks,
 //! or geodata.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
 
 use super::codec::color::{
     dc_shift_forward, dc_shift_inverse, forward_ict, forward_rct, inverse_ict, inverse_rct,
@@ -115,14 +120,15 @@ pub enum ChannelRole {
     Unspecified,
 }
 
-/// One decoded or input component plane, storing full signed/unsigned precision in `i32`.
+/// One decoded or input component plane, storing full signed/unsigned precision in `i64`
+/// (covering the entire ITU-T T.800 1..=38 bit range without overflow).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Component {
     /// Component width in samples (`ceil(width / xrsiz)`).
     pub width: usize,
     /// Component height in samples (`ceil(height / yrsiz)`).
     pub height: usize,
-    /// Bit depth per sample (`1..=16`, or up to `38` on decode).
+    /// Bit depth per sample (`1..=38`).
     pub bit_depth: u8,
     /// Whether samples are signed two's complement.
     pub signed: bool,
@@ -133,7 +139,7 @@ pub struct Component {
     /// Role of this channel (color, alpha, premultiplied alpha).
     pub role: ChannelRole,
     /// Row-major sample values (`width * height`).
-    pub samples: Vec<i32>,
+    pub samples: Vec<i64>,
 }
 
 /// Enumerated or ICC color space of a JPEG 2000 image.
@@ -193,9 +199,9 @@ impl J2kImage {
             return Err("image must contain at least one component".into());
         }
         for (idx, c) in self.components.iter().enumerate() {
-            if c.bit_depth == 0 || c.bit_depth > 16 {
+            if c.bit_depth == 0 || c.bit_depth > 38 {
                 return Err(format!(
-                    "component {idx} bit depth {} is outside supported 1..=16 range",
+                    "component {idx} bit depth {} is outside ITU-T T.800 1..=38 range",
                     c.bit_depth
                 ));
             }
@@ -221,6 +227,19 @@ impl J2kImage {
         }
         Ok(())
     }
+}
+
+/// Measured execution statistics returned by JPEG 2000 encode and decode paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodestreamExecStats {
+    /// Actual peak worker threads that executed parallel work (`>= 1`).
+    pub workers_used: usize,
+    /// Number of tiles processed.
+    pub tiles: usize,
+    /// Number of components processed.
+    pub components: usize,
+    /// Number of code-blocks coded or decoded.
+    pub codeblocks: usize,
 }
 
 /// Runtime-configurable JPEG 2000 encoding parameters (no artificial caps).
@@ -250,10 +269,14 @@ pub struct CodestreamEncodeParams {
     pub color_transform: ColorTransformMode,
     /// Number of guard bits in QCD/QCC (`0..=7`, default `2`).
     pub guard_bits: u8,
-    /// Worker thread count (`0` = discover available CPU cores automatically; `> 0` = explicit count).
+    /// Worker thread count (`0` = discover available CPU cores automatically under active resource mode; `> 0` = explicit count).
     pub workers: usize,
     /// YOLO resource mode (disables artificial software throttling/caps).
     pub yolo: bool,
+    /// Optional explicit resource mode override (`None` follows process `memory_budget::shared_config()`, or `Yolo` when `yolo == true`).
+    pub resource_mode: Option<ResourceMode>,
+    /// Optional explicit system memory ceiling in bytes (`None` follows `memory_budget::shared_config().ceiling`; ignored in YOLO mode).
+    pub memory_ceiling_bytes: Option<u64>,
 }
 
 impl Default for CodestreamEncodeParams {
@@ -273,6 +296,8 @@ impl Default for CodestreamEncodeParams {
             guard_bits: 2,
             workers: 0,
             yolo: false,
+            resource_mode: None,
+            memory_ceiling_bytes: None,
         }
     }
 }
@@ -340,14 +365,49 @@ impl CodestreamEncodeParams {
         Ok(())
     }
 
-    /// Resolves the effective worker thread count honoring R4 multicore baseline.
+    /// Resolves the active R16 resource mode (`Yolo` if `self.yolo` is set,
+    /// else explicit `self.resource_mode`, else process-wide `memory_budget` mode).
+    pub fn effective_resource_mode(&self) -> ResourceMode {
+        if self.yolo {
+            ResourceMode::Yolo
+        } else if let Some(mode) = self.resource_mode {
+            mode
+        } else {
+            memory_budget::shared_config().mode
+        }
+    }
+
+    /// True when YOLO mode lifts software memory, thread, batch, and I/O caps.
+    pub fn is_yolo(&self) -> bool {
+        self.effective_resource_mode().is_yolo()
+    }
+
+    /// System-memory budget policy for this operation (CPU-only, never probes GPUs).
+    pub fn budget_policy(&self) -> BudgetPolicy {
+        let mode = self.effective_resource_mode();
+        let shared = memory_budget::shared_config();
+        let mut config = memory_budget::BudgetConfig::new(mode);
+        config.ceiling = match self.memory_ceiling_bytes {
+            Some(bytes) if bytes > 0 => memory_budget::Ceiling::Bytes(bytes),
+            _ => shared.ceiling,
+        };
+        config.reserve = shared.reserve;
+        config.to_policy(memory_budget::measure_system())
+    }
+
+    /// Resolves the effective worker thread budget honoring R4 multicore baseline
+    /// and R16 resource modes (`Standard` = 50% core share, `Performance` = near-max
+    /// leaving OS headroom, `Yolo` = uncapped all logical cores). Explicit
+    /// `self.workers > 0` always overrides automatic sizing.
     pub fn effective_workers(&self) -> usize {
         if self.workers > 0 {
-            self.workers
-        } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
+            return self.workers;
+        }
+        let cores = memory_budget::host_cpu_cores();
+        match self.effective_resource_mode() {
+            ResourceMode::Standard => (cores / 2).max(2).min(cores),
+            ResourceMode::Performance => cores.saturating_sub(1).max(1),
+            ResourceMode::Yolo => cores,
         }
     }
 }
@@ -1139,6 +1199,204 @@ pub fn probe_codestream(data: &[u8]) -> Result<CodestreamInfo, String> {
     })
 }
 
+/// Streams only the main header of a J2K codestream starting at `start_offset`
+/// (within `..end_offset`) without reading entropy-coded tile payloads into RAM.
+pub fn probe_codestream_stream<R: Read + Seek>(
+    reader: &mut R,
+    start_offset: u64,
+    end_offset: u64,
+) -> Result<CodestreamInfo, String> {
+    if end_offset.saturating_sub(start_offset) < 4 {
+        return Err("not a JPEG 2000 codestream (truncated)".into());
+    }
+    reader
+        .seek(SeekFrom::Start(start_offset))
+        .map_err(|e| format!("codestream seek failed: {e}"))?;
+    let mut header_buf = Vec::with_capacity(4096);
+    let mut soc = [0u8; 2];
+    reader
+        .read_exact(&mut soc)
+        .map_err(|e| format!("codestream read failed: {e}"))?;
+    if u16::from_be_bytes(soc) != MARKER_SOC {
+        return Err("not a JPEG 2000 codestream (missing SOC 0xFF4F)".into());
+    }
+    header_buf.extend_from_slice(&soc);
+
+    let mut pos = start_offset + 2;
+    while pos + 2 <= end_offset {
+        let mut mbuf = [0u8; 2];
+        reader
+            .read_exact(&mut mbuf)
+            .map_err(|e| format!("codestream marker read failed: {e}"))?;
+        let marker = u16::from_be_bytes(mbuf);
+        header_buf.extend_from_slice(&mbuf);
+        pos += 2;
+        if marker == MARKER_SOT || marker == MARKER_EOC {
+            break;
+        }
+        if marker == MARKER_SOD || marker == MARKER_EPH {
+            continue;
+        }
+        if pos + 2 > end_offset {
+            return Err(format!("truncated marker 0x{marker:04X} in main header"));
+        }
+        let mut lbuf = [0u8; 2];
+        reader
+            .read_exact(&mut lbuf)
+            .map_err(|e| format!("codestream length read failed: {e}"))?;
+        let len = u16::from_be_bytes(lbuf) as usize;
+        if len < 2 || pos + (len as u64) > end_offset {
+            return Err(format!("truncated marker 0x{marker:04X} in main header"));
+        }
+        header_buf.extend_from_slice(&lbuf);
+        let body_len = len - 2;
+        let old_len = header_buf.len();
+        header_buf.resize(old_len + body_len, 0);
+        reader
+            .read_exact(&mut header_buf[old_len..])
+            .map_err(|e| format!("codestream body read failed: {e}"))?;
+        pos += len as u64;
+    }
+
+    probe_codestream(&header_buf)
+}
+
+/// Streams a J2K codestream's main header and tile-part headers via `Seek`
+/// (skipping entropy-coded tile payloads) and counts all `COM` (`0xFF64`) markers.
+pub fn count_codestream_com_markers_stream<R: Read + Seek>(
+    reader: &mut R,
+    start_offset: u64,
+    end_offset: u64,
+) -> Result<usize, String> {
+    if end_offset.saturating_sub(start_offset) < 4 {
+        return Err("truncated JPEG 2000 codestream".into());
+    }
+    reader
+        .seek(SeekFrom::Start(start_offset))
+        .map_err(|e| format!("codestream seek failed: {e}"))?;
+    let mut soc = [0u8; 2];
+    reader
+        .read_exact(&mut soc)
+        .map_err(|e| format!("codestream read failed: {e}"))?;
+    if u16::from_be_bytes(soc) != MARKER_SOC {
+        return Err("not a JPEG 2000 codestream (missing SOC 0xFF4F)".into());
+    }
+
+    let mut pos = start_offset + 2;
+    let mut com_count = 0usize;
+
+    // 1. Main header markers until first SOT or EOC.
+    while pos + 2 <= end_offset {
+        let mut mbuf = [0u8; 2];
+        reader
+            .read_exact(&mut mbuf)
+            .map_err(|e| format!("codestream marker read failed: {e}"))?;
+        let marker = u16::from_be_bytes(mbuf);
+        if marker == MARKER_SOT || marker == MARKER_EOC {
+            break;
+        }
+        pos += 2;
+        if marker == MARKER_SOD || marker == MARKER_EPH {
+            continue;
+        }
+        if pos + 2 > end_offset {
+            break;
+        }
+        let mut lbuf = [0u8; 2];
+        reader
+            .read_exact(&mut lbuf)
+            .map_err(|e| format!("codestream marker length read failed: {e}"))?;
+        let len = u16::from_be_bytes(lbuf) as u64;
+        if len < 2 || pos + len > end_offset {
+            break;
+        }
+        if marker == MARKER_COM {
+            com_count += 1;
+        }
+        pos += len;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("codestream seek failed: {e}"))?;
+    }
+
+    // 2. Walk SOT tile-part headers via Psot seeking (never reading entropy data).
+    while pos + 2 <= end_offset {
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("codestream seek failed: {e}"))?;
+        let mut mbuf = [0u8; 2];
+        reader
+            .read_exact(&mut mbuf)
+            .map_err(|e| format!("codestream marker read failed: {e}"))?;
+        let marker = u16::from_be_bytes(mbuf);
+        if marker == MARKER_EOC {
+            break;
+        }
+        if marker != MARKER_SOT {
+            break;
+        }
+        let sot_start = pos;
+        if sot_start + 12 > end_offset {
+            break;
+        }
+        let mut sot_body = [0u8; 10];
+        reader
+            .read_exact(&mut sot_body)
+            .map_err(|e| format!("codestream SOT read failed: {e}"))?;
+        let lsot = u16::from_be_bytes([sot_body[0], sot_body[1]]) as u64;
+        let psot = u32::from_be_bytes([sot_body[4], sot_body[5], sot_body[6], sot_body[7]]) as u64;
+        if lsot < 10 || sot_start + 2 + lsot > end_offset {
+            break;
+        }
+        let mut tp_pos = sot_start + 2 + lsot;
+        if lsot > 10 {
+            reader
+                .seek(SeekFrom::Start(tp_pos))
+                .map_err(|e| format!("codestream seek failed: {e}"))?;
+        }
+        // Scan tile-part header markers until SOD.
+        while tp_pos + 2 <= end_offset {
+            let mut m2 = [0u8; 2];
+            reader
+                .read_exact(&mut m2)
+                .map_err(|e| format!("codestream tile marker read failed: {e}"))?;
+            let m = u16::from_be_bytes(m2);
+            tp_pos += 2;
+            if m == MARKER_SOD || m == MARKER_EOC {
+                break;
+            }
+            if tp_pos + 2 > end_offset {
+                break;
+            }
+            let mut l2 = [0u8; 2];
+            reader
+                .read_exact(&mut l2)
+                .map_err(|e| format!("codestream tile marker len read failed: {e}"))?;
+            let l = u16::from_be_bytes(l2) as u64;
+            if l < 2 || tp_pos + l > end_offset {
+                break;
+            }
+            if m == MARKER_COM {
+                com_count += 1;
+            }
+            tp_pos += l;
+            reader
+                .seek(SeekFrom::Start(tp_pos))
+                .map_err(|e| format!("codestream seek failed: {e}"))?;
+        }
+        if psot == 0 {
+            break;
+        }
+        let next_pos = sot_start.saturating_add(psot);
+        if next_pos <= sot_start || next_pos > end_offset {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    Ok(com_count)
+}
+
 // ---------------------------------------------------------------------------
 // Codestream Decoder
 // ---------------------------------------------------------------------------
@@ -1151,6 +1409,15 @@ struct TilePartAssembly {
 
 /// Decodes a raw ITU-T T.800 JPEG 2000 codestream into a full-precision `J2kImage`.
 pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String> {
+    decode_codestream_with_stats(data, workers).map(|(img, _)| img)
+}
+
+/// Decodes a raw ITU-T T.800 JPEG 2000 codestream into a full-precision `J2kImage`,
+/// returning both the image and measured parallel worker statistics.
+pub fn decode_codestream_with_stats(
+    data: &[u8],
+    workers: usize,
+) -> Result<(J2kImage, CodestreamExecStats), String> {
     if data.len() < 4 || read_u16(data, 0)? != MARKER_SOC {
         return Err("not a JPEG 2000 codestream (missing SOC 0xFF4F)".into());
     }
@@ -1349,46 +1616,90 @@ pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String
         pos = tp_end;
     }
 
-    // Decode all tiles (parallelized across multicore CPU topology per R4).
+    // Decode all tiles (parallelized across tiles AND within each tile across
+    // independent code-blocks and components without oversubscription).
     let effective_workers = if workers > 0 {
         workers
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
+        CodestreamEncodeParams::default().effective_workers()
     };
-    let decoded_tiles: Vec<Result<Vec<Vec<i32>>, String>> = if num_tiles > 1 && effective_workers > 1
-    {
-        let mut results: Vec<Option<Result<Vec<Vec<i32>>, String>>> =
-            (0..num_tiles).map(|_| None).collect();
-        let chunk_size = ceil_div(num_tiles, effective_workers.min(num_tiles));
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (chunk_idx, chunk) in tiles.chunks(chunk_size).enumerate() {
-                let start = chunk_idx * chunk_size;
-                let siz_ref = &siz;
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (off, tile) in chunk.iter().enumerate() {
-                        out.push((start + off, decode_single_tile(siz_ref, start + off, tile)));
-                    }
-                    out
-                }));
-            }
-            for handle in handles {
-                for (idx, res) in handle.join().expect("tile decode worker panicked") {
-                    results[idx] = Some(res);
+
+    type TileDecodeOut = Result<(Vec<Vec<i64>>, usize, usize), String>;
+    let (decoded_tiles, workers_used, total_codeblocks): (Vec<TileDecodeOut>, usize, usize) =
+        if num_tiles > 1 && effective_workers > 1 {
+            let tile_threads = effective_workers.min(num_tiles);
+            let inner_workers = (effective_workers / tile_threads).max(1);
+            let next_tile = AtomicUsize::new(0);
+            let active_tile_threads = AtomicUsize::new(0);
+            let mut results: Vec<Option<TileDecodeOut>> = (0..num_tiles).map(|_| None).collect();
+            let siz_ref = &siz;
+            let tiles_ref = &tiles;
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(tile_threads);
+                for _ in 0..tile_threads {
+                    let next_ref = &next_tile;
+                    let active_ref = &active_tile_threads;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut ran = false;
+                        loop {
+                            let tid = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if tid >= num_tiles {
+                                break;
+                            }
+                            ran = true;
+                            local.push((
+                                tid,
+                                decode_single_tile(siz_ref, tid, &tiles_ref[tid], inner_workers),
+                            ));
+                        }
+                        if ran {
+                            active_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        local
+                    }));
                 }
-            }
-        });
-        results.into_iter().map(|r| r.unwrap()).collect()
-    } else {
-        tiles
-            .iter()
-            .enumerate()
-            .map(|(idx, tile)| decode_single_tile(&siz, idx, tile))
-            .collect()
-    };
+                for handle in handles {
+                    for (idx, res) in handle.join().expect("tile decode worker panicked") {
+                        results[idx] = Some(res);
+                    }
+                }
+            });
+
+            let mut max_inner = 1usize;
+            let mut total_cb = 0usize;
+            let flat: Vec<TileDecodeOut> = results
+                .into_iter()
+                .map(|r| {
+                    let r = r.unwrap();
+                    if let Ok((_, w_used, cbs)) = &r {
+                        max_inner = max_inner.max(*w_used);
+                        total_cb += *cbs;
+                    }
+                    r
+                })
+                .collect();
+            let active = active_tile_threads.load(Ordering::Relaxed).max(1);
+            let peak_workers = active.saturating_mul(max_inner).min(effective_workers).max(1);
+            (flat, peak_workers, total_cb)
+        } else {
+            let mut max_w = 1usize;
+            let mut total_cb = 0usize;
+            let flat: Vec<TileDecodeOut> = tiles
+                .iter()
+                .enumerate()
+                .map(|(idx, tile)| {
+                    let r = decode_single_tile(&siz, idx, tile, effective_workers);
+                    if let Ok((_, w_used, cbs)) = &r {
+                        max_w = max_w.max(*w_used);
+                        total_cb += *cbs;
+                    }
+                    r
+                })
+                .collect();
+            (flat, max_w, total_cb)
+        };
 
     // Assemble decoded tile planes into full image component planes.
     let img_w = siz.xsiz - siz.xosiz;
@@ -1412,13 +1723,13 @@ pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String
                 } else {
                     ChannelRole::Color((idx + 1) as u16)
                 },
-                samples: vec![0i32; cw * ch_h],
+                samples: vec![0i64; cw * ch_h],
             }
         })
         .collect();
 
     for (tile_idx, tile_res) in decoded_tiles.into_iter().enumerate() {
-        let tile_planes = tile_res?;
+        let (tile_planes, _, _) = tile_res?;
         let tb = siz.tile_bounds(tile_idx);
         for c in 0..num_comps {
             let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
@@ -1444,19 +1755,28 @@ pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String
         _ => ColorSpace::Unspecified,
     };
 
-    Ok(J2kImage {
-        width: img_w,
-        height: img_h,
-        components,
-        color_space,
-    })
+    Ok((
+        J2kImage {
+            width: img_w,
+            height: img_h,
+            components,
+            color_space,
+        },
+        CodestreamExecStats {
+            workers_used,
+            tiles: num_tiles,
+            components: num_comps,
+            codeblocks: total_codeblocks,
+        },
+    ))
 }
 
 fn decode_single_tile(
     siz: &SizHeader,
     tile_idx: usize,
     tile: &TilePartAssembly,
-) -> Result<Vec<Vec<i32>>, String> {
+    workers: usize,
+) -> Result<(Vec<Vec<i64>>, usize, usize), String> {
     let tb = siz.tile_bounds(tile_idx);
     let num_comps = siz.comps.len();
 
@@ -1668,7 +1988,8 @@ fn decode_single_tile(
         }
     }
 
-    // Tier-1 decode, dequantization, and inverse DWT per component.
+    // Tier-1 decode, dequantization, and inverse DWT across all components and
+    // independent code-blocks (parallelized within a tile when workers > 1).
     let use_mct = tile.coding.mct
         && num_comps >= 3
         && siz.comps[0].xrsiz == siz.comps[1].xrsiz
@@ -1680,6 +2001,23 @@ fn decode_single_tile(
     let mut int_planes: Vec<Option<Vec<i64>>> = vec![None; num_comps];
     let mut flt_planes: Vec<Option<Vec<f64>>> = vec![None; num_comps];
 
+    struct DecodeJob<'a> {
+        comp: usize,
+        orient: usize,
+        bw: usize,
+        bh: usize,
+        buf_ox: usize,
+        buf_oy: usize,
+        lx0: usize,
+        ly0: usize,
+        numbps: usize,
+        cblksty: u32,
+        roi_shift: usize,
+        step: Option<f64>,
+        segments: Vec<Segment<'a>>,
+    }
+
+    let mut decode_jobs: Vec<DecodeJob<'_>> = Vec::new();
     for c in 0..num_comps {
         let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
         let tw = tcx1 - tcx0;
@@ -1692,125 +2030,251 @@ fn decode_single_tile(
 
         match cc.wavelet {
             WaveletKind::Reversible53 => {
-                let mut plane = vec![0i64; tw * th];
-                for (sb_idx, sb) in subbands.iter().enumerate() {
-                    let mb = q.max_bit_planes(sb_idx, cc.nl, sb.level);
-                    for cy in 0..sb.ncby {
-                        for cx in 0..sb.ncbx {
-                            let cb = &cblks[sb_idx][cy * sb.ncbx + cx];
-                            if cb.total_passes == 0 || cb.segments.is_empty() {
-                                continue;
-                            }
-                            let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
-                            let bw = lx1 - lx0;
-                            let bh = ly1 - ly0;
-                            let numbps = mb.saturating_sub(cb.zero_bitplanes);
-                            if numbps == 0 {
-                                continue;
-                            }
-                            let seg_refs: Vec<Segment<'_>> = cb
-                                .segments
-                                .iter()
-                                .map(|(p, b)| Segment {
-                                    data: b.as_slice(),
-                                    passes: *p,
-                                })
-                                .collect();
-                            let block = tier1::decode(
-                                sb.orient,
-                                bw,
-                                bh,
-                                numbps,
-                                &seg_refs,
-                                cc.cblksty,
-                            );
-                            let roi_thresh = if roi_shift > 0 {
-                                1i64 << roi_shift
-                            } else {
-                                0
-                            };
-                            for y in 0..bh {
-                                let py = sb.buf_oy + ly0 + y;
-                                for x in 0..bw {
-                                    let px = sb.buf_ox + lx0 + x;
-                                    let mut v = block.data[y * bw + x] / 2;
-                                    if roi_shift > 0 && v.abs() >= roi_thresh {
-                                        v = if v < 0 {
-                                            -((-v) >> roi_shift)
-                                        } else {
-                                            v >> roi_shift
-                                        };
-                                    }
-                                    plane[py * tw + px] = v;
-                                }
-                            }
-                        }
-                    }
-                }
-                inverse_53_2d(&mut plane, tw, tcx0, tcy0, tcx1, tcy1, cc.nl);
-                int_planes[c] = Some(plane);
+                int_planes[c] = Some(vec![0i64; tw * th]);
             }
             WaveletKind::Irreversible97 => {
-                let mut plane = vec![0.0f64; tw * th];
-                let bit_depth = siz.comps[c].bit_depth;
-                for (sb_idx, sb) in subbands.iter().enumerate() {
-                    let mb = q.max_bit_planes(sb_idx, cc.nl, sb.level);
-                    let step = q.step_size_97(sb_idx, cc.nl, sb.level, sb.orient, bit_depth);
-                    for cy in 0..sb.ncby {
-                        for cx in 0..sb.ncbx {
-                            let cb = &cblks[sb_idx][cy * sb.ncbx + cx];
-                            if cb.total_passes == 0 || cb.segments.is_empty() {
-                                continue;
+                flt_planes[c] = Some(vec![0.0f64; tw * th]);
+            }
+        }
+
+        let bit_depth = siz.comps[c].bit_depth;
+        for (sb_idx, sb) in subbands.iter().enumerate() {
+            let mb = q.max_bit_planes(sb_idx, cc.nl, sb.level);
+            let step = if cc.wavelet == WaveletKind::Irreversible97 {
+                Some(q.step_size_97(sb_idx, cc.nl, sb.level, sb.orient, bit_depth))
+            } else {
+                None
+            };
+            for cy in 0..sb.ncby {
+                for cx in 0..sb.ncbx {
+                    let cb = &cblks[sb_idx][cy * sb.ncbx + cx];
+                    if cb.total_passes == 0 || cb.segments.is_empty() {
+                        continue;
+                    }
+                    let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
+                    let bw = lx1 - lx0;
+                    let bh = ly1 - ly0;
+                    let numbps = mb.saturating_sub(cb.zero_bitplanes);
+                    if numbps == 0 {
+                        continue;
+                    }
+                    let segments: Vec<Segment<'_>> = cb
+                        .segments
+                        .iter()
+                        .map(|(p, b)| Segment {
+                            data: b.as_slice(),
+                            passes: *p,
+                        })
+                        .collect();
+                    decode_jobs.push(DecodeJob {
+                        comp: c,
+                        orient: sb.orient,
+                        bw,
+                        bh,
+                        buf_ox: sb.buf_ox,
+                        buf_oy: sb.buf_oy,
+                        lx0,
+                        ly0,
+                        numbps,
+                        cblksty: cc.cblksty,
+                        roi_shift,
+                        step,
+                        segments,
+                    });
+                }
+            }
+        }
+    }
+
+    let codeblocks_decoded = decode_jobs.len();
+    let (decoded_blocks, cb_workers_used): (Vec<tier1::Block>, usize) =
+        if decode_jobs.len() > 1 && workers > 1 {
+            let nthreads = workers.min(decode_jobs.len());
+            let next_job = AtomicUsize::new(0);
+            let active_threads = AtomicUsize::new(0);
+            let jobs_ref = &decode_jobs;
+            let mut results: Vec<Option<tier1::Block>> =
+                (0..decode_jobs.len()).map(|_| None).collect();
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(nthreads);
+                for _ in 0..nthreads {
+                    let next_ref = &next_job;
+                    let active_ref = &active_threads;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut ran = false;
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs_ref.len() {
+                                break;
                             }
-                            let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
-                            let bw = lx1 - lx0;
-                            let bh = ly1 - ly0;
-                            let numbps = mb.saturating_sub(cb.zero_bitplanes);
-                            if numbps == 0 {
-                                continue;
-                            }
-                            let seg_refs: Vec<Segment<'_>> = cb
-                                .segments
-                                .iter()
-                                .map(|(p, b)| Segment {
-                                    data: b.as_slice(),
-                                    passes: *p,
-                                })
-                                .collect();
+                            ran = true;
+                            let job = &jobs_ref[idx];
                             let block = tier1::decode(
-                                sb.orient,
-                                bw,
-                                bh,
-                                numbps,
-                                &seg_refs,
-                                cc.cblksty,
+                                job.orient,
+                                job.bw,
+                                job.bh,
+                                job.numbps,
+                                &job.segments,
+                                job.cblksty,
                             );
-                            let roi_thresh = if roi_shift > 0 {
-                                (1i64 << (roi_shift + 1)) as f64
-                            } else {
-                                0.0
-                            };
-                            for y in 0..bh {
-                                let py = sb.buf_oy + ly0 + y;
-                                for x in 0..bw {
-                                    let px = sb.buf_ox + lx0 + x;
-                                    let raw_v = block.data[y * bw + x];
-                                    if raw_v == 0 {
-                                        continue;
-                                    }
-                                    let mut mag = (raw_v as f64) * 0.5;
-                                    if roi_shift > 0 && mag.abs() >= roi_thresh * 0.5 {
-                                        mag /= (1u64 << roi_shift) as f64;
-                                    }
-                                    plane[py * tw + px] = mag * step;
-                                }
+                            local.push((idx, block));
+                        }
+                        if ran {
+                            active_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        local
+                    }));
+                }
+                for handle in handles {
+                    for (idx, block) in handle.join().expect("codeblock decode worker panicked") {
+                        results[idx] = Some(block);
+                    }
+                }
+            });
+            (
+                results.into_iter().map(|b| b.unwrap()).collect(),
+                active_threads.load(Ordering::Relaxed).max(1),
+            )
+        } else {
+            let blocks = decode_jobs
+                .iter()
+                .map(|job| {
+                    tier1::decode(
+                        job.orient,
+                        job.bw,
+                        job.bh,
+                        job.numbps,
+                        &job.segments,
+                        job.cblksty,
+                    )
+                })
+                .collect();
+            (blocks, 1)
+        };
+
+    // Scatter decoded code-blocks deterministically into each component plane.
+    for (job, block) in decode_jobs.iter().zip(decoded_blocks.into_iter()) {
+        let (tcx0, _, tcx1, _) = siz.comp_bounds(tb, job.comp);
+        let tw = tcx1 - tcx0;
+        let roi_shift = job.roi_shift;
+        if let Some(step) = job.step {
+            let plane = flt_planes[job.comp].as_mut().unwrap();
+            let roi_thresh = if roi_shift > 0 {
+                (1i64 << (roi_shift + 1)) as f64
+            } else {
+                0.0
+            };
+            for y in 0..job.bh {
+                let py = job.buf_oy + job.ly0 + y;
+                for x in 0..job.bw {
+                    let px = job.buf_ox + job.lx0 + x;
+                    let raw_v = block.data[y * job.bw + x];
+                    if raw_v == 0 {
+                        continue;
+                    }
+                    let mut mag = (raw_v as f64) * 0.5;
+                    if roi_shift > 0 && mag.abs() >= roi_thresh * 0.5 {
+                        mag /= (1u64 << roi_shift) as f64;
+                    }
+                    plane[py * tw + px] = mag * step;
+                }
+            }
+        } else {
+            let plane = int_planes[job.comp].as_mut().unwrap();
+            let roi_thresh = if roi_shift > 0 {
+                1i64 << roi_shift
+            } else {
+                0
+            };
+            for y in 0..job.bh {
+                let py = job.buf_oy + job.ly0 + y;
+                for x in 0..job.bw {
+                    let px = job.buf_ox + job.lx0 + x;
+                    let mut v = block.data[y * job.bw + x] / 2;
+                    if roi_shift > 0 && v.abs() >= roi_thresh {
+                        v = if v < 0 {
+                            -((-v) >> roi_shift)
+                        } else {
+                            v >> roi_shift
+                        };
+                    }
+                    plane[py * tw + px] = v;
+                }
+            }
+        }
+    }
+
+    // Parallel inverse DWT across components.
+    enum InvPlane {
+        Int(Vec<i64>),
+        Flt(Vec<f64>),
+    }
+    let mut comp_planes: Vec<(usize, InvPlane)> = (0..num_comps)
+        .map(|c| {
+            if let Some(p) = int_planes[c].take() {
+                (c, InvPlane::Int(p))
+            } else if let Some(p) = flt_planes[c].take() {
+                (c, InvPlane::Flt(p))
+            } else {
+                (c, InvPlane::Int(Vec::new()))
+            }
+        })
+        .collect();
+
+    let dwt_workers_used = if num_comps > 1 && workers > 1 {
+        let nthreads = workers.min(num_comps);
+        let chunk_size = ceil_div(num_comps, nthreads);
+        let active_threads = AtomicUsize::new(0);
+        let siz_ref = &siz;
+        let coding_ref = &tile.coding;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in comp_planes.chunks_mut(chunk_size) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let active_ref = &active_threads;
+                handles.push(scope.spawn(move || {
+                    active_ref.fetch_add(1, Ordering::Relaxed);
+                    for (c, plane) in chunk.iter_mut() {
+                        let (tcx0, tcy0, tcx1, tcy1) = siz_ref.comp_bounds(tb, *c);
+                        let tw = tcx1 - tcx0;
+                        let nl = coding_ref.comp_coding(*c).nl;
+                        match plane {
+                            InvPlane::Int(ref mut p) => {
+                                inverse_53_2d(p, tw, tcx0, tcy0, tcx1, tcy1, nl)
+                            }
+                            InvPlane::Flt(ref mut p) => {
+                                inverse_97_2d(p, tw, tcx0, tcy0, tcx1, tcy1, nl)
                             }
                         }
                     }
-                }
-                inverse_97_2d(&mut plane, tw, tcx0, tcy0, tcx1, tcy1, cc.nl);
-                flt_planes[c] = Some(plane);
+                }));
             }
+            for h in handles {
+                h.join().expect("inverse DWT worker panicked");
+            }
+        });
+        active_threads.load(Ordering::Relaxed).max(1)
+    } else {
+        for (c, plane) in &mut comp_planes {
+            let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, *c);
+            let tw = tcx1 - tcx0;
+            let nl = tile.coding.comp_coding(*c).nl;
+            match plane {
+                InvPlane::Int(ref mut p) => inverse_53_2d(p, tw, tcx0, tcy0, tcx1, tcy1, nl),
+                InvPlane::Flt(ref mut p) => inverse_97_2d(p, tw, tcx0, tcy0, tcx1, tcy1, nl),
+            }
+        }
+        1
+    };
+
+    for (c, plane) in comp_planes {
+        match plane {
+            InvPlane::Int(p) => int_planes[c] = Some(p),
+            InvPlane::Flt(p) => flt_planes[c] = Some(p),
         }
     }
 
@@ -1842,28 +2306,29 @@ fn decode_single_tile(
         }
     }
 
-    // Inverse DC level shift and clamp to component bit depth.
+    // Inverse DC level shift and clamp to component bit depth (preserving full 1..=38 bit precision in i64).
     let mut out = Vec::with_capacity(num_comps);
     for c in 0..num_comps {
         let bit_depth = siz.comps[c].bit_depth;
         let signed = siz.comps[c].signed;
         if let Some(ref p) = int_planes[c] {
-            let samples: Vec<i32> = p
+            let samples: Vec<i64> = p
                 .iter()
-                .map(|&v| dc_shift_inverse(v, bit_depth, signed) as i32)
+                .map(|&v| dc_shift_inverse(v, bit_depth, signed))
                 .collect();
             out.push(samples);
         } else if let Some(ref p) = flt_planes[c] {
-            let samples: Vec<i32> = p
+            let samples: Vec<i64> = p
                 .iter()
-                .map(|&v| dc_shift_inverse(v.round() as i64, bit_depth, signed) as i32)
+                .map(|&v| dc_shift_inverse(v.round() as i64, bit_depth, signed))
                 .collect();
             out.push(samples);
         } else {
             return Err(format!("missing decoded plane for component {c}"));
         }
     }
-    Ok(out)
+    let tile_workers_used = cb_workers_used.max(dwt_workers_used).max(1);
+    Ok((out, tile_workers_used, codeblocks_decoded))
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,6 +2340,15 @@ pub fn encode_codestream(
     image: &J2kImage,
     params: &CodestreamEncodeParams,
 ) -> Result<Vec<u8>, String> {
+    encode_codestream_with_stats(image, params).map(|(bytes, _)| bytes)
+}
+
+/// Encodes a full-precision `J2kImage` into a raw ITU-T T.800 J2K codestream,
+/// returning both the codestream bytes and measured parallel worker statistics.
+pub fn encode_codestream_with_stats(
+    image: &J2kImage,
+    params: &CodestreamEncodeParams,
+) -> Result<(Vec<u8>, CodestreamExecStats), String> {
     image.validate()?;
     params.validate()?;
 
@@ -1990,7 +2464,7 @@ pub fn encode_codestream(
         }
     }
 
-    let coding = CodingDefaults {
+    let mut coding = CodingDefaults {
         use_sop: false,
         use_eph: false,
         progression: params.progression_order,
@@ -2004,40 +2478,181 @@ pub fn encode_codestream(
         poc_entries: Vec::new(),
     };
 
-    // Encode all tiles (multicore parallel when multiple tiles exist).
+    // Encode all tiles (parallelized across tiles AND within each tile across
+    // independent components and code-blocks without oversubscription).
+    // If a high-bit-depth or high-contrast subband exceeds the initial guard-bit
+    // headroom while still fitting inside ITU-T T.800 Part 1's 37-bitplane QCD
+    // limit, raise guard bits automatically up to 7 and re-encode cleanly.
     let num_tiles = siz.num_tiles();
-    let workers = params.effective_workers();
+    let requested_workers = params.effective_workers();
 
-    let encoded_tiles: Vec<Result<Vec<u8>, String>> = if num_tiles > 1 && workers > 1 {
-        let mut results: Vec<Option<Result<Vec<u8>, String>>> =
-            (0..num_tiles).map(|_| None).collect();
-        let chunk_size = ceil_div(num_tiles, workers.min(num_tiles));
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk_idx in 0..ceil_div(num_tiles, chunk_size) {
-                let start = chunk_idx * chunk_size;
-                let end = (start + chunk_size).min(num_tiles);
+    let (encoded_tiles, workers_used, total_codeblocks) = loop {
+        type TileEncOut = Result<(Vec<u8>, usize, usize), TileEncodeError>;
+        let (results, workers_used, total_cb): (Vec<TileEncOut>, usize, usize) =
+            if num_tiles > 1 && requested_workers > 1 {
+                let tile_threads = requested_workers.min(num_tiles);
+                let inner_workers = (requested_workers / tile_threads).max(1);
+                let next_tile = AtomicUsize::new(0);
+                let active_tile_threads = AtomicUsize::new(0);
+                let mut slots: Vec<Option<TileEncOut>> = (0..num_tiles).map(|_| None).collect();
                 let siz_ref = &siz;
                 let coding_ref = &coding;
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(end - start);
-                    for tid in start..end {
-                        out.push((tid, encode_single_tile(image, siz_ref, coding_ref, params, tid)));
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(tile_threads);
+                    for _ in 0..tile_threads {
+                        let next_ref = &next_tile;
+                        let active_ref = &active_tile_threads;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            let mut ran = false;
+                            loop {
+                                let tid = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if tid >= num_tiles {
+                                    break;
+                                }
+                                ran = true;
+                                local.push((
+                                    tid,
+                                    encode_single_tile(
+                                        image,
+                                        siz_ref,
+                                        coding_ref,
+                                        params,
+                                        tid,
+                                        inner_workers,
+                                    ),
+                                ));
+                            }
+                            if ran {
+                                active_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            local
+                        }));
                     }
-                    out
-                }));
-            }
-            for handle in handles {
-                for (tid, res) in handle.join().expect("tile encode worker panicked") {
-                    results[tid] = Some(res);
+                    for handle in handles {
+                        for (tid, res) in handle.join().expect("tile encode worker panicked") {
+                            slots[tid] = Some(res);
+                        }
+                    }
+                });
+
+                let mut max_inner = 1usize;
+                let mut total_cb = 0usize;
+                let flat: Vec<TileEncOut> = slots
+                    .into_iter()
+                    .map(|r| {
+                        let r = r.unwrap();
+                        if let Ok((_, w_used, cbs)) = &r {
+                            max_inner = max_inner.max(*w_used);
+                            total_cb += *cbs;
+                        }
+                        r
+                    })
+                    .collect();
+                let active = active_tile_threads.load(Ordering::Relaxed).max(1);
+                let peak = active
+                    .saturating_mul(max_inner)
+                    .min(requested_workers)
+                    .max(1);
+                (flat, peak, total_cb)
+            } else {
+                let mut max_w = 1usize;
+                let mut total_cb = 0usize;
+                let flat: Vec<TileEncOut> = (0..num_tiles)
+                    .map(|tid| {
+                        let r = encode_single_tile(
+                            image,
+                            &siz,
+                            &coding,
+                            params,
+                            tid,
+                            requested_workers,
+                        );
+                        if let Ok((_, w_used, cbs)) = &r {
+                            max_w = max_w.max(*w_used);
+                            total_cb += *cbs;
+                        }
+                        r
+                    })
+                    .collect();
+                (flat, max_w, total_cb)
+            };
+
+        let mut bumped = false;
+        let mut hard_err: Option<String> = None;
+        for r in &results {
+            if let Err(TileEncodeError::BitplaneOverflow {
+                comp,
+                sb_idx,
+                needed_mb,
+                current_mb,
+            }) = r
+            {
+                if *needed_mb > 37 {
+                    hard_err = Some(format!(
+                        "component {comp} subband {sb_idx} requires {needed_mb} bit-planes, exceeding ITU-T T.800 Part 1 QCD maximum of 37 (use lossy 9/7 mode for full 38-bit dynamic range, or reduce decomposition_levels / disable RCT)"
+                    ));
+                    break;
                 }
+                let target_q = if *comp == 0 && !coding.quant_overrides.contains_key(comp) {
+                    &mut coding.default_quant
+                } else {
+                    let base_q = coding.comp_quant(*comp).clone();
+                    coding.quant_overrides.entry(*comp).or_insert(base_q)
+                };
+                if target_q.guard_bits < 7 {
+                    let shortfall = needed_mb.saturating_sub(*current_mb);
+                    let next_g = (target_q.guard_bits as usize + shortfall).min(7) as u8;
+                    if next_g > target_q.guard_bits {
+                        target_q.guard_bits = next_g;
+                        bumped = true;
+                    }
+                }
+                // For reversible coding we can also raise the subband exponent up to 31.
+                if target_q.style == QuantStyle::None {
+                    if let Some(entry) = target_q.entries.get_mut(*sb_idx) {
+                        let max_with_g = target_q.guard_bits as usize + entry.exponent as usize - 1;
+                        if max_with_g < *needed_mb && entry.exponent < 31 {
+                            let req_exp = (needed_mb + 1)
+                                .saturating_sub(target_q.guard_bits as usize)
+                                .min(31) as u8;
+                            if req_exp > entry.exponent {
+                                entry.exponent = req_exp;
+                                bumped = true;
+                            }
+                        }
+                    }
+                }
+            } else if let Err(TileEncodeError::Fatal(msg)) = r {
+                hard_err = Some(msg.clone());
+                break;
             }
-        });
-        results.into_iter().map(|r| r.unwrap()).collect()
-    } else {
-        (0..num_tiles)
-            .map(|tid| encode_single_tile(image, &siz, &coding, params, tid))
-            .collect()
+        }
+        if let Some(err) = hard_err {
+            return Err(err);
+        }
+        if bumped {
+            continue;
+        }
+        let mut tile_bytes = Vec::with_capacity(num_tiles);
+        for r in results {
+            match r {
+                Ok((bytes, _, _)) => tile_bytes.push(bytes),
+                Err(TileEncodeError::BitplaneOverflow {
+                    comp,
+                    sb_idx,
+                    needed_mb,
+                    current_mb,
+                }) => {
+                    return Err(format!(
+                        "component {comp} subband {sb_idx} requires {needed_mb} bit-planes (QCD max {current_mb}); increase quantization_step or reduce decomposition_levels"
+                    ));
+                }
+                Err(TileEncodeError::Fatal(msg)) => return Err(msg),
+            }
+        }
+        break (tile_bytes, workers_used, total_cb);
     };
 
     // Write main header (SOC, SIZ, COD, QCD, optional QCC) + tile-parts (SOT, SOD) + EOC.
@@ -2051,8 +2666,7 @@ pub fn encode_codestream(
         write_qcc(&mut out, comp_idx, num_comps, q);
     }
 
-    for (tile_idx, tile_res) in encoded_tiles.into_iter().enumerate() {
-        let tile_data = tile_res?;
+    for (tile_idx, tile_data) in encoded_tiles.into_iter().enumerate() {
         let psot = (12 + 2 + tile_data.len()) as u32;
         write_u16(&mut out, MARKER_SOT);
         write_u16(&mut out, 10); // Lsot
@@ -2064,7 +2678,26 @@ pub fn encode_codestream(
         out.extend_from_slice(&tile_data);
     }
     write_u16(&mut out, MARKER_EOC);
-    Ok(out)
+    Ok((
+        out,
+        CodestreamExecStats {
+            workers_used,
+            tiles: num_tiles,
+            components: num_comps,
+            codeblocks: total_codeblocks,
+        },
+    ))
+}
+
+enum TileEncodeError {
+    BitplaneOverflow {
+        comp: usize,
+        sb_idx: usize,
+        needed_mb: usize,
+        current_mb: usize,
+    },
+    #[allow(dead_code)]
+    Fatal(String),
 }
 
 /// Encoded code-block together with its RD weight for PCRD-opt truncation.
@@ -2080,7 +2713,8 @@ fn encode_single_tile(
     coding: &CodingDefaults,
     params: &CodestreamEncodeParams,
     tile_idx: usize,
-) -> Result<Vec<u8>, String> {
+    workers: usize,
+) -> Result<(Vec<u8>, usize, usize), TileEncodeError> {
     let tb = siz.tile_bounds(tile_idx);
     let num_comps = siz.comps.len();
     let nl = coding.default_comp.nl;
@@ -2100,7 +2734,7 @@ fn encode_single_tile(
                 let src_off = (tcy0 + y) * comp.width + tcx0;
                 for x in 0..tw {
                     plane[y * tw + x] =
-                        dc_shift_forward(comp.samples[src_off + x] as i64, comp.bit_depth, comp.signed);
+                        dc_shift_forward(comp.samples[src_off + x], comp.bit_depth, comp.signed);
                 }
             }
             int_planes.push(plane);
@@ -2121,7 +2755,7 @@ fn encode_single_tile(
                 let src_off = (tcy0 + y) * comp.width + tcx0;
                 for x in 0..tw {
                     plane[y * tw + x] =
-                        dc_shift_forward(comp.samples[src_off + x] as i64, comp.bit_depth, comp.signed)
+                        dc_shift_forward(comp.samples[src_off + x], comp.bit_depth, comp.signed)
                             as f64;
                 }
             }
@@ -2134,20 +2768,109 @@ fn encode_single_tile(
         }
     }
 
-    // Forward DWT + Tier-1 encode per component (parallel across components if single tile).
-    let record_passes = !params.lossless && (params.compression_ratio > 0.0 || params.quality_layers > 1)
+    // Stage 1: Forward DWT across components (parallelized when num_comps > 1 && workers > 1).
+    let dwt_workers_used = if num_comps > 1 && workers > 1 {
+        let nthreads = workers.min(num_comps);
+        let chunk_size = ceil_div(num_comps, nthreads);
+        let active_threads = AtomicUsize::new(0);
+        let siz_ref = &siz;
+        if params.lossless {
+            let mut indexed: Vec<(usize, Vec<i64>)> =
+                int_planes.into_iter().enumerate().collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in indexed.chunks_mut(chunk_size) {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let active_ref = &active_threads;
+                    handles.push(scope.spawn(move || {
+                        active_ref.fetch_add(1, Ordering::Relaxed);
+                        for (c, plane) in chunk.iter_mut() {
+                            let (tcx0, tcy0, tcx1, tcy1) = siz_ref.comp_bounds(tb, *c);
+                            let tw = tcx1 - tcx0;
+                            forward_53_2d(plane, tw, tcx0, tcy0, tcx1, tcy1, nl);
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("forward DWT worker panicked");
+                }
+            });
+            int_planes = indexed.into_iter().map(|(_, p)| p).collect();
+        } else {
+            let mut indexed: Vec<(usize, Vec<f64>)> =
+                flt_planes.into_iter().enumerate().collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in indexed.chunks_mut(chunk_size) {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let active_ref = &active_threads;
+                    handles.push(scope.spawn(move || {
+                        active_ref.fetch_add(1, Ordering::Relaxed);
+                        for (c, plane) in chunk.iter_mut() {
+                            let (tcx0, tcy0, tcx1, tcy1) = siz_ref.comp_bounds(tb, *c);
+                            let tw = tcx1 - tcx0;
+                            forward_97_2d(plane, tw, tcx0, tcy0, tcx1, tcy1, nl);
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("forward DWT worker panicked");
+                }
+            });
+            flt_planes = indexed.into_iter().map(|(_, p)| p).collect();
+        }
+        active_threads.load(Ordering::Relaxed).max(1)
+    } else {
+        for c in 0..num_comps {
+            let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
+            let tw = tcx1 - tcx0;
+            if params.lossless {
+                forward_53_2d(&mut int_planes[c], tw, tcx0, tcy0, tcx1, tcy1, nl);
+            } else {
+                forward_97_2d(&mut flt_planes[c], tw, tcx0, tcy0, tcx1, tcy1, nl);
+            }
+        }
+        1
+    };
+
+    // Stage 2: Build subband/precinct geometry and flat independent code-block job list.
+    let record_passes = !params.lossless
+        && (params.compression_ratio > 0.0 || params.quality_layers > 1)
         || params.quality_layers > 1;
 
     let mut comp_subbands = Vec::with_capacity(num_comps);
     let mut comp_precs = Vec::with_capacity(num_comps);
     let mut comp_metas = Vec::with_capacity(num_comps);
-    let mut comp_encoded: Vec<Vec<Vec<EncodedCblk>>> = Vec::with_capacity(num_comps);
 
+    struct EncodeJob {
+        comp: usize,
+        sb_idx: usize,
+        cb_idx: usize,
+        tw: usize,
+        orient: usize,
+        cblksty: u32,
+        mb: usize,
+        rd_weight: f64,
+        step: Option<f64>,
+        buf_ox: usize,
+        buf_oy: usize,
+        lx0: usize,
+        ly0: usize,
+        bw: usize,
+        bh: usize,
+    }
+
+    let mut encode_jobs: Vec<EncodeJob> = Vec::new();
     for c in 0..num_comps {
         let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
         let tw = tcx1 - tcx0;
         let cc = coding.comp_coding(c);
         let q = coding.comp_quant(c);
+        let bit_depth = siz.comps[c].bit_depth;
         let (subbands, precs, meta) = build_tile_comp_layout(
             tcx0,
             tcy0,
@@ -2158,94 +2881,156 @@ fn encode_single_tile(
             cc,
         );
 
-        let mut band_cblks: Vec<Vec<EncodedCblk>> = Vec::with_capacity(subbands.len());
-        if params.lossless {
-            forward_53_2d(&mut int_planes[c], tw, tcx0, tcy0, tcx1, tcy1, nl);
-            let plane = &int_planes[c];
-            for (sb_idx, sb) in subbands.iter().enumerate() {
-                let mb = q.max_bit_planes(sb_idx, nl, sb.level);
-                let norm = synthesis_norm_97(sb.level, sb.orient);
-                let weight = norm * norm;
-                let mut cblks = Vec::with_capacity(sb.ncbx * sb.ncby);
-                for cy in 0..sb.ncby {
-                    for cx in 0..sb.ncbx {
-                        let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
-                        let bw = lx1 - lx0;
-                        let bh = ly1 - ly0;
-                        let mut cb_buf = vec![0i64; bw * bh];
-                        for y in 0..bh {
-                            let py = sb.buf_oy + ly0 + y;
-                            for x in 0..bw {
-                                let px = sb.buf_ox + lx0 + x;
-                                cb_buf[y * bw + x] = plane[py * tw + px];
-                            }
-                        }
-                        let encoded = tier1::encode_detailed(
-                            sb.orient,
-                            bw,
-                            bh,
-                            &cb_buf,
-                            cc.cblksty,
-                            record_passes,
-                        );
-                        let zbp = mb.saturating_sub(encoded.numbps);
-                        cblks.push(EncodedCblk {
-                            encoded,
-                            zero_bitplanes: zbp,
-                            rd_weight: weight,
-                        });
-                    }
+        for (sb_idx, sb) in subbands.iter().enumerate() {
+            let mb = q.max_bit_planes(sb_idx, nl, sb.level);
+            let norm = synthesis_norm_97(sb.level, sb.orient);
+            let (step, rd_weight) = if params.lossless {
+                (None, norm * norm)
+            } else {
+                let s = q.step_size_97(sb_idx, nl, sb.level, sb.orient, bit_depth);
+                (Some(s), (s * norm) * (s * norm))
+            };
+            for cy in 0..sb.ncby {
+                for cx in 0..sb.ncbx {
+                    let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
+                    encode_jobs.push(EncodeJob {
+                        comp: c,
+                        sb_idx,
+                        cb_idx: cy * sb.ncbx + cx,
+                        tw,
+                        orient: sb.orient,
+                        cblksty: cc.cblksty,
+                        mb,
+                        rd_weight,
+                        step,
+                        buf_ox: sb.buf_ox,
+                        buf_oy: sb.buf_oy,
+                        lx0,
+                        ly0,
+                        bw: lx1 - lx0,
+                        bh: ly1 - ly0,
+                    });
                 }
-                band_cblks.push(cblks);
-            }
-        } else {
-            forward_97_2d(&mut flt_planes[c], tw, tcx0, tcy0, tcx1, tcy1, nl);
-            let plane = &flt_planes[c];
-            let bit_depth = siz.comps[c].bit_depth;
-            for (sb_idx, sb) in subbands.iter().enumerate() {
-                let mb = q.max_bit_planes(sb_idx, nl, sb.level);
-                let step = q.step_size_97(sb_idx, nl, sb.level, sb.orient, bit_depth);
-                let norm = synthesis_norm_97(sb.level, sb.orient);
-                let weight = (step * norm) * (step * norm);
-                let mut cblks = Vec::with_capacity(sb.ncbx * sb.ncby);
-                for cy in 0..sb.ncby {
-                    for cx in 0..sb.ncbx {
-                        let (lx0, ly0, lx1, ly1) = sb.cblk_local_bounds(cx, cy);
-                        let bw = lx1 - lx0;
-                        let bh = ly1 - ly0;
-                        let mut cb_buf = vec![0i64; bw * bh];
-                        for y in 0..bh {
-                            let py = sb.buf_oy + ly0 + y;
-                            for x in 0..bw {
-                                let px = sb.buf_ox + lx0 + x;
-                                cb_buf[y * bw + x] = quantize_97(plane[py * tw + px], step);
-                            }
-                        }
-                        let encoded = tier1::encode_detailed(
-                            sb.orient,
-                            bw,
-                            bh,
-                            &cb_buf,
-                            cc.cblksty,
-                            record_passes,
-                        );
-                        let zbp = mb.saturating_sub(encoded.numbps);
-                        cblks.push(EncodedCblk {
-                            encoded,
-                            zero_bitplanes: zbp,
-                            rd_weight: weight,
-                        });
-                    }
-                }
-                band_cblks.push(cblks);
             }
         }
 
         comp_subbands.push(subbands);
         comp_precs.push(precs);
         comp_metas.push(meta);
-        comp_encoded.push(band_cblks);
     }
+
+    let run_encode_job = |job: &EncodeJob| -> Result<EncodedCblk, TileEncodeError> {
+        let mut cb_buf = vec![0i64; job.bw * job.bh];
+        if let Some(step) = job.step {
+            let plane = &flt_planes[job.comp];
+            for y in 0..job.bh {
+                let py = job.buf_oy + job.ly0 + y;
+                for x in 0..job.bw {
+                    let px = job.buf_ox + job.lx0 + x;
+                    cb_buf[y * job.bw + x] = quantize_97(plane[py * job.tw + px], step);
+                }
+            }
+        } else {
+            let plane = &int_planes[job.comp];
+            for y in 0..job.bh {
+                let py = job.buf_oy + job.ly0 + y;
+                for x in 0..job.bw {
+                    let px = job.buf_ox + job.lx0 + x;
+                    cb_buf[y * job.bw + x] = plane[py * job.tw + px];
+                }
+            }
+        }
+        let encoded = tier1::encode_detailed(
+            job.orient,
+            job.bw,
+            job.bh,
+            &cb_buf,
+            job.cblksty,
+            record_passes,
+        );
+        if encoded.numbps > job.mb {
+            return Err(TileEncodeError::BitplaneOverflow {
+                comp: job.comp,
+                sb_idx: job.sb_idx,
+                needed_mb: encoded.numbps,
+                current_mb: job.mb,
+            });
+        }
+        let zbp = job.mb - encoded.numbps;
+        Ok(EncodedCblk {
+            encoded,
+            zero_bitplanes: zbp,
+            rd_weight: job.rd_weight,
+        })
+    };
+
+    let codeblocks_coded = encode_jobs.len();
+    let (job_outputs, cb_workers_used): (Vec<Result<EncodedCblk, TileEncodeError>>, usize) =
+        if encode_jobs.len() > 1 && workers > 1 {
+            let nthreads = workers.min(encode_jobs.len());
+            let next_job = AtomicUsize::new(0);
+            let active_threads = AtomicUsize::new(0);
+            let jobs_ref = &encode_jobs;
+            let run_ref = &run_encode_job;
+            let mut results: Vec<Option<Result<EncodedCblk, TileEncodeError>>> =
+                (0..encode_jobs.len()).map(|_| None).collect();
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(nthreads);
+                for _ in 0..nthreads {
+                    let next_ref = &next_job;
+                    let active_ref = &active_threads;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut ran = false;
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs_ref.len() {
+                                break;
+                            }
+                            ran = true;
+                            local.push((idx, run_ref(&jobs_ref[idx])));
+                        }
+                        if ran {
+                            active_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        local
+                    }));
+                }
+                for handle in handles {
+                    for (idx, res) in handle.join().expect("codeblock encode worker panicked") {
+                        results[idx] = Some(res);
+                    }
+                }
+            });
+            (
+                results.into_iter().map(|r| r.unwrap()).collect(),
+                active_threads.load(Ordering::Relaxed).max(1),
+            )
+        } else {
+            (encode_jobs.iter().map(run_encode_job).collect(), 1)
+        };
+
+    // Assemble code-blocks deterministically into comp_encoded[c][sb_idx][cb_idx].
+    let mut comp_encoded_opt: Vec<Vec<Vec<Option<EncodedCblk>>>> = comp_subbands
+        .iter()
+        .map(|sbs| {
+            sbs.iter()
+                .map(|sb| (0..sb.ncbx * sb.ncby).map(|_| None).collect())
+                .collect()
+        })
+        .collect();
+    for (job, res) in encode_jobs.iter().zip(job_outputs.into_iter()) {
+        comp_encoded_opt[job.comp][job.sb_idx][job.cb_idx] = Some(res?);
+    }
+    let comp_encoded: Vec<Vec<Vec<EncodedCblk>>> = comp_encoded_opt
+        .into_iter()
+        .map(|sbs| {
+            sbs.into_iter()
+                .map(|cbs| cbs.into_iter().map(|c| c.unwrap()).collect())
+                .collect()
+        })
+        .collect();
 
     // Allocate passes per layer for every code-block (PCRD-opt if target ratio or multi-layer).
     let num_layers = coding.num_layers;
@@ -2388,7 +3173,8 @@ fn encode_single_tile(
         tile_stream.extend_from_slice(&body);
     }
 
-    Ok(tile_stream)
+    let tile_workers_used = dwt_workers_used.max(cb_workers_used).max(1);
+    Ok((tile_stream, tile_workers_used, codeblocks_coded))
 }
 
 /// Allocates coding passes and byte segments across quality layers for every code-block.
@@ -2734,18 +3520,18 @@ mod tests {
     use super::*;
 
     fn make_rgb_image(w: usize, h: usize, bit_depth: u8, with_alpha: bool) -> J2kImage {
-        let max_v = ((1u32 << bit_depth) - 1) as i32;
-        let mut r = vec![0i32; w * h];
-        let mut g = vec![0i32; w * h];
-        let mut b = vec![0i32; w * h];
-        let mut a = vec![0i32; w * h];
+        let max_v = ((1u64 << bit_depth) - 1) as i64;
+        let mut r = vec![0i64; w * h];
+        let mut g = vec![0i64; w * h];
+        let mut b = vec![0i64; w * h];
+        let mut a = vec![0i64; w * h];
         for y in 0..h {
             for x in 0..w {
                 let idx = y * w + x;
-                r[idx] = ((x * 97 + y * 13) as i32) % (max_v + 1);
-                g[idx] = ((x * 31 + y * 71 + 17) as i32) % (max_v + 1);
-                b[idx] = ((x * 53 + y * 43 + 91) as i32) % (max_v + 1);
-                a[idx] = (((x + y) * 19) as i32) % (max_v + 1);
+                r[idx] = ((x as i64 * 97 + y as i64 * 13) * (max_v / 255).max(1)) % (max_v + 1);
+                g[idx] = ((x as i64 * 31 + y as i64 * 71 + 17) * (max_v / 255).max(1)) % (max_v + 1);
+                b[idx] = ((x as i64 * 53 + y as i64 * 43 + 91) * (max_v / 255).max(1)) % (max_v + 1);
+                a[idx] = (((x + y) as i64 * 19) * (max_v / 255).max(1)) % (max_v + 1);
             }
         }
         let mut comps = vec![

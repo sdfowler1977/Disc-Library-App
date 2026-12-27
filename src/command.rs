@@ -109,6 +109,8 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
         crate::codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+        crate::jpeg2000_widgets::validate_shipped_declaration()
+            .map_err(|e| format!("the shipped jpeg2000 codec widget declaration drifted: {e}"))?;
         crate::monitor_picker::diagnose_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         crate::restore_widgets::validate_shipped_restore_declarations()
@@ -173,7 +175,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes"
-            | "streaming_outputs" | "disc_mastering") {
+            | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

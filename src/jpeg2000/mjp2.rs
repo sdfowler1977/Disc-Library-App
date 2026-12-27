@@ -12,13 +12,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::codestream::{
-    decode_codestream, encode_codestream, probe_codestream, ChannelRole, CodestreamEncodeParams,
-    CodestreamInfo, ColorSpace, J2kImage,
+    count_codestream_com_markers_stream, decode_codestream, encode_codestream,
+    encode_codestream_with_stats, probe_codestream_stream, ChannelRole, CodestreamEncodeParams,
+    CodestreamExecStats, CodestreamInfo, ColorSpace, J2kImage,
 };
 use super::jp2::{
-    build_jp2h_payload, decode_jp2_or_j2k, parse_boxes, parse_jp2h, unwrap_jp2_or_j2k, write_box,
+    build_jp2h_payload, decode_jp2_or_j2k_with_stats, parse_boxes, parse_jp2h, write_box,
     Jp2HeaderInfo,
 };
 
@@ -89,6 +91,7 @@ pub struct Mjp2Writer {
     output_path: PathBuf,
     scratch_path: PathBuf,
     scratch: Option<BufWriter<File>>,
+    io_buffer_bytes: usize,
     container: Mjp2Container,
     fps_num: u32,
     fps_den: u32,
@@ -103,12 +106,25 @@ pub struct Mjp2Writer {
 }
 
 impl Mjp2Writer {
-    /// Creates a new streaming Motion JPEG 2000 writer targeting `output_path`.
+    /// Creates a new streaming Motion JPEG 2000 writer targeting `output_path`
+    /// with the default 256 KiB I/O buffer.
     pub fn create(
         output_path: &Path,
         container: Mjp2Container,
         fps_num: u32,
         fps_den: u32,
+    ) -> Result<Self, String> {
+        Self::create_with_buffer_size(output_path, container, fps_num, fps_den, 256 * 1024)
+    }
+
+    /// Creates a new streaming Motion JPEG 2000 writer targeting `output_path`
+    /// with an explicit I/O buffer size derived from the active resource mode.
+    pub fn create_with_buffer_size(
+        output_path: &Path,
+        container: Mjp2Container,
+        fps_num: u32,
+        fps_den: u32,
+        io_buffer_bytes: usize,
     ) -> Result<Self, String> {
         if fps_num == 0 || fps_den == 0 {
             return Err("frame rate numerator and denominator must be positive".into());
@@ -138,11 +154,13 @@ impl Mjp2Writer {
             .write(true)
             .open(&scratch_path)
             .map_err(|e| format!("cannot create Motion JPEG 2000 scratch file: {e}"))?;
+        let buf_cap = io_buffer_bytes.max(64 * 1024);
 
         Ok(Self {
             output_path: output_path.to_path_buf(),
             scratch_path,
-            scratch: Some(BufWriter::with_capacity(256 * 1024, file)),
+            scratch: Some(BufWriter::with_capacity(buf_cap, file)),
+            io_buffer_bytes: buf_cap,
             container,
             fps_num,
             fps_den,
@@ -254,7 +272,7 @@ impl Mjp2Writer {
 
         let out_file = File::create(&self.output_path)
             .map_err(|e| format!("cannot create {}: {e}", self.output_path.display()))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+        let mut writer = BufWriter::with_capacity(self.io_buffer_bytes, out_file);
         writer
             .write_all(&ftyp)
             .map_err(|e| format!("write ftyp failed: {e}"))?;
@@ -282,8 +300,8 @@ impl Mjp2Writer {
                 .map_err(|e| format!("write mdat size64 failed: {e}"))?;
         }
 
-        // Stream mdat payload from scratch file in bounded chunks.
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        // Stream mdat payload from scratch file in chunks sized by active resource mode.
+        let mut copy_buf = vec![0u8; self.io_buffer_bytes];
         loop {
             let n = scratch_file
                 .read(&mut copy_buf)
@@ -796,8 +814,18 @@ impl Mjp2Reader {
 
     /// Decodes frame `index` into a full-precision `J2kImage`.
     pub fn decode_frame(&mut self, index: usize, workers: usize) -> Result<J2kImage, String> {
+        self.decode_frame_with_stats(index, workers)
+            .map(|(img, _)| img)
+    }
+
+    /// Decodes frame `index` into a full-precision `J2kImage` and returns measured worker stats.
+    pub fn decode_frame_with_stats(
+        &mut self,
+        index: usize,
+        workers: usize,
+    ) -> Result<(J2kImage, CodestreamExecStats), String> {
         let sample = self.read_sample_bytes(index)?;
-        let mut img = decode_jp2_or_j2k(&sample, workers)?;
+        let (mut img, stats) = decode_jp2_or_j2k_with_stats(&sample, workers)?;
         // Apply track-level jp2h metadata (colr / cdef) if the sample itself had only a raw codestream or jp2c box.
         if let Some(ref hdr) = self.jp2_header {
             if img.color_space == ColorSpace::Unspecified
@@ -817,17 +845,91 @@ impl Mjp2Reader {
                 }
             }
         }
-        Ok(img)
+        Ok((img, stats))
     }
 
-    /// Probes the container and decodes only the header of frame 0.
+    /// Locates the byte range `[cs_start, cs_end)` of frame `index`'s J2K codestream
+    /// inside the file without reading the frame's entropy-coded payload into RAM.
+    fn locate_frame_codestream(&mut self, index: usize) -> Result<(u64, u64), String> {
+        if index >= self.sample_sizes.len() {
+            return Err(format!(
+                "frame index {index} out of bounds ({})",
+                self.sample_sizes.len()
+            ));
+        }
+        let sample_start = self.sample_offsets[index];
+        let sample_end = sample_start + self.sample_sizes[index] as u64;
+        if sample_end - sample_start < 4 {
+            return Err(format!("truncated frame {index} sample"));
+        }
+        self.file
+            .seek(SeekFrom::Start(sample_start))
+            .map_err(|e| format!("seek to frame {index} failed: {e}"))?;
+        let mut head = [0u8; 16];
+        let probe_len = ((sample_end - sample_start) as usize).min(16);
+        self.file
+            .read_exact(&mut head[..probe_len])
+            .map_err(|e| format!("read frame {index} header failed: {e}"))?;
+        if probe_len >= 2 && head[0] == 0xFF && head[1] == 0x4F {
+            return Ok((sample_start, sample_end));
+        }
+        if probe_len >= 8 && &head[4..8] == b"jp2c" {
+            let sz32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+            let hdr_len = if sz32 == 1 { 16u64 } else { 8u64 };
+            return Ok((sample_start + hdr_len, sample_end));
+        }
+        // Full JP2-wrapped sample: walk boxes inside [sample_start, sample_end) via Seek.
+        let mut pos = sample_start;
+        while pos + 8 <= sample_end {
+            self.file
+                .seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("seek inside frame {index} failed: {e}"))?;
+            let mut bh = [0u8; 16];
+            let n = ((sample_end - pos) as usize).min(16);
+            self.file
+                .read_exact(&mut bh[..n])
+                .map_err(|e| format!("read box inside frame {index} failed: {e}"))?;
+            let sz32 = u32::from_be_bytes([bh[0], bh[1], bh[2], bh[3]]) as u64;
+            let kind = [bh[4], bh[5], bh[6], bh[7]];
+            let (hlen, blen) = if sz32 == 0 {
+                (8u64, sample_end - pos)
+            } else if sz32 == 1 && n >= 16 {
+                let sz64 = u64::from_be_bytes(bh[8..16].try_into().unwrap());
+                (16u64, sz64)
+            } else {
+                (8u64, sz32)
+            };
+            if blen < hlen || pos + blen > sample_end {
+                break;
+            }
+            if &kind == b"jp2c" {
+                return Ok((pos + hlen, pos + blen));
+            }
+            pos += blen;
+        }
+        Err(format!(
+            "frame {index} does not contain a JPEG 2000 codestream"
+        ))
+    }
+
+    /// Streams only the J2K main and tile-part headers of every frame via `Seek`
+    /// and returns total `COM` (`0xFF64`) marker count (zero full-frame buffering).
+    pub fn count_frame_com_markers(&mut self) -> Result<usize, String> {
+        let mut total = 0usize;
+        for idx in 0..self.sample_sizes.len() {
+            let (cs_start, cs_end) = self.locate_frame_codestream(idx)?;
+            total += count_codestream_com_markers_stream(&mut self.file, cs_start, cs_end)?;
+        }
+        Ok(total)
+    }
+
+    /// Probes the container and streams only the main header of frame 0.
     pub fn probe(&mut self) -> Result<Mjp2ProbeInfo, String> {
         if self.sample_sizes.is_empty() {
             return Err("Motion JPEG 2000 track contains zero frames".into());
         }
-        let first_bytes = self.read_sample_bytes(0)?;
-        let (_, cs) = unwrap_jp2_or_j2k(&first_bytes)?;
-        let first_frame = probe_codestream(cs)?;
+        let (cs_start, cs_end) = self.locate_frame_codestream(0)?;
+        let first_frame = probe_codestream_stream(&mut self.file, cs_start, cs_end)?;
         Ok(Mjp2ProbeInfo {
             major_brand: self.major_brand.clone(),
             sample_entry_fourcc: self.sample_entry_fourcc.clone(),
@@ -1161,8 +1263,8 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
-/// Helper to encode a sequence of frames in parallel batches and stream them
-/// deterministically into a Motion JPEG 2000 MP4/MOV/MJ2 file.
+/// Helper to encode a sequence of frames in memory-budget-aware parallel batches
+/// and stream them deterministically into a Motion JPEG 2000 MP4/MOV/MJ2 file.
 pub fn encode_frames_to_mjp2(
     frames: &[J2kImage],
     output_path: &Path,
@@ -1174,36 +1276,58 @@ pub fn encode_frames_to_mjp2(
     if frames.is_empty() {
         return Err("at least one frame is required to encode Motion JPEG 2000 video".into());
     }
-    let mut writer = Mjp2Writer::create(output_path, container, fps_num, fps_den)?;
-    let workers = params.effective_workers();
-    let batch_size = if workers > 1 { workers * 2 } else { 1 };
+    let first = &frames[0];
+    let frame_working = super::estimate_frame_working_bytes(
+        first.width,
+        first.height,
+        first.components.len(),
+    );
+    let plan = super::compute_video_batch_plan(frame_working, frames.len(), params);
+    let mut writer = Mjp2Writer::create_with_buffer_size(
+        output_path,
+        container,
+        fps_num,
+        fps_den,
+        plan.io_buffer_bytes,
+    )?;
 
-    let mut per_frame_params = params.clone();
-    // When parallelizing across frames in a batch, keep per-frame single-threaded to avoid oversubscription.
-    if workers > 1 && frames.len() > 1 {
-        per_frame_params.workers = 1;
-    }
-
-    for batch in frames.chunks(batch_size) {
-        let encoded_batch: Vec<Result<Vec<u8>, String>> = if batch.len() > 1 && workers > 1 {
+    for batch in frames.chunks(plan.batch_size) {
+        let encoded_batch: Vec<Result<Vec<u8>, String>> = if batch.len() > 1 && plan.workers > 1 {
+            let frame_threads = plan.workers.min(batch.len());
+            let inner_workers = (plan.workers / frame_threads).max(1);
+            let mut per_frame_params = params.clone();
+            per_frame_params.workers = inner_workers;
+            let next_idx = AtomicUsize::new(0);
             let mut results: Vec<Option<Result<Vec<u8>, String>>> =
                 (0..batch.len()).map(|_| None).collect();
             let p_ref = &per_frame_params;
             std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(batch.len());
-                for (i, frame) in batch.iter().enumerate() {
-                    handles.push(scope.spawn(move || (i, encode_codestream(frame, p_ref))));
+                let mut handles = Vec::with_capacity(frame_threads);
+                for _ in 0..frame_threads {
+                    let next_ref = &next_idx;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= batch.len() {
+                                break;
+                            }
+                            local.push((i, encode_codestream(&batch[i], p_ref)));
+                        }
+                        local
+                    }));
                 }
                 for h in handles {
-                    let (i, r) = h.join().expect("frame encode worker panicked");
-                    results[i] = Some(r);
+                    for (i, r) in h.join().expect("frame encode worker panicked") {
+                        results[i] = Some(r);
+                    }
                 }
             });
             results.into_iter().map(|r| r.unwrap()).collect()
         } else {
             batch
                 .iter()
-                .map(|f| encode_codestream(f, params))
+                .map(|f| encode_codestream_with_stats(f, params).map(|(b, _)| b))
                 .collect()
         };
 

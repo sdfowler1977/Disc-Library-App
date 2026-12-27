@@ -40,38 +40,48 @@ pub fn subband_log2_gain(orient: usize) -> u8 {
 
 impl QuantParams {
     /// Builds default reversible (5/3 lossless) quantization parameters for
-    /// `nl` decomposition levels and component bit-depth `bit_depth` (1..=16).
+    /// `nl` decomposition levels and component bit-depth `bit_depth` (1..=38).
     ///
     /// Note: When RCT is active on the first 3 components, Cb and Cr can have
     /// one extra bit of dynamic range (`effective_bits = bit_depth + 1`), so
     /// the caller passes the maximum dynamic range or uses a component QCC.
+    ///
+    /// ITU-T T.800 Part 1 QCD/QCC stores 5-bit exponents (`0..=31`) and 3-bit
+    /// guard bits (`0..=7`), yielding `Mb = G + exp - 1 <= 37`. For bit depths
+    /// whose subband dynamic range pushes `exp` past 31, guard bits are raised
+    /// automatically up to 7 so high bit depths preserve exact bit-planes.
     pub fn reversible(nl: usize, bit_depth: u8, guard_bits: u8, rct_chroma_boost: bool) -> Self {
         let mut entries = Vec::with_capacity(1 + 3 * nl);
         let extra = if rct_chroma_boost { 1u8 } else { 0u8 };
+        let max_subband_exp =
+            (bit_depth as usize) + (extra as usize) + if nl > 0 { 2 } else { 0 };
+        let overflow = max_subband_exp.saturating_sub(31);
+        let extra_headroom = usize::from(nl > 0 && max_subband_exp >= 30);
+        let eff_guard = ((guard_bits as usize) + overflow + extra_headroom).min(7) as u8;
         // Subband 0: LL
         entries.push(SubbandQuant {
-            exponent: (bit_depth + extra).min(31),
+            exponent: (bit_depth.saturating_add(extra)).min(31),
             mantissa: 0,
         });
         for _ in 0..nl {
             // HL, LH: gain_b = 1
             entries.push(SubbandQuant {
-                exponent: (bit_depth + extra + 1).min(31),
+                exponent: (bit_depth.saturating_add(extra).saturating_add(1)).min(31),
                 mantissa: 0,
             });
             entries.push(SubbandQuant {
-                exponent: (bit_depth + extra + 1).min(31),
+                exponent: (bit_depth.saturating_add(extra).saturating_add(1)).min(31),
                 mantissa: 0,
             });
             // HH: gain_b = 2
             entries.push(SubbandQuant {
-                exponent: (bit_depth + extra + 2).min(31),
+                exponent: (bit_depth.saturating_add(extra).saturating_add(2)).min(31),
                 mantissa: 0,
             });
         }
         Self {
             style: QuantStyle::None,
-            guard_bits: guard_bits.min(7),
+            guard_bits: eff_guard,
             entries,
         }
     }

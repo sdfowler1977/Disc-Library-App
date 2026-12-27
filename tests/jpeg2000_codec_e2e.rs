@@ -12,11 +12,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::jpeg2000::{
-    compare_images, encode_frames_to_mjp2, encode_jp2, read_image_file, verify_output_clean,
-    write_image_file, ChannelRole, CodestreamEncodeParams, ColorSpace, Component, J2kImage,
-    Mjp2Container, Mjp2Reader, ProgressionOrder,
+    compare_images, compute_video_batch_plan, decode_codestream_with_stats,
+    decode_jp2_or_j2k_with_stats, encode_codestream_with_stats, encode_frames_to_mjp2, encode_jp2,
+    encode_jp2_with_stats, estimate_frame_working_bytes, read_image_bytes, read_image_file,
+    verify_output_clean, write_image_file, ChannelRole, CodestreamEncodeParams, ColorSpace,
+    Component, J2kImage, Mjp2Container, Mjp2Reader, ProgressionOrder,
 };
 use disc_library::media_pipeline::metadata::verify_clean_metadata;
+use disc_library::memory_budget::{
+    host_cpu_cores, ResourceMode, UNBOUNDED_CEILING, YOLO_DELIVERY_CHUNK_BYTES,
+};
 
 struct ScratchDir {
     path: PathBuf,
@@ -92,19 +97,26 @@ fn has_ffmpeg() -> bool {
 }
 
 fn make_gradient_image(w: usize, h: usize, bit_depth: u8, components: usize, phase: usize) -> J2kImage {
-    let max_v = ((1u32 << bit_depth) - 1) as usize;
+    let max_v = (1u64 << bit_depth) - 1;
     let mut comps = Vec::with_capacity(components);
     for c in 0..components {
-        let mut samples = vec![0i32; w * h];
+        let mut samples = vec![0i64; w * h];
         for y in 0..h {
             for x in 0..w {
-                let v = match c {
-                    0 => ((x * 13 + y * 5 + phase * 17) * max_v) / (w * 13 + h * 5 + 1),
-                    1 => ((x * 7 + y * 19 + phase * 23) * max_v) / (w * 7 + h * 19 + 1),
-                    2 => (((w - x) * 11 + y * 9 + phase * 11) * max_v) / (w * 11 + h * 9 + 1),
-                    _ => ((x * 3 + y * 3 + phase * 7) * max_v) / (w * 3 + h * 3 + 1),
-                };
-                samples[y * w + x] = (v % (max_v + 1)) as i32;
+                let denom = (match c {
+                    0 => w * 13 + h * 5 + 1,
+                    1 => w * 7 + h * 19 + 1,
+                    2 => w * 11 + h * 9 + 1,
+                    _ => w * 3 + h * 3 + 1,
+                }) as u128;
+                let num = (match c {
+                    0 => x * 13 + y * 5 + phase * 17,
+                    1 => x * 7 + y * 19 + phase * 23,
+                    2 => (w - x) * 11 + y * 9 + phase * 11,
+                    _ => x * 3 + y * 3 + phase * 7,
+                }) as u128;
+                let v = ((num * (max_v as u128)) / denom) % ((max_v as u128) + 1);
+                samples[y * w + x] = v as i64;
             }
         }
         let is_alpha = (components == 2 && c == 1) || (components == 4 && c == 3);
@@ -970,4 +982,618 @@ fn dzv3_widget_and_operations_declarations_have_valid_canonical_digests() {
     )
     .unwrap();
     assert!(verify_clean_metadata(&jp2).is_ok());
+
+    // Verify CLI --widget-diagnostics validates jpeg2000 widget declaration alongside others.
+    let dir = ScratchDir::new("widget-diag");
+    let out = cli_cmd(&dir)
+        .arg("--widget-diagnostics")
+        .output()
+        .expect("run --widget-diagnostics");
+    assert!(
+        out.status.success(),
+        "--widget-diagnostics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn single_tile_parallel_codeblocks_and_truthful_worker_reporting() {
+    // 1. Default single-tile multi-component image with many code-blocks genuinely
+    //    parallelizes across workers on both encode and decode and produces bit-exact
+    //    deterministic codestreams identical to single-worker output.
+    let img = make_gradient_image(192, 160, 12, 3, 5);
+    let params_1 = CodestreamEncodeParams {
+        lossless: true,
+        decomposition_levels: 3,
+        codeblock_width: 32,
+        codeblock_height: 32,
+        tile_width: 0,
+        tile_height: 0,
+        workers: 1,
+        ..Default::default()
+    };
+    let params_4 = CodestreamEncodeParams {
+        workers: 4,
+        ..params_1.clone()
+    };
+
+    let (cs_1, enc_stats_1) = encode_codestream_with_stats(&img, &params_1).unwrap();
+    let (cs_4, enc_stats_4) = encode_codestream_with_stats(&img, &params_4).unwrap();
+    assert_eq!(cs_1, cs_4, "parallel single-tile encode must be bit-identical to serial");
+    assert_eq!(enc_stats_1.tiles, 1);
+    assert_eq!(enc_stats_1.workers_used, 1);
+    assert_eq!(enc_stats_4.tiles, 1);
+    assert!(enc_stats_4.codeblocks >= 30, "expected >= 30 codeblocks, got {}", enc_stats_4.codeblocks);
+    assert!(
+        enc_stats_4.workers_used >= 2 && enc_stats_4.workers_used <= 4,
+        "single-tile encode must actually parallelize across code-blocks/components, got workers_used={}",
+        enc_stats_4.workers_used
+    );
+
+    let (dec_1, dec_stats_1) = decode_codestream_with_stats(&cs_4, 1).unwrap();
+    let (dec_4, dec_stats_4) = decode_codestream_with_stats(&cs_4, 4).unwrap();
+    assert_eq!(dec_1.components[0].samples, img.components[0].samples);
+    assert_eq!(dec_4.components[0].samples, img.components[0].samples);
+    assert_eq!(dec_stats_1.workers_used, 1);
+    assert_eq!(dec_stats_4.tiles, 1);
+    assert!(
+        dec_stats_4.workers_used >= 2 && dec_stats_4.workers_used <= 4,
+        "single-tile decode must actually parallelize across code-blocks/components, got workers_used={}",
+        dec_stats_4.workers_used
+    );
+
+    // 2. Tiny 1-component, 1-codeblock image with auto workers (0) must report
+    //    workers_used == 1 (never claim 32 workers when only 1 unit of work ran).
+    let tiny = make_gradient_image(8, 8, 8, 1, 1);
+    let tiny_params = CodestreamEncodeParams {
+        lossless: true,
+        decomposition_levels: 0,
+        codeblock_width: 64,
+        codeblock_height: 64,
+        workers: 0,
+        ..Default::default()
+    };
+    let (tiny_jp2, tiny_enc_stats) = encode_jp2_with_stats(&tiny, &tiny_params).unwrap();
+    assert_eq!(tiny_enc_stats.codeblocks, 1);
+    assert_eq!(
+        tiny_enc_stats.workers_used, 1,
+        "1-codeblock image must report 1 worker used, not all host cores"
+    );
+    let (tiny_dec, tiny_dec_stats) = decode_jp2_or_j2k_with_stats(&tiny_jp2, 0).unwrap();
+    assert_eq!(tiny_dec.components[0].samples, tiny.components[0].samples);
+    assert_eq!(
+        tiny_dec_stats.workers_used, 1,
+        "1-codeblock decode must report 1 worker used"
+    );
+
+    // 3. CLI encode_image & decode_image report actual worker usage truthfully.
+    let dir = ScratchDir::new("single-tile-workers");
+    let tiny_pam = dir.file("tiny.pam");
+    let tiny_out = dir.file("tiny.jp2");
+    let tiny_dec_out = dir.file("tiny_dec.pam");
+    write_image_file(&tiny_pam, &tiny).unwrap();
+    let enc_cli = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_image",
+                "source": tiny_pam,
+                "output": tiny_out,
+                "decomposition_levels": 0,
+                "codeblock_width": 64,
+                "codeblock_height": 64
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(enc_cli["workers"], 1);
+    assert_eq!(enc_cli["tiles"], 1);
+    let dec_cli = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": tiny_out,
+                "output": tiny_dec_out
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(dec_cli["workers"], 1);
+}
+
+#[test]
+fn video_memory_budget_resource_modes_yolo_and_streaming_clean_check() {
+    // 1. Verify Standard vs Performance vs YOLO batch planning under a tight ceiling.
+    let frame_4k_bytes = estimate_frame_working_bytes(3840, 2160, 4);
+    assert!(frame_4k_bytes > 500 * 1024 * 1024);
+
+    let std_tight = compute_video_batch_plan(
+        frame_4k_bytes,
+        16,
+        &CodestreamEncodeParams {
+            resource_mode: Some(ResourceMode::Standard),
+            memory_ceiling_bytes: Some(frame_4k_bytes), // only fits 1 frame!
+            ..Default::default()
+        },
+    );
+    assert_eq!(std_tight.resource_mode, ResourceMode::Standard);
+    assert!(std_tight.memory_budget_capped);
+    assert_eq!(std_tight.batch_size, 1, "tight Standard budget must cap batch_size to 1");
+    assert_eq!(std_tight.io_buffer_bytes, 256 * 1024);
+
+    let perf_plan = compute_video_batch_plan(
+        frame_4k_bytes,
+        16,
+        &CodestreamEncodeParams {
+            resource_mode: Some(ResourceMode::Performance),
+            memory_ceiling_bytes: Some(frame_4k_bytes * 3),
+            ..Default::default()
+        },
+    );
+    assert_eq!(perf_plan.resource_mode, ResourceMode::Performance);
+    assert!(perf_plan.memory_budget_capped);
+    assert!(perf_plan.batch_size <= 3);
+    assert!(perf_plan.io_buffer_bytes >= 1024 * 1024);
+
+    let yolo_plan = compute_video_batch_plan(
+        frame_4k_bytes,
+        16,
+        &CodestreamEncodeParams {
+            yolo: true,
+            // Even if a tight ceiling was previously set, YOLO lifts software budget caps!
+            memory_ceiling_bytes: Some(frame_4k_bytes),
+            ..Default::default()
+        },
+    );
+    assert_eq!(yolo_plan.resource_mode, ResourceMode::Yolo);
+    assert!(!yolo_plan.memory_budget_capped);
+    assert_eq!(yolo_plan.memory_budget_bytes, UNBOUNDED_CEILING);
+    assert_eq!(yolo_plan.batch_size, 16, "YOLO must lift memory batch cap");
+    assert_eq!(yolo_plan.workers, host_cpu_cores());
+    assert_eq!(yolo_plan.io_buffer_bytes, YOLO_DELIVERY_CHUNK_BYTES);
+    if host_cpu_cores() > 2 {
+        assert!(yolo_plan.workers > std_tight.workers);
+    }
+
+    // 2. Real CLI video encoding honoring Standard tight ceiling vs YOLO uncapped.
+    let dir = ScratchDir::new("video-budget-modes");
+    let frames_dir = dir.file("frames");
+    fs::create_dir_all(&frames_dir).unwrap();
+    for i in 0..6usize {
+        let img = make_gradient_image(64, 48, 8, 3, i);
+        write_image_file(&frames_dir.join(format!("f_{i:03}.pam")), &img).unwrap();
+    }
+    let frame_bytes = estimate_frame_working_bytes(64, 48, 3);
+    // Configure tight Standard ceiling in studio settings (fits 1 frame).
+    cli_json(&dir, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_json(
+        &dir,
+        &[
+            "--settings-set",
+            &format!("memory_budget.ceiling_bytes={frame_bytes}"),
+        ],
+    );
+
+    let out_std = dir.file("out_std.mp4");
+    let res_std = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_video",
+                "source": frames_dir,
+                "output": out_std,
+                "mode": "lossless",
+                "decomposition_levels": 2
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res_std["frames"], 6);
+    assert_eq!(res_std["resource_mode"], "standard");
+    assert_eq!(res_std["batch_size"], 1);
+    assert_eq!(res_std["metadata_clean"], true);
+
+    let out_yolo = dir.file("out_yolo.mp4");
+    let res_yolo = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_video",
+                "source": frames_dir,
+                "output": out_yolo,
+                "mode": "lossless",
+                "decomposition_levels": 2,
+                "yolo": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res_yolo["frames"], 6);
+    assert_eq!(res_yolo["resource_mode"], "yolo");
+    assert_eq!(res_yolo["yolo"], true);
+    assert_eq!(res_yolo["memory_budget_bytes"], "uncapped");
+    assert_eq!(res_yolo["batch_size"], 6);
+    assert_eq!(res_yolo["io_buffer_bytes"], YOLO_DELIVERY_CHUNK_BYTES);
+    assert_eq!(res_yolo["metadata_clean"], true);
+
+    // 3. Streaming verify_output_clean detects forbidden strings straddling the
+    //    256 KiB chunk boundary AND catches COM markers injected in non-zero frames.
+    let boundary_path = dir.file("boundary_dirty.j2k");
+    let mut big = encode_jp2(&make_gradient_image(16, 16, 8, 1, 0), &CodestreamEncodeParams::default()).unwrap();
+    // Pad past 256 KiB and place "Lavf" straddling offset 256*1024 - 2.
+    let target_len = 256 * 1024 + 64;
+    big.resize(target_len, 0u8);
+    let seam = 256 * 1024 - 2;
+    big[seam..seam + 4].copy_from_slice(b"Lavf");
+    fs::write(&boundary_path, &big).unwrap();
+    let dirty_report = verify_output_clean(&boundary_path).unwrap();
+    assert_eq!(
+        dirty_report["clean"], false,
+        "streaming verify_output_clean missed forbidden string straddling 256 KiB boundary: {dirty_report}"
+    );
+
+    // Inject a COM marker into a J2K codestream right after SOC and verify streaming catches it.
+    let clean_cs = encode_codestream_with_stats(
+        &make_gradient_image(16, 16, 8, 1, 2),
+        &CodestreamEncodeParams::default(),
+    )
+    .unwrap()
+    .0;
+    let mut com_cs = Vec::with_capacity(clean_cs.len() + 10);
+    com_cs.extend_from_slice(&clean_cs[..2]); // SOC
+    com_cs.extend_from_slice(&[0xFF, 0x64, 0x00, 0x08, 0x00, 0x01, b't', b'e', b's', b't']); // COM
+    com_cs.extend_from_slice(&clean_cs[2..]);
+    let com_path = dir.file("with_com.j2k");
+    fs::write(&com_path, &com_cs).unwrap();
+    let com_report = verify_output_clean(&com_path).unwrap();
+    assert_eq!(com_report["clean"], false, "streaming verify_output_clean missed COM marker");
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn build_indexed_png(
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    palette: &[[u8; 3]],
+    trns: Option<&[u8]>,
+    indices: &[u8],
+    filter_type: u8,
+) -> Vec<u8> {
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(kind);
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&png_crc32(&body).to_be_bytes());
+    }
+
+    let row_bytes = (w * bit_depth as usize).div_ceil(8);
+    let mut raw = Vec::with_capacity(h * (1 + row_bytes));
+    let mut prev = vec![0u8; row_bytes];
+    for y in 0..h {
+        let mut packed = vec![0u8; row_bytes];
+        for x in 0..w {
+            let idx = indices[y * w + x];
+            match bit_depth {
+                8 => packed[x] = idx,
+                4 => packed[x / 2] |= (idx & 0x0F) << (4 * (1 - (x & 1))),
+                2 => packed[x / 4] |= (idx & 0x03) << (2 * (3 - (x & 3))),
+                1 => packed[x / 8] |= (idx & 0x01) << (7 - (x & 7)),
+                _ => panic!("invalid indexed bit depth"),
+            }
+        }
+        raw.push(filter_type);
+        for i in 0..row_bytes {
+            let a = if i >= 1 { packed[i - 1] } else { 0 };
+            let b = prev[i];
+            let filtered = match filter_type {
+                0 => packed[i],
+                1 => packed[i].wrapping_sub(a),
+                2 => packed[i].wrapping_sub(b),
+                _ => packed[i],
+            };
+            raw.push(filtered);
+        }
+        prev = packed;
+    }
+
+    // Stored zlib stream
+    let mut z = vec![0x78, 0x01, 1];
+    z.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    z.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+    z.extend_from_slice(&raw);
+    z.extend_from_slice(&png_adler32(&raw).to_be_bytes());
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, 3, 0, 0, 0]); // color type 3 = indexed
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    let mut plte = Vec::with_capacity(palette.len() * 3);
+    for rgb in palette {
+        plte.extend_from_slice(rgb);
+    }
+    push_chunk(&mut out, b"PLTE", &plte);
+    if let Some(t) = trns {
+        push_chunk(&mut out, b"tRNS", t);
+    }
+    push_chunk(&mut out, b"IDAT", &z);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn indexed_png_color_type_3_with_palette_transparency_round_trips() {
+    let palette = [
+        [240, 20, 30],  // 0: transparent red
+        [10, 220, 40],  // 1: semi-transparent green
+        [25, 60, 250],  // 2: opaque blue (past tRNS length -> default alpha 255)
+        [250, 240, 15], // 3: opaque yellow
+    ];
+    let trns: &[u8] = &[0, 128]; // idx 0 -> alpha 0, idx 1 -> alpha 128, idx 2..3 -> alpha 255
+
+    // Test bit depths 1, 2, 4, and 8 with Sub/Up scanline filters, both with and without tRNS.
+    let (w, h) = (17usize, 13usize);
+    for (bd, filter) in [(8u8, 1u8), (4u8, 2u8), (2u8, 1u8), (1u8, 0u8)] {
+        let max_idx = if bd == 1 { 2 } else { 4 };
+        let indices: Vec<u8> = (0..w * h).map(|i| ((i * 5 + 1) % max_idx) as u8).collect();
+
+        // With palette transparency (tRNS) -> 4 components RGBA
+        let png_rgba = build_indexed_png(w, h, bd, &palette[..max_idx], Some(trns), &indices, filter);
+        let img_rgba = read_image_bytes(&png_rgba, 1).unwrap();
+        assert_eq!(img_rgba.width, w);
+        assert_eq!(img_rgba.height, h);
+        assert_eq!(img_rgba.components.len(), 4, "indexed PNG with tRNS must expand to RGBA");
+        assert!(img_rgba.has_alpha());
+        for (i, &idx) in indices.iter().enumerate() {
+            let expected_a = trns.get(idx as usize).copied().unwrap_or(255) as i64;
+            assert_eq!(img_rgba.components[0].samples[i], palette[idx as usize][0] as i64);
+            assert_eq!(img_rgba.components[1].samples[i], palette[idx as usize][1] as i64);
+            assert_eq!(img_rgba.components[2].samples[i], palette[idx as usize][2] as i64);
+            assert_eq!(img_rgba.components[3].samples[i], expected_a, "alpha mismatch bd={bd} px={i}");
+        }
+
+        // Without tRNS -> 3 components RGB
+        let png_rgb = build_indexed_png(w, h, bd, &palette[..max_idx], None, &indices, filter);
+        let img_rgb = read_image_bytes(&png_rgb, 1).unwrap();
+        assert_eq!(img_rgb.components.len(), 3, "indexed PNG without tRNS must expand to RGB");
+        assert!(!img_rgb.has_alpha());
+    }
+
+    // End-to-end CLI encode -> probe -> decode -> verify bit-exact on real indexed PNG with tRNS!
+    let dir = ScratchDir::new("indexed-png-e2e");
+    let indices: Vec<u8> = (0..32 * 24).map(|i| ((i * 7 + i / 32) % 4) as u8).collect();
+    let png_bytes = build_indexed_png(32, 24, 4, &palette, Some(trns), &indices, 1);
+    let src_png = dir.file("indexed_alpha.png");
+    let out_jp2 = dir.file("indexed_alpha.jp2");
+    let dec_pam = dir.file("indexed_alpha_dec.pam");
+    fs::write(&src_png, &png_bytes).unwrap();
+
+    let enc = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_image",
+                "source": src_png,
+                "output": out_jp2,
+                "mode": "lossless",
+                "container": "jp2"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(enc["components"], 4);
+    assert_eq!(enc["has_alpha"], true);
+    assert_eq!(enc["metadata_clean"], true);
+
+    let ver = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "verify",
+                "source": out_jp2,
+                "reference": src_png
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ver["fidelity"]["bit_exact"], true);
+    assert_eq!(ver["probe"]["has_alpha"], true);
+    assert_eq!(ver["metadata"]["clean"], true);
+
+    let _ = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": out_jp2,
+                "output": dec_pam
+            })
+            .to_string(),
+        ],
+    );
+    let decoded = read_image_file(&dec_pam, 1).unwrap();
+    let original = read_image_file(&src_png, 1).unwrap();
+    let cmp = compare_images(&original, &decoded).unwrap();
+    assert_eq!(cmp["bit_exact"], true);
+}
+
+#[test]
+fn extended_bit_depths_beyond_16_to_38_bits_encode_decode_and_cli() {
+    // 1. Lossless 5/3 bit-exact round-trip well beyond 16-bit (20, 24, 30, 32 unsigned & signed, 34-bit).
+    for (bd, signed, comps, nl) in [
+        (1u8, false, 1usize, 2u8),
+        (20u8, false, 3usize, 3u8),
+        (24u8, false, 4usize, 3u8),
+        (30u8, false, 3usize, 2u8),
+        (32u8, false, 1usize, 2u8),
+        (32u8, true, 3usize, 2u8),
+        (34u8, false, 1usize, 1u8),
+    ] {
+        let mut img = make_gradient_image(32, 24, bd, comps, 3);
+        if signed {
+            let half = 1i64 << (bd - 1);
+            for comp in &mut img.components {
+                comp.signed = true;
+                for s in &mut comp.samples {
+                    *s -= half;
+                }
+            }
+        }
+        let params = CodestreamEncodeParams {
+            lossless: true,
+            decomposition_levels: nl,
+            codeblock_width: 32,
+            codeblock_height: 32,
+            workers: 2,
+            ..Default::default()
+        };
+        let (jp2, _) = encode_jp2_with_stats(&img, &params).unwrap();
+        let (dec, _) = decode_jp2_or_j2k_with_stats(&jp2, 2).unwrap();
+        assert_eq!(dec.max_bit_depth(), bd);
+        for (c, (orig, got)) in img.components.iter().zip(dec.components.iter()).enumerate() {
+            assert_eq!(got.bit_depth, bd);
+            assert_eq!(got.signed, signed);
+            assert_eq!(
+                got.samples, orig.samples,
+                "lossless >16-bit mismatch at {bd}-bit signed={signed} comp={c}"
+            );
+        }
+    }
+
+    // 2. Lossy 9/7 across full ITU-T T.800 38-bit unsigned AND signed range!
+    for signed in [false, true] {
+        let mut img38 = make_gradient_image(48, 32, 38, 3, 9);
+        if signed {
+            let half = 1i64 << 37;
+            for comp in &mut img38.components {
+                comp.signed = true;
+                for s in &mut comp.samples {
+                    *s -= half;
+                }
+            }
+        }
+        let params = CodestreamEncodeParams {
+            lossless: false,
+            decomposition_levels: 3,
+            quantization_step: 0.25,
+            workers: 2,
+            ..Default::default()
+        };
+        let (jp2, _) = encode_jp2_with_stats(&img38, &params).unwrap();
+        let (dec, _) = decode_jp2_or_j2k_with_stats(&jp2, 2).unwrap();
+        assert_eq!(dec.max_bit_depth(), 38);
+        assert_eq!(dec.components[0].signed, signed);
+        let cmp = compare_images(&img38, &dec).unwrap();
+        let psnr = cmp["psnr_db"].as_f64().unwrap_or(99.0);
+        assert!(
+            psnr > 40.0,
+            "expected >40 dB PSNR at 38-bit signed={signed}, got {psnr:.2} dB"
+        );
+    }
+
+    // 3. CLI status, encode_image (24-bit lossless & 38-bit lossy), probe, and decode_image.
+    let dir = ScratchDir::new("extended-bit-depth-cli");
+    let status = cli_json(&dir, &["--jpeg2000", &json!({"action": "status"}).to_string()]);
+    assert_eq!(status["supported_bit_depths"], "1..=38");
+
+    let src_pam = dir.file("src16.pam");
+    write_image_file(&src_pam, &make_gradient_image(32, 24, 16, 3, 4)).unwrap();
+
+    let out_24 = dir.file("out24.jp2");
+    let enc_24 = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_image",
+                "source": src_pam,
+                "output": out_24,
+                "mode": "lossless",
+                "bit_depth": 24,
+                "decomposition_levels": 3
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(enc_24["bit_depth"], 24);
+    assert_eq!(enc_24["metadata_clean"], true);
+    let probe_24 = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({"action": "probe", "source": out_24}).to_string(),
+        ],
+    );
+    assert_eq!(probe_24["components"][0]["bit_depth"], 24);
+
+    let out_38 = dir.file("out38.jp2");
+    let enc_38 = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "encode_image",
+                "source": src_pam,
+                "output": out_38,
+                "mode": "lossy",
+                "bit_depth": 38,
+                "decomposition_levels": 3
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(enc_38["bit_depth"], 38);
+    assert_eq!(enc_38["metadata_clean"], true);
+
+    // Decoding a 38-bit JP2 to a 16-bit raster PAM succeeds cleanly without shift overflow.
+    let dec_38_pam = dir.file("dec38.pam");
+    let dec_38 = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": out_38,
+                "output": dec_38_pam
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(dec_38["bit_depth"], 38);
+    assert!(dec_38_pam.exists());
 }

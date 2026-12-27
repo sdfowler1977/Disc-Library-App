@@ -45,6 +45,26 @@ pub const JPEG2000_WIDGET_CONTRACTS: [&str; 3] = [
 /// Every state value reported on the widget's status surface.
 pub const JPEG2000_WIDGET_STATES: [&str; 4] = ["unprobed", "lossless", "lossy", "unavailable"];
 
+/// Maps a declared widget action command from `widget.disc-library.jpeg2000-codec.dzv3`
+/// to its user-facing button label.
+pub fn command_label(command: &str) -> Option<&'static str> {
+    match command {
+        "probe_media" => Some("Probe Media"),
+        "verify_roundtrip" => Some("Verify Precision"),
+        _ => None,
+    }
+}
+
+/// Maps a declared widget action command to the corresponding `jpeg2000`
+/// operation action executed by the runtime engine.
+pub fn command_to_operation_action(command: &str) -> Option<&'static str> {
+    match command {
+        "probe_media" => Some("probe"),
+        "verify_roundtrip" => Some("verify"),
+        _ => None,
+    }
+}
+
 /// One contract-bound readout row drawn by the widget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Jpeg2000WidgetRow {
@@ -123,32 +143,235 @@ impl Jpeg2000WidgetView {
         }
     }
 
+    /// Derives an `"unavailable"` widget view from a truthful runtime error.
+    pub fn from_error(err: &str) -> Self {
+        Self {
+            state: "unavailable",
+            rows: vec![
+                Jpeg2000WidgetRow {
+                    contract: CONTRACT_STRUCTURE,
+                    field: "status",
+                    value: "unreadable".to_owned(),
+                },
+                Jpeg2000WidgetRow {
+                    contract: CONTRACT_PRECISION,
+                    field: "status",
+                    value: "unknown".to_owned(),
+                },
+                Jpeg2000WidgetRow {
+                    contract: CONTRACT_CLEANLINESS,
+                    field: "error",
+                    value: err.to_owned(),
+                },
+            ],
+        }
+    }
+
     /// Probes a real J2K, JP2, or Motion JPEG 2000 MP4/MOV/MJ2 file and binds
     /// its measured headers to the widget's three data contracts.
+    #[allow(dead_code)]
     pub fn from_media_path(path: &Path) -> Self {
         match probe_path(path) {
             Ok(info) => Self::from_probe_json(&info),
-            Err(err) => Self {
-                state: "unavailable",
-                rows: vec![
+            Err(err) => Self::from_error(&err),
+        }
+    }
+
+    /// Converts any `jpeg2000` operation JSON response (`status`, `probe`, `verify`,
+    /// `encode_image`, `decode_image`, `encode_video`, `decode_video`, `transcode`)
+    /// into a contract-bound widget view spanning all three declared contracts.
+    pub fn from_operation_json(response: &Value) -> Self {
+        let action = response["action"].as_str().unwrap_or("");
+        match action {
+            "probe" => Self::from_probe_json(response),
+            "verify" => {
+                if response.get("probe").is_some_and(Value::is_object) {
+                    let mut view = Self::from_probe_json(&response["probe"]);
+                    if let Some(clean) = response.pointer("/metadata/clean").and_then(Value::as_bool) {
+                        if let Some(row) = view
+                            .rows
+                            .iter_mut()
+                            .find(|r| r.contract == CONTRACT_CLEANLINESS && r.field == "metadata_clean")
+                        {
+                            row.value = if clean {
+                                "clean playback-only".to_owned()
+                            } else {
+                                "contains provenance markers".to_owned()
+                            };
+                        }
+                    }
+                    if let Some(fid) = response.get("fidelity").filter(|v| v.is_object()) {
+                        let exact = fid["bit_exact"].as_bool().unwrap_or(false);
+                        let max_err = fid["max_abs_error"].as_i64().unwrap_or(0);
+                        let psnr = &fid["psnr_db"];
+                        view.rows.push(Jpeg2000WidgetRow {
+                            contract: CONTRACT_PRECISION,
+                            field: "fidelity",
+                            value: format!("bit_exact={exact}, max_abs_error={max_err}, psnr={psnr}"),
+                        });
+                    }
+                    view
+                } else {
+                    Self::from_error("verify response missing probe payload")
+                }
+            }
+            "status" => {
+                let mode = response["mode"].as_str().unwrap_or("lossless");
+                let wavelet = response["wavelet"].as_str().unwrap_or("5-3-reversible");
+                let nl = response["decomposition_levels"].as_u64().unwrap_or(5);
+                let order = response["progression_order"].as_str().unwrap_or("lrcp");
+                let layers = response["quality_layers"].as_u64().unwrap_or(1);
+                let cbw = response["codeblock_width"].as_u64().unwrap_or(64);
+                let cbh = response["codeblock_height"].as_u64().unwrap_or(64);
+                let tw = response["tile_width"].as_u64().unwrap_or(0);
+                let th = response["tile_height"].as_u64().unwrap_or(0);
+                let workers = response["workers"].as_u64().unwrap_or(1);
+                let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+                let yolo = response["yolo"].as_bool().unwrap_or(false);
+                let bd = response["bit_depth"].as_u64().unwrap_or(0);
+                let ct = response["color_transform"].as_str().unwrap_or("auto");
+                let container = response["container"].as_str().unwrap_or("jp2");
+                let out_fmt = response["output_format"].as_str().unwrap_or("pam");
+                let fps_num = response["fps_num"].as_u64().unwrap_or(24);
+                let fps_den = response["fps_den"].as_u64().unwrap_or(1);
+                let supported_bd = response["supported_bit_depths"]
+                    .as_str()
+                    .unwrap_or("1..=38");
+                Self {
+                    state: "unprobed",
+                    rows: vec![
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_STRUCTURE,
+                            field: "mode",
+                            value: format!("{mode} ({wavelet}), {nl} levels, {order}, {layers} layer(s)"),
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_STRUCTURE,
+                            field: "partition",
+                            value: format!("code-block {cbw}x{cbh}, tile {tw}x{th}, rate {fps_num}/{fps_den}"),
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_STRUCTURE,
+                            field: "execution",
+                            value: format!("workers={workers}, resource_mode={resource_mode}, yolo={yolo}"),
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_PRECISION,
+                            field: "bit_depth",
+                            value: if bd == 0 {
+                                format!("preserve source (supports {supported_bd})")
+                            } else {
+                                format!("{bd}-bit (supports {supported_bd})")
+                            },
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_PRECISION,
+                            field: "color_transform",
+                            value: format!("{ct}, decode format={out_fmt}"),
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_CLEANLINESS,
+                            field: "container",
+                            value: container.to_owned(),
+                        },
+                        Jpeg2000WidgetRow {
+                            contract: CONTRACT_CLEANLINESS,
+                            field: "metadata_policy",
+                            value: "playback-only (no watermarks, geodata, or encoder strings)".to_owned(),
+                        },
+                    ],
+                }
+            }
+            "encode_image" | "decode_image" | "encode_video" | "decode_video" | "transcode" => {
+                let state = match response["mode"].as_str() {
+                    Some("lossless") => "lossless",
+                    Some("lossy") => "lossy",
+                    _ => "unprobed",
+                };
+                let w = response["width"].as_u64().unwrap_or(0);
+                let h = response["height"].as_u64().unwrap_or(0);
+                let frames = response["frames"]
+                    .as_u64()
+                    .or_else(|| response["frames_decoded"].as_u64())
+                    .unwrap_or(1);
+                let comps = response["components"].as_u64().unwrap_or(0);
+                let bd = response["bit_depth"].as_u64().unwrap_or(0);
+                let has_alpha = response["has_alpha"].as_bool().unwrap_or(false);
+                let bytes = response["bytes"].as_u64().unwrap_or(0);
+                let workers = response["workers"].as_u64().unwrap_or(1);
+                let container = response["container"]
+                    .as_str()
+                    .or_else(|| response["output_format"].as_str())
+                    .unwrap_or("jp2");
+                let mut rows = vec![
                     Jpeg2000WidgetRow {
                         contract: CONTRACT_STRUCTURE,
-                        field: "status",
-                        value: "unreadable".to_owned(),
+                        field: "action",
+                        value: format!("{action}: {w}x{h} ({frames} frame(s)), workers={workers}"),
                     },
                     Jpeg2000WidgetRow {
                         contract: CONTRACT_PRECISION,
-                        field: "status",
-                        value: "unknown".to_owned(),
+                        field: "precision",
+                        value: format!(
+                            "{comps} component(s), {bd}-bit, alpha={}",
+                            if has_alpha { "yes" } else { "no" }
+                        ),
                     },
                     Jpeg2000WidgetRow {
                         contract: CONTRACT_CLEANLINESS,
-                        field: "error",
-                        value: err,
+                        field: "container",
+                        value: format!("{container} ({bytes} bytes)"),
                     },
-                ],
-            },
+                ];
+                if let Some(batch) = response["batch_size"].as_u64() {
+                    let rmode = response["resource_mode"].as_str().unwrap_or("standard");
+                    rows.push(Jpeg2000WidgetRow {
+                        contract: CONTRACT_STRUCTURE,
+                        field: "resource_budget",
+                        value: format!("mode={rmode}, batch_size={batch}"),
+                    });
+                }
+                if let Some(out) = response["output"]
+                    .as_str()
+                    .or_else(|| response["output_dir"].as_str())
+                {
+                    rows.push(Jpeg2000WidgetRow {
+                        contract: CONTRACT_CLEANLINESS,
+                        field: "output",
+                        value: out.to_owned(),
+                    });
+                }
+                if let Some(clean) = response["metadata_clean"].as_bool() {
+                    rows.push(Jpeg2000WidgetRow {
+                        contract: CONTRACT_CLEANLINESS,
+                        field: "metadata_clean",
+                        value: if clean {
+                            "clean playback-only".to_owned()
+                        } else {
+                            "contains provenance markers".to_owned()
+                        },
+                    });
+                }
+                Self { state, rows }
+            }
+            _ => Self::from_config(&Jpeg2000Config::default()),
         }
+    }
+
+    /// Formats the contract-bound widget view into human-readable lines for the Operations panel.
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.rows.len() + 1);
+        lines.push(format!("State: {}", self.state));
+        for row in &self.rows {
+            let section = match row.contract {
+                CONTRACT_STRUCTURE => "Structure",
+                CONTRACT_PRECISION => "Precision",
+                CONTRACT_CLEANLINESS => "Cleanliness",
+                other => other,
+            };
+            lines.push(format!("  [{section}] {}: {}", row.field, row.value));
+        }
+        lines
     }
 
     /// Converts a `probe_path` JSON payload into contract-bound widget rows.
@@ -250,6 +473,7 @@ impl Jpeg2000WidgetView {
     }
 
     /// Serializes the widget view to JSON for RPC/UI binding inspection.
+    #[allow(dead_code)]
     pub fn to_json(&self) -> Value {
         json!({
             "widget_id": JPEG2000_WIDGET_ID,
