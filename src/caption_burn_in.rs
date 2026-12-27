@@ -260,36 +260,6 @@ impl Style {
     }
 }
 
-/// The fields every action reads, in sorted allow-list order.
-const COMMON_FIELDS: &[&str] = &[
-    "action",
-    "anchor",
-    "background_box",
-    "background_color",
-    "background_opacity",
-    "box_padding_x",
-    "box_padding_y",
-    "canvas_color",
-    "cea_channel",
-    "edge_color",
-    "edge_opacity",
-    "edge_width",
-    "fill_color",
-    "fill_opacity",
-    "font_size",
-    "height",
-    "line_spacing",
-    "margin_x",
-    "margin_y",
-    "offset_x",
-    "offset_y",
-    "position",
-    "source",
-    "width",
-    "wrap_chars",
-    "yolo",
-];
-
 const REPORT_FIELDS: &[&str] = &[
     "action",
     "anchor",
@@ -3037,15 +3007,6 @@ impl LiveCaptionSession {
         self.snapshot_track(end_ts)
     }
 
-    /// Report current live session status as JSON.
-    pub fn status_json(&self, timestamp_ms: Option<u64>) -> Value {
-        self.status_json_with_runtime(
-            timestamp_ms,
-            LiveRuntimeMode::InProcess,
-            self.persisted_path.as_deref(),
-        )
-    }
-
     /// Report current live session status with explicit runtime provenance.
     pub fn status_json_with_runtime(
         &self,
@@ -3091,7 +3052,6 @@ impl LiveCaptionSession {
 /// on `finish()`.
 pub struct CaptionBurnInPacketSink {
     inner: Box<dyn PacketSink>,
-    session: Option<Arc<Mutex<LiveCaptionSession>>>,
     recorded_path: Option<PathBuf>,
     width: u32,
     height: u32,
@@ -3099,23 +3059,6 @@ pub struct CaptionBurnInPacketSink {
 }
 
 impl CaptionBurnInPacketSink {
-    /// Wrap a sink with an explicit live caption burn-in session.
-    pub fn new(
-        inner: Box<dyn PacketSink>,
-        session: Arc<Mutex<LiveCaptionSession>>,
-        width: u32,
-        height: u32,
-    ) -> Self {
-        Self {
-            inner,
-            session: Some(session),
-            recorded_path: None,
-            width,
-            height,
-            last_disk_poll: None,
-        }
-    }
-
     /// Wrap a production recording, streaming, or replay sink so every live
     /// video packet dynamically burns captions from the active (or persisted)
     /// live caption session, and `finish()` flushes sidecars and embedded MP4
@@ -3129,7 +3072,6 @@ impl CaptionBurnInPacketSink {
         let _ = hydrate_live_session_from_disk();
         Self {
             inner,
-            session: None,
             recorded_path,
             width,
             height,
@@ -3138,9 +3080,6 @@ impl CaptionBurnInPacketSink {
     }
 
     fn resolve_session(&mut self) -> Option<Arc<Mutex<LiveCaptionSession>>> {
-        if let Some(ref explicit) = self.session {
-            return Some(explicit.clone());
-        }
         let should_poll = self
             .last_disk_poll
             .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250));
@@ -3182,11 +3121,7 @@ impl PacketSink for CaptionBurnInPacketSink {
 
     fn finish(&mut self) -> R<()> {
         self.inner.finish()?;
-        let session = match &self.session {
-            Some(explicit) => Some(explicit.clone()),
-            None => active_or_persisted_live_session(),
-        };
-        let Some(session) = session else {
+        let Some(session) = active_or_persisted_live_session() else {
             return Ok(());
         };
         sync_persisted_counters_if_active(&session);
@@ -5040,11 +4975,6 @@ pub fn operation_with_runtime(input: &Value, runtime: LiveRuntimeMode) -> R<Valu
     }
 }
 
-/// Run one caption burn-in request in process.
-pub fn operation(input: &Value) -> R<Value> {
-    operation_with_runtime(input, LiveRuntimeMode::InProcess)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5158,6 +5088,34 @@ mod tests {
 
     #[test]
     fn action_allow_lists_cover_the_shared_style_and_do_not_leak() {
+        const SHARED_STYLE_FIELDS: &[&str] = &[
+            "action",
+            "anchor",
+            "background_box",
+            "background_color",
+            "background_opacity",
+            "box_padding_x",
+            "box_padding_y",
+            "canvas_color",
+            "cea_channel",
+            "edge_color",
+            "edge_opacity",
+            "edge_width",
+            "fill_color",
+            "fill_opacity",
+            "font_size",
+            "height",
+            "line_spacing",
+            "margin_x",
+            "margin_y",
+            "offset_x",
+            "offset_y",
+            "position",
+            "source",
+            "width",
+            "wrap_chars",
+            "yolo",
+        ];
         for action in ACTIONS {
             let first = allowed_fields_for_action(action).unwrap();
             let second = allowed_fields_for_action(action).unwrap();
@@ -5169,7 +5127,7 @@ mod tests {
                 first.windows(2).all(|w| w[0] < w[1]),
                 "{action} allow-list must be strictly sorted with no duplicates"
             );
-            for field in COMMON_FIELDS {
+            for field in SHARED_STYLE_FIELDS {
                 assert!(
                     first.contains(field),
                     "{action} is missing the shared field {field}"
@@ -5215,6 +5173,7 @@ mod tests {
 
     #[test]
     fn live_capture_packet_sink_burns_incoming_cea608_packets_and_writes_sidecars() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::screen_capture::studio::encoder::MemorySink;
 
         let dir = std::env::temp_dir().join(format!(
@@ -5245,6 +5204,7 @@ mod tests {
             guard.ingest_cea608_packet(1, &[0x48, 0x49], 1010);
             guard.ingest_cea608_packet(1, &[0x14, 0x2F], 1030);
         }
+        set_active_live_session(Some(session.clone()));
 
         let collector = Arc::new(Mutex::new(Vec::<CapturePacket>::new()));
         struct SharedSink(Arc<Mutex<Vec<CapturePacket>>>, MemorySink);
@@ -5258,11 +5218,11 @@ mod tests {
             }
         }
 
-        let mut sink = CaptionBurnInPacketSink::new(
+        let mut sink = CaptionBurnInPacketSink::live(
             Box::new(SharedSink(collector.clone(), MemorySink::default())),
-            session.clone(),
             160,
             96,
+            None,
         );
 
         let black = vec![0u8; 160 * 96 * 4];
@@ -5281,6 +5241,7 @@ mod tests {
         })
         .unwrap();
         sink.finish().unwrap();
+        set_active_live_session(None);
 
         let packets = collector.lock().unwrap();
         assert_eq!(packets.len(), 2);

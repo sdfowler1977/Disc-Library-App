@@ -150,23 +150,408 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Open a folder in the desktop environment's default file manager (Linux).
-///
-/// The XDG MIME defaults chain is resolved natively — `mimeapps.list` in the
-/// config directories, then `mimeinfo.cache` in the data directories — and the
-/// winning `.desktop` file's `Exec=` line is parsed and spawned directly, so
-/// no helper program is invoked at runtime.
+/// Pure-Rust D-Bus session wire-protocol helpers for Linux desktop folder opening
+/// over kernel Unix domain sockets (`org.freedesktop.FileManager1.ShowFolders`),
+/// with zero `dlopen` external shared libraries and zero subprocesses (R1 compliant).
+#[cfg(any(target_os = "linux", test))]
+mod linux_dbus {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum DbusUnixTarget {
+        Path(String),
+        Abstract(String),
+    }
+
+    fn percent_decode(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(crate) fn parse_session_address(addr: &str) -> Option<DbusUnixTarget> {
+        for entry in addr.split(';') {
+            let Some(rest) = entry.trim().strip_prefix("unix:") else {
+                continue;
+            };
+            for kv in rest.split(',') {
+                if let Some(p) = kv.strip_prefix("path=") {
+                    let decoded = percent_decode(p);
+                    if !decoded.is_empty() {
+                        return Some(DbusUnixTarget::Path(decoded));
+                    }
+                } else if let Some(a) = kv.strip_prefix("abstract=") {
+                    let decoded = percent_decode(a);
+                    if !decoded.is_empty() {
+                        return Some(DbusUnixTarget::Abstract(decoded));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn encode_file_uri(bytes: &[u8]) -> String {
+        let mut uri = String::from("file://");
+        for &b in bytes {
+            let safe =
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+            if safe {
+                uri.push(b as char);
+            } else {
+                uri.push_str(&format!("%{b:02X}"));
+            }
+        }
+        uri
+    }
+
+    pub(crate) fn encode_external_auth(uid: u32) -> Vec<u8> {
+        let uid_ascii = uid.to_string();
+        let mut hex = String::with_capacity(uid_ascii.len() * 2);
+        for b in uid_ascii.as_bytes() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let mut out = Vec::with_capacity(1 + 14 + hex.len() + 2);
+        out.push(0u8); // mandatory Unix socket credentials byte
+        out.extend_from_slice(b"AUTH EXTERNAL ");
+        out.extend_from_slice(hex.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    fn pad_to(buf: &mut Vec<u8>, align: usize) {
+        let rem = buf.len() % align;
+        if rem != 0 {
+            buf.resize(buf.len() + (align - rem), 0);
+        }
+    }
+
+    fn push_dbus_string(buf: &mut Vec<u8>, s: &str) {
+        pad_to(buf, 4);
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+
+    fn push_header_field_str(fields: &mut Vec<u8>, code: u8, sig_char: u8, value: &str) {
+        pad_to(fields, 8);
+        fields.push(code);
+        fields.push(1); // variant signature length
+        fields.push(sig_char);
+        fields.push(0); // NUL terminator for variant signature
+        push_dbus_string(fields, value);
+    }
+
+    fn push_header_field_sig(fields: &mut Vec<u8>, signature: &str) {
+        pad_to(fields, 8);
+        fields.push(8); // FIELD_SIGNATURE
+        fields.push(1);
+        fields.push(b'g');
+        fields.push(0);
+        fields.push(signature.len() as u8);
+        fields.extend_from_slice(signature.as_bytes());
+        fields.push(0);
+    }
+
+    pub(crate) fn build_method_call(
+        serial: u32,
+        path: &str,
+        interface: &str,
+        member: &str,
+        destination: &str,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut fields = Vec::new();
+        push_header_field_str(&mut fields, 1, b'o', path);
+        push_header_field_str(&mut fields, 2, b's', interface);
+        push_header_field_str(&mut fields, 3, b's', member);
+        push_header_field_str(&mut fields, 6, b's', destination);
+        if let Some(sig) = signature {
+            push_header_field_sig(&mut fields, sig);
+        }
+
+        let mut msg = Vec::with_capacity(16 + fields.len() + 8 + body.len());
+        msg.push(b'l'); // little-endian
+        msg.push(1); // METHOD_CALL
+        msg.push(0); // flags
+        msg.push(1); // D-Bus protocol major version 1
+        msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&serial.to_le_bytes());
+        msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&fields);
+        pad_to(&mut msg, 8);
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    pub(crate) fn build_hello_message(serial: u32) -> Vec<u8> {
+        build_method_call(
+            serial,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "Hello",
+            "org.freedesktop.DBus",
+            None,
+            &[],
+        )
+    }
+
+    pub(crate) fn build_show_folders_message(serial: u32, uri: &str) -> Vec<u8> {
+        let mut elem_buf = Vec::new();
+        push_dbus_string(&mut elem_buf, uri);
+        let mut body = Vec::new();
+        body.extend_from_slice(&(elem_buf.len() as u32).to_le_bytes());
+        body.extend_from_slice(&elem_buf);
+        // Second argument: startup_id (`""`).
+        push_dbus_string(&mut body, "");
+        build_method_call(
+            serial,
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowFolders",
+            "org.freedesktop.FileManager1",
+            Some("ass"),
+            &body,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ReplyHeader {
+        pub msg_type: u8,
+        pub body_len: usize,
+        pub fields_len: usize,
+        pub little_endian: bool,
+    }
+
+    pub(crate) fn parse_fixed_header(hdr: &[u8; 16]) -> Result<ReplyHeader, String> {
+        let little_endian = match hdr[0] {
+            b'l' => true,
+            b'B' => false,
+            other => return Err(format!("Invalid D-Bus endianness byte {other:#x}")),
+        };
+        let rd_u32 = |off: usize| -> u32 {
+            let b = [hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]];
+            if little_endian {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        Ok(ReplyHeader {
+            msg_type: hdr[1],
+            body_len: rd_u32(4) as usize,
+            fields_len: rd_u32(12) as usize,
+            little_endian,
+        })
+    }
+
+    pub(crate) fn extract_reply_serial(fields: &[u8], little_endian: bool) -> Option<u32> {
+        let mut pos = 0usize;
+        let rd_u32 = |s: &[u8], off: usize| -> Option<u32> {
+            let b: [u8; 4] = s.get(off..off + 4)?.try_into().ok()?;
+            Some(if little_endian {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
+        };
+        while pos < fields.len() {
+            let align = pos % 8;
+            if align != 0 {
+                pos += 8 - align;
+            }
+            if pos + 4 > fields.len() {
+                break;
+            }
+            let code = fields[pos];
+            let sig_len = fields[pos + 1] as usize;
+            let sig_start = pos + 2;
+            let sig_end = sig_start + sig_len;
+            if sig_end >= fields.len() {
+                break;
+            }
+            let sig = &fields[sig_start..sig_end];
+            pos = sig_end + 1; // skip NUL after signature
+            match sig {
+                b"u" => {
+                    let rem = pos % 4;
+                    if rem != 0 {
+                        pos += 4 - rem;
+                    }
+                    let val = rd_u32(fields, pos)?;
+                    if code == 5 {
+                        return Some(val);
+                    }
+                    pos += 4;
+                }
+                b"s" | b"o" => {
+                    let rem = pos % 4;
+                    if rem != 0 {
+                        pos += 4 - rem;
+                    }
+                    let slen = rd_u32(fields, pos)? as usize;
+                    pos = pos.checked_add(4)?.checked_add(slen)?.checked_add(1)?;
+                }
+                b"g" => {
+                    let glen = *fields.get(pos)? as usize;
+                    pos = pos.checked_add(1)?.checked_add(glen)?.checked_add(1)?;
+                }
+                b"y" => pos += 1,
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+/// Open a folder on Linux using pure-Rust D-Bus wire protocol directly over the
+/// session Unix domain socket (`org.freedesktop.FileManager1.ShowFolders`), with
+/// zero external libraries (`dlopen`) and zero external subprocesses (R1 compliant).
 #[cfg(target_os = "linux")]
 pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
-    let program = xdg_folder_handler().ok_or("Cannot open folder")?;
-    let mut child = std::process::Command::new(&program)
-        .arg(path)
-        .spawn()
-        .map_err(|e| format!("Cannot open folder: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    use linux_dbus::{
+        build_hello_message, build_show_folders_message, encode_external_auth, encode_file_uri,
+        extract_reply_serial, parse_fixed_header, parse_session_address, DbusUnixTarget,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+    use std::time::Duration;
+
+    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    let uri = encode_file_uri(canonical.as_os_str().as_bytes());
+
+    let target = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .and_then(|v| parse_session_address(&v))
+        .or_else(|| {
+            std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .map(|d| DbusUnixTarget::Path(format!("{}/bus", d.trim_end_matches('/'))))
+        })
+        .ok_or_else(|| {
+            "Cannot open folder: desktop session D-Bus address is unavailable".to_owned()
+        })?;
+
+    let mut stream = match target {
+        DbusUnixTarget::Path(p) => UnixStream::connect(&p),
+        DbusUnixTarget::Abstract(name) => {
+            let addr = SocketAddr::from_abstract_name(name.as_bytes())
+                .map_err(|e| format!("Cannot open folder: invalid abstract bus address: {e}"))?;
+            UnixStream::connect_addr(&addr)
+        }
+    }
+    .map_err(|e| format!("Cannot open folder: session D-Bus unavailable ({e})"))?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse::<u32>().ok())
+        })
+        .unwrap_or_else(|| {
+            extern "C" {
+                fn getuid() -> u32;
+            }
+            // SAFETY: POSIX getuid(2) takes no arguments and always succeeds.
+            unsafe { getuid() }
+        });
+
+    let auth = encode_external_auth(uid);
+    stream
+        .write_all(&auth)
+        .map_err(|e| format!("Cannot open folder: D-Bus auth send failed ({e})"))?;
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("Cannot open folder: socket clone failed ({e})"))?,
+    );
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("Cannot open folder: D-Bus auth reply failed ({e})"))?;
+    if !line.starts_with("OK ") {
+        return Err(format!(
+            "Cannot open folder: D-Bus authentication refused ({})",
+            line.trim()
+        ));
+    }
+    stream
+        .write_all(b"BEGIN\r\n")
+        .map_err(|e| format!("Cannot open folder: D-Bus BEGIN failed ({e})"))?;
+
+    let read_reply_for = |reader: &mut BufReader<UnixStream>, expected_serial: u32| -> Result<(), String> {
+        for _ in 0..16 {
+            let mut fixed = [0u8; 16];
+            reader
+                .read_exact(&mut fixed)
+                .map_err(|e| format!("Cannot open folder: D-Bus reply header failed ({e})"))?;
+            let hdr = parse_fixed_header(&fixed)?;
+            if hdr.fields_len > 1_048_576 || hdr.body_len > 1_048_576 {
+                return Err("Cannot open folder: oversized D-Bus reply".into());
+            }
+            let padded_fields = (hdr.fields_len + 7) & !7;
+            let mut fields = vec![0u8; padded_fields];
+            if padded_fields > 0 {
+                reader
+                    .read_exact(&mut fields)
+                    .map_err(|e| format!("Cannot open folder: D-Bus header fields failed ({e})"))?;
+            }
+            let mut body = vec![0u8; hdr.body_len];
+            if hdr.body_len > 0 {
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|e| format!("Cannot open folder: D-Bus reply body failed ({e})"))?;
+            }
+            let reply_serial = extract_reply_serial(&fields[..hdr.fields_len], hdr.little_endian);
+            if reply_serial != Some(expected_serial) {
+                continue;
+            }
+            return match hdr.msg_type {
+                2 => Ok(()), // METHOD_RETURN
+                3 => Err("Cannot open folder: desktop FileManager1 service returned an error".into()),
+                other => Err(format!("Cannot open folder: unexpected D-Bus reply type {other}")),
+            };
+        }
+        Err("Cannot open folder: timed out waiting for desktop FileManager1 reply".into())
+    };
+
+    let hello = build_hello_message(1);
+    stream
+        .write_all(&hello)
+        .map_err(|e| format!("Cannot open folder: D-Bus Hello failed ({e})"))?;
+    read_reply_for(&mut reader, 1)?;
+
+    let show = build_show_folders_message(2, &uri);
+    stream
+        .write_all(&show)
+        .map_err(|e| format!("Cannot open folder: FileManager1 ShowFolders send failed ({e})"))?;
+    read_reply_for(&mut reader, 2)
 }
 
 /// Eject an optical drive's tray by ioctl (Linux). `CDROMEJECT` is
@@ -190,214 +575,6 @@ pub fn eject_tray(dev: &Path) -> Result<(), String> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
-}
-
-/// `$XDG_CONFIG_HOME` (default `~/.config`) followed by each `$XDG_CONFIG_DIRS` entry.
-#[cfg(target_os = "linux")]
-fn xdg_config_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        dirs.push(PathBuf::from(dir));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".config"));
-    }
-    let system =
-        std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| std::ffi::OsString::from("/etc/xdg"));
-    dirs.extend(std::env::split_paths(&system));
-    dirs
-}
-
-/// `$XDG_DATA_HOME` (default `~/.local/share`) followed by each `$XDG_DATA_DIRS` entry.
-#[cfg(target_os = "linux")]
-fn xdg_data_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(dir));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share"));
-    }
-    let system = std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| {
-        std::ffi::OsString::from("/usr/local/share:/usr/share")
-    });
-    dirs.extend(std::env::split_paths(&system));
-    dirs
-}
-
-/// The program of the desktop environment's default handler for folders.
-#[cfg(target_os = "linux")]
-fn xdg_folder_handler() -> Option<PathBuf> {
-    let mut ids = mimeapps_default_ids();
-    if ids.is_empty() {
-        ids = mimeinfo_cache_default_ids();
-    }
-    desktop_program(&ids)
-}
-
-/// Handler ids assigned to `inode/directory` by any `mimeapps.list`.
-#[cfg(target_os = "linux")]
-fn mimeapps_default_ids() -> Vec<String> {
-    for dir in xdg_config_dirs() {
-        let Ok(text) = std::fs::read_to_string(dir.join("mimeapps.list")) else {
-            continue;
-        };
-        let mut defaults: Vec<String> = Vec::new();
-        let mut added: Vec<String> = Vec::new();
-        let mut section = String::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix('[') {
-                section = rest.trim_end_matches(']').to_string();
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if key.trim() != "inode/directory" {
-                continue;
-            }
-            let ids = mime_ids(value);
-            match section.as_str() {
-                "Default Applications" => defaults.extend(ids),
-                "Added Associations" => added.extend(ids),
-                _ => {}
-            }
-        }
-        if !defaults.is_empty() {
-            return defaults;
-        }
-        if !added.is_empty() {
-            return added;
-        }
-    }
-    Vec::new()
-}
-
-/// Handler ids assigned to `inode/directory` by any `mimeinfo.cache`.
-#[cfg(target_os = "linux")]
-fn mimeinfo_cache_default_ids() -> Vec<String> {
-    for dir in xdg_data_dirs() {
-        let Ok(text) = std::fs::read_to_string(dir.join("mimeinfo.cache")) else {
-            continue;
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == "inode/directory" {
-                    let ids = mime_ids(value);
-                    if !ids.is_empty() {
-                        return ids;
-                    }
-                }
-            }
-        }
-    }
-    Vec::new()
-}
-
-/// Split a semicolon-separated desktop-id list into trimmed non-empty ids.
-#[cfg(target_os = "linux")]
-fn mime_ids(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Resolve the first id whose `.desktop` file names an executable program.
-#[cfg(target_os = "linux")]
-fn desktop_program(ids: &[String]) -> Option<PathBuf> {
-    let data_dirs = xdg_data_dirs();
-    for id in ids {
-        let name = if id.ends_with(".desktop") {
-            id.clone()
-        } else {
-            format!("{id}.desktop")
-        };
-        for dir in &data_dirs {
-            if let Some(program) = desktop_exec_program(&dir.join("applications").join(&name)) {
-                return Some(program);
-            }
-        }
-    }
-    None
-}
-
-/// Read one `.desktop` file and resolve its `Exec=` program to an existing executable.
-#[cfg(target_os = "linux")]
-fn desktop_exec_program(file: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let exec = text
-        .lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix("Exec="))?;
-    resolve_executable(&desktop_exec_token(exec)?)
-}
-
-/// Extract the program token from an `Exec` value, undoing desktop-entry
-/// escapes and ignoring `%`-prefixed field codes.
-#[cfg(target_os = "linux")]
-fn desktop_exec_token(exec: &str) -> Option<String> {
-    let exec = exec.trim_start();
-    let token = if let Some(rest) = exec.strip_prefix('"') {
-        rest.get(..rest.find('"')?)?.to_string()
-    } else {
-        exec.split_whitespace().next()?.to_string()
-    };
-    let program = unescape_exec(&token);
-    if program.is_empty() || program.starts_with('%') {
-        return exec
-            .split_whitespace()
-            .find(|candidate| !candidate.starts_with('%'))
-            .map(|candidate| unescape_exec(candidate));
-    }
-    Some(program)
-}
-
-/// Undo desktop-entry backslash escapes (`\s`, `\\`, `\n`, ...) in one token.
-#[cfg(target_os = "linux")]
-fn unescape_exec(token: &str) -> String {
-    let mut out = String::with_capacity(token.len());
-    let mut chars = token.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('s') => out.push(' '),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('f') => out.push('\u{c}'),
-            Some('v') => out.push('\u{b}'),
-            Some('b') => out.push('\u{8}'),
-            Some('\\') => out.push('\\'),
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}
-
-/// Resolve a program name to an existing executable file, searching `PATH` when bare.
-#[cfg(target_os = "linux")]
-fn resolve_executable(program: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |candidate: &Path| {
-        std::fs::metadata(candidate)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    };
-    if program.contains('/') {
-        let candidate = PathBuf::from(program);
-        return executable(&candidate).then_some(candidate);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| executable(candidate))
 }
 
 /// Send SIGKILL to a Unix process group (-pgid).
@@ -865,6 +1042,57 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod dbus_tests {
+    use super::linux_dbus::*;
+
+    #[test]
+    fn dbus_session_address_parser_handles_path_and_abstract() {
+        assert_eq!(
+            parse_session_address("unix:path=/run/user/1000/bus"),
+            Some(DbusUnixTarget::Path("/run/user/1000/bus".to_owned()))
+        );
+        assert_eq!(
+            parse_session_address("unix:path=/tmp/my%20bus/sock,guid=1234"),
+            Some(DbusUnixTarget::Path("/tmp/my bus/sock".to_owned()))
+        );
+        assert_eq!(
+            parse_session_address("unix:abstract=/tmp/dbus-abc,guid=deadbeef"),
+            Some(DbusUnixTarget::Abstract("/tmp/dbus-abc".to_owned()))
+        );
+        assert_eq!(parse_session_address("tcp:host=127.0.0.1,port=1234"), None);
+    }
+
+    #[test]
+    fn dbus_messages_follow_wire_alignment_and_external_auth() {
+        let auth = encode_external_auth(1000);
+        assert_eq!(auth, b"\0AUTH EXTERNAL 31303030\r\n");
+
+        let uri = encode_file_uri(b"/home/user/My Movies");
+        assert_eq!(uri, "file:///home/user/My%20Movies");
+
+        let hello = build_hello_message(1);
+        let hdr = parse_fixed_header(&hello[..16].try_into().unwrap()).unwrap();
+        assert!(hdr.little_endian);
+        assert_eq!(hdr.msg_type, 1);
+        assert_eq!(hdr.body_len, 0);
+        assert_eq!(hello.len(), 16 + ((hdr.fields_len + 7) & !7));
+
+        let show = build_show_folders_message(2, &uri);
+        let shdr = parse_fixed_header(&show[..16].try_into().unwrap()).unwrap();
+        assert_eq!(shdr.msg_type, 1);
+        assert!(shdr.body_len > uri.len());
+        let header_end = 16 + ((shdr.fields_len + 7) & !7);
+        assert_eq!(header_end % 8, 0);
+        assert_eq!(show.len(), header_end + shdr.body_len);
+
+        // Synthetic METHOD_RETURN header fields containing REPLY_SERIAL (code 5, 'u') = 2.
+        let mut fields = vec![5u8, 1, b'u', 0];
+        fields.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(extract_reply_serial(&fields, true), Some(2));
+    }
+}
 
 /// Measure live OS process memory residency `(working_set_bytes, peak_working_set_bytes)`.
 /// Uses `K32GetProcessMemoryInfo` on Windows and `/proc/self/status` on Linux.
