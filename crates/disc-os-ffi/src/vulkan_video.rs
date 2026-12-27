@@ -827,6 +827,21 @@ pub struct VkVideoEncodeRateControlLayerInfoKHR {
     pub frame_rate_denominator: u32,
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_vulkan_cbr_rate_control_layer(
+    bitrate_bps: u64,
+    fps: u32,
+) -> VkVideoEncodeRateControlLayerInfoKHR {
+    VkVideoEncodeRateControlLayerInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
+        p_next: std::ptr::null(),
+        average_bitrate: bitrate_bps,
+        max_bitrate: bitrate_bps,
+        frame_rate_numerator: fps.max(1),
+        frame_rate_denominator: 1,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct VkVideoEncodeRateControlInfoKHR {
@@ -2167,6 +2182,32 @@ mod linux_impl {
             if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
                 return Err(format!("Invalid Vulkan Video dimensions: {width}x{height}"));
             }
+            for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+                if let Ok(raw) = std::env::var(key) {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || !trimmed
+                            .split(':')
+                            .filter(|part| !part.is_empty())
+                            .any(|entry| std::path::Path::new(entry).exists())
+                    {
+                        return Err(format!("Vulkan Video disabled by {key}"));
+                    }
+                }
+            }
+            let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+                .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+            let vaapi_disabled = std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+                let trimmed = raw.trim();
+                !trimmed.is_empty()
+                    && !trimmed
+                        .split(':')
+                        .filter(|part| !part.is_empty())
+                        .any(|dir| std::path::Path::new(dir).is_dir())
+            });
+            if cuda_disabled && vaapi_disabled {
+                return Err("Vulkan Video disabled in CPU-only environment".into());
+            }
             let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
             let get_inst_sym =
                 vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
@@ -2538,7 +2579,7 @@ mod linux_impl {
                 width,
                 height,
                 fps: fps.max(1),
-                bitrate_bps: u64::from(bitrate_kbps.max(128)) * 1_000,
+                bitrate_bps: crate::encode_settings::live_bitrate_bps_u64(bitrate_kbps),
                 gop_frames: gop_frames.max(1),
                 frame_idx: 0,
                 dpb_slot: 0,
@@ -2957,8 +2998,12 @@ mod linux_impl {
             self.pixel_format
         }
 
+        pub fn applied_bitrate_kbps(&self) -> u32 {
+            crate::encode_settings::applied_bitrate_kbps_from_bps(self.bitrate_bps)
+        }
+
         pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
-            self.bitrate_bps = u64::from(bitrate_kbps.max(128)) * 1_000;
+            self.bitrate_bps = crate::encode_settings::live_bitrate_bps_u64(bitrate_kbps);
             self.bitrate_dirty = true;
             true
         }
@@ -3220,20 +3265,12 @@ mod linux_impl {
                         consecutive_bipredictive_frame_count: 0,
                         temporal_layer_count: 1,
                     };
-                    let rc_layer = VkVideoEncodeRateControlLayerInfoKHR {
-                        s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
-                        p_next: if self.codec == VideoCodec::Av1 {
-                            (&av1_rc_layer
-                                as *const av1::VkVideoEncodeAV1RateControlLayerInfoKHR)
-                                .cast()
-                        } else {
-                            null()
-                        },
-                        average_bitrate: self.bitrate_bps,
-                        max_bitrate: self.bitrate_bps,
-                        frame_rate_numerator: self.fps,
-                        frame_rate_denominator: 1,
-                    };
+                    let mut rc_layer = build_vulkan_cbr_rate_control_layer(self.bitrate_bps, self.fps);
+                    if self.codec == VideoCodec::Av1 {
+                        rc_layer.p_next = (&av1_rc_layer
+                            as *const av1::VkVideoEncodeAV1RateControlLayerInfoKHR)
+                            .cast();
+                    }
                     let rc_info = VkVideoEncodeRateControlInfoKHR {
                         s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
                         p_next: if self.codec == VideoCodec::Av1 {
@@ -4088,5 +4125,21 @@ mod tests {
             (ret_acq.src_queue_family_index, ret_acq.dst_queue_family_index),
             (1, 3)
         );
+    }
+
+    #[test]
+    fn vulkan_video_cbr_honors_sub_128_kbps_requests() {
+        for requested_kbps in [1u32, 32, 64, 96, 127, 128, 4_000] {
+            let bps = crate::encode_settings::live_bitrate_bps_u64(requested_kbps);
+            let layer = build_vulkan_cbr_rate_control_layer(bps, 30);
+            assert_eq!(layer.average_bitrate, u64::from(requested_kbps) * 1_000);
+            assert_eq!(layer.max_bitrate, u64::from(requested_kbps) * 1_000);
+            assert_eq!(layer.frame_rate_numerator, 30);
+            assert_eq!(layer.frame_rate_denominator, 1);
+            assert_eq!(
+                crate::encode_settings::applied_bitrate_kbps_from_bps(layer.average_bitrate),
+                requested_kbps
+            );
+        }
     }
 }

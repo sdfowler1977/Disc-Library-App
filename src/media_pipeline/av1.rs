@@ -33,6 +33,10 @@ use disc_os_ffi::vulkan_video::av1::{
 };
 use std::sync::Arc;
 
+#[path = "av1_preview_codec.rs"]
+mod av1_preview_codec;
+pub use self::av1_preview_codec::*;
+
 // ---------------------------------------------------------------------------
 // AV1 §8.2 Multi-Symbol Range Coder (Decoder & Exact Inverse Encoder)
 // ---------------------------------------------------------------------------

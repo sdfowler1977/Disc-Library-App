@@ -275,43 +275,61 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
-            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
-            let presented = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
-            );
-            if !presented.picture {
-                c.center(
-                    x + 10,
-                    t + 231,
-                    620,
-                    48,
-                    if self.prev_error.is_empty() {
-                        "Opening video…"
-                    } else {
-                        &self.prev_error
-                    },
-                    15,
-                    false,
-                    SOFT,
-                )
+            self.preview_view.viewport.area =
+                crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
+            self.preview_view.message = if self.prev_error.is_empty() {
+                "Opening video…".into()
+            } else {
+                self.prev_error.clone()
+            };
+            let target_frame = self.preview_view.transport.position.frame;
+            let target_ms = self.preview_view.transport.position.ms as i64;
+            let checkerboard = self.preview_checkerboard_alpha();
+            let chosen = self
+                .preview_frames
+                .select_for_display(target_frame, target_ms, Some(checkerboard))
+                .or(self.preview_current.as_ref());
+            let (before_slice, after_slice) = match chosen {
+                Some(entry) => {
+                    if !entry.size.is_empty() {
+                        self.preview_view.viewport.size = entry.size;
+                    }
+                    (
+                        Some(entry.before.as_slice()),
+                        entry.after.as_deref().or(Some(entry.before.as_slice())),
+                    )
+                }
+                None => (None, None),
+            };
+            let regions = self.preview_view.draw(c, before_slice, after_slice);
+            for (control, rect) in regions {
+                let key = match control {
+                    crate::preview_viewport::Control::StepBack => "pv:step_back",
+                    crate::preview_viewport::Control::StepForward => "pv:step_forward",
+                    crate::preview_viewport::Control::Compare => "pv:compare",
+                    crate::preview_viewport::Control::Scrub => "pv:scrub",
+                    crate::preview_viewport::Control::Split => "pv:split",
+                };
+                self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
             }
             c.txt(
                 x,
-                t + 472,
-                247,
+                t + 516,
+                260,
                 &format!(
-                    "{:.1} s    /    Audio {:.1} dBFS",
+                    "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
                     self.ms as f32 / 1000.,
-                    media::PreviewAudio::db(self.preview_audio.peak.load(std::sync::atomic::Ordering::Relaxed))
+                    self.preview_view.transport.position.frame,
+                    media::PreviewAudio::db(
+                        self.preview_audio
+                            .peak
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    )
                 ),
-                15,
+                13,
                 false,
                 SOFT,
             );
-            // What the surface shows of the picture: the frames that
-            // arrived, the tone map they were shown with and the displays the
-            // picture is placed on.
             let stats = self.viewport.stats();
             let placements = self.viewport.placements();
             let display = if placements.is_empty() {
@@ -333,35 +351,31 @@ impl App {
             };
             c.txt(
                 x,
-                t + 496,
-                247,
-                &format!("Frames {}    Dropped {}", stats.published, stats.dropped),
-                13,
+                t + 538,
+                260,
+                &format!(
+                    "Frames {}  ·  Dropped {}  ·  {}",
+                    stats.published,
+                    stats.dropped,
+                    self.viewport.tone().label()
+                ),
+                12,
                 false,
                 MUTED,
             );
-            c.txt(
-                x,
-                t + 520,
-                247,
-                &self.viewport.tone().label(),
-                13,
-                false,
-                MUTED,
-            );
-            c.txt(x + 274, t + 520, 366, &display, 13, false, MUTED);
+            c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
             self.btn(
                 c,
                 x + 274,
-                t + 464,
+                t + 516,
                 106,
-                41,
+                38,
                 if self.stream.is_none() { "" } else { "pause" },
                 if self.paused { "Resume" } else { "Pause" },
                 0,
             );
-            self.btn(c, x + 390, t + 464, 108, 41, "preview", "Replay", 0);
-            self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
+            self.btn(c, x + 390, t + 516, 108, 38, "preview", "Replay", 0);
+            self.btn(c, x + 510, t + 516, 130, 38, "close", "Back", 1);
             return;
         }
         let Some(i) = self.index() else { return };
@@ -3256,7 +3270,18 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
-            "pause" => self.paused = !self.paused,
+            "pause" => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.preview_view.transport.pause();
+                } else {
+                    self.preview_view.transport.play();
+                }
+            }
+            "pv:step_back" | "pv:step_forward" | "pv:compare" => {
+                self.preview_view_command(key);
+            }
+            "pv:scrub" | "pv:split" => {}
             "copy" => {
                 let j = &self.jobs[ii];
                 clip(
@@ -3894,9 +3919,10 @@ impl App {
                     crate::capture_studio_widgets::SceneTransition::Swipe => {
                         "cs_transition:luma_wipe"
                     }
-                    crate::capture_studio_widgets::SceneTransition::LumaWipe => {
-                        "cs_transition:cut"
-                    }
+                    crate::capture_studio_widgets::SceneTransition::LumaWipe => "cs_transition:slide",
+                    crate::capture_studio_widgets::SceneTransition::Slide => "cs_transition:fade_to_color",
+                    crate::capture_studio_widgets::SceneTransition::FadeToColor => "cs_transition:stinger",
+                    crate::capture_studio_widgets::SceneTransition::Stinger => "cs_transition:cut",
                 };
                 let _ = self.action(next);
             }

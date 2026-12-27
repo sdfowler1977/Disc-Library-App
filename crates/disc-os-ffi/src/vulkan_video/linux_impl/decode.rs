@@ -30,13 +30,12 @@ pub use crate::vulkan_video::{
     unpack_nv12_to_yuv420p, unpack_p010_to_yuv420p, unpack_p012_to_yuv420p, DecodedPicture,
 };
 use crate::vulkan_video::av1::{
-    Av1DecodeParser, Av1DecodeSequence, Av1ParsedFrame, StdVideoDecodeAV1PictureInfoFlags,
-    StdVideoDecodeAV1ReferenceInfo, VkVideoDecodeAV1CapabilitiesKHR,
-    VkVideoDecodeAV1DpbSlotInfoKHR, VkVideoDecodeAV1PictureInfoKHR,
-    VkVideoDecodeAV1ProfileInfoKHR, VkVideoDecodeAV1SessionParametersCreateInfoKHR,
-    STD_VIDEO_AV1_FRAME_TYPE_KEY, STD_VIDEO_AV1_NUM_REF_FRAMES,
-    STD_VIDEO_AV1_PROFILE_PROFESSIONAL, STD_VIDEO_AV1_REFS_PER_FRAME,
-    VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME,
+    validate_av1_decode_device_capacity, Av1DecodeParser, Av1DecodeSequence, Av1ParsedFrame,
+    Av1VulkanDpbTracker, StdVideoDecodeAV1PictureInfoFlags, StdVideoDecodeAV1ReferenceInfo,
+    VkVideoDecodeAV1CapabilitiesKHR, VkVideoDecodeAV1DpbSlotInfoKHR,
+    VkVideoDecodeAV1PictureInfoKHR, VkVideoDecodeAV1ProfileInfoKHR,
+    VkVideoDecodeAV1SessionParametersCreateInfoKHR, STD_VIDEO_AV1_FRAME_TYPE_KEY,
+    STD_VIDEO_AV1_NUM_REF_FRAMES, STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
 };
 use crate::vulkan_video::h264::{
     parse_slice_header_with_state, H264ParameterSets, H264PocState,
@@ -276,60 +275,15 @@ struct Av1DecodeState {
     parser: Av1DecodeParser,
     /// Raw OBU bytes of the `StdVideoAV1SequenceHeader` currently bound into
     /// `VulkanVideoDecoder::session_params`. When an in-band
-    /// `OBU_SEQUENCE_HEADER` differs from `av1C` extradata (as SVT-AV1 emits),
-    /// `session_params` is rebuilt before decoding the new sequence.
+    /// `OBU_SEQUENCE_HEADER` differs from `av1C` extradata, `session_params`
+    /// is rebuilt before decoding the new sequence.
     active_seq_obu: Vec<u8>,
     /// Sequence profile bound to the open Vulkan Video session (`0/1/2`).
     session_profile: u32,
     /// Whether the Vulkan decode session was created with `film_grain_support`.
     film_grain_enabled: bool,
-    /// Maps each of the 8 AV1 logical reference buffers to its Vulkan DPB slot.
-    ref_dpb_map: [Option<usize>; STD_VIDEO_AV1_NUM_REF_FRAMES],
-    /// Per Vulkan DPB slot reference descriptor (`StdVideoDecodeAV1ReferenceInfo`).
-    slot_ref_info: Vec<Option<StdVideoDecodeAV1ReferenceInfo>>,
-    /// Per Vulkan DPB slot decoded picture cache (used for `show_existing_frame`
-    /// when `DPB_AND_OUTPUT_DISTINCT` prevents copying directly from DPB images).
-    slot_cached_pic: Vec<Option<DecodedPicture>>,
-    /// Per Vulkan DPB slot coded dimensions (for `show_existing_frame` readback).
-    slot_extent: Vec<(u32, u32)>,
-}
-
-impl Av1DecodeState {
-    /// Resolve the Vulkan DPB slot, coded extent, and optional distinct-mode
-    /// cached picture for a `show_existing_frame` directive.
-    fn resolve_show_existing(
-        &self,
-        frame_to_show_map_idx: usize,
-    ) -> Result<(usize, u32, u32, Option<DecodedPicture>), String> {
-        let Some(slot) = self.ref_dpb_map[frame_to_show_map_idx] else {
-            return Err(format!(
-                "AV1 show_existing_frame references unmapped DPB slot {frame_to_show_map_idx}"
-            ));
-        };
-        let (w, h) = self.slot_extent[slot];
-        Ok((slot, w, h, self.slot_cached_pic[slot].clone()))
-    }
-
-    /// Apply AV1 §5.9.2 / §7.20 reference-buffer refresh after displaying a
-    /// `show_existing_frame`: when `refresh_key_frame` is true, all eight AV1
-    /// logical reference slots (`0..8`) are mapped to `dpb_slot` and stale
-    /// per-slot metadata on unreferenced DPB slots is cleared.
-    ///
-    /// `VulkanVideoDecoder::dpb_slot_active` is intentionally left untouched
-    /// because those DPB slots remain active inside `VkVideoSessionKHR` until
-    /// overwritten or reset.
-    fn commit_show_existing(&mut self, dpb_slot: usize, refresh_key_frame: bool) {
-        if !refresh_key_frame {
-            return;
-        }
-        self.ref_dpb_map = [Some(dpb_slot); STD_VIDEO_AV1_NUM_REF_FRAMES];
-        for s in 0..self.slot_ref_info.len() {
-            if s != dpb_slot {
-                self.slot_ref_info[s] = None;
-                self.slot_cached_pic[s] = None;
-            }
-        }
-    }
+    /// Logical-to-physical AV1 DPB slot tracker and reference pool.
+    dpb: Av1VulkanDpbTracker<DecodedPicture>,
 }
 
 /// The handles the decoder owns.
@@ -457,9 +411,16 @@ struct SelectedDecodeDevice {
     quirk_av1_offset: bool,
 }
 
+#[derive(Clone, Copy)]
 enum DecodeProfileSetup<'a> {
-    H264 { std_profile_idc: u32 },
-    Av1 { seq: &'a Av1DecodeSequence },
+    H264 {
+        std_profile_idc: u32,
+        required_active_refs: usize,
+        required_dpb_slots: usize,
+    },
+    Av1 {
+        seq: &'a Av1DecodeSequence,
+    },
 }
 
 fn select_decode_device(
@@ -471,6 +432,32 @@ fn select_decode_device(
     let Some(&primary_spec) = candidates.first() else {
         return Err("No candidate Vulkan Video pixel formats for decode".into());
     };
+    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .any(|entry| std::path::Path::new(entry).exists())
+            {
+                return Err(format!("Vulkan Video decode disabled by {key}"));
+            }
+        }
+    }
+    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+    let vaapi_disabled = std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .any(|dir| std::path::Path::new(dir).is_dir())
+    });
+    if cuda_disabled && vaapi_disabled {
+        return Err("Vulkan Video decode disabled in CPU-only environment".into());
+    }
     let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
     let get_inst_sym =
         vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;
@@ -709,7 +696,9 @@ fn select_decode_device(
             bool,
             VulkanDecodeFormatSpec,
         )> = match setup {
-            DecodeProfileSetup::H264 { std_profile_idc } => {
+            DecodeProfileSetup::H264 {
+                std_profile_idc, ..
+            } => {
                 let mut try_profiles = vec![std_profile_idc];
                 if std_profile_idc == 66 {
                     try_profiles.push(77);
@@ -845,6 +834,33 @@ fn select_decode_device(
                 caps.max_coded_extent.height
             ));
             continue;
+        }
+        match setup {
+            DecodeProfileSetup::Av1 { .. } => {
+                if let Err(cap_err) = validate_av1_decode_device_capacity(
+                    &dev_name,
+                    caps.max_dpb_slots,
+                    caps.max_active_reference_pictures,
+                ) {
+                    reasons.push(cap_err);
+                    continue;
+                }
+            }
+            DecodeProfileSetup::H264 {
+                required_active_refs,
+                required_dpb_slots,
+                ..
+            } => {
+                if (caps.max_dpb_slots as usize) < required_dpb_slots
+                    || (caps.max_active_reference_pictures as usize) < required_active_refs
+                {
+                    reasons.push(format!(
+                        "{dev_name}: insufficient Vulkan Video H.264 decode capacity (max_dpb_slots={}, max_active_reference_pictures={}; requires at least {required_dpb_slots} DPB slots and {required_active_refs} active references); falling back to CPU decoder",
+                        caps.max_dpb_slots, caps.max_active_reference_pictures
+                    ));
+                    continue;
+                }
+            }
         }
         return Ok(SelectedDecodeDevice {
             instance,
@@ -1013,12 +1029,18 @@ impl VulkanVideoDecoder {
             100 => 100,
             _ => 77,
         };
+        let required_active_refs = usize::from(first_sps.max_num_ref_frames).min(16);
+        let required_dpb_slots = (required_active_refs + 1).max(2).min(17);
         let candidates = vulkan_decode_candidate_formats(8, true, true, false)?;
         let sel = select_decode_device(
             width,
             height,
             &candidates,
-            DecodeProfileSetup::H264 { std_profile_idc },
+            DecodeProfileSetup::H264 {
+                std_profile_idc,
+                required_active_refs,
+                required_dpb_slots,
+            },
         )?;
         let usage_info = VkVideoDecodeUsageInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR,
@@ -1040,14 +1062,8 @@ impl VulkanVideoDecoder {
             chroma_bit_depth: sel.format_spec.bit_depth_bit,
         };
 
-        let requested_refs = usize::from(first_sps.max_num_ref_frames).max(1);
-        let max_active_refs = requested_refs
-            .min(sel.caps.max_active_reference_pictures.max(1) as usize)
-            .min(16);
-        let max_dpb_slots = (max_active_refs + 1)
-            .max(2)
-            .min(sel.caps.max_dpb_slots.max(1) as usize)
-            .min(17);
+        let max_active_refs = required_active_refs.max(1);
+        let max_dpb_slots = required_dpb_slots;
 
         let add_info = VkVideoDecodeH264SessionParametersAddInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR,
@@ -1134,11 +1150,17 @@ impl VulkanVideoDecoder {
             },
         };
 
-        let max_active_refs = STD_VIDEO_AV1_REFS_PER_FRAME
-            .min(sel.caps.max_active_reference_pictures.max(1) as usize);
-        let max_dpb_slots = (STD_VIDEO_AV1_NUM_REF_FRAMES + 1)
-            .min(sel.caps.max_dpb_slots.max(1) as usize)
-            .max(2);
+        let (max_dpb_slots, max_active_refs) = match validate_av1_decode_device_capacity(
+            &sel.device_name,
+            sel.caps.max_dpb_slots,
+            sel.caps.max_active_reference_pictures,
+        ) {
+            Ok(cap) => cap,
+            Err(err) => {
+                unsafe { (sel.destroy_instance)(sel.instance, null_mut()) };
+                return Err(err);
+            }
+        };
 
         let std_seq = seq.header.std_sequence_header();
         let av1_params_ci = VkVideoDecodeAV1SessionParametersCreateInfoKHR {
@@ -1146,15 +1168,19 @@ impl VulkanVideoDecoder {
             p_next: null(),
             p_std_sequence_header: &std_seq,
         };
+        let dpb = match Av1VulkanDpbTracker::new(max_dpb_slots, max_active_refs, (width, height)) {
+            Ok(tracker) => tracker,
+            Err(err) => {
+                unsafe { (sel.destroy_instance)(sel.instance, null_mut()) };
+                return Err(err);
+            }
+        };
         let av1_state = Av1DecodeState {
             parser: Av1DecodeParser::new(seq.clone()),
             active_seq_obu: seq.header.obu.clone(),
             session_profile: seq.header.sequence_header.seq_profile,
             film_grain_enabled,
-            ref_dpb_map: [None; STD_VIDEO_AV1_NUM_REF_FRAMES],
-            slot_ref_info: vec![None; max_dpb_slots],
-            slot_cached_pic: vec![None; max_dpb_slots],
-            slot_extent: vec![(width, height); max_dpb_slots],
+            dpb,
         };
 
         Self::init_session(
@@ -1920,35 +1946,6 @@ impl VulkanVideoDecoder {
         let evicted = self.active_refs.remove(0).slot;
         self.next_dpb_cursor = (evicted + 1) % count;
         evicted
-    }
-
-    /// Pick a Vulkan DPB slot for an AV1 frame that is not held by any active
-    /// AV1 reference buffer (or, if a constrained driver offers <= 8 slots, a
-    /// slot not referenced by the current frame).
-    fn pick_av1_dpb_slot(&mut self, used_by_current: &[usize]) -> usize {
-        let count = self.dpb_slot_count;
-        let ref_map = self
-            .av1
-            .as_ref()
-            .map(|a| a.ref_dpb_map)
-            .unwrap_or([None; STD_VIDEO_AV1_NUM_REF_FRAMES]);
-        for offset in 0..count {
-            let candidate = (self.next_dpb_cursor + offset) % count;
-            if !ref_map.contains(&Some(candidate)) {
-                self.next_dpb_cursor = (candidate + 1) % count;
-                return candidate;
-            }
-        }
-        for offset in 0..count {
-            let candidate = (self.next_dpb_cursor + offset) % count;
-            if !used_by_current.contains(&candidate) {
-                self.next_dpb_cursor = (candidate + 1) % count;
-                return candidate;
-            }
-        }
-        let fallback = self.next_dpb_cursor % count;
-        self.next_dpb_cursor = (fallback + 1) % count;
-        fallback
     }
 
     /// Upload compressed bitstream bytes + zero alignment padding into `src_mem`.
@@ -3075,6 +3072,7 @@ impl VulkanVideoDecoder {
                         .av1
                         .as_ref()
                         .unwrap()
+                        .dpb
                         .resolve_show_existing(frame_to_show_map_idx)?;
                     if self.coincide {
                         let (dpb_img, _, dpb_layer) = self.dpb_slot_binding(dpb_slot);
@@ -3107,6 +3105,7 @@ impl VulkanVideoDecoder {
                     self.av1
                         .as_mut()
                         .unwrap()
+                        .dpb
                         .commit_show_existing(dpb_slot, refresh_key_frame);
                 }
                 Av1ParsedFrame::Coded(frame) => {
@@ -3135,48 +3134,30 @@ impl VulkanVideoDecoder {
                                 .into(),
                         );
                     }
-                    let aligned_range = self.upload_bitstream(&frame.bitstream)?;
-
                     let is_key_reset = frame.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY
                         && frame.refresh_frame_flags == 0xFF;
                     let need_reset = !self.session_initialized || is_key_reset;
                     if need_reset {
                         self.dpb_slot_active.fill(false);
-                    }
-                    if is_key_reset {
                         if let Some(av1) = self.av1.as_mut() {
-                            av1.ref_dpb_map = [None; STD_VIDEO_AV1_NUM_REF_FRAMES];
-                            av1.slot_ref_info.fill(None);
-                            av1.slot_cached_pic.fill(None);
+                            av1.dpb.reset();
                         }
                     }
 
-                    // Map AV1 reference names (LAST_FRAME..=ALTREF_FRAME) to Vulkan DPB slots
-                    // and deduplicate slots for VkVideoDecodeInfoKHR::p_reference_slots.
-                    let mut ref_name_slot_indices = [-1i32; VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME];
-                    let mut unique_ref_slots: Vec<(usize, StdVideoDecodeAV1ReferenceInfo)> =
-                        Vec::new();
-                    if !frame.is_intra() {
-                        let av1 = self.av1.as_ref().unwrap();
-                        for name_idx in 0..STD_VIDEO_AV1_REFS_PER_FRAME {
-                            let av1_ref_buf = usize::from(frame.ref_frame_idx[name_idx]);
-                            if let Some(dpb_slot) = av1.ref_dpb_map[av1_ref_buf] {
-                                ref_name_slot_indices[name_idx] = dpb_slot as i32;
-                                if !unique_ref_slots.iter().any(|(s, _)| *s == dpb_slot) {
-                                    let mut rinfo =
-                                        av1.slot_ref_info[dpb_slot].unwrap_or_default();
-                                    if self.quirk_av1_offset {
-                                        rinfo.saved_order_hints =
-                                            shift_av1_order_hints_for_quirk(rinfo.saved_order_hints);
-                                    }
-                                    unique_ref_slots.push((dpb_slot, rinfo));
-                                }
-                            }
-                        }
-                    }
-                    let used_dpb_slots: Vec<usize> =
-                        unique_ref_slots.iter().map(|(s, _)| *s).collect();
-                    let setup_slot_idx = self.pick_av1_dpb_slot(&used_dpb_slots);
+                    // Resolve AV1 logical references to Vulkan DPB slots and allocate a
+                    // non-aliasing setup slot (returning Err -> CPU fallback if device
+                    // capacity cannot satisfy the frame without overwriting a live ref).
+                    let prepared = self
+                        .av1
+                        .as_mut()
+                        .unwrap()
+                        .dpb
+                        .prepare_coded_frame(&frame, self.quirk_av1_offset)?;
+                    let setup_slot_idx = prepared.setup_slot_idx;
+                    let ref_name_slot_indices = prepared.reference_name_slot_indices;
+                    let unique_ref_slots = prepared.unique_ref_slots;
+
+                    let aligned_range = self.upload_bitstream(&frame.bitstream)?;
 
                     let std_tile_info = frame.tile_info.as_std();
                     let mut std_picture = frame.std_picture_info(&std_tile_info);
@@ -3185,9 +3166,8 @@ impl VulkanVideoDecoder {
                             shift_av1_order_hints_for_quirk(std_picture.order_hints);
                     }
                     let stored_ref_info = frame.reference_info();
-                    // Per FFmpeg vulkan_av1.c (vk_av1_fill_pict is_current=1), the current
-                    // setup reference info carries SavedOrderHints = [0; 8] while stored
-                    // slot_ref_info retains the frame's OrderHints for subsequent references.
+                    // The current setup reference info carries zeroed SavedOrderHints while
+                    // stored slot_ref_info retains the frame's OrderHints for subsequent references.
                     let mut setup_ref_info = stored_ref_info;
                     setup_ref_info.saved_order_hints = [0; STD_VIDEO_AV1_NUM_REF_FRAMES];
                     let setup_dpb_info = VkVideoDecodeAV1DpbSlotInfoKHR {
@@ -3198,8 +3178,7 @@ impl VulkanVideoDecoder {
 
                     let mut ref_resources: Vec<VkVideoPictureResourceInfoKHR> =
                         Vec::with_capacity(unique_ref_slots.len());
-                    for &(dpb_slot, _) in &unique_ref_slots {
-                        let (rw, rh) = self.av1.as_ref().unwrap().slot_extent[dpb_slot];
+                    for &(dpb_slot, _, (rw, rh)) in &unique_ref_slots {
                         let (_, ref_view, ref_layer) = self.dpb_slot_binding(dpb_slot);
                         ref_resources.push(VkVideoPictureResourceInfoKHR {
                             s_type: VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
@@ -3215,7 +3194,7 @@ impl VulkanVideoDecoder {
                     }
                     let ref_dpb_infos: Vec<VkVideoDecodeAV1DpbSlotInfoKHR> = unique_ref_slots
                         .iter()
-                        .map(|(_, rinfo)| VkVideoDecodeAV1DpbSlotInfoKHR {
+                        .map(|(_, rinfo, _)| VkVideoDecodeAV1DpbSlotInfoKHR {
                             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
                             p_next: null(),
                             p_std_reference_info: rinfo as *const StdVideoDecodeAV1ReferenceInfo,
@@ -3224,7 +3203,7 @@ impl VulkanVideoDecoder {
                     let ref_slots: Vec<VkVideoReferenceSlotInfoKHR> = unique_ref_slots
                         .iter()
                         .enumerate()
-                        .map(|(i, &(dpb_slot, _))| VkVideoReferenceSlotInfoKHR {
+                        .map(|(i, &(dpb_slot, _, _))| VkVideoReferenceSlotInfoKHR {
                             s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
                             p_next: (&ref_dpb_infos[i] as *const VkVideoDecodeAV1DpbSlotInfoKHR)
                                 .cast(),
@@ -3357,21 +3336,18 @@ impl VulkanVideoDecoder {
 
                     // Update DPB slot state and AV1 logical reference map per AV1 §7.20.
                     self.dpb_slot_active[setup_slot_idx] = true;
-                    if frame.refresh_frame_flags != 0 {
-                        let av1 = self.av1.as_mut().unwrap();
-                        av1.slot_ref_info[setup_slot_idx] = Some(stored_ref_info);
-                        av1.slot_extent[setup_slot_idx] = (frame.frame_width, frame.frame_height);
-                        av1.slot_cached_pic[setup_slot_idx] = if !self.coincide {
-                            decoded_pic.clone()
-                        } else {
-                            None
-                        };
-                        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
-                            if (frame.refresh_frame_flags & (1u8 << r)) != 0 {
-                                av1.ref_dpb_map[r] = Some(setup_slot_idx);
-                            }
-                        }
-                    }
+                    let cached_for_slot = if !self.coincide && frame.refresh_frame_flags != 0 {
+                        decoded_pic.clone()
+                    } else {
+                        None
+                    };
+                    self.av1.as_mut().unwrap().dpb.commit_coded_frame(
+                        setup_slot_idx,
+                        frame.refresh_frame_flags,
+                        stored_ref_info,
+                        (frame.frame_width, frame.frame_height),
+                        cached_for_slot,
+                    );
 
                     if frame.show_frame {
                         let pic = decoded_pic.ok_or_else(|| {
@@ -3578,62 +3554,55 @@ mod tests {
         inter_info.frame_type = 1; // INTER
         inter_info.order_hint = 5;
 
+        let mut dpb = Av1VulkanDpbTracker::new(9, 7, (128, 64)).expect("dpb tracker initializes");
+        dpb.commit_coded_frame(0, 0xFF, key0_info, (128, 64), Some(make_pic(32)));
+        dpb.commit_coded_frame(1, 1 << 3, key1_info, (128, 64), Some(make_pic(200)));
+        dpb.commit_coded_frame(2, 1 << 0, inter_info, (128, 64), Some(make_pic(96)));
+
         let mut state = Av1DecodeState {
             parser: Av1DecodeParser::new(seq),
             active_seq_obu: seq_hdr.obu,
             session_profile: 0,
             film_grain_enabled: false,
-            // Logical slot 0 -> DPB 2 (inter), slot 3 -> DPB 1 (hidden key), others -> DPB 0 (key0).
-            ref_dpb_map: [
-                Some(2),
-                Some(0),
-                Some(0),
-                Some(1),
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0),
-            ],
-            slot_ref_info: vec![Some(key0_info), Some(key1_info), Some(inter_info), None],
-            slot_cached_pic: vec![
-                Some(make_pic(32)),
-                Some(make_pic(200)),
-                Some(make_pic(96)),
-                None,
-            ],
-            slot_extent: vec![(128, 64); 4],
+            dpb,
         };
 
         // Non-key show_existing_frame (slot 0 -> DPB 2) must NOT alter ref_dpb_map.
         let (slot_inter, w, h, cached_inter) = state
+            .dpb
             .resolve_show_existing(0)
             .expect("resolve inter show_existing");
         assert_eq!((slot_inter, w, h), (2, 128, 64));
         assert_eq!(cached_inter.unwrap().y[0], 96);
-        state.commit_show_existing(slot_inter, false);
-        assert_eq!(state.ref_dpb_map[0], Some(2));
-        assert_eq!(state.ref_dpb_map[3], Some(1));
-        assert_eq!(state.ref_dpb_map[5], Some(0));
+        state.dpb.commit_show_existing(slot_inter, false);
+        assert_eq!(state.dpb.ref_dpb_map()[0], Some(2));
+        assert_eq!(state.dpb.ref_dpb_map()[3], Some(1));
+        assert_eq!(state.dpb.ref_dpb_map()[5], Some(0));
 
         // Keyframe show_existing_frame (slot 3 -> DPB 1) must refresh all 8 logical slots to DPB 1,
         // keep DPB 1's ref_info and cached picture, and drop stale metadata on unreferenced slots.
         let (slot_key, kw, kh, cached_key) = state
+            .dpb
             .resolve_show_existing(3)
             .expect("resolve key show_existing");
         assert_eq!((slot_key, kw, kh), (1, 128, 64));
         assert_eq!(cached_key.unwrap().y[0], 200);
-        state.commit_show_existing(slot_key, true);
+        state.dpb.commit_show_existing(slot_key, true);
 
-        assert_eq!(state.ref_dpb_map, [Some(1); STD_VIDEO_AV1_NUM_REF_FRAMES]);
-        assert!(state.slot_ref_info[0].is_none());
-        assert_eq!(state.slot_ref_info[1].unwrap().order_hint, 12);
-        assert!(state.slot_ref_info[2].is_none());
-        assert!(state.slot_cached_pic[0].is_none());
-        assert_eq!(state.slot_cached_pic[1].as_ref().unwrap().y[0], 200);
-        assert!(state.slot_cached_pic[2].is_none());
+        assert_eq!(
+            *state.dpb.ref_dpb_map(),
+            [Some(1); STD_VIDEO_AV1_NUM_REF_FRAMES]
+        );
+        assert!(state.dpb.slot_ref_info(0).is_none());
+        assert_eq!(state.dpb.slot_ref_info(1).unwrap().order_hint, 12);
+        assert!(state.dpb.slot_ref_info(2).is_none());
+        assert!(state.dpb.slot_cached_pic(0).is_none());
+        assert_eq!(state.dpb.slot_cached_pic(1).unwrap().y[0], 200);
+        assert!(state.dpb.slot_cached_pic(2).is_none());
 
         // Subsequent show_existing_frame on slot 5 resolves to DPB 1 (the refreshed keyframe).
         let (slot_5, _, _, cached_5) = state
+            .dpb
             .resolve_show_existing(5)
             .expect("resolve slot 5 after refresh");
         assert_eq!(slot_5, 1);

@@ -1795,4 +1795,255 @@ mod tests {
             assert!(out[0].is_high_bit_depth());
         }
     }
+
+    #[test]
+    fn av1_real_multiref_gop_dpb_tracker_and_cpu_fallback_on_insufficient_capacity() {
+        use super::super::av1::av1_test_vectors::IVF_AOM_FWD_KF_64X64;
+        use disc_os_ffi::vulkan_video::av1::{
+            validate_av1_decode_device_capacity, Av1DecodeParser, Av1ParsedFrame,
+            Av1VulkanDpbTracker, AV1_MIN_REQUIRED_ACTIVE_REFS, AV1_MIN_REQUIRED_DPB_SLOTS,
+            STD_VIDEO_AV1_NUM_REF_FRAMES,
+        };
+
+        // Part A: Real 12-TU multi-reference AV1 GOP filling all 8 logical slots,
+        // followed by a non-reference frame (refresh_frame_flags = 0), show_existing_frame,
+        // and partial refresh.
+        let (w, h) = (128usize, 64usize);
+        let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
+        let av1c = enc.av1c_record();
+        let seq = parse_av1c_sequence_header(&av1c).expect("av1c parses");
+
+        let make_luma = |level: u8| -> Vec<u8> {
+            (0..(w * h))
+                .map(|i| level.saturating_add(((i % 16) as u8) / 2))
+                .collect()
+        };
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+
+        let mut tus: Vec<Vec<u8>> = Vec::new();
+        // TU 0: KEY_FRAME (refresh 0xFF -> all 8 slots start at frame 0)
+        tus.push(enc.encode_yuv420p(&make_luma(30), &uv, &uv, true, true, 0xFF).unwrap());
+        // TUs 1..=7: 7 distinct INTER frames filling logical slots 1..=7 so all 8 logical
+        // slots hold 8 distinct frames simultaneously.
+        for slot in 1..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            let level = 40 + (slot as u8) * 18;
+            tus.push(
+                enc.encode_yuv420p(&make_luma(level), &uv, &uv, false, true, 1u8 << slot)
+                    .unwrap(),
+            );
+        }
+        // TU 8: non-reference INTER frame (refresh_frame_flags == 0)
+        tus.push(enc.encode_yuv420p(&make_luma(220), &uv, &uv, false, true, 0x00).unwrap());
+        // TU 9: show_existing_frame(3) -> must still display TU 3's exact pixels
+        tus.push(enc.encode_show_existing_frame(3));
+        // TU 10: partial-refresh INTER frame refreshing only logical slot 2
+        tus.push(enc.encode_yuv420p(&make_luma(195), &uv, &uv, false, true, 1 << 2).unwrap());
+        // TU 11: show_existing_frame(5) -> must still display TU 5's exact pixels
+        tus.push(enc.encode_show_existing_frame(5));
+
+        // Reference CPU decode of the entire 12-TU stream.
+        let mut ref_sw = SoftwareAv1Decoder::from_av1c(&av1c).unwrap();
+        let ref_outputs: Vec<Vec<DecodedYuvFrame>> = tus
+            .iter()
+            .map(|tu| ref_sw.decode_temporal_unit(tu).unwrap())
+            .collect();
+        assert_eq!(ref_outputs[9][0].y, ref_outputs[3][0].y);
+        assert_eq!(ref_outputs[11][0].y, ref_outputs[5][0].y);
+
+        // 1) Compliant 9-slot / 7-active-ref Vulkan DPB tracker handles all 12 TUs
+        //    without ever aliasing setup_slot_idx or overwriting any surviving logical ref.
+        let (max_slots, max_active) = validate_av1_decode_device_capacity("CompliantGPU", 9, 7)
+            .expect("9-slot/7-ref GPU passes capacity check");
+        let mut parser9 = Av1DecodeParser::new(seq.clone());
+        let mut dpb9: Av1VulkanDpbTracker<DecodedYuvFrame> =
+            Av1VulkanDpbTracker::new(max_slots, max_active, (w as u32, h as u32)).unwrap();
+        for (tu_idx, tu) in tus.iter().enumerate() {
+            let parsed = parser9.parse_temporal_unit(tu).unwrap();
+            let mut out_idx = 0usize;
+            for item in parsed {
+                match item {
+                    Av1ParsedFrame::Coded(frame) => {
+                        if frame.is_keyframe_anchor() {
+                            dpb9.reset();
+                        }
+                        let prep = dpb9
+                            .prepare_coded_frame(&frame, false)
+                            .unwrap_or_else(|e| panic!("TU {tu_idx} failed on 9-slot DPB: {e}"));
+                        assert!(
+                            !prep
+                                .unique_ref_slots
+                                .iter()
+                                .any(|(s, _, _)| *s == prep.setup_slot_idx),
+                            "TU {tu_idx}: setup slot aliased active reference"
+                        );
+                        let pic = if frame.show_frame {
+                            let p = ref_outputs[tu_idx][out_idx].clone();
+                            out_idx += 1;
+                            Some(p)
+                        } else {
+                            None
+                        };
+                        dpb9.commit_coded_frame(
+                            prep.setup_slot_idx,
+                            frame.refresh_frame_flags,
+                            frame.reference_info(),
+                            (frame.frame_width, frame.frame_height),
+                            if frame.refresh_frame_flags != 0 { pic } else { None },
+                        );
+                    }
+                    Av1ParsedFrame::ShowExisting {
+                        frame_to_show_map_idx,
+                        refresh_key_frame,
+                    } => {
+                        let (slot, _, _, cached) = dpb9
+                            .resolve_show_existing(frame_to_show_map_idx)
+                            .unwrap_or_else(|e| panic!("TU {tu_idx} show_existing failed: {e}"));
+                        let pic = cached.expect("DISTINCT cache holds uncorrupted frame");
+                        assert_eq!(
+                            pic.y, ref_outputs[tu_idx][out_idx].y,
+                            "TU {tu_idx}: show_existing_frame({frame_to_show_map_idx}) pixels corrupted"
+                        );
+                        out_idx += 1;
+                        dpb9.commit_show_existing(slot, refresh_key_frame);
+                    }
+                }
+            }
+        }
+
+        // 2) Undersized device (8 DPB slots < 9 required):
+        //    a) Capacity gate rejects it at open time so Av1VideoDecoder uses CPU fallback.
+        let cap_err = validate_av1_decode_device_capacity("SmallDpbGPU", 8, 7)
+            .expect_err("8-slot GPU must be rejected for AV1 CPU fallback");
+        assert!(cap_err.contains("CPU"));
+        //    b) Even mid-GOP on an 8-slot tracker, TU 8 (refresh_frame_flags = 0 when all
+        //       8 slots hold live references) errors cleanly instead of corrupting a live
+        //       logical reference, and Av1VideoDecoder reseeds CPU from the GOP anchor and
+        //       decodes TUs 8..=11 bit-exact!
+        let mut parser8 = Av1DecodeParser::new(seq.clone());
+        let mut dpb8: Av1VulkanDpbTracker<DecodedYuvFrame> =
+            Av1VulkanDpbTracker::new(8, 7, (w as u32, h as u32)).unwrap();
+        let mut dec = Av1VideoDecoder::from_av1c(&av1c).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            dec.hardware = None;
+        }
+        for tu_idx in 0..8usize {
+            let parsed = parser8.parse_temporal_unit(&tus[tu_idx]).unwrap();
+            let Av1ParsedFrame::Coded(frame) = &parsed[0] else {
+                panic!("expected coded frame");
+            };
+            let prep = dpb8.prepare_coded_frame(frame, false).unwrap();
+            dpb8.commit_coded_frame(
+                prep.setup_slot_idx,
+                frame.refresh_frame_flags,
+                frame.reference_info(),
+                (frame.frame_width, frame.frame_height),
+                Some(ref_outputs[tu_idx][0].clone()),
+            );
+            dec.hardware_frames += 1;
+            dec.record_gop_temporal_unit(&tus[tu_idx]);
+        }
+        let parsed8 = parser8.parse_temporal_unit(&tus[8]).unwrap();
+        let Av1ParsedFrame::Coded(frame8) = &parsed8[0] else {
+            panic!("expected coded non-ref frame");
+        };
+        let mid_gop_err = dpb8
+            .prepare_coded_frame(frame8, false)
+            .expect_err("8-slot DPB must fail on TU 8 instead of overwriting live reference");
+        dec.reseed_software_after_hw_failure(&tus[8], &mid_gop_err)
+            .expect("CPU fallback reseed from GOP keyframe anchor must succeed");
+        for tu_idx in 8..tus.len() {
+            let out = dec.decode_temporal_unit(&tus[tu_idx]).unwrap();
+            assert_eq!(out.len(), ref_outputs[tu_idx].len());
+            assert_eq!(out[0].y, ref_outputs[tu_idx][0].y, "TU {tu_idx} Y fallback exact");
+            assert_eq!(out[0].u, ref_outputs[tu_idx][0].u, "TU {tu_idx} U fallback exact");
+            assert_eq!(out[0].v, ref_outputs[tu_idx][0].v, "TU {tu_idx} V fallback exact");
+        }
+        assert_eq!(dec.last_engine(), Some(DecodeEngine::SoftwareAv1));
+        assert!(dec
+            .receipt()
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Insufficient free Vulkan AV1 DPB slots")));
+
+        // Part B: Real libaom forward-keyframe 15-frame IVF bitstream (IVF_AOM_FWD_KF_64X64)
+        // exercises real-world hidden keyframes, show_existing_frame keyframe refresh, and
+        // multi-reference inter frames through Av1VulkanDpbTracker with zero slot aliasing.
+        let mut ivf_pos = 32usize;
+        let mut ivf_tus: Vec<&[u8]> = Vec::new();
+        while ivf_pos + 12 <= IVF_AOM_FWD_KF_64X64.len() {
+            let sz = u32::from_le_bytes([
+                IVF_AOM_FWD_KF_64X64[ivf_pos],
+                IVF_AOM_FWD_KF_64X64[ivf_pos + 1],
+                IVF_AOM_FWD_KF_64X64[ivf_pos + 2],
+                IVF_AOM_FWD_KF_64X64[ivf_pos + 3],
+            ]) as usize;
+            ivf_pos += 12;
+            ivf_tus.push(&IVF_AOM_FWD_KF_64X64[ivf_pos..ivf_pos + sz]);
+            ivf_pos += sz;
+        }
+        let fwd_seq = parse_av1_sequence_header_for_decode(ivf_tus[0]).unwrap();
+        let mut fwd_parser = Av1DecodeParser::new(fwd_seq.clone());
+        let mut fwd_dpb: Av1VulkanDpbTracker<u32> = Av1VulkanDpbTracker::new(
+            AV1_MIN_REQUIRED_DPB_SLOTS,
+            AV1_MIN_REQUIRED_ACTIVE_REFS,
+            (fwd_seq.width, fwd_seq.height),
+        )
+        .unwrap();
+        let mut frame_seq_id = 0u32;
+        let mut show_existing_key_seen = false;
+        for (tu_idx, tu) in ivf_tus.iter().enumerate() {
+            for item in fwd_parser.parse_temporal_unit(tu).unwrap() {
+                match item {
+                    Av1ParsedFrame::Coded(frame) => {
+                        if frame.is_keyframe_anchor() {
+                            fwd_dpb.reset();
+                        }
+                        let prep = fwd_dpb
+                            .prepare_coded_frame(&frame, false)
+                            .unwrap_or_else(|e| panic!("libaom fwd-kf TU {tu_idx} failed: {e}"));
+                        assert!(!prep
+                            .unique_ref_slots
+                            .iter()
+                            .any(|(s, _, _)| *s == prep.setup_slot_idx));
+                        frame_seq_id += 1;
+                        fwd_dpb.commit_coded_frame(
+                            prep.setup_slot_idx,
+                            frame.refresh_frame_flags,
+                            frame.reference_info(),
+                            (frame.frame_width, frame.frame_height),
+                            if frame.refresh_frame_flags != 0 {
+                                Some(frame_seq_id)
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    Av1ParsedFrame::ShowExisting {
+                        frame_to_show_map_idx,
+                        refresh_key_frame,
+                    } => {
+                        let (slot, _, _, cached) = fwd_dpb
+                            .resolve_show_existing(frame_to_show_map_idx)
+                            .unwrap_or_else(|e| {
+                                panic!("libaom fwd-kf TU {tu_idx} show_existing failed: {e}")
+                            });
+                        assert!(cached.is_some());
+                        fwd_dpb.commit_show_existing(slot, refresh_key_frame);
+                        if refresh_key_frame {
+                            show_existing_key_seen = true;
+                            assert_eq!(
+                                *fwd_dpb.ref_dpb_map(),
+                                [Some(slot); STD_VIDEO_AV1_NUM_REF_FRAMES]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            show_existing_key_seen,
+            "real libaom forward-keyframe vector must exercise show_existing_frame keyframe refresh"
+        );
+    }
 }

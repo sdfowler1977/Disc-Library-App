@@ -3138,6 +3138,355 @@ pub fn av1_sample_is_keyframe_anchor(sample: &[u8], seq: &Av1DecodeSequence) -> 
     )
 }
 
+/// Minimum Vulkan Video DPB slots required for lossless AV1 hardware decode:
+/// all 8 AV1 logical reference buffers (`STD_VIDEO_AV1_NUM_REF_FRAMES`) plus
+/// 1 distinct reconstruction setup slot so no active logical reference is ever
+/// overwritten while decoding a new frame.
+pub const AV1_MIN_REQUIRED_DPB_SLOTS: usize = STD_VIDEO_AV1_NUM_REF_FRAMES + 1;
+
+/// Minimum simultaneous active reference pictures required for AV1 hardware
+/// decode (`LAST_FRAME` through `ALTREF_FRAME`).
+pub const AV1_MIN_REQUIRED_ACTIVE_REFS: usize = STD_VIDEO_AV1_REFS_PER_FRAME;
+
+/// Validate that a Vulkan Video physical device advertises sufficient DPB slot
+/// and active-reference capacity for AV1 hardware decode.
+///
+/// Returns `(max_dpb_slots, max_active_refs)` for `VkVideoSessionKHR`, or an
+/// error so device selection skips undersized devices and falls back cleanly
+/// to the CPU AV1 decoder instead of clamping below AV1's 8-reference pool.
+pub fn validate_av1_decode_device_capacity(
+    device_name: &str,
+    device_max_dpb_slots: u32,
+    device_max_active_refs: u32,
+) -> Result<(usize, usize), String> {
+    if (device_max_dpb_slots as usize) < AV1_MIN_REQUIRED_DPB_SLOTS
+        || (device_max_active_refs as usize) < AV1_MIN_REQUIRED_ACTIVE_REFS
+    {
+        return Err(format!(
+            "{device_name}: insufficient Vulkan Video AV1 decode capacity \
+             (max_dpb_slots={device_max_dpb_slots}, max_active_reference_pictures={device_max_active_refs}; \
+             requires at least {AV1_MIN_REQUIRED_DPB_SLOTS} DPB slots and {AV1_MIN_REQUIRED_ACTIVE_REFS} active references); \
+             falling back to CPU decoder"
+        ));
+    }
+    Ok((AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS))
+}
+
+/// Resolved Vulkan Video DPB bindings for one coded AV1 frame prior to
+/// submitting `vkCmdDecodeVideoKHR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1PreparedFrameDpb {
+    pub setup_slot_idx: usize,
+    pub reference_name_slot_indices: [i32; VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME],
+    pub unique_ref_slots: Vec<(usize, StdVideoDecodeAV1ReferenceInfo, (u32, u32))>,
+}
+
+/// Platform-independent AV1 Vulkan DPB slot allocator and logical-to-physical
+/// reference map.
+///
+/// Enforces three safety invariants:
+/// 1. `setup_slot_idx` never aliases any DPB slot read by the current frame
+///    (`unique_ref_slots`) and never overwrites a DPB slot still needed by any
+///    surviving logical AV1 reference (`0..8`).
+/// 2. If the device/session DPB or active-reference capacity is insufficient to
+///    satisfy a frame without aliasing or evicting a surviving reference,
+///    `prepare_coded_frame` returns `Err` so the caller falls back cleanly to
+///    the CPU decoder.
+/// 3. Whenever a DPB slot is overwritten in `commit_coded_frame`, any stale
+///    logical reference that previously pointed at that slot is detached (and
+///    marked evicted if not refreshed by the current frame), and stale metadata
+///    on unreferenced slots is cleared.
+#[derive(Clone, Debug)]
+pub struct Av1VulkanDpbTracker<P> {
+    dpb_slot_count: usize,
+    max_active_refs: usize,
+    next_dpb_cursor: usize,
+    ref_dpb_map: [Option<usize>; STD_VIDEO_AV1_NUM_REF_FRAMES],
+    evicted_refs: [bool; STD_VIDEO_AV1_NUM_REF_FRAMES],
+    slot_ref_info: Vec<Option<StdVideoDecodeAV1ReferenceInfo>>,
+    slot_cached_pic: Vec<Option<P>>,
+    slot_extent: Vec<(u32, u32)>,
+}
+
+impl<P> Av1VulkanDpbTracker<P> {
+    /// Construct a fresh DPB tracker for a session with `dpb_slot_count` DPB
+    /// slots and `max_active_refs` simultaneous active reference pictures.
+    pub fn new(
+        dpb_slot_count: usize,
+        max_active_refs: usize,
+        default_extent: (u32, u32),
+    ) -> Result<Self, String> {
+        if dpb_slot_count == 0 {
+            return Err("AV1 Vulkan DPB tracker requires at least 1 DPB slot".into());
+        }
+        Ok(Self {
+            dpb_slot_count,
+            max_active_refs,
+            next_dpb_cursor: 0,
+            ref_dpb_map: [None; STD_VIDEO_AV1_NUM_REF_FRAMES],
+            evicted_refs: [false; STD_VIDEO_AV1_NUM_REF_FRAMES],
+            slot_ref_info: vec![None; dpb_slot_count],
+            slot_cached_pic: (0..dpb_slot_count).map(|_| None).collect(),
+            slot_extent: vec![default_extent; dpb_slot_count],
+        })
+    }
+
+    /// Number of physical Vulkan DPB slots managed by this tracker.
+    pub fn dpb_slot_count(&self) -> usize {
+        self.dpb_slot_count
+    }
+
+    /// Active logical-to-physical reference map (`0..8` -> `Option<dpb_slot>`).
+    pub fn ref_dpb_map(&self) -> &[Option<usize>; STD_VIDEO_AV1_NUM_REF_FRAMES] {
+        &self.ref_dpb_map
+    }
+
+    /// Per-slot stored AV1 reference metadata, if live.
+    pub fn slot_ref_info(&self, slot: usize) -> Option<&StdVideoDecodeAV1ReferenceInfo> {
+        self.slot_ref_info.get(slot).and_then(|info| info.as_ref())
+    }
+
+    /// Per-slot cached decoded picture (DISTINCT mode), if live.
+    pub fn slot_cached_pic(&self, slot: usize) -> Option<&P> {
+        self.slot_cached_pic.get(slot).and_then(|pic| pic.as_ref())
+    }
+
+    /// Clear all logical references and per-slot metadata in lockstep with a
+    /// Vulkan Video session reset (`VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR`).
+    pub fn reset(&mut self) {
+        self.next_dpb_cursor = 0;
+        self.ref_dpb_map = [None; STD_VIDEO_AV1_NUM_REF_FRAMES];
+        self.evicted_refs = [false; STD_VIDEO_AV1_NUM_REF_FRAMES];
+        for info in &mut self.slot_ref_info {
+            *info = None;
+        }
+        for pic in &mut self.slot_cached_pic {
+            *pic = None;
+        }
+    }
+
+    /// Pick a physical Vulkan DPB slot for the current frame that neither
+    /// aliases any slot in `used_by_current` nor overwrites any surviving
+    /// logical AV1 reference (a logical slot `r` whose bit in
+    /// `refresh_frame_flags` is `0`).
+    fn pick_setup_slot(
+        &mut self,
+        used_by_current: &[usize],
+        refresh_frame_flags: u8,
+    ) -> Result<usize, String> {
+        let count = self.dpb_slot_count;
+        // Pass 1: prefer a DPB slot unreferenced by all 8 AV1 logical slots
+        // and not read by the current frame (guaranteed to exist when count >= 9).
+        for offset in 0..count {
+            let candidate = (self.next_dpb_cursor + offset) % count;
+            if !self.ref_dpb_map.contains(&Some(candidate))
+                && !used_by_current.contains(&candidate)
+            {
+                self.next_dpb_cursor = (candidate + 1) % count;
+                return Ok(candidate);
+            }
+        }
+        // Pass 2: if all slots are mapped (only possible when count <= 8), a
+        // slot may be reused ONLY if the current frame does not read it AND
+        // every logical reference currently pointing at it is being refreshed
+        // by this frame (so no surviving logical reference is overwritten).
+        for offset in 0..count {
+            let candidate = (self.next_dpb_cursor + offset) % count;
+            if used_by_current.contains(&candidate) {
+                continue;
+            }
+            let overwrites_surviving_ref = self
+                .ref_dpb_map
+                .iter()
+                .enumerate()
+                .any(|(r, mapped)| *mapped == Some(candidate) && (refresh_frame_flags & (1u8 << r)) == 0);
+            if !overwrites_surviving_ref {
+                self.next_dpb_cursor = (candidate + 1) % count;
+                return Ok(candidate);
+            }
+        }
+        Err(format!(
+            "Insufficient free Vulkan AV1 DPB slots ({count} slots, all occupied by active or surviving logical references); falling back to CPU decoder"
+        ))
+    }
+
+    /// Resolve active references and allocate a non-aliasing setup DPB slot
+    /// for a coded AV1 frame.
+    pub fn prepare_coded_frame(
+        &mut self,
+        frame: &Av1CodedFrame,
+        quirk_av1_offset: bool,
+    ) -> Result<Av1PreparedFrameDpb, String> {
+        let mut reference_name_slot_indices = [-1i32; VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME];
+        let mut unique_ref_slots: Vec<(usize, StdVideoDecodeAV1ReferenceInfo, (u32, u32))> =
+            Vec::new();
+
+        if !frame.is_intra() {
+            for name_idx in 0..STD_VIDEO_AV1_REFS_PER_FRAME {
+                let av1_ref_buf = usize::from(frame.ref_frame_idx[name_idx]);
+                if av1_ref_buf >= STD_VIDEO_AV1_NUM_REF_FRAMES {
+                    return Err(format!(
+                        "AV1 inter frame ref_frame_idx[{name_idx}]={av1_ref_buf} out of range"
+                    ));
+                }
+                if self.evicted_refs[av1_ref_buf] {
+                    return Err(format!(
+                        "AV1 inter frame references logical slot {av1_ref_buf} whose DPB slot was overwritten; falling back to CPU decoder"
+                    ));
+                }
+                if let Some(dpb_slot) = self.ref_dpb_map[av1_ref_buf] {
+                    let Some(mut rinfo) = self.slot_ref_info[dpb_slot] else {
+                        return Err(format!(
+                            "AV1 inter frame logical slot {av1_ref_buf} points to invalidated DPB slot {dpb_slot}; falling back to CPU decoder"
+                        ));
+                    };
+                    reference_name_slot_indices[name_idx] = dpb_slot as i32;
+                    if !unique_ref_slots.iter().any(|(s, _, _)| *s == dpb_slot) {
+                        if quirk_av1_offset {
+                            rinfo.saved_order_hints =
+                                super::super::shift_av1_order_hints_for_quirk(
+                                    rinfo.saved_order_hints,
+                                );
+                        }
+                        unique_ref_slots.push((dpb_slot, rinfo, self.slot_extent[dpb_slot]));
+                    }
+                }
+            }
+            if unique_ref_slots.is_empty() {
+                return Err(
+                    "AV1 inter frame has no mapped reference DPB slots; falling back to CPU decoder"
+                        .into(),
+                );
+            }
+            if frame.primary_ref_frame < STD_VIDEO_AV1_PRIMARY_REF_NONE {
+                let pidx = usize::from(frame.primary_ref_frame);
+                if pidx < STD_VIDEO_AV1_REFS_PER_FRAME && reference_name_slot_indices[pidx] < 0 {
+                    return Err(format!(
+                        "AV1 inter frame primary_ref_frame {pidx} has no mapped DPB slot; falling back to CPU decoder"
+                    ));
+                }
+            }
+            if unique_ref_slots.len() > self.max_active_refs {
+                return Err(format!(
+                    "AV1 frame requires {} unique active reference pictures, exceeding Vulkan Video session capacity {}; falling back to CPU decoder",
+                    unique_ref_slots.len(),
+                    self.max_active_refs
+                ));
+            }
+        }
+
+        let used_dpb_slots: Vec<usize> = unique_ref_slots.iter().map(|(s, _, _)| *s).collect();
+        let setup_slot_idx = self.pick_setup_slot(&used_dpb_slots, frame.refresh_frame_flags)?;
+        debug_assert!(!used_dpb_slots.contains(&setup_slot_idx));
+
+        Ok(Av1PreparedFrameDpb {
+            setup_slot_idx,
+            reference_name_slot_indices,
+            unique_ref_slots,
+        })
+    }
+
+    /// Commit DPB slot updates after a coded AV1 frame has been written to
+    /// `setup_slot_idx` by `vkCmdDecodeVideoKHR`.
+    ///
+    /// Detaches any stale logical reference that previously pointed to
+    /// `setup_slot_idx` before applying `refresh_frame_flags`, so no logical
+    /// AV1 reference can ever point to an overwritten DPB slot (whether
+    /// `refresh_frame_flags` is `0`, partial, or `0xFF`).
+    pub fn commit_coded_frame(
+        &mut self,
+        setup_slot_idx: usize,
+        refresh_frame_flags: u8,
+        stored_ref_info: StdVideoDecodeAV1ReferenceInfo,
+        extent: (u32, u32),
+        cached_pic: Option<P>,
+    ) {
+        if setup_slot_idx >= self.dpb_slot_count {
+            return;
+        }
+        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            if self.ref_dpb_map[r] == Some(setup_slot_idx) {
+                self.ref_dpb_map[r] = None;
+                if (refresh_frame_flags & (1u8 << r)) == 0 {
+                    self.evicted_refs[r] = true;
+                }
+            }
+        }
+        self.slot_ref_info[setup_slot_idx] = None;
+        self.slot_cached_pic[setup_slot_idx] = None;
+
+        if refresh_frame_flags != 0 {
+            self.slot_ref_info[setup_slot_idx] = Some(stored_ref_info);
+            self.slot_extent[setup_slot_idx] = extent;
+            self.slot_cached_pic[setup_slot_idx] = cached_pic;
+            for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+                if (refresh_frame_flags & (1u8 << r)) != 0 {
+                    self.ref_dpb_map[r] = Some(setup_slot_idx);
+                    self.evicted_refs[r] = false;
+                }
+            }
+        }
+
+        for s in 0..self.dpb_slot_count {
+            if !self.ref_dpb_map.contains(&Some(s)) {
+                self.slot_ref_info[s] = None;
+                self.slot_cached_pic[s] = None;
+            }
+        }
+    }
+
+    /// Resolve the Vulkan DPB slot, coded extent, and optional DISTINCT-mode
+    /// cached picture for an AV1 `show_existing_frame` directive.
+    pub fn resolve_show_existing(
+        &self,
+        frame_to_show_map_idx: usize,
+    ) -> Result<(usize, u32, u32, Option<P>), String>
+    where
+        P: Clone,
+    {
+        if frame_to_show_map_idx >= STD_VIDEO_AV1_NUM_REF_FRAMES {
+            return Err(format!(
+                "AV1 show_existing_frame slot {frame_to_show_map_idx} out of range"
+            ));
+        }
+        if self.evicted_refs[frame_to_show_map_idx] {
+            return Err(format!(
+                "AV1 show_existing_frame logical slot {frame_to_show_map_idx} points to an overwritten DPB slot"
+            ));
+        }
+        let Some(slot) = self.ref_dpb_map[frame_to_show_map_idx] else {
+            return Err(format!(
+                "AV1 show_existing_frame references unmapped DPB slot {frame_to_show_map_idx}"
+            ));
+        };
+        if self.slot_ref_info[slot].is_none() {
+            return Err(format!(
+                "AV1 show_existing_frame logical slot {frame_to_show_map_idx} points to invalidated DPB slot {slot}"
+            ));
+        }
+        let (w, h) = self.slot_extent[slot];
+        Ok((slot, w, h, self.slot_cached_pic[slot].clone()))
+    }
+
+    /// Apply AV1 §5.9.2 / §7.20 reference-buffer refresh after displaying a
+    /// `show_existing_frame`: when `refresh_key_frame` is true, all eight AV1
+    /// logical reference slots (`0..8`) map to `dpb_slot` and stale metadata on
+    /// unreferenced DPB slots is cleared.
+    pub fn commit_show_existing(&mut self, dpb_slot: usize, refresh_key_frame: bool) {
+        if !refresh_key_frame || dpb_slot >= self.dpb_slot_count {
+            return;
+        }
+        self.ref_dpb_map = [Some(dpb_slot); STD_VIDEO_AV1_NUM_REF_FRAMES];
+        self.evicted_refs = [false; STD_VIDEO_AV1_NUM_REF_FRAMES];
+        for s in 0..self.dpb_slot_count {
+            if s != dpb_slot {
+                self.slot_ref_info[s] = None;
+                self.slot_cached_pic[s] = None;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3589,5 +3938,194 @@ mod tests {
             .expect("working-set estimate succeeds with checked u64 arithmetic");
         // 65536*65536 = 4 Gi pixels; 3*3 = 9 bytes/pixel + MI metadata > 36 GiB.
         assert!(est > 32 * 1024 * 1024 * 1024, "expected >32 GiB estimate, got {est}");
+    }
+
+    #[test]
+    fn av1_vulkan_device_capacity_rejects_undersized_dpb_or_active_refs_for_cpu_fallback() {
+        for (slots, active) in [(0, 7), (1, 7), (4, 7), (8, 7), (9, 0), (9, 4), (9, 6), (8, 6)] {
+            let err = validate_av1_decode_device_capacity("TestGPU", slots, active)
+                .expect_err("undersized Vulkan AV1 device must be rejected for CPU fallback");
+            assert!(
+                err.contains("insufficient Vulkan Video AV1 decode capacity")
+                    && err.contains("CPU"),
+                "unexpected capacity error for ({slots}, {active}): {err}"
+            );
+        }
+        assert_eq!(
+            validate_av1_decode_device_capacity("TestGPU", 9, 7).expect("exact minimum accepted"),
+            (AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS)
+        );
+        assert_eq!(
+            validate_av1_decode_device_capacity("TestGPU", 17, 8).expect("larger capacity accepted"),
+            (AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS)
+        );
+    }
+
+    #[test]
+    fn av1_vulkan_dpb_prevents_logical_refs_from_pointing_to_overwritten_slots() {
+        let seq_hdr = av1_sequence_header(256, 128, 30, false);
+        let seq = parse_av1_sequence_header_for_decode(&seq_hdr.obu)
+            .expect("sequence header parses");
+        let mut parser = Av1DecodeParser::new(seq);
+
+        // 1. Populate all 8 logical AV1 reference slots with 8 distinct frames
+        //    (KEY frame + 7 INTER frames refreshing slots 1..=7) on a compliant 9-slot DPB.
+        let mut dpb: Av1VulkanDpbTracker<u8> =
+            Av1VulkanDpbTracker::new(AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS, (256, 128))
+                .expect("9-slot tracker initializes");
+
+        let mut decode_step = |obu: &[u8], tag: u8, tracker: &mut Av1VulkanDpbTracker<u8>| -> Result<Av1PreparedFrameDpb, String> {
+            let parsed = parser.parse_temporal_unit(obu).expect("frame OBU parses");
+            let Av1ParsedFrame::Coded(frame) = &parsed[0] else {
+                panic!("expected coded frame");
+            };
+            let prep = tracker.prepare_coded_frame(frame, false)?;
+            assert!(
+                !prep.unique_ref_slots.iter().any(|(s, _, _)| *s == prep.setup_slot_idx),
+                "setup slot {} must never alias active ref slots",
+                prep.setup_slot_idx
+            );
+            tracker.commit_coded_frame(
+                prep.setup_slot_idx,
+                frame.refresh_frame_flags,
+                frame.reference_info(),
+                (frame.frame_width, frame.frame_height),
+                if frame.refresh_frame_flags != 0 { Some(tag) } else { None },
+            );
+            Ok(prep)
+        };
+
+        let kf0 = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_KEY,
+            true,
+            0,
+            0xFF,
+            0,
+            &[&[0x10]],
+        );
+        let prep0 = decode_step(&kf0, 100, &mut dpb).expect("keyframe prepares");
+        assert_eq!(prep0.setup_slot_idx, 0);
+
+        for r in 1..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            let inter = build_minimal_av1_frame_obu(
+                STD_VIDEO_AV1_FRAME_TYPE_INTER,
+                true,
+                r as u8,
+                1u8 << r,
+                0,
+                &[&[0x20 + r as u8]],
+            );
+            let prep = decode_step(&inter, 100 + r as u8, &mut dpb).expect("inter prepares");
+            assert_eq!(prep.setup_slot_idx, r);
+        }
+
+        // Verify all 8 logical slots map to 8 distinct DPB slots 0..8 with exact tags.
+        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            let (slot, _, _, pic) = dpb.resolve_show_existing(r).expect("logical slot valid");
+            assert_eq!(slot, r);
+            assert_eq!(pic, Some(100 + r as u8));
+        }
+
+        // 2. Decode a non-reference inter frame (refresh_frame_flags == 0):
+        //    must use the 9th unreferenced DPB slot (8), leaving all 8 logical refs untouched.
+        let non_ref = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_INTER,
+            true,
+            20,
+            0x00,
+            0,
+            &[&[0x30]],
+        );
+        let prep_nr = decode_step(&non_ref, 250, &mut dpb).expect("non-ref prepares on slot 8");
+        assert_eq!(prep_nr.setup_slot_idx, 8);
+        assert!(dpb.slot_ref_info(8).is_none());
+        assert!(dpb.slot_cached_pic(8).is_none());
+        for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
+            let (slot, _, _, pic) = dpb.resolve_show_existing(r).expect("logical slot intact");
+            assert_eq!(slot, r);
+            assert_eq!(pic, Some(100 + r as u8));
+            assert_eq!(dpb.slot_ref_info(r).unwrap().order_hint, r as u8);
+        }
+
+        // 3. Partial refresh (refresh_frame_flags == 1 << 3): writes into slot 8,
+        //    updates only logical slot 3 -> 8, clears stale metadata on old slot 3.
+        let partial = build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_INTER,
+            true,
+            21,
+            1 << 3,
+            0,
+            &[&[0x31]],
+        );
+        let prep_p = decode_step(&partial, 203, &mut dpb).expect("partial refresh prepares");
+        assert_eq!(prep_p.setup_slot_idx, 8);
+        assert!(dpb.slot_ref_info(3).is_none(), "evicted slot 3 metadata cleared");
+        assert!(dpb.slot_cached_pic(3).is_none(), "evicted slot 3 cache cleared");
+        assert_eq!(dpb.resolve_show_existing(3).unwrap().0, 8);
+        assert_eq!(dpb.resolve_show_existing(3).unwrap().3, Some(203));
+        for r in [0, 1, 2, 4, 5, 6, 7] {
+            assert_eq!(dpb.resolve_show_existing(r).unwrap().0, r);
+            assert_eq!(dpb.resolve_show_existing(r).unwrap().3, Some(100 + r as u8));
+        }
+
+        // 4. Constrained 8-slot DPB where all 8 slots hold 8 distinct surviving logical refs:
+        //    must return Err (CPU fallback) instead of overwriting any surviving logical ref!
+        let mut constrained: Av1VulkanDpbTracker<u8> =
+            Av1VulkanDpbTracker::new(8, 7, (256, 128)).unwrap();
+        let mut ref0 = StdVideoDecodeAV1ReferenceInfo::default();
+        ref0.order_hint = 0;
+        constrained.commit_coded_frame(0, 0xFF, ref0, (256, 128), Some(10));
+        for r in 1..8usize {
+            let mut ri = StdVideoDecodeAV1ReferenceInfo::default();
+            ri.order_hint = r as u8;
+            constrained.commit_coded_frame(r, 1u8 << r, ri, (256, 128), Some(10 + r as u8));
+        }
+        // Parse a non-ref inter frame (refresh_frame_flags = 0): no slot can be overwritten safely.
+        let mut parsed_nr = parser.parse_temporal_unit(&non_ref).unwrap();
+        let Av1ParsedFrame::Coded(nr_frame) = parsed_nr.remove(0) else {
+            panic!("expected coded frame");
+        };
+        let err_nr = constrained
+            .prepare_coded_frame(&nr_frame, false)
+            .expect_err("constrained 8-slot DPB must reject non-ref frame when all 8 slots hold live refs");
+        assert!(err_nr.contains("Insufficient free Vulkan AV1 DPB slots"));
+
+        // Active-reference capacity check: frame referencing 3 unique slots on a 2-active-ref tracker.
+        let mut low_refs: Av1VulkanDpbTracker<u8> =
+            Av1VulkanDpbTracker::new(9, 2, (256, 128)).unwrap();
+        low_refs.commit_coded_frame(0, 0xFF, ref0, (256, 128), Some(1));
+        for r in 1..=3usize {
+            let mut ri = StdVideoDecodeAV1ReferenceInfo::default();
+            ri.order_hint = r as u8;
+            low_refs.commit_coded_frame(r, 1u8 << r, ri, (256, 128), Some(1 + r as u8));
+        }
+        let mut multi_ref_frame = (*nr_frame).clone();
+        multi_ref_frame.ref_frame_idx = [0, 1, 2, 3, 0, 0, 0];
+        let err_refs = low_refs
+            .prepare_coded_frame(&multi_ref_frame, false)
+            .expect_err("must reject frame exceeding max_active_refs");
+        assert!(err_refs.contains("exceeding Vulkan Video session capacity"));
+
+        // 5. Defense-in-depth: if a DPB slot is ever overwritten directly, any unrefreshed
+        //    logical slot that previously pointed to it is detached and rejected on reuse.
+        let mut overwrite_info = StdVideoDecodeAV1ReferenceInfo::default();
+        overwrite_info.order_hint = 99;
+        constrained.commit_coded_frame(2, 0x00, overwrite_info, (256, 128), None);
+        assert_eq!(constrained.ref_dpb_map()[2], None);
+        assert!(
+            constrained.resolve_show_existing(2).is_err(),
+            "show_existing on overwritten DPB slot must fail cleanly"
+        );
+        let mut ref_evicted_frame = (*nr_frame).clone();
+        ref_evicted_frame.ref_frame_idx = [2, 0, 0, 0, 0, 0, 0];
+        let err_evicted = constrained
+            .prepare_coded_frame(&ref_evicted_frame, false)
+            .expect_err("inter frame referencing overwritten logical slot must fail cleanly");
+        assert!(err_evicted.contains("overwritten"));
+
+        // 6. Session reset clears all logical references so an inter frame cannot bind stale slots.
+        dpb.reset();
+        assert_eq!(*dpb.ref_dpb_map(), [None; STD_VIDEO_AV1_NUM_REF_FRAMES]);
+        assert!(dpb.prepare_coded_frame(&nr_frame, false).is_err());
     }
 }

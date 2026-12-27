@@ -184,9 +184,9 @@ fn planes<T: Copy + Send + Default>(
     let mut u = vec![T::default(); w * h / 2 / rows];
     let mut v = vec![T::default(); u.len()];
     let band = (h / rows).div_ceil(workers);
+    let samples = p.samples();
     std::thread::scope(|scope| {
-        for (((src, ys), us), vs) in p
-            .samples()
+        for (((src, ys), us), vs) in samples
             .chunks(4 * w * rows * band)
             .zip(y.chunks_mut(w * rows * band))
             .zip(u.chunks_mut(w / 2 * band))
