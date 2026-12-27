@@ -433,6 +433,22 @@ pub(crate) fn preedit(hwnd: H) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_text_input_batch(hwnd: H, before: u32, after: u32, commit: &str) -> Option<Msg> {
+    let c_commit = std::ffi::CString::new(commit).expect("commit text without NUL");
+    let p = null_mut();
+    state(|s| {
+        s.ime = Input::default();
+        s.pending.clear();
+        s.ime.state.enabled = true;
+        s.ime.state.focus = hwnd;
+    });
+    delete_text(p, p, before, after);
+    commit_text(p, p, c_commit.as_ptr());
+    input_done(p, p, 1);
+    state(|s| s.pending.pop_front())
+}
+
+#[cfg(test)]
 mod wayland_input_tests {
     use super::*;
     #[test]
@@ -515,6 +531,46 @@ mod wayland_input_tests {
         });
         assert_eq!(take_commit(9).as_deref(), Some("日本🍃é"));
         assert!(take_commit(9).is_none());
+    }
+    #[test]
+    fn delete_surrounding_batches_preserve_combined_backward_and_forward_lengths() {
+        let p = null_mut();
+        state(|s| {
+            s.ime = Input::default();
+            s.pending.clear();
+            s.ime.state.enabled = true;
+            s.ime.state.focus = 14;
+        });
+
+        // Combined backward + forward deletion
+        delete_text(p, p, 4, 3);
+        commit_text(p, p, c"語".as_ptr());
+        input_done(p, p, 1);
+
+        // Backward-only deletion
+        delete_text(p, p, 2, 0);
+        commit_text(p, p, c"é".as_ptr());
+        input_done(p, p, 2);
+
+        // Forward-only deletion with empty commit
+        delete_text(p, p, 0, 5);
+        input_done(p, p, 3);
+
+        // Double-buffered delete lengths must reset to (0, 0) after done.
+        commit_text(p, p, c"!".as_ptr());
+        input_done(p, p, 4);
+
+        let msgs: Vec<Msg> = state(|s| s.pending.drain(..).collect());
+        assert_eq!(msgs.len(), 4);
+        assert_eq!((msgs[0].id, msgs[0].wp, msgs[0].lp), (0x8001, 4, 3));
+        assert_eq!((msgs[1].id, msgs[1].wp, msgs[1].lp), (0x8001, 2, 0));
+        assert_eq!((msgs[2].id, msgs[2].wp, msgs[2].lp), (0x8001, 0, 5));
+        assert_eq!((msgs[3].id, msgs[3].wp, msgs[3].lp), (0x8001, 0, 0));
+        assert_eq!(take_commit(14).as_deref(), Some("語"));
+        assert_eq!(take_commit(14).as_deref(), Some("é"));
+        assert_eq!(take_commit(14).as_deref(), Some(""));
+        assert_eq!(take_commit(14).as_deref(), Some("!"));
+        assert!(take_commit(14).is_none());
     }
     #[test]
     fn switching_fields_in_same_window_resets_text_input_and_updates_cursor_rect() {

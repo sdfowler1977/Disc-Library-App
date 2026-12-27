@@ -218,6 +218,7 @@ struct App {
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
     text_caret: Option<TextCaret>,
+    text_cursor: Option<(String, usize)>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -402,6 +403,7 @@ impl App {
             pro_collections_dir: None,
             pro_collections_synced: None,
             text_caret: None,
+            text_cursor: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -4601,6 +4603,7 @@ audio_mute track=3 mute=true
     fn text_input_focus_switch_caret_tracking_and_preedit_placement_end_to_end() {
         use disc_library::text_input::{buffer_rect_to_surface, TextInputOp, TextInputState};
 
+        let _data = crate::overrides::TestDataDir::new("text-input-focus");
         let mut app = App::new(0);
         let hwnd: H = 42;
         let mut ti = TextInputState::default();
@@ -4826,6 +4829,108 @@ audio_mute track=3 mute=true
         assert_eq!(app.focused_text_field(), None);
         let off = ti.set_editing(hwnd, None);
         assert_eq!(off.ops, vec![TextInputOp::Disable, TextInputOp::Commit]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_delete_surrounding_text_handles_combined_backward_and_forward_batches() {
+        let _data = crate::overrides::TestDataDir::new("wayland-delete-surrounding");
+        let hwnd: H = 77;
+        let mut app = App::new(hwnd);
+
+        // Focus a real editable field on the Operations tab.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        assert!(app.is_text_input_focused());
+
+        // Populate with multi-byte UTF-8 text:
+        // "a"(1) + "é"(2) + "🍃"(4) + "日"(3) + "z"(1) = 11 bytes.
+        app.input("aé🍃日z");
+        assert_eq!(app.operation.source, "aé🍃日z");
+
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+        let end_caret_x = app.text_caret.expect("end-of-string caret").px_x;
+
+        // Move cursor left by 2 chars ("z", "日") -> cursor at byte 7 ("aé🍃|日z").
+        assert!(app.handle_text_cursor_key(37));
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 7);
+
+        app.draw(&mut canvas);
+        let mid_caret_x = app.text_caret.expect("mid-string caret").px_x;
+        assert!(
+            mid_caret_x < end_caret_x,
+            "moving cursor left must move caret left: mid={} end={}",
+            mid_caret_x,
+            end_caret_x
+        );
+
+        // 1. Combined backward (4 bytes = "🍃") + forward (3 bytes = "日") deletion
+        // before inserting commit string "本" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 4, 3, "本")
+            .expect("combined batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 4, 3));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé本z");
+        assert_eq!(app.text_cursor_byte(), 6); // "a"(1)+"é"(2)+"本"(3)
+
+        // 2. Backward-only deletion (3 bytes = "本") before inserting "語" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 3, 0, "語")
+            .expect("backward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 3, 0));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語z");
+        assert_eq!(app.text_cursor_byte(), 6);
+
+        // 3. Forward-only deletion (1 byte = "z") before inserting "!" (1 byte).
+        let msg = wayland::test_text_input_batch(hwnd, 0, 1, "!")
+            .expect("forward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 0, 1));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語!");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 4. Combined deletion when cursor is at the end of the field:
+        // nonzero after_length MUST NOT suppress backward deletion (4 bytes = "語!").
+        let msg = wayland::test_text_input_batch(hwnd, 4, 2, "✨")
+            .expect("end-of-field combined batch must emit 0x8001");
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé✨");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 5. Invalid mid-UTF-8 byte offsets must never panic or split characters:
+        // "a"(1) + "é"(2) + "✨"(3) = 6 bytes; move left 1 char -> cursor at 3 ("aé|✨").
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 3);
+        // before=1 splits "é" (ignored), after=3 deletes "✨" (valid), commit="ok".
+        let msg = wayland::test_text_input_batch(hwnd, 1, 3, "ok").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aéok");
+
+        // 6. Forward-only deletion with empty commit string on Settings @search
+        // also keeps settings_search synchronized.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("audio_mix");
+        assert_eq!(app.settings_search, "audio_mix");
+        assert!(app.handle_text_cursor_key(36)); // Home -> cursor at 0
+        assert_eq!(app.text_cursor_byte(), 0);
+        let msg = wayland::test_text_input_batch(hwnd, 0, 6, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.settings_search, "mix");
+        assert_eq!(app.text_cursor_byte(), 0);
+
+        // Preedit-only batch (0, 0, "") must not disturb select-all or field text.
+        app.all = true;
+        let msg = wayland::test_text_input_batch(hwnd, 0, 0, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert!(app.all);
+        assert_eq!(app.settings_search, "mix");
+
+        // Caret position check sanity: mid-string caret was strictly inside canvas.
+        assert!(mid_caret_x > 0);
     }
 }
 

@@ -1237,6 +1237,10 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.is_cursor_mid_string() && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\u{1b}')) {
+            self.input_at_mid_cursor(s);
+            return;
+        }
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),

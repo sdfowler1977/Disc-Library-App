@@ -50,6 +50,80 @@ pub struct TextInputState {
     pub preedit: String,
 }
 
+/// Clamp a byte index into `text` onto a valid UTF-8 character boundary at or
+/// before `cursor`.
+pub fn clamp_cursor_to_char_boundary(text: &str, cursor: usize) -> usize {
+    let mut pos = cursor.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Compute the UTF-8 byte range `(start, end)` to delete around `cursor` for a
+/// `zwp_text_input_v3.delete_surrounding_text(before_length, after_length)`
+/// batch.
+///
+/// Backward (`before_length`) and forward (`after_length`) byte lengths are
+/// evaluated independently from `cursor` and clamped to the available bytes
+/// before/after `cursor`. Each side is applied only when its endpoint lands on
+/// a valid UTF-8 character boundary so multi-byte scalar values are never
+/// split.
+pub fn surrounding_delete_range(
+    text: &str,
+    cursor: usize,
+    before_length: usize,
+    after_length: usize,
+) -> (usize, usize) {
+    let cursor = clamp_cursor_to_char_boundary(text, cursor);
+    let start = if before_length == 0 {
+        cursor
+    } else {
+        let candidate = cursor.saturating_sub(before_length);
+        if text.is_char_boundary(candidate) {
+            candidate
+        } else {
+            cursor
+        }
+    };
+    let end = if after_length == 0 {
+        cursor
+    } else {
+        let candidate = cursor.saturating_add(after_length).min(text.len());
+        if text.is_char_boundary(candidate) {
+            candidate
+        } else {
+            cursor
+        }
+    };
+    (start, end)
+}
+
+/// Apply `zwp_text_input_v3` surrounding deletion (`before_length` bytes before
+/// `cursor` and `after_length` bytes after `cursor` on valid UTF-8 boundaries)
+/// before inserting `commit` at the resulting cursor position.
+///
+/// Returns `(updated_text, new_cursor_byte)`.
+pub fn apply_surrounding_text_edit(
+    text: &str,
+    cursor: usize,
+    before_length: usize,
+    after_length: usize,
+    commit: &str,
+) -> (String, usize) {
+    let (start, end) = surrounding_delete_range(text, cursor, before_length, after_length);
+    let mut updated = String::with_capacity(
+        start
+            .saturating_add(commit.len())
+            .saturating_add(text.len().saturating_sub(end)),
+    );
+    updated.push_str(&text[..start]);
+    updated.push_str(commit);
+    let new_cursor = updated.len();
+    updated.push_str(&text[end..]);
+    (updated, new_cursor)
+}
+
 /// Convert a caret or composition rectangle from buffer pixels into
 /// surface-local coordinates, clamped inside the live surface bounds.
 pub fn buffer_rect_to_surface(
@@ -399,6 +473,64 @@ mod tests {
                 TextInputOp::SetCursorRectangle([40, 80, 2, 26]),
                 TextInputOp::Commit,
             ]
+        );
+    }
+
+    #[test]
+    fn surrounding_text_edit_handles_combined_backward_and_forward_utf8_boundaries() {
+        // Multi-byte UTF-8: "a"(1) + "é"(2) + "🍃"(4) + "日"(3) + "z"(1)
+        // Byte offsets: a=[0..1], é=[1..3], 🍃=[3..7], 日=[7..10], z=[10..11]
+        let sample = "aé🍃日z";
+
+        // Combined backward + forward deletion around cursor at byte 3 ("aé|🍃日z").
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 2, 4, "Ω"),
+            ("aΩ日z".to_owned(), 3)
+        );
+        // Combined deletion with empty commit string.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 2, 4, ""),
+            ("a日z".to_owned(), 1)
+        );
+        // Backward-only deletion ("é" = 2 bytes) before inserting commit.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 2, 0, "E"),
+            ("aE🍃日z".to_owned(), 2)
+        );
+        // Forward-only deletion ("🍃日" = 7 bytes) before inserting commit.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 0, 7, "!"),
+            ("aé!z".to_owned(), 4)
+        );
+        // Combined deletion when cursor is at the end of the string: backward
+        // deletion must still run even when after_length is nonzero.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, sample.len(), 4, 3, "語"),
+            ("aé🍃語".to_owned(), 10)
+        );
+        // Combined deletion when cursor is at the start of the string: forward
+        // deletion must still run even when before_length is nonzero.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 0, 5, 3, "X"),
+            ("X🍃日z".to_owned(), 1)
+        );
+        // Mid-codepoint offsets must never panic or split UTF-8 characters.
+        // At cursor 3: 3-1=2 is inside "é", 3+2=5 is inside "🍃".
+        assert_eq!(surrounding_delete_range(sample, 3, 1, 2), (3, 3));
+        // Valid backward (2) + invalid mid-codepoint forward (2) still applies backward.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 2, 2, "B"),
+            ("aB🍃日z".to_owned(), 2)
+        );
+        // Invalid mid-codepoint backward (1) + valid forward (4) still applies forward.
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, 1, 4, "F"),
+            ("aéF日z".to_owned(), 4)
+        );
+        // Oversized byte lengths clamp safely to string bounds (0 and len).
+        assert_eq!(
+            apply_surrounding_text_edit(sample, 3, usize::MAX, usize::MAX, "ok"),
+            ("ok".to_owned(), 2)
         );
     }
 }

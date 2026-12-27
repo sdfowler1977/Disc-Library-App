@@ -284,7 +284,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     } else if msg.id == 0x100 {
                         dirty = true;
                         let shift = get_key_state(16) < 0;
-                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                        if !a.handle_capture_key(msg.wp, ctrl, shift)
+                            && !(!ctrl && a.handle_text_cursor_key(msg.wp))
+                        {
                             match msg.wp {
                                 27 if a.page == Page::Settings && a.settings_editing.is_some() => {
                                     a.settings_editing = None;
@@ -326,16 +328,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 }
                 #[cfg(target_os="linux")]
                 0x8001 => {
-                    if let Some(text) = wayland::take_commit(msg.hwnd) {
-                        if msg.hwnd == win && a.is_text_input_focused() {
-                            if msg.lp == 0 {
-                                a.delete_before_cursor(msg.wp);
-                            }
-                            if !text.is_empty() {
-                                a.input(&text);
-                            }
-                        }
-                    }
+                    a.handle_wayland_text_commit_msg(win, &msg);
                     dirty = true;
                 }
                 #[cfg(target_os = "linux")]

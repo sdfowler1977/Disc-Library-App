@@ -1,5 +1,6 @@
-// These controls edit at the end of the value. Keep byte offsets local so
-// credentials and paths are never published as surrounding text.
+// Track per-field cursor byte offsets locally so credentials and paths are
+// never published as surrounding text while supporting backward and forward
+// surrounding-text deletion on valid UTF-8 boundaries.
 
 /// Geometry of the currently active text caret, recorded during [`App::draw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,15 +128,36 @@ impl App {
         centered: bool,
     ) {
         let (px_tw, px_th) = c.text_size(shown_text, text_w.max(1), font_size, bold);
+        let full_value = self.cursor_value();
+        let cursor_prefix = if shown_text == full_value {
+            let pos = self.text_cursor_byte().min(shown_text.len());
+            if shown_text.is_char_boundary(pos) {
+                &shown_text[..pos]
+            } else {
+                shown_text
+            }
+        } else {
+            shown_text
+        };
+        let px_prefix_w = if cursor_prefix.len() == shown_text.len() {
+            px_tw
+        } else {
+            c.text_size(cursor_prefix, text_w.max(1), font_size, bold).0
+        };
         let tx0 = c.px(text_x);
         let tw_max = c.px(text_w).max(1);
         let ty0 = c.px(text_y);
         let th_box = c.px(text_h).max(1);
         let clamped_tw = px_tw.min(tw_max);
+        let clamped_prefix = px_prefix_w.min(tw_max);
         let caret_px_x = if centered {
-            tx0 + (tw_max + clamped_tw) / 2
+            if cursor_prefix.len() == shown_text.len() {
+                tx0 + (tw_max + clamped_tw) / 2
+            } else {
+                tx0 + (tw_max - clamped_tw) / 2 + clamped_prefix
+            }
         } else {
-            tx0 + clamped_tw
+            tx0 + clamped_prefix
         }
         .clamp(tx0, tx0 + tw_max);
         let caret_px_w = c.px(2).max(1);
@@ -332,15 +354,523 @@ impl App {
         }
     }
 
+    /// Current cursor byte offset within the active focused text field.
+    /// Defaults to the end of the field when no mid-string cursor is active.
+    fn text_cursor_byte(&self) -> usize {
+        let text = self.cursor_value();
+        let Some(field_id) = self.focused_text_field() else {
+            return text.len();
+        };
+        match &self.text_cursor {
+            Some((id, pos))
+                if *id == field_id && *pos <= text.len() && text.is_char_boundary(*pos) =>
+            {
+                *pos
+            }
+            _ => text.len(),
+        }
+    }
+
+    /// Position the cursor at `byte_pos` (clamped onto a valid UTF-8 boundary)
+    /// inside the currently focused text field.
     #[allow(dead_code)]
-    fn delete_before_cursor(&mut self, bytes: usize) {
-        if bytes == 0 || self.all {
+    fn set_text_cursor(&mut self, byte_pos: usize) {
+        let Some(field_id) = self.focused_text_field() else {
+            self.text_cursor = None;
+            return;
+        };
+        let text = self.cursor_value();
+        let pos = disc_library::text_input::clamp_cursor_to_char_boundary(text, byte_pos);
+        if pos < text.len() {
+            self.text_cursor = Some((field_id, pos));
+        } else {
+            self.text_cursor = None;
+        }
+    }
+
+    fn is_cursor_mid_string(&self) -> bool {
+        let Some(field_id) = self.focused_text_field() else {
+            return false;
+        };
+        let text = self.cursor_value();
+        matches!(
+            &self.text_cursor,
+            Some((id, pos)) if *id == field_id && *pos < text.len() && text.is_char_boundary(*pos)
+        )
+    }
+
+    /// Handle Left/Right/Home/End/Delete keys when a text field is focused.
+    fn handle_text_cursor_key(&mut self, wp: usize) -> bool {
+        if !self.is_text_input_focused() {
+            return false;
+        }
+        match wp {
+            37 => {
+                // Left arrow
+                let text = self.cursor_value();
+                if self.all {
+                    self.all = false;
+                    self.set_text_cursor(0);
+                } else {
+                    let cur = self.text_cursor_byte();
+                    let prev = text[..cur]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(idx, _)| idx);
+                    self.set_text_cursor(prev);
+                }
+                true
+            }
+            39 => {
+                // Right arrow
+                let text = self.cursor_value();
+                let len = text.len();
+                if self.all {
+                    self.all = false;
+                    self.set_text_cursor(len);
+                } else {
+                    let cur = self.text_cursor_byte();
+                    let next = text[cur..]
+                        .chars()
+                        .next()
+                        .map_or(len, |ch| cur + ch.len_utf8());
+                    self.set_text_cursor(next);
+                }
+                true
+            }
+            36 => {
+                // Home
+                self.all = false;
+                self.set_text_cursor(0);
+                true
+            }
+            35 => {
+                // End
+                let len = self.cursor_value().len();
+                self.all = false;
+                self.set_text_cursor(len);
+                true
+            }
+            46 => {
+                // Forward Delete key
+                let text = self.cursor_value();
+                if self.all {
+                    self.apply_wayland_text_commit(0, text.len(), "");
+                } else {
+                    let cur = self.text_cursor_byte();
+                    if let Some(ch) = text[cur..].chars().next() {
+                        self.apply_wayland_text_commit(0, ch.len_utf8(), "");
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn write_focused_text(&mut self, value: String) -> bool {
+        if self.pb_open {
+            let target = match self.pb_editing.as_str() {
+                "name" => Some(&mut self.pb_name),
+                "title" => Some(&mut self.pb_title),
+                "base_actions" => Some(&mut self.pb_base_actions_buf),
+                "trig_name" => Some(&mut self.pb_trig_name),
+                "when" => Some(&mut self.pb_when),
+                "action" => Some(&mut self.pb_action),
+                _ => None,
+            };
+            if let Some(field) = target {
+                *field = value;
+                return true;
+            }
+            return false;
+        }
+        if self.hk_open {
+            let target = match self.hk_editing.as_str() {
+                "stroke" => Some(&mut self.hk_stroke),
+                "target" => Some(&mut self.hk_target),
+                "macro_name" => Some(&mut self.hk_macro_name),
+                "delay" => Some(&mut self.hk_macro_delay),
+                "rule_id" => Some(&mut self.hk_rule_id),
+                "rule_scene" => Some(&mut self.hk_rule_scene),
+                "rule_param" => Some(&mut self.hk_rule_param),
+                "rule_priority" => Some(&mut self.hk_rule_priority),
+                "rule_hold" => Some(&mut self.hk_rule_hold),
+                "rule_release" => Some(&mut self.hk_rule_release),
+                _ => None,
+            };
+            if let Some(field) = target {
+                *field = value;
+                return true;
+            }
+            return false;
+        }
+        match self.page {
+            Page::Settings => {
+                if let Some((active_key, draft)) = self.settings_editing.as_mut() {
+                    let is_search = active_key == "@search";
+                    *draft = value;
+                    if is_search {
+                        self.settings_search = draft.clone();
+                        self.settings_page = 0;
+                    }
+                    return true;
+                }
+                if let Some((_, draft)) = self.accelerator_editing.as_mut() {
+                    *draft = value;
+                    return true;
+                }
+                false
+            }
+            Page::Operations => {
+                let key = if self.operation.dynamic_editing.is_empty() {
+                    self.operation.editing.to_owned()
+                } else {
+                    self.operation.dynamic_editing.clone()
+                };
+                if key.is_empty() {
+                    return false;
+                }
+                if let Some(field) = self.operation.field_mut(&key) {
+                    *field = value;
+                    return true;
+                }
+                false
+            }
+            Page::Restore => {
+                let field = match self.restore.editing.as_str() {
+                    "intake_source" => &mut self.restore.intake_source,
+                    "width" => &mut self.restore.width,
+                    "height" => &mut self.restore.height,
+                    "target" => &mut self.restore.target,
+                    "cal_source" => &mut self.restore.cal_source,
+                    "cal_output" => &mut self.restore.cal_output,
+                    "cal_size" => &mut self.restore.cal_size,
+                    "cal_setup" => &mut self.restore.cal_setup,
+                    "cal_delay_limit" => &mut self.restore.cal_delay_limit,
+                    "cal_reference" => &mut self.restore.cal_reference,
+                    "capture_source" => &mut self.restore.capture_source,
+                    "capture_output" => &mut self.restore.capture_output,
+                    "capture_size" => &mut self.restore.capture_size,
+                    "vhs_head_switch" => &mut self.restore.vhs_head_switch_text,
+                    "vhs_motion" => &mut self.restore.vhs_motion_text,
+                    "vhs_luma" => &mut self.restore.vhs_luma_text,
+                    "vhs_chroma" => &mut self.restore.vhs_chroma_text,
+                    "vhs_temporal" => &mut self.restore.vhs_temporal_text,
+                    "vhs_tracking" => &mut self.restore.vhs_tracking_text,
+                    "vhs_jitter_limit" => &mut self.restore.vhs_jitter_limit_text,
+                    "vhs_workers" => &mut self.restore.vhs_workers_text,
+                    "vhs_tune" => &mut self.restore.vhs_tune,
+                    "vhs_hum" => &mut self.restore.vhs_hum_text,
+                    "vhs_hiss" => &mut self.restore.vhs_hiss_text,
+                    "vhs_click_threshold" => &mut self.restore.vhs_click_threshold_text,
+                    _ => return false,
+                };
+                *field = value;
+                true
+            }
+            Page::Capture => match self.cap_editing.as_str() {
+                "pad_clip_window" => {
+                    self.pad_clip_window_buf = value;
+                    if let Some(secs) = self
+                        .pad_clip_window_buf
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                    {
+                        match self.stream_deck.set_clip_window(secs) {
+                            Ok(()) => self.persist_capture_studio_widgets(),
+                            Err(e) => self.status = format!("Macro pad error: {e}"),
+                        }
+                    }
+                    true
+                }
+                "am_source" => {
+                    self.am_source_buf = value;
+                    true
+                }
+                "am_target" => {
+                    self.am_target_buf = value;
+                    true
+                }
+                "cs_frame_rate" if self.capture.is_none() => {
+                    self.cs_frame_rate_buf = value;
+                    if let Some(rate) = self
+                        .cs_frame_rate_buf
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&r| r > 0)
+                    {
+                        match self.capture_studio.set_frame_rate(rate) {
+                            Ok(()) => {
+                                self.edit.extra.capture_fps = rate.to_string();
+                                let _ = self
+                                    .mcp
+                                    .studio_apply_widget_settings(&self.capture_studio);
+                                self.persist_capture_studio_widgets();
+                            }
+                            Err(e) => self.status = format!("Capture error: {e}"),
+                        }
+                    }
+                    true
+                }
+                "cs_bitrate" if self.capture.is_none() => {
+                    self.cs_bitrate_buf = value;
+                    if let Some(kbps) = self
+                        .cs_bitrate_buf
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&k| k > 0)
+                    {
+                        match self.capture_studio.set_bitrate_kbps(kbps) {
+                            Ok(()) => {
+                                self.edit.extra.capture_video_bitrate_kbps = kbps.to_string();
+                                let _ = self
+                                    .mcp
+                                    .studio_apply_widget_settings(&self.capture_studio);
+                                self.persist_capture_studio_widgets();
+                            }
+                            Err(e) => self.status = format!("Capture error: {e}"),
+                        }
+                    }
+                    true
+                }
+                "region" if self.capture.is_none() => {
+                    self.cap_region_text = value;
+                    true
+                }
+                "scene" if self.capture.is_none() => {
+                    self.edit.extra.capture_scene = value;
+                    true
+                }
+                "layers" if self.capture.is_none() => {
+                    self.edit.extra.capture_layers = value;
+                    true
+                }
+                "stream" if self.capture.is_none() => {
+                    self.edit.extra.capture_stream = value;
+                    true
+                }
+                "card" if self.capture.is_none() => {
+                    self.edit.extra.capture_card = value;
+                    true
+                }
+                "bitrate" if self.capture.is_none() => {
+                    self.edit.extra.capture_video_bitrate_kbps = value;
+                    true
+                }
+                "fps" if self.capture.is_none() => {
+                    self.edit.extra.capture_fps = value;
+                    true
+                }
+                "audio_tracks" if self.capture.is_none() => {
+                    self.edit.extra.capture_audio_tracks = value;
+                    true
+                }
+                "" if !self.is_professional() && self.capture.is_none() => {
+                    self.cap_title = value;
+                    true
+                }
+                _ => false,
+            },
+            Page::Details => {
+                if self.index().is_some_and(|i| {
+                    !self.jobs[i].active()
+                        && self.jobs[i].phase != "Saved"
+                        && self.jobs[i].phase != "Archived"
+                }) {
+                    self.title = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            Page::Batch | Page::Library => {
+                if self.page == Page::Library
+                    && self.lib.formats_view
+                    && self.lib.field == "extensions"
+                {
+                    self.lib.extensions_draft = value;
+                    return true;
+                }
+                if self.page == Page::Library && self.lib.convert_view {
+                    match self.lib.field.as_str() {
+                        "convert-src" => {
+                            self.lib.convert_src = value;
+                            self.sync_convert_output();
+                            return true;
+                        }
+                        "convert-out" => {
+                            self.lib.convert_out = value;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                if self.page == Page::Library && self.lib.stream_view {
+                    match self.lib.field.as_str() {
+                        "stream-url" => {
+                            self.lib.stream_url = value;
+                            return true;
+                        }
+                        "stream-title" => {
+                            self.lib.stream_title = value;
+                            return true;
+                        }
+                        "stream-out" => {
+                            self.lib.stream_out = value;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                if self.lib.queen.is_some() || self.lib.field.is_empty() {
+                    return false;
+                }
+                if self.page == Page::Library && self.lib.resync_view {
+                    match self.lib.field.as_str() {
+                        "resync-src" => {
+                            self.lib.resync_src = value;
+                            return true;
+                        }
+                        "resync-ref" => {
+                            self.lib.resync_ref = value;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                if self.page == Page::Batch || self.lib.library_view {
+                    let key = self.lib.field.clone();
+                    if let Some((field, index)) = key.split_once(':') {
+                        if let Ok(i) = index.parse::<usize>() {
+                            self.lib.disc["items"][i][field] = value.into();
+                            return true;
+                        }
+                    } else {
+                        self.lib.disc[key.as_str()] = value.into();
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn focused_field_filter_and_limit(&self) -> (bool, Option<usize>) {
+        if self.pb_open || self.hk_open {
+            return (false, None);
+        }
+        let digits_only = self.page == Page::Capture
+            && matches!(
+                self.cap_editing.as_str(),
+                "pad_clip_window" | "cs_frame_rate" | "cs_bitrate"
+            );
+        let max_len = match self.page {
+            Page::Details => Some(156),
+            Page::Library if self.lib.convert_view => Some(1024),
+            Page::Batch => Some(640),
+            Page::Library if self.lib.library_view || self.lib.resync_view => Some(640),
+            _ => None,
+        };
+        (digits_only, max_len)
+    }
+
+    /// Apply a `zwp_text_input_v3` `delete_surrounding_text` + `commit_string`
+    /// batch atomically: delete `delete_before` bytes before the cursor and
+    /// `delete_after` bytes after the cursor on valid UTF-8 boundaries, then
+    /// insert `commit` at the resulting cursor position.
+    #[allow(dead_code)]
+    fn apply_wayland_text_commit(
+        &mut self,
+        delete_before: usize,
+        delete_after: usize,
+        commit: &str,
+    ) {
+        if delete_before == 0 && delete_after == 0 && commit.is_empty() {
             return;
         }
-        let text = self.cursor_value();
-        if let Some(suffix) = text.len().checked_sub(bytes).and_then(|i| text.get(i..)) {
-            for _ in 0..suffix.chars().count() {
-                self.input("\x08")
+        let Some(field_id) = self.focused_text_field() else {
+            return;
+        };
+        if self.page == Page::Restore
+            && self.restore.restored
+            && self.restore.editing.starts_with("vhs_")
+        {
+            self.restore_reset_working_from_loaded();
+        }
+        let current = self.cursor_value().to_owned();
+        let (start, end) = if self.all {
+            self.all = false;
+            (0, current.len())
+        } else {
+            let cursor = self.text_cursor_byte();
+            disc_library::text_input::surrounding_delete_range(
+                &current,
+                cursor,
+                delete_before,
+                delete_after,
+            )
+        };
+        let (digits_only, max_len) = self.focused_field_filter_and_limit();
+        let kept_len = start + (current.len() - end);
+        let mut filtered = String::with_capacity(commit.len());
+        for ch in commit.chars() {
+            let allowed = if digits_only {
+                ch.is_ascii_digit()
+            } else {
+                !ch.is_control()
+            };
+            if !allowed {
+                continue;
+            }
+            if let Some(limit) = max_len {
+                if kept_len + filtered.len() >= limit {
+                    break;
+                }
+            }
+            filtered.push(ch);
+        }
+        let mut updated = String::with_capacity(kept_len + filtered.len());
+        updated.push_str(&current[..start]);
+        updated.push_str(&filtered);
+        let new_cursor = updated.len();
+        updated.push_str(&current[end..]);
+        if self.write_focused_text(updated) {
+            let len = self.cursor_value().len();
+            if new_cursor < len {
+                self.text_cursor = Some((field_id, new_cursor));
+            } else {
+                self.text_cursor = None;
+            }
+        }
+    }
+
+    fn input_at_mid_cursor(&mut self, s: &str) {
+        for ch in s.chars() {
+            if ch == '\u{8}' {
+                if self.all {
+                    let len = self.cursor_value().len();
+                    self.apply_wayland_text_commit(len, 0, "");
+                } else {
+                    let cur = self.text_cursor_byte();
+                    if let Some(prev_ch) = self.cursor_value()[..cur].chars().next_back() {
+                        self.apply_wayland_text_commit(prev_ch.len_utf8(), 0, "");
+                    }
+                }
+            } else if !ch.is_control() {
+                let mut buf = [0u8; 4];
+                self.apply_wayland_text_commit(0, 0, ch.encode_utf8(&mut buf));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn handle_wayland_text_commit_msg(&mut self, win: H, msg: &Msg) {
+        if let Some(text) = wayland::take_commit(msg.hwnd) {
+            if msg.hwnd == win && self.is_text_input_focused() {
+                self.apply_wayland_text_commit(msg.wp, (msg.lp as u32) as usize, &text);
             }
         }
     }
