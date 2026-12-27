@@ -83,6 +83,8 @@ pub struct Scene {
     pub width: u32,
     pub height: u32,
     pub layers: Vec<Layer>,
+    /// Sparse destination settings. Assets are opened only on a take or preview.
+    pub transition_override: Option<Value>,
 }
 
 impl Scene {
@@ -92,6 +94,7 @@ impl Scene {
             width,
             height,
             layers: Vec::new(),
+            transition_override: None,
         }
     }
 
@@ -239,12 +242,16 @@ impl SceneSet {
 impl Scene {
     pub fn to_json(&self) -> Value {
         let layers: Vec<Value> = self.layers.iter().map(Layer::to_json).collect();
-        json!({
+        let mut scene = json!({
             "name": self.name,
             "width": self.width,
             "height": self.height,
             "layers": layers,
-        })
+        });
+        if let Some(settings) = &self.transition_override {
+            scene["transition_override"] = settings.clone();
+        }
+        scene
     }
 
     pub fn from_json(value: &Value) -> R<Self> {
@@ -277,6 +284,7 @@ impl Scene {
             width,
             height,
             layers,
+            transition_override: value.get("transition_override").filter(|v| !v.is_null()).cloned(),
         };
         scene.validate()?;
         Ok(scene)

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bfe2509e25769b94f21d33fe08451262d715d661f4f11b12b318d2aadbcd1ca0",
+  "content_digest": "sha256:22e4f4db0b4e3a77b9580f599cef24d9bb3cd950a0cbdea8130c8e225cbb2e91",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -806,6 +806,47 @@
         "volume_label:text"
       ]
     },
+    "preview_viewport": {
+      "label": "Preview viewport",
+      "actions": [
+        "inspect",
+        "transform",
+        "compare",
+        "guides",
+        "scopes"
+      ],
+      "fields": [
+        "source:path",
+        "source_a:path",
+        "source_b:path",
+        "output:path",
+        "width:uint",
+        "height:uint",
+        "frame:uint",
+        "time_ms:uint",
+        "timecode:text",
+        "frame_a:uint",
+        "frame_b:uint",
+        "time_a_ms:uint",
+        "time_b_ms:uint",
+        "fit:choice:fit|fill|actual|aspect",
+        "resampler:choice:lanczos|bicubic|bilinear|nearest",
+        "zoom:float",
+        "zoom_steps:int",
+        "pan_x:int",
+        "pan_y:int",
+        "compare_mode:choice:split|wipe|side_by_side|difference|overlay",
+        "compare_align:choice:strict|match_a|match_b|fit|fill",
+        "split_ratio:float",
+        "tone_map:choice:auto|bt2390|hable|reinhard|none",
+        "target_color_space:choice:source|bt709|srgb|bt2020|display_p3",
+        "display_peak_nits:float",
+        "output_bit_depth:choice:auto|8|16",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "decode_chunk_bytes:uint",
+        "include_scopes:bool"
+      ]
+    },
     "photo_slideshow": {
       "label": "Photo slideshow",
       "fields": [
@@ -1311,6 +1352,16 @@
         "curve_points:list:channel.text|position.float|value.float",
         "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"
       ]
+    },
+    "radio_recorder": {
+      "label": "Radio recorder",
+      "actions": ["status", "record", "record_multi", "schedule_add", "schedule_list", "schedule_remove", "schedule_due", "schedule_run_due", "scheduler_status", "scheduler_start", "scheduler_stop", "wishlist_add", "wishlist_list", "wishlist_remove"],
+      "fields": ["store_path:path", "stream_url:text", "station_name:text", "output_dir:path", "output_format:choice:flac|mp3|m4a|alac|ogg|opus|wav|aiff|source", "duration_secs:uint", "max_bytes:uint", "max_tracks:uint", "split_songs:bool", "wishlist_only:bool", "write_tags:bool", "bitrate_kbps:uint", "max_concurrent:uint", "poll_interval_ms:uint", "id:uint", "start_epoch_secs:uint", "now_epoch_secs:uint", "repeat:choice:once|daily|weekly", "enabled:bool", "artist:text", "title:text", "genre:text", "stations:list:stream_url.text|station_name.text|output_dir.path|output_format.text|duration_secs.uint|split_songs.bool|wishlist_only.bool|write_tags.bool|bitrate_kbps.uint"]
+    },
+    "timecode_slate": {
+      "label": "Timecode burn-in, slate and safe areas",
+      "actions": ["burn", "slate", "guides"],
+      "fields": ["source:path", "output:path", "report:path", "burn_in:bool", "width:uint", "height:uint", "output_depth:choice:source|8|10|12|16", "codec:choice:auto|h264|prores|png", "bitrate_kbps:uint", "rate_control:choice:auto|crf|cqp|vbr|cbr", "quality:uint", "gop:uint", "timecode_position:choice:top_left|top_right|bottom_left|bottom_right|top_center|bottom_center|center", "timecode_height_pct:float", "timecode_box:bool", "timecode_opacity:float", "timecode_colour:text", "slate_frames:uint", "slate_title:text", "slate_subtitle:text", "slate_reel:text", "slate_date:text", "slate_operator:text", "slate_notes:text", "slate_background:choice:black|white|grey", "slate_title_pct:float", "slate_text_pct:float", "frame_rate_num:uint", "frame_rate_den:uint", "frame_rate_source:bool", "drop_frame:bool", "start_frame:uint", "start_timecode:text", "safe_areas:bool", "action_safe_width_pct:float", "action_safe_height_pct:float", "title_safe_width_pct:float", "title_safe_height_pct:float", "guide_style:choice:outline|corners|crosshair", "guide_width_pct:float", "guide_opacity:float", "guide_colour:text", "workers:uint", "yolo:bool"]
     },
     "radio_hub": {
       "label": "Internet radio",

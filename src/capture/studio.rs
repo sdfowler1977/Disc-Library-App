@@ -33,6 +33,7 @@ pub mod scene_sources;
 pub mod filters;
 #[path = "studio/scene.rs"]
 pub mod scene;
+pub type PreparedTransition = std::sync::Arc<disc_library::scene_transitions::Transition>;
 #[path = "studio/compositor.rs"]
 pub mod compositor;
 #[path = "studio/encoder.rs"]
@@ -96,9 +97,27 @@ pub struct StudioStepResult {
 #[derive(Clone, Debug)]
 pub struct ActiveTransition {
     pub from_scene: usize,
-    pub kind: String,
-    pub duration_ms: u64,
-    pub start_pts_ms: Option<u64>,
+    pub effect: PreparedTransition,
+    pub start_pts_ms: u64,
+    /// Stable source-id -> mixer track ID mapping across the union of current
+    /// and outgoing-only scene sources for the duration of this transition.
+    pub source_tracks: std::collections::BTreeMap<String, u64>,
+    /// Next unused mixer track ID for any source that appears mid-transition.
+    pub next_track_id: u64,
+}
+
+impl ActiveTransition {
+    /// Return the stable mixer track ID for `source_id`, allocating the next
+    /// unused track ID if the source was not present when the transition began.
+    pub fn track_id_for(&mut self, source_id: &str) -> u64 {
+        if let Some(&track_id) = self.source_tracks.get(source_id) {
+            return track_id;
+        }
+        let assigned = self.next_track_id;
+        self.next_track_id += 1;
+        self.source_tracks.insert(source_id.to_owned(), assigned);
+        assigned
+    }
 }
 
 /// Real frame-level video restoration, analog TBC/deinterlace, and canvas scaling
@@ -191,6 +210,7 @@ pub struct StudioSession {
     pictures: FrameRing,
     source_failures: HashMap<String, u32>,
     active_transition: Option<ActiveTransition>,
+    last_audio_pts: u64,
     video_processing: StudioVideoProcessing,
     prev_processed_frame: Option<Frame>,
     cached_lower_third: Option<(String, u32, u32, disc_library::motion_graphics::Surface)>,
@@ -237,6 +257,7 @@ impl StudioSession {
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
             source_failures: HashMap::new(),
             active_transition: None,
+            last_audio_pts: 0,
             video_processing: StudioVideoProcessing::default(),
             prev_processed_frame: None,
             cached_lower_third: None,
@@ -281,24 +302,24 @@ impl StudioSession {
         Self::load_with_scenes(settings, scenes)
     }
 
-    /// Trigger a live program transition from `from_scene` into the newly active scene.
-    pub fn begin_transition(
-        &mut self,
-        from_scene: usize,
-        kind: &str,
-        duration_ms: u64,
-        start_pts_ms: Option<u64>,
-    ) {
-        if kind.eq_ignore_ascii_case("cut") || duration_ms == 0 || from_scene == self.scenes.active {
-            self.active_transition = None;
-        } else {
-            self.active_transition = Some(ActiveTransition {
-                from_scene,
-                kind: kind.to_ascii_lowercase(),
-                duration_ms,
-                start_pts_ms,
+    /// Media has already been validated and decoded before the live scene changes.
+    pub fn begin_transition(&mut self, from_scene: usize, effect: PreparedTransition, pts_ms: u64) {
+        self.active_transition = (effect.duration_of() != 0 && from_scene != self.scenes.active)
+            .then(|| {
+                let mut transition = ActiveTransition {
+                    from_scene,
+                    effect,
+                    start_pts_ms: pts_ms,
+                    source_tracks: std::collections::BTreeMap::new(),
+                    next_track_id: recorder::FIRST_SCENE_SOURCE_TRACK_ID,
+                };
+                let current = recorder::audio_sources(&self.scenes);
+                let previous = recorder::scene_audio_inputs(self.scenes.scenes.get(from_scene));
+                for id in current.iter().chain(previous.iter()) {
+                    transition.track_id_for(id);
+                }
+                transition
             });
-        }
     }
 
     /// Render any scene by index (`0..scenes.len()`) through the live source registry.
@@ -501,15 +522,13 @@ impl StudioSession {
         let active_idx = self.scenes.active;
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
-        // Execute live program transition (`cut`, `fade`, `swipe`, `luma_wipe`) using 16-bit SceneChange.
-        if let Some(mut tr) = self.active_transition.take() {
-            let start_ms = *tr.start_pts_ms.get_or_insert(pts_ms);
-            let elapsed = pts_ms.saturating_sub(start_ms);
-            if elapsed < tr.duration_ms && tr.from_scene < self.scenes.scenes.len() {
-                if let Ok(outgoing) = self.render_scene_frame(tr.from_scene, pts_ms) {
-                    canvas = blend_transition_frames(&outgoing, &canvas, &tr.kind, tr.duration_ms, elapsed)?;
-                }
-                self.active_transition = Some(tr);
+        if let Some(tr) = self.active_transition.clone() {
+            let elapsed = pts_ms.saturating_sub(tr.start_pts_ms);
+            if elapsed < tr.effect.duration_of() {
+                let outgoing = self.render_scene_frame(tr.from_scene, pts_ms)?;
+                canvas = blend_transition_frames(&outgoing, &canvas, &tr.effect, elapsed)?;
+            } else {
+                self.active_transition = None;
             }
         }
 
@@ -687,45 +706,22 @@ fn rgba_to_bgra_bytes(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Blend `outgoing` and `incoming` BGRA frames at `elapsed_ms / duration_ms`
-/// through `disc_library::scene_transitions::SceneChange` (16-bit internal precision).
 pub fn blend_transition_frames(
     outgoing: &Frame,
     incoming: &Frame,
-    kind: &str,
-    duration_ms: u64,
+    transition: &disc_library::scene_transitions::Transition,
     elapsed_ms: u64,
 ) -> R<Frame> {
-    use disc_library::scene_transitions::{
-        Direction, LumaMatte, Picture, SceneChange, Transition, TransitionKind,
+    let (w, h) = (incoming.width, incoming.height);
+    let resized;
+    let from = if (outgoing.width, outgoing.height) == (w, h) {
+        outgoing
+    } else {
+        resized = resize_bgra_frame(outgoing, w, h, "bilinear")?;
+        &resized
     };
-    let w = incoming.width;
-    let h = incoming.height;
-    let mut from_pic = Picture::from_rgba8(
-        outgoing.width,
-        outgoing.height,
-        &bgra_to_rgba_bytes(&outgoing.bgra),
-    )?;
-    if outgoing.width != w || outgoing.height != h {
-        from_pic = from_pic.resize_nearest(w, h);
-    }
-    let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
-    let soft = (w / 16).max(2);
-    let tr_kind = match kind.to_ascii_lowercase().as_str() {
-        "cut" => TransitionKind::Cut,
-        "swipe" => TransitionKind::Swipe {
-            direction: Direction::Right,
-            softness_px: soft,
-        },
-        "luma_wipe" => TransitionKind::LumaWipe {
-            matte: LumaMatte::Ramp(Direction::Right),
-            softness_px: soft * 2,
-        },
-        _ => TransitionKind::CrossFade,
-    };
-    let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
-    let blended = change.render(elapsed_ms);
-    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+    let data = transition.render_bgra(w, h, &from.bgra, &incoming.bgra, elapsed_ms)?;
+    Frame::from_bgra(w, h, incoming.pts_ms, data)
 }
 
 /// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`.

@@ -751,6 +751,13 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 #[test]
 fn release_gate_neutral_user_facing_labels() {
     for path in product_sources() {
+        // The settings, library catalog and codec widget bindings name the
+        // declaration format identifiers they read, and carry the tokens the
+        // label rule forbids in user-facing text as the words it looks for in
+        // a declaration label or as the label-rule test vectors that prove the
+        // rule finds a forbidden label. The rule has to name them to find
+        // them; none of them is drawn. The declarations the bindings read are
+        // checked against the same rule by the bindings themselves.
         if matches!(
             rel(&path).as_str(),
             "src/design_widgets.rs"

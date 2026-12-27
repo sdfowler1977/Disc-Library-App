@@ -33,9 +33,32 @@
 //! Pure policy and accounting: no rendering, no unsafe.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 static BUDGET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn encode_resource_mode(mode: ResourceMode) -> u8 {
+    match mode {
+        ResourceMode::Standard => 0,
+        ResourceMode::Performance => 1,
+        ResourceMode::Yolo => 2,
+    }
+}
+
+fn decode_resource_mode(raw: u8) -> ResourceMode {
+    match raw {
+        1 => ResourceMode::Performance,
+        2 => ResourceMode::Yolo,
+        _ => ResourceMode::Standard,
+    }
+}
+
+/// Active process-wide resource mode, read lock-free for hot compute dispatch
+/// paths such as the multicore CPU pool.
+pub fn shared_mode() -> ResourceMode {
+    decode_resource_mode(SHARED_RESOURCE_MODE.load(Ordering::Acquire))
+}
 
 /// Changes whenever the active memory configuration is replaced. Long-lived
 /// caches must reacquire admission after observing a different epoch.
@@ -624,6 +647,12 @@ pub fn shared_config() -> BudgetConfig {
 pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
     let mut cell = shared_config_cell().lock().unwrap_or_else(|e| e.into_inner());
     let previous = std::mem::replace(&mut *cell, config);
+    SHARED_RESOURCE_MODE.store(encode_resource_mode(config.mode), Ordering::Release);
+    disc_os_ffi::compute::set_shared_memory_mode(match config.mode {
+        ResourceMode::Standard => disc_os_ffi::compute::ComputeMemoryMode::Standard,
+        ResourceMode::Performance => disc_os_ffi::compute::ComputeMemoryMode::Performance,
+        ResourceMode::Yolo => disc_os_ffi::compute::ComputeMemoryMode::Yolo,
+    });
     if previous != config {
         let epoch = BUDGET_CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         drop(cell);
@@ -869,6 +898,373 @@ pub fn touch_shared(name: &str) -> bool {
     ledger.touch(name)
 }
 
+/// RAII system-memory reservation pinned in the shared R16 residency ledger
+/// and released automatically when the owning allocation drops.
+///
+/// In YOLO mode (either global `ResourceMode::Yolo` or per-operation `yolo`),
+/// software budget caps are lifted so no ledger ceiling is imposed.
+#[derive(Debug, Default)]
+pub struct BudgetLease {
+    name: String,
+    bytes: u64,
+}
+
+impl BudgetLease {
+    /// An empty reservation holding zero bytes.
+    pub fn empty() -> Self {
+        Self {
+            name: String::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Reserve `bytes` of resident system memory under `scope` unless
+    /// `bytes == 0` or YOLO mode is active.
+    pub fn reserve(scope: &str, bytes: u64, yolo: bool) -> Result<Self, String> {
+        let mut lease = Self::empty();
+        lease.resize(scope, bytes, yolo)?;
+        Ok(lease)
+    }
+
+    /// Bytes currently held in the shared ledger by this reservation.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Update this reservation to match an allocation's actual live byte
+    /// capacity.
+    ///
+    /// Passing `0` or running in YOLO mode releases any active reservation.
+    /// If an increase exceeds the active budget, the prior reservation stays
+    /// intact and a truthful error is returned.
+    pub fn resize(&mut self, scope: &str, bytes: u64, yolo: bool) -> Result<(), String> {
+        if bytes == 0 || yolo || shared_config().mode.is_yolo() {
+            self.release();
+            return Ok(());
+        }
+        if !self.name.is_empty() && self.bytes == bytes {
+            return Ok(());
+        }
+        let name = if self.name.is_empty() {
+            static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{scope}:{id}")
+        } else {
+            self.name.clone()
+        };
+        let fresh = measure_system();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if ledger.policy().mode.is_yolo() {
+            drop(ledger);
+            self.release();
+            return Ok(());
+        }
+        ledger.refresh_host_capacity(fresh);
+        ledger.load(&name, bytes, 0).map_err(|failure| {
+            format!(
+                "{scope} needs {} bytes of resident memory and the active memory budget allows {}",
+                failure.system_bytes, failure.ceiling
+            )
+        })?;
+        ledger.pin(&name);
+        self.name = name;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Release this reservation from the shared ledger immediately.
+    pub fn release(&mut self) {
+        if !self.name.is_empty() {
+            let name = std::mem::take(&mut self.name);
+            let _ = unload_shared(&name);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A heap vector paired with an R16 [`BudgetLease`] tracking its actual live
+/// capacity (`vec.capacity() * size_of::<T>()`).
+///
+/// `vec` is declared before `lease` so the heap allocation is always freed
+/// before its ledger reservation is released. In YOLO mode software budget
+/// caps remain uncapped while fallible reservation still guards against OOM.
+#[derive(Debug)]
+pub struct AccountedVec<T> {
+    vec: Vec<T>,
+    lease: BudgetLease,
+    scope: &'static str,
+    yolo: bool,
+}
+
+impl<T> AccountedVec<T> {
+    /// Creates an empty vector with zero reserved bytes.
+    pub fn new(scope: &'static str, yolo: bool) -> Self {
+        Self {
+            vec: Vec::new(),
+            lease: BudgetLease::empty(),
+            scope,
+            yolo,
+        }
+    }
+
+    /// Allocates an empty vector with exact initial capacity `cap`, reserving
+    /// estimated bytes up front and syncing the lease to the allocator's
+    /// actual live capacity immediately afterward.
+    pub fn try_with_exact_capacity(
+        cap: usize,
+        scope: &'static str,
+        what: &str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let requested_bytes = (cap as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        let mut lease = BudgetLease::reserve(scope, requested_bytes, yolo)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap)
+            .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Wraps an already-allocated vector and reservation, syncing the lease to
+    /// the vector's exact live capacity.
+    pub fn from_parts(
+        vec: Vec<T>,
+        mut lease: BudgetLease,
+        scope: &'static str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Updates the YOLO policy for this vector, immediately releasing or
+    /// syncing its reservation to match current live capacity.
+    pub fn set_yolo(&mut self, yolo: bool) -> Result<(), String> {
+        self.yolo = yolo;
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Ensures capacity for at least `additional` more elements, accounting
+    /// for the resulting live allocation before committing it.
+    pub fn try_reserve_exact(&mut self, additional: usize, what: &str) -> Result<(), String> {
+        let needed = self
+            .vec
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| format!("Capacity for {what} overflows address space"))?;
+        if needed <= self.vec.capacity() {
+            return Ok(());
+        }
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let prev_live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Capacity for {what} overflows memory accounting"))?;
+        let est_bytes = (needed as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, est_bytes, self.yolo)?;
+        if let Err(error) = self.vec.try_reserve_exact(additional) {
+            let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+            return Err(format!("Could not allocate {what}: {error}"));
+        }
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Pushes one element, reserving and syncing live capacity whenever the
+    /// underlying buffer has to grow.
+    pub fn push(&mut self, value: T) -> Result<(), String> {
+        if self.vec.len() == self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| self.vec.len().saturating_add(1))
+                .max(self.vec.len().saturating_add(1));
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(1) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.push(value);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.push(value);
+        }
+        Ok(())
+    }
+
+    /// Pops the last element without shrinking capacity.
+    pub fn pop(&mut self) -> Option<T> {
+        self.vec.pop()
+    }
+
+    /// Frees the backing buffer and releases its memory-budget reservation.
+    pub fn clear_and_release(&mut self) {
+        self.vec = Vec::new();
+        self.lease.release();
+    }
+
+    /// Number of initialized elements.
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    /// True when the vector has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.vec.is_empty()
+    }
+
+    /// Live allocated element capacity.
+    pub fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    /// Bytes currently reserved in the shared ledger for this vector.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
+    }
+
+    /// Shared slice view of the elements.
+    pub fn as_slice(&self) -> &[T] {
+        &self.vec
+    }
+
+    /// Mutable slice view of the elements.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+
+    /// Transfers ownership of the backing `Vec` and its active `BudgetLease`.
+    pub fn into_parts(self) -> (Vec<T>, BudgetLease) {
+        (self.vec, self.lease)
+    }
+}
+
+impl<T: Copy> AccountedVec<T> {
+    /// Appends every element of `slice`, reserving growth capacity up front.
+    pub fn extend_from_slice(&mut self, slice: &[T]) -> Result<(), String> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let needed = self
+            .vec
+            .len()
+            .checked_add(slice.len())
+            .ok_or("Accounted buffer append overflows address space")?;
+        if needed > self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(needed)
+                .max(needed);
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(slice.len()) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.extend_from_slice(slice);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
+    /// Appends `count` copies of `value` with upfront capacity reservation.
+    pub fn extend_repeat_n(&mut self, value: T, count: usize, what: &str) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.try_reserve_exact(count, what)?;
+        self.vec.extend(std::iter::repeat_n(value, count));
+        Ok(())
+    }
+
+    /// Resizes the vector to `len` elements filled with `value`.
+    pub fn resize_filled(&mut self, len: usize, value: T, what: &str) -> Result<(), String> {
+        if len > self.vec.len() {
+            self.try_reserve_exact(len - self.vec.len(), what)?;
+        }
+        self.vec.resize(len, value);
+        Ok(())
+    }
+}
+
+impl<T: Ord> AccountedVec<T> {
+    /// Sorts elements in place without extra heap allocation.
+    pub fn sort_unstable(&mut self) {
+        self.vec.sort_unstable();
+    }
+}
+
+impl<T> std::ops::Deref for AccountedVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.vec
+    }
+}
+
+impl<T> std::ops::DerefMut for AccountedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+}
+
 /// Load a module on demand against the running program's budget.
 pub fn load_shared(
     name: &str,
@@ -1103,6 +1499,236 @@ pub fn shared_dispatch_host_bytes() -> u64 {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .dispatch_host_bytes()
+}
+
+/// RAII reservation of host system memory against the process-wide shared R16
+/// memory ledger. Dropping the lease immediately releases its reserved bytes.
+#[derive(Debug)]
+pub struct HostMemoryLease {
+    id: u64,
+    bytes: u64,
+}
+
+impl HostMemoryLease {
+    /// An empty zero-byte reservation that occupies no ledger entry.
+    pub fn empty() -> Self {
+        Self { id: 0, bytes: 0 }
+    }
+
+    /// Number of host bytes currently held by this reservation.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Reduce this live reservation to `new_bytes` (or release it completely
+    /// when `new_bytes == 0`), immediately returning headroom to concurrent
+    /// operations.
+    pub fn shrink(&mut self, new_bytes: u64) {
+        if self.id == 0 || new_bytes >= self.bytes {
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if new_bytes == 0 {
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+            self.id = 0;
+            self.bytes = 0;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Atomically grow this live reservation by `additional_bytes` after
+    /// verifying that `additional_bytes + unreserved_resident` fits within
+    /// the remaining R16 headroom (lifted in YOLO mode).
+    pub fn expand(&mut self, additional_bytes: u64, unreserved_resident: u64) -> Result<(), String> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let needed = additional_bytes
+            .checked_add(unreserved_resident)
+            .ok_or("Picture size overflow")?;
+        let next_total = self
+            .bytes
+            .checked_add(additional_bytes)
+            .ok_or("Picture size overflow")?;
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let headroom = ledger.headroom_system();
+        if !ledger.policy.mode.is_yolo() && needed > headroom {
+            return Err(format!(
+                "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        if self.id == 0 {
+            ledger
+                .dispatches
+                .try_reserve(1)
+                .map_err(|_| "dispatch reservation storage unavailable")?;
+            ledger.next_dispatch = ledger
+                .next_dispatch
+                .checked_add(1)
+                .ok_or("dispatch identifier overflow")?;
+            let id = ledger.next_dispatch;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: next_total,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = next_total;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = next_total;
+            self.bytes = next_total;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostMemoryLease {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+/// Atomically check the active R16 host memory headroom (accounting for all
+/// resident modules and every concurrent live reservation) and reserve `bytes`
+/// for the lifetime of the returned [`HostMemoryLease`].
+///
+/// `unreserved_resident` accounts for any additional caller-held bytes not
+/// already backed by a live lease. In YOLO mode software ceiling refusals are
+/// lifted while the reservation is still recorded truthfully in the ledger.
+pub fn reserve_host_memory(
+    bytes: u64,
+    unreserved_resident: u64,
+) -> Result<HostMemoryLease, String> {
+    let needed = bytes
+        .checked_add(unreserved_resident)
+        .ok_or("Picture size overflow")?;
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let headroom = ledger.headroom_system();
+    if !ledger.policy.mode.is_yolo() && needed > headroom {
+        return Err(format!(
+            "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+            ledger.policy.mode.label()
+        ));
+    }
+    if bytes == 0 {
+        return Ok(HostMemoryLease::empty());
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    Ok(HostMemoryLease { id, bytes })
+}
+
+/// Atomically size and reserve a streaming chunk buffer under the shared R16
+/// ledger lock so concurrent operations cannot race on remaining headroom.
+///
+/// Returns `(lease, granted_bytes)` where `granted_bytes` is a multiple of
+/// `align_bytes` and at least `min_bytes`. In YOLO mode software ceiling caps
+/// are lifted and `preferred_bytes` is granted directly.
+pub fn reserve_host_chunk(
+    preferred_bytes: u64,
+    min_bytes: u64,
+    align_bytes: u64,
+    unreserved_resident: u64,
+) -> Result<(HostMemoryLease, u64), String> {
+    let align = align_bytes.max(1);
+    if preferred_bytes < min_bytes {
+        return Err(format!(
+            "Requested decode chunk size ({preferred_bytes} bytes) is smaller than the minimum {min_bytes} bytes"
+        ));
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let granted = if ledger.policy.mode.is_yolo() {
+        let aligned = (preferred_bytes / align).saturating_mul(align);
+        aligned.max(min_bytes)
+    } else {
+        let headroom = ledger.headroom_system();
+        let min_needed = unreserved_resident
+            .checked_add(min_bytes)
+            .ok_or("Picture size overflow")?;
+        if min_needed > headroom {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        let rem = headroom - unreserved_resident;
+        let capped = preferred_bytes.min(rem);
+        let aligned = (capped / align).saturating_mul(align);
+        if aligned < min_bytes {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        aligned
+    };
+    if granted == 0 {
+        return Ok((HostMemoryLease::empty(), 0));
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: granted,
+        local: None,
+    });
+    Ok((HostMemoryLease { id, bytes: granted }, granted))
+}
+
+/// Record an already-allocated host buffer (such as an infallible clone) in
+/// the shared ledger so concurrent headroom checks see it until it drops.
+pub fn record_host_memory(bytes: u64) -> HostMemoryLease {
+    if bytes == 0 {
+        return HostMemoryLease::empty();
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.dispatches.try_reserve(1).is_err() {
+        return HostMemoryLease::empty();
+    }
+    let Some(id) = ledger.next_dispatch.checked_add(1) else {
+        return HostMemoryLease::empty();
+    };
+    ledger.next_dispatch = id;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    HostMemoryLease { id, bytes }
+}
+
+/// Total host bytes currently held by live dispatch and preview reservations.
+pub fn shared_reserved_host_bytes() -> u64 {
+    let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger
+        .dispatches
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.host))
 }
 
 /// Reserve a complete operation against resident modules and other running

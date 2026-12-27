@@ -116,6 +116,36 @@ fn lookup(handle: P, name: &str) -> Option<P> {
     }
 }
 
+fn vaapi_disabled_by_env() -> bool {
+    std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .any(|dir| std::path::Path::new(dir).is_dir())
+    })
+}
+
+fn vulkan_disabled_by_env() -> bool {
+    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .any(|entry| std::path::Path::new(entry).exists())
+            {
+                return true;
+            }
+        }
+    }
+    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+    cuda_disabled && vaapi_disabled_by_env()
+}
+
 /// The render node the driver library is asked about.
 ///
 /// The first render node the machine publishes is the one that is asked
@@ -194,6 +224,9 @@ fn open_va_libs() -> Option<(P, P)> {
 /// it was asked about. A machine with no driver library or no render node
 /// has no hardware encoder to find, and the answer is empty.
 fn driver_library_families() -> Vec<EncoderFamily> {
+    if vaapi_disabled_by_env() {
+        return Vec::new();
+    }
     let Some((handle, get_display)) = open_va_libs() else {
         return Vec::new();
     };
@@ -396,6 +429,9 @@ type VkGetPhysicalDeviceVideoCapabilities = unsafe extern "C" fn(
 /// Every physical device is asked about every codec at every depth, and the
 /// interface decides which pairs it takes.
 fn graphics_interface_families() -> Vec<EncoderFamily> {
+    if vulkan_disabled_by_env() {
+        return Vec::new();
+    }
     let Some(handle) = open("libvulkan.so.1") else {
         return Vec::new();
     };
@@ -1235,15 +1271,7 @@ impl NvencH264LiveEncoder {
         encode_cfg.gop_length = gop_frames.max(1);
         encode_cfg.frame_interval_p = 1; // IPPP zero-B-frame ultra-low-latency streaming
         encode_cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
-        encode_cfg.rc_params.version = nvenc_struct_ver(1);
-        encode_cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-        let bps = bitrate_kbps.max(128).saturating_mul(1_000);
-        encode_cfg.rc_params.average_bitrate = bps;
-        encode_cfg.rc_params.max_bitrate = bps;
-        encode_cfg.rc_params.vbv_buffer_size = bps / fps.max(1).min(60);
-        encode_cfg.rc_params.vbv_initial_delay = encode_cfg.rc_params.vbv_buffer_size;
-        // Set zeroReorderDelay (bit 9) in rc_params.flags.
-        encode_cfg.rc_params.flags |= 1 << 9;
+        configure_nvenc_cbr_rc_params(&mut encode_cfg.rc_params, bitrate_kbps, fps);
         match codec {
             VideoCodec::H264 => {
                 encode_cfg.encode_codec_config.h264_flags |= 1 << 12; // repeatSPSPPS = 1
@@ -1358,13 +1386,22 @@ impl NvencH264LiveEncoder {
         self.packer.config_record()
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(
+            self.encode_cfg.rc_params.average_bitrate,
+        ))
+    }
+
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         let Some(reconf_fn) = self.api.reconfigure_encoder else {
             return false;
         };
-        let bps = bitrate_kbps.max(128).saturating_mul(1_000);
-        self.encode_cfg.rc_params.average_bitrate = bps;
-        self.encode_cfg.rc_params.max_bitrate = bps;
+        let previous_rc = self.encode_cfg.rc_params;
+        update_nvenc_cbr_rc_bitrate(
+            &mut self.encode_cfg.rc_params,
+            bitrate_kbps,
+            self.init_params.frame_rate_num,
+        );
         self.init_params.encode_config = &mut *self.encode_cfg as *mut NvEncConfig;
         let mut req = NvEncReconfigureParams {
             version: nvenc_struct_ver(1) | (1u32 << 31),
@@ -1372,7 +1409,11 @@ impl NvencH264LiveEncoder {
             flags: 0x2, // forceIDR
         };
         // SAFETY: live encoder handle with valid `NvEncReconfigureParams` referencing `self.encode_cfg`.
-        unsafe { reconf_fn(self.encoder, &mut req) == NV_ENC_SUCCESS }
+        let ok = unsafe { reconf_fn(self.encoder, &mut req) == NV_ENC_SUCCESS };
+        if !ok {
+            self.encode_cfg.rc_params = previous_rc;
+        }
+        ok
     }
 
     pub fn encode_frame(
@@ -2102,6 +2143,9 @@ impl VaapiLiveVideoEncoder {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
             return Err(format!("Invalid VA-API video dimensions: {width}x{height}"));
         }
+        if vaapi_disabled_by_env() {
+            return Err("VA-API disabled by LIBVA_DRIVERS_PATH".into());
+        }
         let (va_lib, get_display_sym) =
             open_va_libs().ok_or("libva.so.2 / libva-drm.so.2 not present")?;
         macro_rules! va_sym {
@@ -2287,7 +2331,7 @@ impl VaapiLiveVideoEncoder {
             width,
             height,
             fps: fps.max(1),
-            bitrate_bps: bitrate_kbps.max(128).saturating_mul(1_000),
+            bitrate_bps: crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps),
             gop_frames: gop_frames.max(1),
             frame_idx: 0,
             idr_pic_id: 0,
@@ -2317,8 +2361,12 @@ impl VaapiLiveVideoEncoder {
         self.pixel_format
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(self.bitrate_bps))
+    }
+
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
-        self.bitrate_bps = bitrate_kbps.max(128).saturating_mul(1_000);
+        self.bitrate_bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
         self.bitrate_dirty = true;
         true
     }
@@ -2459,21 +2507,7 @@ impl VaapiLiveVideoEncoder {
 
         let submit_res = (|| -> Result<(), String> {
             if self.bitrate_dirty || is_idr {
-                let rc = VaEncMiscRateControl {
-                    misc_type: VA_MISC_RATE_CONTROL,
-                    bits_per_second: self.bitrate_bps,
-                    target_percentage: 90,
-                    window_size: 1_000,
-                    initial_qp: 26,
-                    min_qp: 16,
-                    basic_unit_size: 0,
-                    rc_flags: 0,
-                    icq_quality_factor: 0,
-                    max_qp: 44,
-                    quality_factor: 0,
-                    target_frame_size: 0,
-                    va_reserved: [0; 2],
-                };
+                let rc = build_vaapi_rate_control_param(self.bitrate_bps);
                 bufs.push(self.create_param_buf(VA_BUF_ENC_MISC, &rc)?);
                 let fr = VaEncMiscFrameRate {
                     misc_type: VA_MISC_FRAMERATE,
@@ -2838,6 +2872,40 @@ impl Drop for VaapiLiveVideoEncoder {
     }
 }
 
+fn configure_nvenc_cbr_rc_params(rc: &mut NvEncRcParams, bitrate_kbps: u32, fps: u32) {
+    rc.version = nvenc_struct_ver(1);
+    rc.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+    update_nvenc_cbr_rc_bitrate(rc, bitrate_kbps, fps);
+    // Set zeroReorderDelay (bit 9) in rc_params.flags.
+    rc.flags |= 1 << 9;
+}
+
+fn update_nvenc_cbr_rc_bitrate(rc: &mut NvEncRcParams, bitrate_kbps: u32, fps: u32) {
+    let bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
+    rc.average_bitrate = bps;
+    rc.max_bitrate = bps;
+    rc.vbv_buffer_size = (bps / fps.max(1).min(60)).max(1);
+    rc.vbv_initial_delay = rc.vbv_buffer_size;
+}
+
+fn build_vaapi_rate_control_param(bitrate_bps: u32) -> VaEncMiscRateControl {
+    VaEncMiscRateControl {
+        misc_type: VA_MISC_RATE_CONTROL,
+        bits_per_second: bitrate_bps,
+        target_percentage: 90,
+        window_size: 1_000,
+        initial_qp: 26,
+        min_qp: 16,
+        basic_unit_size: 0,
+        rc_flags: 0,
+        icq_quality_factor: 0,
+        max_qp: 44,
+        quality_factor: 0,
+        target_frame_size: 0,
+        va_reserved: [0; 2],
+    }
+}
+
 #[cfg(test)]
 mod nvenc_abi_tests {
     use super::*;
@@ -2854,5 +2922,43 @@ mod nvenc_abi_tests {
         assert_eq!(size_of::<VaPictureHevc>(), 28);
         assert_eq!(size_of::<VaEncSeqParamAv1>(), 40);
         assert_eq!(size_of::<VaEncTileGroupAv1>(), 20);
+    }
+
+    #[test]
+    fn nvenc_and_vaapi_cbr_honor_sub_128_kbps_requests() {
+        for requested_kbps in [1u32, 32, 64, 96, 127, 128, 4_000] {
+            // SAFETY: zero-initialized plain C struct with no pointers.
+            let mut rc: NvEncRcParams = unsafe { std::mem::zeroed() };
+            configure_nvenc_cbr_rc_params(&mut rc, requested_kbps, 30);
+            assert_eq!(rc.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
+            assert_eq!(rc.average_bitrate, requested_kbps * 1_000);
+            assert_eq!(rc.max_bitrate, requested_kbps * 1_000);
+            assert!(rc.vbv_buffer_size > 0);
+            assert_eq!(rc.vbv_initial_delay, rc.vbv_buffer_size);
+            assert_eq!(
+                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(rc.average_bitrate)),
+                requested_kbps
+            );
+
+            // Dynamic CBR update below 128 kbps also honors the exact requested rate.
+            update_nvenc_cbr_rc_bitrate(&mut rc, 48, 30);
+            assert_eq!(rc.average_bitrate, 48_000);
+            assert_eq!(rc.max_bitrate, 48_000);
+            assert_eq!(
+                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(rc.average_bitrate)),
+                48
+            );
+
+            // VA-API misc rate-control buffer carries exact requested bits/sec.
+            let va_bps = crate::encode_settings::live_bitrate_bps_u32(requested_kbps);
+            let va_rc = build_vaapi_rate_control_param(va_bps);
+            assert_eq!(va_rc.bits_per_second, requested_kbps * 1_000);
+            assert_eq!(
+                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(
+                    va_rc.bits_per_second
+                )),
+                requested_kbps
+            );
+        }
     }
 }
