@@ -2,28 +2,28 @@
   "acceptance_scenarios": [
     {
       "expected": [
-        "The source selector, the frame rate, bitrate, codec and constant-frame-rate controls, the multi-track audio toggle and the scene transition selector appear.",
-        "The mode state carries Basic and Professional, and the record, stream and replay-save buttons appear.",
-        "The frame rate and bitrate controls carry no ceiling: any value of one or more is accepted."
+        "The grid takes any number of rows and columns; one row and one column is the smallest grid.",
+        "Each key carries its label and its live tally state.",
+        "A grid resize keeps the keys that already exist and fills the new keys."
       ],
-      "id": "acceptance.widget.capture-studio.controls",
-      "statement": "The capture studio carries its controls and the mode state."
+      "id": "acceptance.widget.stream-deck-pad.grid",
+      "statement": "The macro-key grid is configurable without a cap."
     },
     {
       "expected": [
-        "Record starts the capture and the status reports recording; stop returns the capture receipt.",
-        "Stream starts the stream and the status reports streaming; stop returns the stream receipt.",
-        "Replay Save saves the window the ring holds; a press on an empty ring saves an empty clip and says so honestly."
+        "The playbook trigger runs the selected playbook and returns its receipt.",
+        "The instant-clip trigger saves the configured window and returns the clip receipt.",
+        "A clip window outside thirty and eighty-six thousand four hundred seconds is refused with a clear message."
       ],
-      "id": "acceptance.widget.capture-studio.capture",
-      "statement": "The live record, stream and replay-save buttons drive the capture."
+      "id": "acceptance.widget.stream-deck-pad.triggers",
+      "statement": "The playbook trigger and the instant-clip trigger fire."
     },
     {
       "expected": [
-        "Basic mode reports that the engine holds the capture controls.",
-        "Professional mode reports that the operator holds the capture controls."
+        "Basic mode reports that the engine holds the capture.",
+        "Professional mode reports that the pad drives the studio workspace."
       ],
-      "id": "acceptance.widget.capture-studio.modes",
+      "id": "acceptance.widget.stream-deck-pad.modes",
       "statement": "The two product modes are carried."
     }
   ],
@@ -95,7 +95,7 @@
       "resource_budgets"
     ],
     "selection_rationale": "required_and_machine_readable",
-    "stable_template_identity": "widget.disc-library.capture-studio"
+    "stable_template_identity": "widget.disc-library.stream-deck-pad"
   },
   "capabilities": {
     "conditional_groups": [
@@ -141,33 +141,34 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:77a70171af8d38af01f94b0ffc0c1fb03693b92b9b237ddcbd7e05314dc9f4ac",
+  "content_digest": "sha256:88e1135c2acb31eee6db0f8215cb0a1e065e8256e495d57aa43f61944977ae5d",
   "data_contracts": [
-    "capture.studio",
-    "capture.studio.status",
+    "stream-deck.pad",
+    "stream-deck.pad.status",
     "product.mode"
   ],
   "declaration_kind": "widget",
-  "description": "Carries the capture studio: the source selector, the frame rate, bitrate, codec and constant-frame-rate controls, the multi-track audio toggle, the scene transition selector and the live record, stream and replay-save buttons.",
+  "description": "Carries the macro pad: the configurable macro-key grid, the live tally state, the playbook trigger and the instant-clip trigger.",
   "evidence_contract": {
     "closure_effect": "NONE",
     "content_bound_receipts": true,
     "external_review_required": true,
     "required_receipt_fields": [
-      "capture_receipt",
-      "stream_receipt",
+      "playbook_receipt",
       "clip_receipt"
     ],
     "validator_role": "diagnostic_only"
   },
-  "format": "widget.declaration",
+  "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
-    "format": "widget.host",
-    "host_id": "host.widget",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
     "slot_catalog": {
       "catalog": "slot_catalog.widget",
       "ownership": "widget_owned",
+      "schema_version": 2,
       "slots": [
         "content",
         "decoration",
@@ -177,7 +178,7 @@
       ],
       "stable_identity_required": true
     },
-    "surface_identity": "widget.disc-library.capture-studio"
+    "surface_identity": "widget.disc-library.stream-deck-pad"
   },
   "i18n_contract": {
     "bidi": true,
@@ -189,7 +190,7 @@
     "unicode": "17.0",
     "vertical_writing": "where_language_requires"
   },
-  "id": "widget.disc-library.capture-studio",
+  "id": "widget.disc-library.stream-deck-pad",
   "input_contract": {
     "clipboard": true,
     "drag_drop": true,
@@ -212,15 +213,16 @@
     "provider_world_authority": false
   },
   "migration": {
-    "migration_policy": "preserve_stable_ids",
+    "migration_policy": "native_v3_preserve_stable_ids",
     "replacement": "none",
-    "source_format": "widget.declaration"
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
   },
   "object_tree": {
     "children": [
       {
         "children": [],
-        "id": "widget.disc-library.capture-studio.decoration.panel",
+        "id": "widget.disc-library.stream-deck-pad.decoration.panel",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 240,
@@ -235,23 +237,23 @@
           "enabled": true,
           "gap_dip": 8,
           "row_height_dip": 34,
-          "title": "Capture Studio Panel",
+          "title": "Macro Pad Panel",
           "visible": true
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "The frame that carries the capture studio.",
+          "description": "The frame that carries the macro pad.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Capture Studio Panel",
+          "name": "Macro Pad Panel",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "group",
           "status_announcements": "required"
         },
         "slot": "decoration",
-        "stable_id": "0e087418-dfc6-514c-b880-6f95bb4c594a",
-        "type": "component.layout.group",
+        "stable_id": "bc5a4f78-563b-5138-9c9d-57c583e27ebf",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
@@ -260,7 +262,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.capture-studio.content.mode-state.basic",
+                "id": "widget.disc-library.stream-deck-pad.content.mode-state.basic",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -276,12 +278,12 @@
                   "mode": "basic",
                   "off_state": "Basic Mode off",
                   "on_state": "Basic Mode on",
-                  "summary": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
+                  "summary": "Hands-free capture: the pad triggers the actions the engine holds.",
                   "title": "Basic Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
-                  "description": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
+                  "description": "Hands-free capture: the pad triggers the actions the engine holds.",
                   "focusable": true,
                   "keyboard_operation": "complete",
                   "name": "Basic Mode",
@@ -291,13 +293,13 @@
                   "status_announcements": "required"
                 },
                 "slot": "content",
-                "stable_id": "25c97585-c6cb-51d0-bf21-87adc6b8331b",
-                "type": "component.control.toggle",
+                "stable_id": "6988cfa7-0d9f-57d0-998c-04e5945ba5b6",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               },
               {
                 "children": [],
-                "id": "widget.disc-library.capture-studio.content.mode-state.professional",
+                "id": "widget.disc-library.stream-deck-pad.content.mode-state.professional",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -313,12 +315,12 @@
                   "mode": "professional",
                   "off_state": "Professional Mode off",
                   "on_state": "Professional Mode on",
-                  "summary": "The operator holds the source, the rate, the rate-control and the codec.",
+                  "summary": "The pad drives the studio workspace and the operator holds the controls.",
                   "title": "Professional Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
-                  "description": "The operator holds the source, the rate, the rate-control and the codec.",
+                  "description": "The pad drives the studio workspace and the operator holds the controls.",
                   "focusable": true,
                   "keyboard_operation": "complete",
                   "name": "Professional Mode",
@@ -328,12 +330,12 @@
                   "status_announcements": "required"
                 },
                 "slot": "content",
-                "stable_id": "9ef9b118-2245-5a37-9eb3-13a6a300b811",
-                "type": "component.control.toggle",
+                "stable_id": "04bd90b7-c9c8-5c7e-97e3-db587f86318b",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               }
             ],
-            "id": "widget.disc-library.capture-studio.content.mode-state",
+            "id": "widget.disc-library.stream-deck-pad.content.mode-state",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 34,
@@ -359,7 +361,7 @@
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
-              "description": "The two product modes the capture runs in: Basic keeps the capture hands-free; Professional carries the controls.",
+              "description": "The two product modes the pad drives: Basic keeps the capture hands-free; Professional carries the controls.",
               "focusable": false,
               "keyboard_operation": "not_applicable",
               "name": "Product mode",
@@ -369,18 +371,144 @@
               "status_announcements": "required"
             },
             "slot": "content",
-            "stable_id": "2c2ecc56-50ff-55e7-9b73-dd64c20180c9",
-            "type": "component.layout.group",
+            "stable_id": "8f451582-d01b-5978-ad8c-ef12e72f3af0",
+            "type": "component.v3.layout.group",
             "widget_class": "group"
           },
           {
+            "children": [
+              {
+                "children": [],
+                "id": "widget.disc-library.stream-deck-pad.content.key-grid.entry.label",
+                "layout": {
+                  "container_queries": "required",
+                  "minimum_height_dip": 22,
+                  "minimum_width_dip": 120,
+                  "order": 0,
+                  "overflow": "clip",
+                  "placement": "fill",
+                  "slot": "content",
+                  "translation_expansion_percent": 100
+                },
+                "properties": {
+                  "control": "readout",
+                  "data_contract": "stream-deck.pad",
+                  "enabled": true,
+                  "field": "label",
+                  "label": "Key",
+                  "precision_policy": "preserve_source_precision",
+                  "provenance": "required_for_displayed_values",
+                  "state_source": "authoritative_host_binding",
+                  "title": "Key",
+                  "visible": true
+                },
+                "semantics": {
+                  "chart_or_scene_alternative": "not_applicable",
+                  "description": "The label the key carries.",
+                  "focusable": false,
+                  "keyboard_operation": "not_applicable",
+                  "name": "Key",
+                  "non_drag_alternative": "not_applicable",
+                  "protected": false,
+                  "role": "status",
+                  "status_announcements": "required"
+                },
+                "slot": "content",
+                "stable_id": "10a8cc21-f3c1-56e3-9f26-95c0acb45c76",
+                "type": "component.v3.data.readout",
+                "widget_class": "readout"
+              },
+              {
+                "children": [],
+                "id": "widget.disc-library.stream-deck-pad.content.key-grid.entry.tally",
+                "layout": {
+                  "container_queries": "required",
+                  "minimum_height_dip": 22,
+                  "minimum_width_dip": 120,
+                  "order": 1,
+                  "overflow": "clip",
+                  "placement": "fill",
+                  "slot": "content",
+                  "translation_expansion_percent": 100
+                },
+                "properties": {
+                  "control": "readout",
+                  "data_contract": "stream-deck.pad",
+                  "enabled": true,
+                  "field": "tally",
+                  "label": "Tally",
+                  "precision_policy": "preserve_source_precision",
+                  "provenance": "required_for_displayed_values",
+                  "state_source": "authoritative_host_binding",
+                  "title": "Tally",
+                  "visible": true
+                },
+                "semantics": {
+                  "chart_or_scene_alternative": "not_applicable",
+                  "description": "The live tally state the key mirrors.",
+                  "focusable": false,
+                  "keyboard_operation": "not_applicable",
+                  "name": "Tally",
+                  "non_drag_alternative": "not_applicable",
+                  "protected": false,
+                  "role": "status",
+                  "status_announcements": "required"
+                },
+                "slot": "content",
+                "stable_id": "67cfb2bd-30fb-5770-ad2b-ecaffaad7297",
+                "type": "component.v3.data.readout",
+                "widget_class": "readout"
+              }
+            ],
+            "id": "widget.disc-library.stream-deck-pad.content.key-grid",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 120,
+              "minimum_width_dip": 440,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "stream-deck.pad",
+              "empty_state": "No key is configured.",
+              "enabled": true,
+              "grid_columns": 5,
+              "grid_rows": 3,
+              "ordering": "row_major",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Macro Keys",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The macro keys of the pad; the grid takes any number of rows and columns.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Macro Keys",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f2967d10-ca0e-50c0-8f49-72090bfa0d40",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
             "children": [],
-            "id": "widget.disc-library.capture-studio.content.source",
+            "id": "widget.disc-library.stream-deck-pad.content.playbook",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 30,
               "minimum_width_dip": 160,
-              "order": 1,
+              "order": 2,
               "overflow": "clip",
               "placement": "fill",
               "slot": "content",
@@ -389,72 +517,32 @@
             "properties": {
               "choice_gap_dip": 4,
               "choice_height_dip": 22,
-              "command": "select_source",
+              "command": "select_playbook",
               "control": "choice_list",
-              "data_contract": "capture.studio",
-              "empty_state": "No source is attached.",
-              "label": "Source",
-              "title": "Source"
+              "data_contract": "stream-deck.pad",
+              "empty_state": "No playbook is registered.",
+              "label": "Playbook",
+              "title": "Playbook"
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
-              "description": "The source the capture takes.",
+              "description": "The playbook the trigger runs.",
               "focusable": true,
               "keyboard_operation": "complete",
-              "name": "Source",
+              "name": "Playbook",
               "non_drag_alternative": "required",
               "protected": false,
               "role": "radiogroup",
               "status_announcements": "required"
             },
             "slot": "content",
-            "stable_id": "6f61e08f-0163-568c-9c99-1f781b256384",
-            "type": "component.control.choice_list",
+            "stable_id": "cc4c5a92-d636-5ccc-94aa-1b300c2790a2",
+            "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
           },
           {
             "children": [],
-            "id": "widget.disc-library.capture-studio.content.frame-rate",
-            "layout": {
-              "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
-              "order": 2,
-              "overflow": "clip",
-              "placement": "fill",
-              "slot": "content",
-              "translation_expansion_percent": 100
-            },
-            "properties": {
-              "control": "text_field",
-              "data_contract": "capture.studio",
-              "enabled": true,
-              "field": "frame_rate",
-              "label": "Frame Rate",
-              "summary": "The frames captured each second. The control carries no ceiling: any rate of one frame per second or more is accepted.",
-              "title": "Frame Rate",
-              "unit": "fps",
-              "visible": true
-            },
-            "semantics": {
-              "chart_or_scene_alternative": "not_applicable",
-              "description": "The frames captured each second; any rate of one frame per second or more is accepted.",
-              "focusable": true,
-              "keyboard_operation": "complete",
-              "name": "Frame Rate",
-              "non_drag_alternative": "required",
-              "protected": false,
-              "role": "textbox",
-              "status_announcements": "required"
-            },
-            "slot": "content",
-            "stable_id": "3d96eee0-03d0-5c39-bad0-17c2f3a880a3",
-            "type": "component.control.text_field",
-            "widget_class": "text_field"
-          },
-          {
-            "children": [],
-            "id": "widget.disc-library.capture-studio.content.bitrate",
+            "id": "widget.disc-library.stream-deck-pad.content.clip-window",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 34,
@@ -466,192 +554,35 @@
               "translation_expansion_percent": 100
             },
             "properties": {
-              "control": "text_field",
-              "data_contract": "capture.studio",
-              "enabled": true,
-              "field": "bitrate",
-              "label": "Bitrate",
-              "summary": "The bits carried each second. The control carries no ceiling: any rate of one kilobit per second or more is accepted.",
-              "title": "Bitrate",
-              "unit": "kbps",
-              "visible": true
+              "control": "stepper",
+              "field": "clip_window_seconds",
+              "label": "Clip Window",
+              "summary": "The window an instant clip saves in seconds. Any positive duration of one second or more is accepted.",
+              "title": "Clip Window",
+              "unit": "s"
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
-              "description": "The bits carried each second; any rate of one kilobit per second or more is accepted.",
+              "description": "The window an instant clip saves: the studio grows the retention window first when the request is longer.",
               "focusable": true,
               "keyboard_operation": "complete",
-              "name": "Bitrate",
+              "name": "Clip Window",
               "non_drag_alternative": "required",
               "protected": false,
-              "role": "textbox",
+              "role": "spinbutton",
               "status_announcements": "required"
             },
             "slot": "content",
-            "stable_id": "3aa7c617-ba86-5690-97a0-5f2ceb0ba907",
-            "type": "component.control.text_field",
-            "widget_class": "text_field"
-          },
-          {
-            "children": [],
-            "id": "widget.disc-library.capture-studio.content.codec",
-            "layout": {
-              "container_queries": "required",
-              "minimum_height_dip": 30,
-              "minimum_width_dip": 160,
-              "order": 4,
-              "overflow": "clip",
-              "placement": "fill",
-              "slot": "content",
-              "translation_expansion_percent": 100
-            },
-            "properties": {
-              "choice_gap_dip": 4,
-              "choice_height_dip": 22,
-              "command": "select_codec",
-              "control": "choice_list",
-              "data_contract": "capture.studio",
-              "empty_state": "No codec is held.",
-              "label": "Codec",
-              "title": "Codec"
-            },
-            "semantics": {
-              "chart_or_scene_alternative": "not_applicable",
-              "description": "The codec the capture is encoded with.",
-              "focusable": true,
-              "keyboard_operation": "complete",
-              "name": "Codec",
-              "non_drag_alternative": "required",
-              "protected": false,
-              "role": "radiogroup",
-              "status_announcements": "required"
-            },
-            "slot": "content",
-            "stable_id": "c6e2edb8-f418-59de-ba21-baba534fbf58",
-            "type": "component.control.choice_list",
-            "widget_class": "choice_list"
-          },
-          {
-            "children": [],
-            "id": "widget.disc-library.capture-studio.content.frame-rate-mode",
-            "layout": {
-              "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
-              "order": 5,
-              "overflow": "clip",
-              "placement": "fill",
-              "slot": "content",
-              "translation_expansion_percent": 100
-            },
-            "properties": {
-              "command": "set_constant_frame_rate",
-              "default_state": "off",
-              "label": "Constant Frame Rate",
-              "off_state": "Variable frame rate",
-              "on_state": "Constant frame rate",
-              "summary": "Holds every frame to a constant rate; variable frame rate lets the encoder drop frames.",
-              "title": "Constant Frame Rate"
-            },
-            "semantics": {
-              "chart_or_scene_alternative": "not_applicable",
-              "description": "Holds every frame to a constant rate; variable frame rate lets the encoder drop frames.",
-              "focusable": true,
-              "keyboard_operation": "complete",
-              "name": "Constant Frame Rate",
-              "non_drag_alternative": "required",
-              "protected": false,
-              "role": "switch",
-              "status_announcements": "required"
-            },
-            "slot": "content",
-            "stable_id": "1e95da22-ee99-5f25-994a-91b296b0211a",
-            "type": "component.control.switch",
-            "widget_class": "switch"
-          },
-          {
-            "children": [],
-            "id": "widget.disc-library.capture-studio.content.multi-track-audio",
-            "layout": {
-              "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
-              "order": 6,
-              "overflow": "clip",
-              "placement": "fill",
-              "slot": "content",
-              "translation_expansion_percent": 100
-            },
-            "properties": {
-              "command": "set_multi_track_audio",
-              "default_state": "off",
-              "label": "Multi-track Audio",
-              "off_state": "Single track",
-              "on_state": "Multi-track audio",
-              "summary": "Carries each audio track on its own channel; one track mixes them together.",
-              "title": "Multi-track Audio"
-            },
-            "semantics": {
-              "chart_or_scene_alternative": "not_applicable",
-              "description": "Carries each audio track on its own channel; one track mixes them together.",
-              "focusable": true,
-              "keyboard_operation": "complete",
-              "name": "Multi-track Audio",
-              "non_drag_alternative": "required",
-              "protected": false,
-              "role": "switch",
-              "status_announcements": "required"
-            },
-            "slot": "content",
-            "stable_id": "09e0b769-8d2e-528c-9168-0e31184e97fa",
-            "type": "component.control.switch",
-            "widget_class": "switch"
-          },
-          {
-            "children": [],
-            "id": "widget.disc-library.capture-studio.content.transition",
-            "layout": {
-              "container_queries": "required",
-              "minimum_height_dip": 30,
-              "minimum_width_dip": 160,
-              "order": 7,
-              "overflow": "clip",
-              "placement": "fill",
-              "slot": "content",
-              "translation_expansion_percent": 100
-            },
-            "properties": {
-              "choice_gap_dip": 4,
-              "choice_height_dip": 22,
-              "command": "select_transition",
-              "control": "choice_list",
-              "data_contract": "capture.studio",
-              "empty_state": "No transition is held.",
-              "label": "Scene Transition",
-              "title": "Scene Transition"
-            },
-            "semantics": {
-              "chart_or_scene_alternative": "not_applicable",
-              "description": "The transition between two scenes.",
-              "focusable": true,
-              "keyboard_operation": "complete",
-              "name": "Scene Transition",
-              "non_drag_alternative": "required",
-              "protected": false,
-              "role": "radiogroup",
-              "status_announcements": "required"
-            },
-            "slot": "content",
-            "stable_id": "2627fdf4-60b0-5942-af7c-5d0904da9a13",
-            "type": "component.control.choice_list",
-            "widget_class": "choice_list"
+            "stable_id": "5112e809-203f-525a-88df-078ddefab13e",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
           }
         ],
-        "id": "widget.disc-library.capture-studio.content",
+        "id": "widget.disc-library.stream-deck-pad.content",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 360,
-          "minimum_width_dip": 380,
+          "minimum_height_dip": 320,
+          "minimum_width_dip": 360,
           "order": 1,
           "overflow": "clip",
           "placement": "fill",
@@ -660,28 +591,28 @@
         },
         "properties": {
           "enabled": true,
-          "title": "Capture Studio",
+          "title": "Macro Pad",
           "visible": true
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "The capture studio controls and the state they carry.",
+          "description": "The macro keys, the playbook and the clip window the pad carries.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Capture Studio",
+          "name": "Macro Pad",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "group",
           "status_announcements": "required"
         },
         "slot": "content",
-        "stable_id": "1aea9998-ef62-57c2-a92e-97007cd62d25",
-        "type": "component.layout.group",
+        "stable_id": "03422351-f28b-520a-923e-188acc18aefd",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
         "children": [],
-        "id": "widget.disc-library.capture-studio.status",
+        "id": "widget.disc-library.stream-deck-pad.status",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 18,
@@ -694,39 +625,36 @@
         },
         "properties": {
           "announcements": "required",
-          "data_contract": "capture.studio.status",
-          "empty_state": "The capture is not live yet.",
+          "data_contract": "stream-deck.pad.status",
+          "empty_state": "No key carries a tally yet.",
           "enabled": true,
           "fields": [
-            "mode",
-            "recording",
-            "streaming",
-            "source"
+            "tally"
           ],
           "format": "labelled_values",
-          "label": "Capture Studio status",
+          "label": "Tally",
           "offset_dip": 6,
           "provenance": "required_for_displayed_values"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "The live state the capture studio reports.",
+          "description": "The live tally state the pad reports.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Capture Studio status",
+          "name": "Tally",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "status",
           "status_announcements": "required"
         },
         "slot": "status",
-        "stable_id": "243e3ce2-8298-5f06-893b-23a357a657e7",
-        "type": "component.feedback.state_surface",
+        "stable_id": "86c8aac6-ddaf-5e17-8ac1-7e8cfd68ef16",
+        "type": "component.v3.feedback.state_surface",
         "widget_class": "state_surface"
       },
       {
         "children": [],
-        "id": "widget.disc-library.capture-studio.actions.record",
+        "id": "widget.disc-library.stream-deck-pad.actions.run-playbook",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -739,29 +667,29 @@
         },
         "properties": {
           "anchor": "fill",
-          "command": "start_capture",
+          "command": "run_playbook",
           "icon": "controls",
-          "label": "Record"
+          "label": "Run Playbook"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Begin writing the capture.",
+          "description": "Run the selected playbook.",
           "focusable": true,
           "keyboard_operation": "complete",
-          "name": "Record",
+          "name": "Run Playbook",
           "non_drag_alternative": "required",
           "protected": false,
           "role": "button",
           "status_announcements": "required"
         },
         "slot": "actions",
-        "stable_id": "327ee025-6a6c-5e9f-a57e-fb1fce3b4ab5",
-        "type": "component.control.button",
+        "stable_id": "360bdade-c211-590c-9069-4026ce0db869",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       },
       {
         "children": [],
-        "id": "widget.disc-library.capture-studio.actions.stream",
+        "id": "widget.disc-library.stream-deck-pad.actions.instant-clip",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -774,67 +702,32 @@
         },
         "properties": {
           "anchor": "fill",
-          "command": "start_stream",
-          "icon": "controls",
-          "label": "Stream"
-        },
-        "semantics": {
-          "chart_or_scene_alternative": "not_applicable",
-          "description": "Begin sending the live stream.",
-          "focusable": true,
-          "keyboard_operation": "complete",
-          "name": "Stream",
-          "non_drag_alternative": "required",
-          "protected": false,
-          "role": "button",
-          "status_announcements": "required"
-        },
-        "slot": "actions",
-        "stable_id": "3ca4e3b1-2044-5161-b04d-36d2ae511a47",
-        "type": "component.control.button",
-        "widget_class": "button"
-      },
-      {
-        "children": [],
-        "id": "widget.disc-library.capture-studio.actions.replay-save",
-        "layout": {
-          "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 5,
-          "overflow": "clip",
-          "placement": "fill",
-          "slot": "actions",
-          "translation_expansion_percent": 100
-        },
-        "properties": {
-          "anchor": "fill",
           "command": "save_replay_clip",
           "icon": "controls",
-          "label": "Replay Save"
+          "label": "Instant Clip"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Save the window the ring holds as a clip.",
+          "description": "Save the configured window as an instant clip.",
           "focusable": true,
           "keyboard_operation": "complete",
-          "name": "Replay Save",
+          "name": "Instant Clip",
           "non_drag_alternative": "required",
           "protected": false,
           "role": "button",
           "status_announcements": "required"
         },
         "slot": "actions",
-        "stable_id": "b4d846d0-c20b-5dd0-99e7-a15e5f9dce6b",
-        "type": "component.control.button",
+        "stable_id": "0a0321e8-7669-5811-b193-6ae92f8b1c47",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       }
     ],
-    "id": "widget.disc-library.capture-studio",
+    "id": "widget.disc-library.stream-deck-pad",
     "layout": {
       "container_queries": "required",
-      "minimum_height_dip": 480,
-      "minimum_width_dip": 420,
+      "minimum_height_dip": 420,
+      "minimum_width_dip": 380,
       "order": 0,
       "overflow": "clip",
       "placement": "fill",
@@ -843,23 +736,23 @@
     },
     "properties": {
       "enabled": true,
-      "title": "Capture Studio",
+      "title": "Macro Pad",
       "visible": true
     },
     "semantics": {
       "chart_or_scene_alternative": "not_applicable",
-      "description": "The capture studio workspace.",
+      "description": "The macro pad that drives the capture studio.",
       "focusable": false,
       "keyboard_operation": "not_applicable",
-      "name": "Capture Studio",
+      "name": "Macro Pad",
       "non_drag_alternative": "not_applicable",
       "protected": false,
       "role": "group",
       "status_announcements": "required"
     },
     "slot": "root",
-    "stable_id": "0aa33812-d2fb-5cda-9c7c-0f8f1c698666",
-    "type": "component.layout.group",
+    "stable_id": "4e968ffe-3bec-50f6-b17b-bc09fffe12f7",
+    "type": "component.v3.layout.group",
     "widget_class": "widget"
   },
   "observability_contract": {
@@ -954,7 +847,7 @@
       "type": "future_extension_family"
     }
   ],
-  "stable_id": "0aa33812-d2fb-5cda-9c7c-0f8f1c698666",
+  "stable_id": "4e968ffe-3bec-50f6-b17b-bc09fffe12f7",
   "standard_contract": {
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
@@ -967,8 +860,8 @@
     "basic",
     "professional",
     "idle",
-    "recording",
-    "streaming",
+    "on_air",
+    "preview",
     "unavailable"
   ],
   "surface_class": "widget",
@@ -1056,32 +949,31 @@
     "sdr_companion_required": true,
     "status": "declared_not_runtime_evidence"
   },
-  "title": "Capture Studio",
+  "title": "Macro Pad",
   "web_policy": "policy_required",
   "widget_contract": {
-    "authority": "the operator holds the controls in Professional mode; the engine holds them in Basic mode",
-    "fallback": "a missing source leaves the previous selection; every control reports the state the host holds",
+    "authority": "the pad triggers the studio; the engine holds the capture",
+    "fallback": "an unassigned key reports no command; every trigger reports the receipt the studio returns",
     "inputs": [
-      "source_selection",
-      "encoder_edits",
-      "mode_state",
-      "record_request",
-      "stream_request",
-      "replay_save_request"
+      "key_press",
+      "grid_configuration",
+      "tally_events",
+      "playbook_selection",
+      "clip_window_edits"
     ],
     "outputs": [
-      "capture_receipts",
-      "stream_state",
+      "playbook_receipts",
       "clip_receipts",
-      "status_values"
+      "tally_values",
+      "forwarded_commands"
     ],
-    "performance_evidence": "capture and clip receipts",
-    "purpose": "Carries the capture studio: the source, the rate, the rate-control and the codec, the live record, stream and replay-save buttons, the audio tracks and the scene transition.",
-    "risk": "bounded_by_the_capture_engine",
+    "performance_evidence": "playbook and clip receipts",
+    "purpose": "Carries the macro pad: the configurable macro-key grid, the live tally state, the playbook trigger and the instant-clip trigger.",
+    "risk": "bounded_by_the_macro_grid",
     "side_effects": [
-      "writes the recording file",
-      "sends the live stream",
-      "saves the clip the ring holds"
+      "runs the selected playbook",
+      "saves the instant clip",
+      "forwards key commands to the studio"
     ]
   }
 }

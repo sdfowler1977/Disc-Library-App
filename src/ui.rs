@@ -108,7 +108,7 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `monitor_picker::validate_shipped_declaration()`.
+    /// Validated declaration bound from `monitor_picker::load_runtime_declaration()`.
     cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
     cap_picker: crate::monitor_picker::PickerState,
@@ -224,6 +224,10 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    /// Native DVD/Blu-ray remote window bound to live disc playback.
+    remote_window: Option<crate::dvd_remote_window::RemoteSession>,
+    /// Production background scheduler for persisted stream recordings and podcasts.
+    stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -272,6 +276,21 @@ impl App {
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+        let stream_scheduler = if studio_settings
+            .get_bool("stream.scheduler_enabled")
+            .unwrap_or(true)
+        {
+            let poll_secs = studio_settings
+                .get_int("stream.scheduler_poll_secs")
+                .unwrap_or(15)
+                .max(1) as u64;
+            Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+                home(),
+                Duration::from_secs(poll_secs),
+            ))
+        } else {
+            None
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -420,6 +439,8 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            remote_window: None,
+            stream_scheduler,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -757,6 +778,36 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if let Some(mut session) = self.remote_window.take() {
+            match session.step() {
+                Ok(None) => {
+                    change = true;
+                }
+                Ok(Some(stepped)) => {
+                    if stepped {
+                        if self.operation.kind == "dvd_remote" {
+                            self.operation.last_response = Some(session.last_report.clone());
+                            self.operation.result = format_remote_lines(&session.last_report).join("\n");
+                            if let Some(ref f) = session.last_frame {
+                                self.operation.menu_frame = Some(MenuFrame {
+                                    width: f.width,
+                                    height: f.height,
+                                    rgba: f.rgba.clone(),
+                                    _preview_lease: None,
+                                });
+                            }
+                        }
+                        change = true;
+                    }
+                    self.remote_window = Some(session);
+                }
+                Err(e) => {
+                    self.status = format!("Remote window: {e}");
+                    self.remote_window = Some(session);
+                    change = true;
+                }
+            }
+        }
         change |= self.poll_guided();
         if self
             .studio_settings_checked
@@ -1986,12 +2037,14 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn hit_regions_and_settings() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dvd-menu-settings");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
         let w = start(true);
         let mut app = App::new(w);
-        app.edit.dest = std::env::temp_dir().to_string_lossy().to_string();
+        app.edit.dest = movies.display().to_string();
         app.edit.auto = false;
         for (width, height) in [(1200, 750), (920, 610), (1920, 1080), (1600, 1100)] {
             let mut c = Canvas::new(width, height);
@@ -2115,7 +2168,9 @@ mod ui_tests {
         app.selected = j.id.clone();
         j.phase = "Saved".into();
         j.name = "Recovered movie".into();
-        j.saved = home().join("recovered.mp4");
+        j.saved = movies.join("recovered.mp4");
+        // The library refresh prunes saved jobs whose delivered file is missing.
+        fs::write(&j.saved, b"recovered movie").unwrap();
         j.persist().unwrap();
         let mut active = vec![Job { id:j.id.clone(),phase:"Reading".into(),..Default::default() }];
         sync_saved(&mut active);
@@ -3497,7 +3552,7 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from monitor_picker::validate_shipped_declaration().
+        // Bound declaration from monitor_picker::load_runtime_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
             crate::monitor_picker::WIDGET_ID,

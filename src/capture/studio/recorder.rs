@@ -612,9 +612,24 @@ pub fn start_studio_capture_with_pause(
     let pause_c = pause.clone();
     let settings = settings.clone();
     let name = name.to_string();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let worker = thread::spawn(move || {
-        run(&settings, out_dir, &name, stop_c, frames_c, replay, control, pause_c)
+        run(
+            &settings,
+            out_dir,
+            &name,
+            stop_c,
+            frames_c,
+            replay,
+            control,
+            pause_c,
+            Some(ready_tx),
+        )
     });
+    // Wait until one-time platform encoder/audio initialization completes (or
+    // exits early on error / blocking SRT listener wait) so callers immediately
+    // receive live frames and replay packets once `start_capture` returns.
+    let _ = ready_rx.recv_timeout(Duration::from_secs(10));
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
@@ -670,6 +685,7 @@ pub fn video_timing(pts_ms: u64) -> i64 {
     (pts_ms as i64).saturating_mul(10_000)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     settings: &EngineSettings,
     out_dir: PathBuf,
@@ -679,6 +695,7 @@ fn run(
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
     pause: Arc<Mutex<PauseController>>,
+    mut ready_tx: Option<std::sync::mpsc::SyncSender<()>>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -690,6 +707,18 @@ fn run(
     } else {
         super::scene::SceneSet::load_or_default()?
     };
+    let has_blocking_srt_source = scenes.active_scene().is_some_and(|scene| {
+        scene
+            .layers
+            .iter()
+            .any(|layer| layer.visible && layer.source.kind == SourceKind::Srt)
+    });
+    if has_blocking_srt_source {
+        // Release the caller before waiting for a remote SRT peer to connect.
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.try_send(());
+        }
+    }
     let mut media: Option<(String, Box<dyn FrameSource>)> = None;
     #[cfg(windows)]
     if let Some(GuidedInput::Deck { video, sound }) = &settings.guided {
@@ -1067,6 +1096,9 @@ fn run(
         backend.push_str("; ");
         backend.push_str(&note);
     }
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.try_send(());
+    }
     let mut prev_canvas: Option<Frame> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
@@ -1260,14 +1292,21 @@ fn run(
                 );
                 let _ = vc.publish(&vc_frame, pts);
             }
-            crate::streaming_backend::publish_live_recorder_vcam_frame(
+            if let Err(vcam_err) = crate::streaming_backend::publish_live_recorder_vcam_frame(
                 count,
                 frame.canvas.width,
                 frame.canvas.height,
                 settings.studio.fps.max(1),
                 pts,
                 &frame.canvas.bgra,
-            );
+            ) {
+                if let Some(ref ctrl_arc) = control {
+                    if let Ok(mut c) = ctrl_arc.lock() {
+                        c.virtual_camera_status =
+                            format!("Virtual camera publish refused: {vcam_err}");
+                    }
+                }
+            }
             if let Some(ref dev_path) = vcam_loopback_dev {
                 let _ = std::fs::OpenOptions::new()
                     .write(true)
@@ -3914,21 +3953,38 @@ fn register_scene_sources(
         })
         .collect();
     let active_has_layers = all_visible.iter().any(|(is_act, _, _, _, _)| *is_act);
-    if !active_has_layers
+    let active_needs_display = !active_has_layers
+        || all_visible.iter().any(|(is_act, kind, _, _, _)| {
+            *is_act && matches!(*kind, SourceKind::Screen | SourceKind::Window)
+        });
+    let any_needs_display = active_needs_display
         || all_visible
             .iter()
-            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window))
-    {
-        let rect = match pre_resolved {
-            Some(rect) => rect,
-            None => DisplaySource::configured_display(settings)?,
+            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window));
+    if any_needs_display {
+        let resolved_rect = match pre_resolved {
+            Some(rect) => Ok(rect),
+            None => DisplaySource::configured_display(settings),
         };
-        attach_display(session, rect, clock.clone());
-        for (_, kind, id, _, _) in &all_visible {
-            if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
-                session
-                    .registry_mut()
-                    .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+        match resolved_rect {
+            Ok(rect) => {
+                attach_display(session, rect, clock.clone());
+                for (_, kind, id, _, _) in &all_visible {
+                    if matches!(*kind, SourceKind::Screen | SourceKind::Window)
+                        && id != DISPLAY_SOURCE_ID
+                    {
+                        session
+                            .registry_mut()
+                            .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+                    }
+                }
+            }
+            Err(err) if active_needs_display => return Err(err),
+            Err(_) => {
+                // Only an inactive scene references a display/window source; do not
+                // fail an active synthetic Color, Media, or network-stream scene.
+                // If the session later switches to that scene, `register_scene_sources`
+                // runs again with `active_needs_display = true` and fails honestly.
             }
         }
     }
@@ -4161,7 +4217,11 @@ impl LiveVideoEncoder {
         let safe_br = bitrate_kbps.max(1);
         let mut probe_errors: Vec<String> = Vec::new();
 
-        if preference != super::super::config::EncoderPreference::Software {
+        let use_hardware_probe = preference != super::super::config::EncoderPreference::Software
+            && !(preference == super::super::config::EncoderPreference::Auto
+                && requested == LiveVideoCodec::H264
+                && (width < 128 || height < 128));
+        if use_hardware_probe {
             #[cfg(windows)]
             {
                 use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
@@ -4403,7 +4463,11 @@ impl LiveVideoEncoder {
     ) -> Self {
         use disc_os_ffi::h264_annexb::LiveVideoCodec;
         let gop = fps.max(1).saturating_mul(2);
-        if preference != super::super::config::EncoderPreference::Software {
+        let use_hardware_probe = preference != super::super::config::EncoderPreference::Software
+            && !(preference == super::super::config::EncoderPreference::Auto
+                && requested == LiveVideoCodec::H264
+                && (width < 128 || height < 128));
+        if use_hardware_probe {
             #[cfg(windows)]
             {
                 use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
