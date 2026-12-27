@@ -1,6 +1,7 @@
-use super::{FETCH_TIMEOUT, R, RESOURCE_BYTES};
+use super::R;
 use crate::stream_ingest::{http_exchange, resolve_url, ParsedUrl};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 fn public(ip: IpAddr) -> bool {
     match ip {
@@ -34,10 +35,15 @@ pub(super) fn remote(url: &str) -> bool {
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
 }
 
-pub(super) fn fetch(url: &str) -> R<Vec<u8>> {
+pub(super) fn fetch(
+    url: &str,
+    max_bytes: Option<usize>,
+    timeout: Option<Duration>,
+) -> R<Vec<u8>> {
     let mut current = url.to_owned();
     let origin = ParsedUrl::parse(url)?.origin();
-    let deadline = std::time::Instant::now() + FETCH_TIMEOUT;
+    let deadline = timeout.map(|dur| Instant::now() + dur);
+    let body_limit = max_bytes.unwrap_or(usize::MAX);
     loop {
         let p = ParsedUrl::parse(current.split('#').next().unwrap_or_default())?;
         if !remote(&current)
@@ -60,27 +66,38 @@ pub(super) fn fetch(url: &str) -> R<Vec<u8>> {
             return Err("Web pages require a public network address".into());
         }
         // Connect to the exact vetted address. TLS uses the original name only for authentication.
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .ok_or("Web request timed out")?;
-        let socket =
-            TcpStream::connect_timeout(&addresses[0], remaining).map_err(|e| e.to_string())?;
-        socket
-            .set_read_timeout(Some(remaining))
-            .map_err(|e| e.to_string())?;
-        socket
-            .set_write_timeout(Some(remaining))
-            .map_err(|e| e.to_string())?;
+        let socket = match deadline {
+            Some(dl) => {
+                let remaining = dl
+                    .checked_duration_since(Instant::now())
+                    .ok_or("Web request timed out")?;
+                let socket = TcpStream::connect_timeout(&addresses[0], remaining)
+                    .map_err(|e| e.to_string())?;
+                socket
+                    .set_read_timeout(Some(remaining))
+                    .map_err(|e| e.to_string())?;
+                socket
+                    .set_write_timeout(Some(remaining))
+                    .map_err(|e| e.to_string())?;
+                socket
+            }
+            None => {
+                let socket = TcpStream::connect(&addresses[0]).map_err(|e| e.to_string())?;
+                socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+                socket.set_write_timeout(None).map_err(|e| e.to_string())?;
+                socket
+            }
+        };
         let (code, headers, body) = if p.scheme == "https" {
             http_exchange(
                 disc_os_ffi::tls_http::TlsStream::from_tcp(host, socket)?,
                 &p,
                 &[],
-                RESOURCE_BYTES,
+                body_limit,
                 true,
             )?
         } else {
-            http_exchange(socket, &p, &[], RESOURCE_BYTES, true)?
+            http_exchange(socket, &p, &[], body_limit, true)?
         };
         if (200..300).contains(&code) {
             return Ok(body);

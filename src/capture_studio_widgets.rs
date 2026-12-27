@@ -95,11 +95,12 @@ pub const STREAM_DECK_PAD_SOURCE: &str = include_str!(concat!(
 ));
 
 /// The commands the capture studio binding answers.
-pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
+pub const CAPTURE_STUDIO_COMMANDS: [&str; 14] = [
     "select_source",
     "select_previous_source",
     "select_next_source",
     "rescan_sources",
+    "configure_web_page",
     "select_codec",
     "set_constant_frame_rate",
     "set_multi_track_audio",
@@ -136,7 +137,7 @@ pub const PAD_KEY_COMMANDS: [&str; 15] = [
 ];
 
 /// The fields the capture studio's text controls bind.
-pub const CAPTURE_STUDIO_FIELDS: [&str; 2] = ["frame_rate", "bitrate"];
+pub const CAPTURE_STUDIO_FIELDS: [&str; 3] = ["frame_rate", "bitrate", "web_page_url"];
 
 /// The active neutral, versionless node types the two declarations carry.
 pub const NODE_TYPES: [&str; 10] = [
@@ -1283,6 +1284,8 @@ pub enum SourceKind {
     Sdi,
     /// A color source.
     Color,
+    /// A web page, local HTML document, or image URL source.
+    WebPage,
 }
 
 impl SourceKind {
@@ -1296,6 +1299,7 @@ impl SourceKind {
             SourceKind::Media => "media",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
+            SourceKind::WebPage => "web_page",
         }
     }
 
@@ -1309,6 +1313,7 @@ impl SourceKind {
             "media" => Some(SourceKind::Media),
             "sdi" => Some(SourceKind::Sdi),
             "color" => Some(SourceKind::Color),
+            "web_page" | "web-page" | "webpage" | "browser" => Some(SourceKind::WebPage),
             _ => None,
         }
     }
@@ -1490,6 +1495,7 @@ fn default_sources() -> Vec<SourceEntry> {
         (SourceKind::Media, "Media"),
         (SourceKind::Sdi, "SDI"),
         (SourceKind::Color, "Color"),
+        (SourceKind::WebPage, "Web Page"),
     ]
     .into_iter()
     .map(|(kind, name)| SourceEntry {
@@ -1508,6 +1514,7 @@ pub struct CaptureStudioState {
     mode: ProductMode,
     sources: Vec<SourceEntry>,
     selected: usize,
+    web_page_url: String,
     frame_rate: u32,
     bitrate_kbps: u64,
     codec: VideoCodec,
@@ -1531,6 +1538,7 @@ impl CaptureStudioState {
             mode: ProductMode::Professional,
             sources: default_sources(),
             selected: 0,
+            web_page_url: String::new(),
             frame_rate: 30,
             bitrate_kbps: 8_000,
             codec: VideoCodec::Hevc,
@@ -1549,6 +1557,73 @@ impl CaptureStudioState {
             retained_bytes: 0,
             last_clip: None,
         }
+    }
+
+    /// The configured web page document path, URL, or JSON description.
+    pub fn web_page_url(&self) -> &str {
+        &self.web_page_url
+    }
+
+    /// Set the web page document path, URL, or JSON description without
+    /// changing the selected source.
+    pub fn set_web_page_url(&mut self, url: impl Into<String>) -> Result<(), BindingError> {
+        if self.mode == ProductMode::Basic {
+            return Err(BindingError::Engine {
+                message: ENGINE_HELD_MESSAGE.to_owned(),
+            });
+        }
+        let trimmed = url.into();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            crate::web_page::scene_source_request(trimmed, 0, 0, None).map_err(|message| {
+                BindingError::Engine { message }
+            })?;
+        }
+        self.web_page_url = trimmed.to_owned();
+        Ok(())
+    }
+
+    /// Add or update a live web page source in the studio source list, store
+    /// its validated document/configuration string, and select it.
+    pub fn configure_web_page(
+        &mut self,
+        url_or_spec: &str,
+        name: Option<&str>,
+    ) -> Result<String, BindingError> {
+        if self.mode == ProductMode::Basic {
+            return Err(BindingError::Engine {
+                message: ENGINE_HELD_MESSAGE.to_owned(),
+            });
+        }
+        let spec = url_or_spec.trim();
+        if spec.is_empty() {
+            return Err(BindingError::Engine {
+                message: "the web page source needs a url or document path".to_owned(),
+            });
+        }
+        crate::web_page::scene_source_request(spec, 0, 0, None)
+            .map_err(|message| BindingError::Engine { message })?;
+        let source_name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Web Page")
+            .to_owned();
+        self.web_page_url = spec.to_owned();
+        if let Some(pos) = self
+            .sources
+            .iter()
+            .position(|entry| entry.name == source_name)
+        {
+            self.sources[pos].kind = SourceKind::WebPage;
+            self.selected = pos;
+        } else {
+            self.sources.push(SourceEntry {
+                kind: SourceKind::WebPage,
+                name: source_name.clone(),
+            });
+            self.selected = self.sources.len() - 1;
+        }
+        Ok(source_name)
     }
 
     /// The product mode the capture runs in.
@@ -1968,6 +2043,16 @@ impl CaptureStudioState {
                     count: self.sources.len(),
                 })
             }
+            "configure_web_page" => {
+                let spec = parameter.ok_or_else(|| BindingError::Engine {
+                    message: "the command needs the web page url or configuration".to_owned(),
+                })?;
+                let name = self.configure_web_page(spec, None)?;
+                Ok(StudioCommandOutcome::WebPageConfigured {
+                    name,
+                    url: self.web_page_url.clone(),
+                })
+            }
             "select_codec" => {
                 let label = parameter.ok_or_else(|| BindingError::Engine {
                     message: "the command needs the codec".to_owned(),
@@ -2067,6 +2152,8 @@ pub enum StudioCommandOutcome {
     SourceSelected { name: String },
     /// The studio re-discovered its sources.
     SourcesRescanned { count: usize },
+    /// A live web page source was added or configured and selected.
+    WebPageConfigured { name: String, url: String },
     /// The studio encoded with a codec.
     CodecSelected { codec: VideoCodec },
     /// The constant frame rate switch moved.
@@ -2646,6 +2733,9 @@ fn studio_outcome_json(outcome: &StudioCommandOutcome) -> Value {
         StudioCommandOutcome::SourcesRescanned { count } => {
             json!({"outcome": "sources_rescanned", "count": count})
         }
+        StudioCommandOutcome::WebPageConfigured { name, url } => {
+            json!({"outcome": "web_page_configured", "source": name, "url": url})
+        }
         StudioCommandOutcome::CodecSelected { codec } => {
             json!({"outcome": "codec_selected", "codec": codec.label()})
         }
@@ -2834,6 +2924,64 @@ fn run_widget_command(
                     studio.set_bitrate_kbps(kbps).map_err(|e| e.to_string())?;
                     json!({"outcome": "bitrate_set", "command": name, "bitrate_kbps": kbps})
                 }
+                "set_web_page_url" => {
+                    let url = parameter
+                        .or_else(|| object.get("url").and_then(|v| v.as_str()))
+                        .ok_or_else(|| "the command needs the web page url".to_owned())?;
+                    studio.set_web_page_url(url).map_err(|e| e.to_string())?;
+                    json!({
+                        "outcome": "web_page_url_set",
+                        "command": name,
+                        "url": studio.web_page_url()
+                    })
+                }
+                "configure_web_page" => {
+                    let source_name = object.get("name").and_then(|v| v.as_str());
+                    let spec = if let Some(param) = parameter.filter(|s| !s.trim().is_empty()) {
+                        param.to_owned()
+                    } else {
+                        let url = object
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                "the command needs the web page url or parameter".to_owned()
+                            })?;
+                        let mut cfg = serde_json::Map::new();
+                        let mut has_extra = false;
+                        cfg.insert("url".to_owned(), json!(url));
+                        for key in [
+                            "width",
+                            "height",
+                            "fps",
+                            "css",
+                            "refresh_ms",
+                            "transparent",
+                            "max_http_bytes",
+                            "fetch_timeout_ms",
+                            "max_input_bytes",
+                            "max_refreshes",
+                        ] {
+                            if let Some(val) = object.get(key) {
+                                cfg.insert(key.to_owned(), val.clone());
+                                has_extra = true;
+                            }
+                        }
+                        if has_extra {
+                            Value::Object(cfg).to_string()
+                        } else {
+                            url.to_owned()
+                        }
+                    };
+                    let configured_name = studio
+                        .configure_web_page(&spec, source_name)
+                        .map_err(|e| e.to_string())?;
+                    json!({
+                        "outcome": "web_page_configured",
+                        "command": name,
+                        "source": configured_name,
+                        "url": studio.web_page_url()
+                    })
+                }
                 _ => studio
                     .run_command(name, parameter)
                     .map_err(|e| e.to_string())
@@ -2992,6 +3140,7 @@ impl CaptureStudioState {
                 .map(|source| json!({"kind": source.kind.label(), "name": source.name}))
                 .collect::<Vec<_>>(),
             "source": self.selected_source().name,
+            "web_page_url": self.web_page_url,
             "frame_rate": self.frame_rate,
             "bitrate_kbps": self.bitrate_kbps,
             "codec": self.codec.label(),
@@ -3091,6 +3240,12 @@ impl CaptureStudioState {
             state
                 .set_transition(transition)
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(value) = object.get("web_page_url") {
+            let url = value
+                .as_str()
+                .ok_or_else(|| "the web page url is not text".to_owned())?;
+            state.set_web_page_url(url).map_err(|e| e.to_string())?;
         }
         if let Some(value) = object.get("source") {
             let source = value

@@ -395,7 +395,24 @@ pub struct WebPageFrameSource {
     audio_at: u64,
 }
 
+fn frame_interval_for_fps(fps: u32) -> Duration {
+    let nanos = (1_000_000_000u64 / u64::from(fps.max(1))).max(1);
+    Duration::from_nanos(nanos)
+}
+
 impl WebPageFrameSource {
+    /// Effective Studio refresh cadence combining `refresh_ms` with the
+    /// source's per-source `fps`. Zero `refresh_ms` draws once; otherwise the
+    /// source refreshes no faster than `max(refresh_ms, 1 / fps)`.
+    pub fn refresh_interval(&self) -> Option<Duration> {
+        if self.request.refresh_ms == 0 {
+            return None;
+        }
+        let fps_interval = frame_interval_for_fps(self.request.fps);
+        let refresh_interval = Duration::from_millis(self.request.refresh_ms);
+        Some(refresh_interval.max(fps_interval))
+    }
+
     /// Draw the page the request names and take up the frame source.
     pub fn open(request: WebPageRequest, clock: Arc<AtomicU64>) -> R<Self> {
         let page = crate::web_page::render(&request)?;
@@ -438,9 +455,11 @@ impl WebPageFrameSource {
                 }
                 Err(error) => eprintln!("Web page refresh failed: {error}"),
             }
-        } else if self.request.refresh_ms != 0
-            && self.rendered_at.elapsed() >= Duration::from_millis(self.request.refresh_ms)
+        } else if let Some(interval) = self
+            .refresh_interval()
+            .filter(|interval| self.rendered_at.elapsed() >= *interval)
         {
+            let _ = interval;
             let request = self.request.clone();
             let (tx, rx) = mpsc::sync_channel(1);
             match thread::Builder::new().spawn(move || {
@@ -909,4 +928,135 @@ fn web_page_refresh_survives_failure_and_recovers() {
         }
         assert_eq!(source.picture.bgra != first.bgra,changed);
     }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+#[test]
+fn web_page_fps_controls_studio_refresh_cadence() {
+    let path = std::env::temp_dir().join(format!(
+        "page-fps-cadence-{}.html",
+        std::process::id()
+    ));
+    let write = |color: &str| {
+        std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
+    };
+    write("red");
+    let clock = Arc::new(AtomicU64::new(0));
+    let url = path.display().to_string();
+
+    let once = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 30,
+            refresh_ms: 0,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(once.refresh_interval(), None);
+
+    let capped_by_refresh_ms = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 60,
+            refresh_ms: 1_000,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        capped_by_refresh_ms.refresh_interval(),
+        Some(Duration::from_millis(1_000))
+    );
+
+    let mut slow = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 2,
+            refresh_ms: 10,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let mut fast = WebPageFrameSource::open(
+        WebPageRequest {
+            url,
+            width: 8,
+            height: 8,
+            fps: 50,
+            refresh_ms: 10,
+            ..Default::default()
+        },
+        clock,
+    )
+    .unwrap();
+    assert_eq!(slow.refresh_interval(), Some(Duration::from_millis(500)));
+    assert_eq!(fast.refresh_interval(), Some(Duration::from_millis(20)));
+
+    let initial_bgra = slow.picture.bgra.clone();
+    assert_eq!(fast.picture.bgra, initial_bgra);
+
+    // Update the document on disk and advance both sources by 60 ms:
+    // past refresh_ms (10 ms) and fast's 50 fps interval (20 ms),
+    // but well inside slow's 2 fps interval (500 ms).
+    write("blue");
+    let sixty_ms_ago = Instant::now() - Duration::from_millis(60);
+    slow.rendered_at = sixty_ms_ago;
+    fast.rendered_at = sixty_ms_ago;
+
+    slow.read_frame().unwrap();
+    fast.read_frame().unwrap();
+
+    assert!(
+        slow.pending.is_none(),
+        "2 fps source must not start a refresh after only 60 ms"
+    );
+    assert_eq!(
+        slow.picture.bgra, initial_bgra,
+        "2 fps source must retain previous frame before 500 ms elapses"
+    );
+    assert!(
+        fast.pending.is_some(),
+        "50 fps source must start a refresh once 60 ms >= 20 ms"
+    );
+
+    let start = Instant::now();
+    while fast.pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+        fast.read_frame().unwrap();
+    }
+    assert_ne!(
+        fast.picture.bgra, initial_bgra,
+        "50 fps source must update to the new blue page"
+    );
+
+    // Now advance the slow 2 fps source past 500 ms and confirm it refreshes.
+    slow.rendered_at = Instant::now() - Duration::from_millis(520);
+    slow.read_frame().unwrap();
+    assert!(
+        slow.pending.is_some(),
+        "2 fps source must refresh once 500 ms elapses"
+    );
+    let start = Instant::now();
+    while slow.pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+        slow.read_frame().unwrap();
+    }
+    assert_eq!(
+        slow.picture.bgra, fast.picture.bgra,
+        "2 fps source must converge to the updated blue page once its cadence permits"
+    );
+    let _ = std::fs::remove_file(&path);
 }

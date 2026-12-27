@@ -620,11 +620,14 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     assert_eq!(SourceKind::Media.label(), "media");
     assert_eq!(SourceKind::Sdi.label(), "sdi");
     assert_eq!(SourceKind::Color.label(), "color");
+    assert_eq!(SourceKind::WebPage.label(), "web_page");
     assert_eq!(SourceKind::parse("screen"), Some(SourceKind::Screen));
     assert_eq!(SourceKind::parse("sdi"), Some(SourceKind::Sdi));
+    assert_eq!(SourceKind::parse("web_page"), Some(SourceKind::WebPage));
+    assert_eq!(SourceKind::parse("web-page"), Some(SourceKind::WebPage));
     assert_eq!(SourceKind::parse("hue"), None);
     let mut studio = CaptureStudioState::new();
-    assert_eq!(studio.source_count(), 7);
+    assert_eq!(studio.source_count(), 8);
     assert_eq!(studio.selected_source().name, "Screen");
     studio
         .select_source_named("Camera")
@@ -635,12 +638,15 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     assert_eq!(studio.selected_source_index(), 5);
     studio.select_next_source().expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Color");
+    studio.select_next_source().expect("the source is taken");
+    assert_eq!(studio.selected_source().name, "Web Page");
+    assert_eq!(studio.selected_source().kind, SourceKind::WebPage);
     studio.select_next_source().expect("the source wraps");
     assert_eq!(studio.selected_source().name, "Screen");
     studio
         .select_previous_source()
         .expect("the source is taken");
-    assert_eq!(studio.selected_source().name, "Color");
+    assert_eq!(studio.selected_source().name, "Web Page");
     let error = studio.select_source(99).expect_err("the index is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
     let error = studio
@@ -961,8 +967,17 @@ fn the_studio_binding_answers_every_command_it_declares() {
         studio
             .run_command("rescan_sources", None)
             .expect("the command lands"),
-        StudioCommandOutcome::SourcesRescanned { count: 7 }
+        StudioCommandOutcome::SourcesRescanned { count: 8 }
     ));
+    assert_eq!(
+        studio
+            .run_command("configure_web_page", Some("data:text/html,<body>hi</body>"))
+            .expect("the command lands"),
+        StudioCommandOutcome::WebPageConfigured {
+            name: "Web Page".to_owned(),
+            url: "data:text/html,<body>hi</body>".to_owned(),
+        }
+    );
     assert_eq!(
         studio
             .run_command("select_codec", Some("av1"))
@@ -1362,7 +1377,10 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
         STREAM_DECK_PAD_DOCUMENT_PATH,
         "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
     );
-    assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
+    assert_eq!(
+        CAPTURE_STUDIO_FIELDS,
+        ["frame_rate", "bitrate", "web_page_url"]
+    );
     // The declared text fields bind the declared fields.
     let document: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).expect("parses");
     let mut fields = Vec::new();
@@ -1388,6 +1406,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     // The command surfaces are the declared ones.
     for command in [
         "select_source",
+        "configure_web_page",
         "select_codec",
         "set_constant_frame_rate",
         "set_multi_track_audio",
@@ -2361,5 +2380,110 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         "standalone roots without any design/widgets legitimately fall back to embedded"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn web_page_source_is_added_and_configured_from_capture_studio_widget_to_live_scene() {
+    // 1. Capture Studio .dzv3 declaration exposes web_page in source_kinds and web_page_url control.
+    let doc: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).expect("capture studio parses");
+    let source_node = nodes_of(&doc["object_tree"])
+        .into_iter()
+        .find(|n| n["id"] == "widget.disc-library.capture-studio.content.source")
+        .expect("source node exists");
+    let kinds = source_node["properties"]["source_kinds"]
+        .as_array()
+        .expect("source_kinds declared");
+    assert!(
+        kinds.iter().any(|k| k == "web_page"),
+        "capture-studio.dzv3 must declare web_page source kind: {kinds:?}"
+    );
+    let web_node = nodes_of(&doc["object_tree"])
+        .into_iter()
+        .find(|n| n["id"] == "widget.disc-library.capture-studio.content.web-page-url")
+        .expect("web-page-url node exists");
+    assert_eq!(web_node["properties"]["field"], "web_page_url");
+    assert_eq!(web_node["properties"]["command"], "configure_web_page");
+
+    // 2. CaptureStudioState configures a live web page source and round-trips through persistence.
+    let root = scratch_dir("web-page-studio-widget");
+    let page = root.join("overlay.html");
+    std::fs::write(
+        &page,
+        "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+    )
+    .unwrap();
+    let page_url = page.display().to_string();
+
+    let mut studio = CaptureStudioState::new();
+    let configured = studio
+        .configure_web_page(&page_url, Some("Scoreboard"))
+        .expect("configure web page source");
+    assert_eq!(configured, "Scoreboard");
+    assert_eq!(studio.selected_source().kind, SourceKind::WebPage);
+    assert_eq!(studio.selected_source().name, "Scoreboard");
+    assert_eq!(studio.web_page_url(), page_url);
+    let restored = CaptureStudioState::from_state(&studio.to_state()).expect("restore state");
+    assert_eq!(restored.selected_source().kind, SourceKind::WebPage);
+    assert_eq!(restored.selected_source().name, "Scoreboard");
+    assert_eq!(restored.web_page_url(), page_url);
+
+    // 3. Live --serve wires Capture Studio configure_web_page straight to the active Studio scene.
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    enable_mcp_settings(&data);
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let (server, port, key) = start_serve_process(bin, &data, None, &[]);
+
+    let reply = rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({
+            "name": "capture_studio_widgets",
+            "arguments": {
+                "input": {
+                    "commands": [
+                        {
+                            "widget": CAPTURE_STUDIO_WIDGET,
+                            "command": "configure_web_page",
+                            "name": "LowerThird",
+                            "url": page_url,
+                            "width": 640,
+                            "height": 360,
+                            "fps": 25
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "RPC failed: {reply}");
+    let sc = &reply["structuredContent"];
+    assert_eq!(
+        sc["state"][CAPTURE_STUDIO_WIDGET]["source"],
+        "LowerThird"
+    );
+    let bound = sc["studio_sync"]["bound"]
+        .as_array()
+        .expect("studio_sync bound outcomes");
+    assert_eq!(bound.len(), 1, "{sc}");
+    assert_eq!(bound[0]["outcome"], "web_page_configured");
+    assert_eq!(bound[0]["studio"]["applied"], true);
+    let layers = bound[0]["studio"]["result"]["layers"]
+        .as_array()
+        .expect("scene layers");
+    let web_layer = layers
+        .iter()
+        .find(|layer| layer["kind"] == "web_page")
+        .expect("live web_page layer added to active scene");
+    assert!(
+        web_layer["source"]
+            .as_str()
+            .is_some_and(|spec| spec.contains(&page_url) && spec.contains("\"fps\":25")),
+        "web_page layer should carry configured spec: {web_layer}"
+    );
+
+    drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }

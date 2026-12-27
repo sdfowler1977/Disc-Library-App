@@ -1067,3 +1067,302 @@ fn tray_ioctl_rejects_a_regular_file_without_altering_it() {
     assert!(disc_os_ffi::fs::eject_tray(&path).is_err());
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn local_document_resources_are_isolated_to_document_directory() {
+    let root = scratch_dir("local-doc-isolation");
+    let doc_dir = root.join("site");
+    let sub_dir = doc_dir.join("img");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let inside_bmp = write_bmp(&sub_dir);
+    let outside_bmp = write_bmp(&outside_dir);
+    std::fs::write(outside_dir.join("secret.css"), "html, body { background: #0000ff; }").unwrap();
+
+    // 1. Subdirectory resource inside document directory decodes cleanly.
+    let ok_page = doc_dir.join("ok.html");
+    std::fs::write(
+        &ok_page,
+        "<!DOCTYPE html><html><body><img src=\"img/pixel.bmp\"></body></html>",
+    )
+    .unwrap();
+    let ok_report = web_page::operation(&json!({
+        "action": "inspect",
+        "url": ok_page.to_str().unwrap(),
+        "width": 32,
+        "height": 32
+    }))
+    .unwrap();
+    assert_eq!(ok_report["pictures"][0]["decoded"], true, "{ok_report}");
+
+    // 2. Parent traversal, absolute path outside doc_dir, and file:// URL outside doc_dir are rejected.
+    let escape_html = format!(
+        concat!(
+            "<!DOCTYPE html><html><head>",
+            "<link rel=\"stylesheet\" href=\"../outside/secret.css\">",
+            "</head><body>",
+            "<img src=\"../outside/pixel.bmp\">",
+            "<img src=\"{abs}\">",
+            "<img src=\"file://{abs}\">",
+            "<img src=\"file://{inside}\">",
+            "</body></html>"
+        ),
+        abs = outside_bmp.display(),
+        inside = inside_bmp.display(),
+    );
+    let escape_page = doc_dir.join("escape.html");
+    std::fs::write(&escape_page, escape_html).unwrap();
+    let report = web_page::operation(&json!({
+        "action": "inspect",
+        "url": escape_page.to_str().unwrap(),
+        "width": 32,
+        "height": 32
+    }))
+    .unwrap();
+    let pictures = report["pictures"].as_array().unwrap();
+    assert_eq!(pictures.len(), 4, "{pictures:?}");
+    assert_eq!(pictures[0]["decoded"], false, "parent traversal must be blocked: {pictures:?}");
+    assert_eq!(pictures[1]["decoded"], false, "absolute path outside doc dir must be blocked: {pictures:?}");
+    assert_eq!(pictures[2]["decoded"], false, "file:// URL outside doc dir must be blocked: {pictures:?}");
+    assert_eq!(pictures[3]["decoded"], true, "file:// URL inside doc dir must succeed: {pictures:?}");
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("secret.css") && s.contains("Blocked"))),
+        "parent traversal stylesheet must be blocked: {warnings:?}"
+    );
+
+    // 3. Symlink escapes (both file symlink and directory symlink) are rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_bmp, doc_dir.join("escape-file.bmp")).unwrap();
+        symlink(&outside_dir, doc_dir.join("escape-dir")).unwrap();
+        let sym_page = doc_dir.join("symlink.html");
+        std::fs::write(
+            &sym_page,
+            "<!DOCTYPE html><html><body><img src=\"escape-file.bmp\"><img src=\"escape-dir/pixel.bmp\"></body></html>",
+        )
+        .unwrap();
+        let sym_report = web_page::operation(&json!({
+            "action": "inspect",
+            "url": sym_page.to_str().unwrap(),
+            "width": 32,
+            "height": 32
+        }))
+        .unwrap();
+        let sym_pics = sym_report["pictures"].as_array().unwrap();
+        assert_eq!(sym_pics.len(), 2);
+        assert_eq!(sym_pics[0]["decoded"], false, "file symlink escape must be blocked: {sym_pics:?}");
+        assert_eq!(sym_pics[1]["decoded"], false, "dir symlink escape must be blocked: {sym_pics:?}");
+    }
+}
+
+#[test]
+fn resource_limits_are_configurable_across_settings_cli_rpc_and_yolo_uncapped() {
+    let dir = scratch_dir("resource-limits");
+    let page = write_page(&dir);
+    let url = page.to_str().unwrap();
+
+    // 1. Settings registry registers all four operational resource settings with no fixed upper caps.
+    let mut registry = SettingsRegistry::new();
+    for key in [
+        "web_page.max_http_bytes",
+        "web_page.fetch_timeout_ms",
+        "web_page.max_input_bytes",
+        "web_page.max_refreshes",
+    ] {
+        let desc = registry
+            .descriptor(key)
+            .unwrap_or_else(|| panic!("missing setting {key}"));
+        assert!(desc.reader_count > 0, "{key} must be read");
+        assert!(
+            !matches!(
+                desc.upper_bound,
+                disc_library::settings_registry::UpperBound::Artificial { .. }
+            ),
+            "{key} must have no artificial cap"
+        );
+        registry
+            .set_user(key, SettingValue::Int(10_000_000))
+            .unwrap_or_else(|e| panic!("setting {key} to large value failed: {e}"));
+    }
+    assert!(registry.audit().is_empty(), "{:?}", registry.audit());
+
+    // 2. Operations .dzv3 exposes all four resource limit controls.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let fields: Vec<&str> = ops_doc["controls"]["web_page"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for field in [
+        "max_http_bytes:uint",
+        "fetch_timeout_ms:uint",
+        "max_input_bytes:uint",
+        "max_refreshes:uint",
+    ] {
+        assert!(fields.contains(&field), "operations.dzv3 missing {field}");
+    }
+
+    // 3. Local input byte limit, data URL byte limit, and refresh work bound enforce in Standard mode.
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+
+    // Local file exceeding max_input_bytes is refused; raising max_input_bytes succeeds.
+    let small_input_fail = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 16,
+                "height": 16,
+                "max_input_bytes": 16
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(small_input_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&small_input_fail.stderr).contains("input byte limit"),
+        "{}",
+        String::from_utf8_lossy(&small_input_fail.stderr)
+    );
+
+    // Base64 data URL exceeding max_input_bytes is refused before decoding unbounded data.
+    let data_fail = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": "data:text/html;base64,PGJvZHk+MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwPC9ib2R5Pg==",
+                "width": 16,
+                "height": 16,
+                "max_input_bytes": 8
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(data_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&data_fail.stderr).contains("input byte limit"),
+        "{}",
+        String::from_utf8_lossy(&data_fail.stderr)
+    );
+
+    // Refresh count exceeding Standard default (16) is refused; raising max_refreshes succeeds.
+    let refresh_fail = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 8,
+                "height": 8,
+                "refreshes": 17
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(refresh_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refresh_fail.stderr).contains("refresh count"),
+        "{}",
+        String::from_utf8_lossy(&refresh_fail.stderr)
+    );
+
+    let refresh_raised = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 8,
+                "height": 8,
+                "refreshes": 17,
+                "max_refreshes": 20
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refresh_raised.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refresh_raised.stderr)
+    );
+
+    // 4. Persisted studio.json settings + YOLO mode over --serve RPC/MCP lift all limits to uncapped.
+    let port = pick_port();
+    let server = Server::start(&home, port);
+
+    let set_http = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_http_bytes", "value": "1048576"}}),
+    );
+    assert_eq!(set_http["result"]["isError"], false, "{set_http}");
+    let set_timeout = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.fetch_timeout_ms", "value": "25000"}}),
+    );
+    assert_eq!(set_timeout["result"]["isError"], false, "{set_timeout}");
+    let set_input = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_input_bytes", "value": "16"}}),
+    );
+    assert_eq!(set_input["result"]["isError"], false, "{set_input}");
+    let set_refreshes = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_refreshes", "value": "2"}}),
+    );
+    assert_eq!(set_refreshes["result"]["isError"], false, "{set_refreshes}");
+
+    // Standard mode reflects the persisted studio.json limits and enforces them.
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(std_status["isError"], false, "{std_status}");
+    assert_eq!(std_status["structuredContent"]["resource_mode"], "standard");
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_http_bytes"], 1048576);
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["fetch_timeout_ms"], 25000);
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_input_bytes"], 16);
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_refreshes"], 2);
+
+    let blocked_in_std = server.tool_call(
+        "web_page",
+        json!({"action": "render", "url": url, "width": 8, "height": 8, "refreshes": 3}),
+    );
+    assert_eq!(blocked_in_std["isError"], true, "{blocked_in_std}");
+
+    // Switch to YOLO mode: all four effective limits become null (uncapped) and the previously refused render succeeds!
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(yolo_status["isError"], false, "{yolo_status}");
+    assert_eq!(yolo_status["structuredContent"]["resource_mode"], "yolo");
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_http_bytes"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["fetch_timeout_ms"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_input_bytes"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_refreshes"].is_null());
+
+    let allowed_in_yolo = server.tool_call(
+        "web_page",
+        json!({"action": "render", "url": url, "width": 8, "height": 8, "refreshes": 20}),
+    );
+    assert_eq!(allowed_in_yolo["isError"], false, "{allowed_in_yolo}");
+    assert_eq!(allowed_in_yolo["structuredContent"]["refreshes"], 20);
+
+    drop(server);
+}

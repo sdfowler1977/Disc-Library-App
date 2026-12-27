@@ -1839,6 +1839,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "refresh_ms",
                 "transparent",
                 "refreshes",
+                "max_http_bytes",
+                "fetch_timeout_ms",
+                "max_input_bytes",
+                "max_refreshes",
                 "output",
             ];
             for key in fields.keys() {
@@ -5921,6 +5925,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "web_page" => Some("web_page."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -6441,7 +6446,10 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
-        "web_page" => crate::web_page::operation(&x),
+        "web_page" => {
+            sync_memory_budget_settings()?;
+            crate::web_page::operation(&x)
+        }
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

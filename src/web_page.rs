@@ -53,8 +53,26 @@ pub const DEFAULT_HEIGHT: u32 = 720;
 /// The frame rate a page is redrawn at when its source does not say.
 pub const DEFAULT_FPS: u32 = 30;
 
-/// The longest a network fetch waits before the source is refused.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default network fetch timeout in Standard mode when `fetch_timeout_ms` is zero.
+pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 10_000;
+
+/// The default network fetch timeout in Performance mode when `fetch_timeout_ms` is zero.
+pub const PERFORMANCE_FETCH_TIMEOUT_MS: u64 = 60_000;
+
+/// The default HTTP response byte allowance in Standard mode when `max_http_bytes` is zero.
+pub const DEFAULT_MAX_HTTP_BYTES: usize = 64 * 1024 * 1024;
+
+/// The default local/data input byte allowance in Standard mode when `max_input_bytes` is zero.
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The default render refresh-count bound in Standard mode when `max_refreshes` is zero.
+pub const DEFAULT_MAX_REFRESHES: u64 = 16;
+
+/// The default render refresh-count bound in Performance mode when `max_refreshes` is zero.
+pub const PERFORMANCE_MAX_REFRESHES: u64 = 128;
+
+/// The default Standard-mode fetch timeout duration.
+pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS);
 
 /// What this renderer carries, so a page author and an operator can read the
 /// same list the renderer enforces.
@@ -105,6 +123,14 @@ pub struct WebPageRequest {
     pub refresh_ms: u64,
     /// Whether the layer is drawn over what is already behind it.
     pub transparent: bool,
+    /// Maximum HTTP response body bytes (0 follows the active resource mode; YOLO is uncapped).
+    pub max_http_bytes: u64,
+    /// Maximum network fetch timeout in milliseconds (0 follows the active resource mode; YOLO is uncapped).
+    pub fetch_timeout_ms: u64,
+    /// Maximum local file or data URL input bytes (0 follows the active resource mode; YOLO is uncapped).
+    pub max_input_bytes: u64,
+    /// Maximum refresh passes per render call (0 follows the active resource mode; YOLO is uncapped).
+    pub max_refreshes: u64,
 }
 
 impl Default for WebPageRequest {
@@ -117,6 +143,103 @@ impl Default for WebPageRequest {
             css: String::new(),
             refresh_ms: 0,
             transparent: true,
+            max_http_bytes: 0,
+            fetch_timeout_ms: 0,
+            max_input_bytes: 0,
+            max_refreshes: 0,
+        }
+    }
+}
+
+/// Active effective resource limits resolved from the request/settings and the
+/// active `memory_budget` resource mode. Every limit is `None` (uncapped) in
+/// YOLO mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveResourceLimits {
+    pub mode: crate::memory_budget::ResourceMode,
+    pub max_http_bytes: Option<usize>,
+    pub fetch_timeout: Option<Duration>,
+    pub max_input_bytes: Option<usize>,
+    pub max_refreshes: Option<u64>,
+}
+
+/// Resolve the active HTTP body limit, fetch timeout, local/data input byte
+/// limit, and render refresh-count bound against the active resource mode.
+/// Standard applies proportional defaults unless configured, Performance
+/// raises automatic limits to the usable host workspace, and YOLO lifts all
+/// software caps (`None`).
+pub fn effective_resource_limits(
+    request: &WebPageRequest,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> EffectiveResourceLimits {
+    use crate::memory_budget::ResourceMode;
+    match policy.mode {
+        ResourceMode::Yolo => EffectiveResourceLimits {
+            mode: ResourceMode::Yolo,
+            max_http_bytes: None,
+            fetch_timeout: None,
+            max_input_bytes: None,
+            max_refreshes: None,
+        },
+        ResourceMode::Standard => {
+            let workspace = workspace_for_policy(policy);
+            let max_http_bytes = if request.max_http_bytes > 0 {
+                usize::try_from(request.max_http_bytes).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_HTTP_BYTES.min(workspace)
+            };
+            let fetch_timeout_ms = if request.fetch_timeout_ms > 0 {
+                request.fetch_timeout_ms
+            } else {
+                DEFAULT_FETCH_TIMEOUT_MS
+            };
+            let max_input_bytes = if request.max_input_bytes > 0 {
+                usize::try_from(request.max_input_bytes).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_INPUT_BYTES.min(workspace)
+            };
+            let max_refreshes = if request.max_refreshes > 0 {
+                request.max_refreshes
+            } else {
+                DEFAULT_MAX_REFRESHES
+            };
+            EffectiveResourceLimits {
+                mode: ResourceMode::Standard,
+                max_http_bytes: Some(max_http_bytes),
+                fetch_timeout: Some(Duration::from_millis(fetch_timeout_ms)),
+                max_input_bytes: Some(max_input_bytes),
+                max_refreshes: Some(max_refreshes),
+            }
+        }
+        ResourceMode::Performance => {
+            let workspace = workspace_for_policy(policy);
+            let max_http_bytes = if request.max_http_bytes > 0 {
+                usize::try_from(request.max_http_bytes).unwrap_or(usize::MAX)
+            } else {
+                workspace
+            };
+            let fetch_timeout_ms = if request.fetch_timeout_ms > 0 {
+                request.fetch_timeout_ms
+            } else {
+                PERFORMANCE_FETCH_TIMEOUT_MS
+            };
+            let max_input_bytes = if request.max_input_bytes > 0 {
+                usize::try_from(request.max_input_bytes).unwrap_or(usize::MAX)
+            } else {
+                workspace
+            };
+            let max_refreshes = if request.max_refreshes > 0 {
+                request.max_refreshes
+            } else {
+                PERFORMANCE_MAX_REFRESHES
+            };
+            EffectiveResourceLimits {
+                mode: ResourceMode::Performance,
+                max_http_bytes: Some(max_http_bytes),
+                fetch_timeout: Some(Duration::from_millis(fetch_timeout_ms)),
+                max_input_bytes: Some(max_input_bytes),
+                max_refreshes: Some(max_refreshes),
+            }
         }
     }
 }
@@ -146,6 +269,10 @@ impl WebPageRequest {
         request.height = positive_u32(object, "height", DEFAULT_HEIGHT)?;
         request.fps = positive_u32(object, "fps", DEFAULT_FPS)?;
         request.refresh_ms = optional_u64(object, "refresh_ms", 0)?;
+        request.max_http_bytes = optional_u64(object, "max_http_bytes", 0)?;
+        request.fetch_timeout_ms = optional_u64(object, "fetch_timeout_ms", 0)?;
+        request.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
+        request.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -199,6 +326,10 @@ pub fn scene_source_request(
             ("web_page.refresh_ms", "refresh_ms"),
             ("web_page.css", "css"),
             ("web_page.transparent", "transparent"),
+            ("web_page.max_http_bytes", "max_http_bytes"),
+            ("web_page.fetch_timeout_ms", "fetch_timeout_ms"),
+            ("web_page.max_input_bytes", "max_input_bytes"),
+            ("web_page.max_refreshes", "max_refreshes"),
         ] {
             if object.contains_key(field) {
                 continue;
@@ -2289,16 +2420,24 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-// The transport retains its existing response safety limit. Image memory
-// follows the active host policy and the exact scanline geometry.
-const RESOURCE_BYTES: usize = 64 * 1024 * 1024;
-fn image_workspace() -> usize {
-    let policy = crate::memory_budget::shared_system_policy();
+fn workspace_for_policy(policy: &crate::memory_budget::BudgetPolicy) -> usize {
+    if policy.mode.is_yolo() {
+        return usize::MAX;
+    }
     let available = policy.capacity.system_available;
-    let limit = if available == 0 { policy.system_ceiling() } else {
-        policy.system_ceiling().min(available.saturating_sub(policy.effective_reserve()))
+    let limit = if available == 0 {
+        policy.system_ceiling()
+    } else {
+        policy
+            .system_ceiling()
+            .min(available.saturating_sub(policy.effective_reserve()))
     };
     usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+fn image_workspace() -> usize {
+    let policy = crate::memory_budget::shared_system_policy();
+    workspace_for_policy(&policy)
 }
 
 fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
@@ -2843,58 +2982,282 @@ pub fn resolve_reference(base: &str, reference: &str) -> String {
     if network::remote(base) {
         return crate::stream_ingest::resolve_url(base, reference).unwrap_or_default();
     }
-    if reference.starts_with('/') {
+    let is_windows_drive = reference.as_bytes().len() >= 2
+        && reference.as_bytes()[0].is_ascii_alphabetic()
+        && reference.as_bytes()[1] == b':';
+    if reference.starts_with('/') || reference.starts_with('\\') || is_windows_drive {
         return match base.find("://") {
-            Some(scheme_end) => {
+            Some(scheme_end) if reference.starts_with('/') => {
                 let rest = &base[scheme_end + 3..];
-                let end = rest.find('/').map(|stop| scheme_end + 3 + stop).unwrap_or(base.len());
+                let end = rest
+                    .find('/')
+                    .map(|stop| scheme_end + 3 + stop)
+                    .unwrap_or(base.len());
                 format!("{}{reference}", &base[..end])
             }
-            None => reference.to_string(),
+            _ => reference.to_string(),
         };
     }
     if base.is_empty() {
         return reference.to_string();
     }
-    let base = base.trim_end_matches('/');
-    let parent = match base.rfind('/') {
-        Some(separator) => &base[..separator],
+    let trimmed_base = base.trim_end_matches(['/', '\\']);
+    let parent = match trimmed_base.rfind(['/', '\\']) {
+        Some(separator) => &trimmed_base[..separator],
         None => "",
     };
-    format!("{parent}/{reference}")
+    if parent.is_empty() {
+        reference.to_string()
+    } else {
+        format!("{parent}/{reference}")
+    }
 }
 
-/// Read the bytes one document, picture or sound names. A local path, a
-/// `file://` URL and an `http(s)://` URL all reach the same reader.
-fn child_resource(base: &str, url: &str) -> R<Vec<u8>> {
-    if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
-        if network::remote(base.trim()) {
-            use crate::stream_ingest::ParsedUrl;
-            if !network::remote(url) || !ParsedUrl::parse(base)?.origin().eq_ignore_ascii_case(&ParsedUrl::parse(url)?.origin()) {
-                return Err("Blocked local or cross-origin page resource".into());
+fn percent_decode_local_path(raw: &str) -> R<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Invalid percent-encoding in file URL".into());
             }
-        } else if base.trim().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
-            return Err("Inline pages require inline resources".into());
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("Invalid percent-encoding in file URL".into());
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err("File URL contains forbidden control character".into());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] < 0x20 || bytes[i] == 0x7f {
+                return Err("File URL contains forbidden control character".into());
+            }
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    load_resource(url)
+    String::from_utf8(out).map_err(|_| "File URL path is not valid UTF-8".to_string())
+}
+
+fn parse_local_path(url: &str) -> R<Option<PathBuf>> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("A web page source needs a url".to_string());
+    }
+    if network::remote(trimmed)
+        || trimmed
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("Local page resource path contains control characters".to_string());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &trimmed[7..];
+        let rest = rest.split('#').next().unwrap_or("");
+        let rest = rest.split('?').next().unwrap_or("");
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else if rest
+            .get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case("localhost/"))
+        {
+            &rest[9..]
+        } else {
+            return Err(
+                "Blocked local page resource: file URL must name an absolute local path".into(),
+            );
+        };
+        let decoded = percent_decode_local_path(path_part)?;
+        if decoded.is_empty() || decoded == "/" {
+            return Err("A file URL names no path".to_string());
+        }
+        #[cfg(windows)]
+        let decoded = {
+            let b = decoded.as_bytes();
+            if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                decoded[1..].to_string()
+            } else {
+                decoded
+            }
+        };
+        return Ok(Some(PathBuf::from(decoded)));
+    }
+    Ok(Some(PathBuf::from(trimmed)))
+}
+
+fn has_parent_traversal(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+}
+
+fn resolve_confined_local_child(base: &str, url: &str) -> R<PathBuf> {
+    let base_path = parse_local_path(base)?
+        .ok_or_else(|| "Expected a local document base".to_string())?;
+    let canonical_base = std::fs::canonicalize(&base_path).map_err(|error| {
+        format!(
+            "resolving local document {}: {error}",
+            base_path.display()
+        )
+    })?;
+    let doc_dir = canonical_base
+        .parent()
+        .ok_or_else(|| "Local document has no parent directory".to_string())?;
+    let target_path = parse_local_path(url)?
+        .ok_or_else(|| "Expected a local child resource".to_string())?;
+    if has_parent_traversal(&target_path) {
+        return Err(
+            "Blocked local page resource: parent directory traversal is not permitted".into(),
+        );
+    }
+    let candidate = if target_path.is_absolute() {
+        target_path
+    } else {
+        doc_dir.join(&target_path)
+    };
+    let canonical_target = match std::fs::canonicalize(&candidate) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(
+                    "Blocked local page resource: symlink escapes the document directory".into(),
+                );
+            }
+            if !candidate.starts_with(doc_dir) {
+                return Err(
+                    "Blocked local page resource outside the document directory".into(),
+                );
+            }
+            return Err(format!("reading {}: {error}", candidate.display()));
+        }
+    };
+    if !canonical_target.starts_with(doc_dir) {
+        return Err("Blocked local page resource outside the document directory".into());
+    }
+    let metadata = std::fs::metadata(&canonical_target)
+        .map_err(|error| format!("reading {}: {error}", canonical_target.display()))?;
+    if !metadata.is_file() {
+        return Err("Blocked local page resource: target is not a regular file".into());
+    }
+    Ok(canonical_target)
+}
+
+fn read_local_file_bounded(path: &Path, max_bytes: Option<usize>) -> R<Vec<u8>> {
+    use std::io::Read;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    if let Some(limit) = max_bytes {
+        if metadata.len() > limit as u64 {
+            return Err(format!(
+                "Local page resource {} ({} bytes) exceeds the active input byte limit ({limit} bytes); raise web_page.max_input_bytes or switch to Performance or YOLO mode",
+                path.display(),
+                metadata.len()
+            ));
+        }
+        let mut out = Vec::new();
+        let take_limit = (limit as u64).saturating_add(1);
+        file.take(take_limit)
+            .read_to_end(&mut out)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        if out.len() > limit {
+            return Err(format!(
+                "Local page resource {} exceeds the active input byte limit ({limit} bytes); raise web_page.max_input_bytes or switch to Performance or YOLO mode",
+                path.display()
+            ));
+        }
+        Ok(out)
+    } else {
+        let mut out = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut out)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        Ok(out)
+    }
+}
+
+/// Read the bytes one document, picture or sound names. Remote documents are
+/// confined to their origin, inline documents allow only inline data URLs, and
+/// local documents confine local child resources to the document's directory.
+#[cfg(test)]
+fn child_resource(base: &str, url: &str) -> R<Vec<u8>> {
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = effective_resource_limits(&WebPageRequest::default(), &policy);
+    child_resource_with_limits(base, url, &limits)
+}
+
+fn child_resource_with_limits(
+    base: &str,
+    url: &str,
+    limits: &EffectiveResourceLimits,
+) -> R<Vec<u8>> {
+    let trimmed_url = url.trim();
+    if trimmed_url
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    {
+        return load_resource_with_limits(trimmed_url, limits);
+    }
+    let trimmed_base = base.trim();
+    if network::remote(trimmed_base) {
+        use crate::stream_ingest::ParsedUrl;
+        if !network::remote(trimmed_url)
+            || !ParsedUrl::parse(trimmed_base)?
+                .origin()
+                .eq_ignore_ascii_case(&ParsedUrl::parse(trimmed_url)?.origin())
+        {
+            return Err("Blocked local or cross-origin page resource".into());
+        }
+        return load_resource_with_limits(trimmed_url, limits);
+    }
+    if trimmed_base
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+    {
+        return Err("Inline pages require inline resources".into());
+    }
+    if network::remote(trimmed_url) {
+        return load_resource_with_limits(trimmed_url, limits);
+    }
+    let confined = resolve_confined_local_child(trimmed_base, trimmed_url)?;
+    read_local_file_bounded(&confined, limits.max_input_bytes)
 }
 
 pub fn load_resource(url: &str) -> R<Vec<u8>> {
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = effective_resource_limits(&WebPageRequest::default(), &policy);
+    load_resource_with_limits(url, &limits)
+}
+
+pub fn load_resource_with_limits(url: &str, limits: &EffectiveResourceLimits) -> R<Vec<u8>> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("A web page source needs a url".to_string());
     }
     let lowered = trimmed.to_ascii_lowercase();
     if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        return network::fetch(trimmed);
-    }
-    if let Some(path) = trimmed.strip_prefix("file://") {
-        let path = path.strip_prefix("localhost").unwrap_or(path);
-        if path.is_empty() {
-            return Err("A file URL names no path".to_string());
-        }
-        return std::fs::read(path).map_err(|error| format!("reading {path}: {error}"));
+        return network::fetch(trimmed, limits.max_http_bytes, limits.fetch_timeout);
     }
     if lowered.starts_with("data:") {
         let (_, body) = trimmed.split_once(',').ok_or_else(|| {
@@ -2902,16 +3265,24 @@ pub fn load_resource(url: &str) -> R<Vec<u8>> {
         })?;
         let header = &trimmed[..trimmed.len() - body.len() - 1];
         if header.to_ascii_lowercase().contains(";base64") {
-            return decode_base64(body).ok_or_else(|| {
-                "A data URL holds bytes this renderer cannot read".to_string()
-            });
+            return decode_base64_bounded(body, limits.max_input_bytes);
+        }
+        if let Some(limit) = limits.max_input_bytes {
+            if body.len() > limit {
+                return Err(format!(
+                    "Data URL ({} bytes) exceeds the active input byte limit ({limit} bytes); raise web_page.max_input_bytes or switch to Performance or YOLO mode",
+                    body.len()
+                ));
+            }
         }
         return Ok(body.as_bytes().to_vec());
     }
-    std::fs::read(trimmed).map_err(|error| format!("reading {trimmed}: {error}"))
+    let path = parse_local_path(trimmed)?
+        .ok_or_else(|| "A web page source needs a valid path or URL".to_string())?;
+    read_local_file_bounded(&path, limits.max_input_bytes)
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+fn decode_base64_bounded(text: &str, max_bytes: Option<usize>) -> R<Vec<u8>> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut accumulator = 0u32;
     let mut held = 0u32;
@@ -2920,15 +3291,26 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
         if character == b'=' {
             break;
         }
-        let value = ALPHABET.iter().position(|entry| *entry == character)? as u32;
+        let value = ALPHABET
+            .iter()
+            .position(|entry| *entry == character)
+            .ok_or_else(|| "A data URL holds bytes this renderer cannot read".to_string())?
+            as u32;
         accumulator = (accumulator << 6) | value;
         held += 6;
         if held >= 8 {
             held -= 8;
+            if let Some(limit) = max_bytes {
+                if out.len() >= limit {
+                    return Err(format!(
+                        "Data URL exceeds the active input byte limit ({limit} bytes); raise web_page.max_input_bytes or switch to Performance or YOLO mode"
+                    ));
+                }
+            }
             out.push(((accumulator >> held) & 0xff) as u8);
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The sound one `audio` or `video` element names, decoded to the samples the
@@ -3814,6 +4196,16 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
     if refreshes == 0 {
         return Err("The web page refresh count must be positive".into());
     }
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = effective_resource_limits(request, &policy);
+    if let Some(max_refreshes) = limits.max_refreshes {
+        if refreshes > max_refreshes {
+            return Err(format!(
+                "The web page refresh count {refreshes} exceeds the active {} limit ({max_refreshes}); raise web_page.max_refreshes or switch to Performance or YOLO mode",
+                policy.mode.label()
+            ));
+        }
+    }
     let mut warnings = Vec::new();
     let mut last_bytes: Option<Vec<u8>> = None;
     let mut changes = 0usize;
@@ -3821,11 +4213,11 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
     let mut page = None;
     for _ in 0..refreshes {
         reads += 1;
-        let bytes = load_resource(&request.url)?;
+        let bytes = load_resource_with_limits(&request.url, &limits)?;
         if last_bytes.as_ref().is_some_and(|held| *held != bytes) {
             changes += 1;
         }
-        let drawn = draw_page(request, &bytes, &mut warnings)?;
+        let drawn = draw_page(request, &bytes, &limits, &mut warnings)?;
         last_bytes = Some(bytes);
         page = Some(drawn);
     }
@@ -3839,6 +4231,7 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
 fn draw_page(
     request: &WebPageRequest,
     bytes: &[u8],
+    limits: &EffectiveResourceLimits,
     warnings: &mut Vec<String>,
 ) -> R<RenderedPage> {
     let width = request.width;
@@ -3895,7 +4288,7 @@ fn draw_page(
     let mut stylesheets = document.stylesheets.clone();
     for href in document.stylesheet_hrefs.clone() {
         let resolved = resolve_reference(&request.url, &href);
-        match child_resource(&request.url, &resolved) {
+        match child_resource_with_limits(&request.url, &resolved, limits) {
             Ok(sheet) => stylesheets.push(String::from_utf8_lossy(&sheet).to_string()),
             Err(error) => warnings.push(format!("the stylesheet {resolved} was not read: {error}")),
         }
@@ -3939,7 +4332,9 @@ fn draw_page(
     }
     for (source, element, is_media) in wanted {
         if is_media {
-            match child_resource(&request.url, &source).and_then(|bytes| decode_audio(&source, bytes)) {
+            match child_resource_with_limits(&request.url, &source, limits)
+                .and_then(|bytes| decode_audio(&source, bytes))
+            {
                 Ok(decoded) => {
                     media_reports.push(MediaReport {
                         source: source.clone(),
@@ -3965,7 +4360,9 @@ fn draw_page(
             }
             continue;
         }
-        match child_resource(&request.url, &source).and_then(|bytes| picture_with_budget(&bytes, available)) {
+        match child_resource_with_limits(&request.url, &source, limits)
+            .and_then(|bytes| picture_with_budget(&bytes, available))
+        {
             Ok(picture) => {
                 available -= picture.pixels.len() * std::mem::size_of::<Rgba>();
                 let picture = Rc::new(picture);
@@ -4159,16 +4556,33 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
 /// The report the operation returns before it draws anything: what the source
 /// is, what it carries and what it does not.
 pub fn status() -> Value {
+    status_for_request(&WebPageRequest::default())
+}
+
+fn status_for_request(request: &WebPageRequest) -> Value {
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = effective_resource_limits(request, &policy);
     json!({
         "format": DOCUMENT_FORMAT,
         "operation": OPERATION,
         "source_kind": SOURCE_KIND,
+        "resource_mode": limits.mode.key(),
         "defaults": {
             "width": DEFAULT_WIDTH,
             "height": DEFAULT_HEIGHT,
             "fps": DEFAULT_FPS,
             "refresh_ms": 0,
             "transparent": true,
+            "max_http_bytes": 0,
+            "fetch_timeout_ms": 0,
+            "max_input_bytes": 0,
+            "max_refreshes": 0,
+        },
+        "effective_limits": {
+            "max_http_bytes": limits.max_http_bytes.map(|v| v as u64),
+            "fetch_timeout_ms": limits.fetch_timeout.map(|d| d.as_millis() as u64),
+            "max_input_bytes": limits.max_input_bytes.map(|v| v as u64),
+            "max_refreshes": limits.max_refreshes,
         },
         "supported": SUPPORTED,
         "unsupported": UNSUPPORTED,
@@ -4191,7 +4605,14 @@ pub fn operation(value: &Value) -> R<Value> {
         }
     };
     match action {
-        "status" => Ok(status()),
+        "status" => {
+            let mut req = WebPageRequest::default();
+            req.max_http_bytes = optional_u64(object, "max_http_bytes", 0)?;
+            req.fetch_timeout_ms = optional_u64(object, "fetch_timeout_ms", 0)?;
+            req.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
+            req.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
+            Ok(status_for_request(&req))
+        }
         "inspect" => {
             let request = WebPageRequest::from_value(value)?;
             let page = render(&request)?;
@@ -4448,5 +4869,147 @@ mod tests {
         for url in ["http://127.0.0.1","http://[::1]","http://[::ffff:127.0.0.1]","https://169.254.169.254","http://10.1.2.3"] {
             assert!(load_resource(url).unwrap_err().contains("public network"));
         }
+    }
+
+    #[test]
+    fn local_page_resources_are_confined_to_document_directory() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "dl-web-page-local-isolation-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let doc_dir = root.join("doc");
+        let sub_dir = doc_dir.join("assets");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let page = doc_dir.join("index.html");
+        let inside = doc_dir.join("inside.css");
+        let nested = sub_dir.join("nested.css");
+        let secret = outside_dir.join("secret.css");
+        std::fs::write(&page, "<html><body></body></html>").unwrap();
+        std::fs::write(&inside, "body { color: green; }").unwrap();
+        std::fs::write(&nested, "body { color: blue; }").unwrap();
+        std::fs::write(&secret, "body { color: red; }").unwrap();
+
+        let base = page.to_str().unwrap();
+        // Same-directory and subdirectory resources succeed.
+        assert_eq!(
+            child_resource(base, &resolve_reference(base, "inside.css")).unwrap(),
+            b"body { color: green; }"
+        );
+        assert_eq!(
+            child_resource(base, &resolve_reference(base, "assets/nested.css")).unwrap(),
+            b"body { color: blue; }"
+        );
+        let inside_file_url = format!("file://{}", inside.display());
+        assert_eq!(
+            child_resource(base, &inside_file_url).unwrap(),
+            b"body { color: green; }"
+        );
+
+        // Parent traversal, encoded traversal, absolute outside path, and outside file:// URL are refused.
+        for blocked in [
+            resolve_reference(base, "../outside/secret.css"),
+            resolve_reference(base, "assets/../../outside/secret.css"),
+            "../outside/secret.css".to_string(),
+            secret.display().to_string(),
+            format!("file://{}", secret.display()),
+            format!("file://localhost{}", secret.display()),
+            format!("file://{}/%2e%2e/outside/secret.css", doc_dir.display()),
+        ] {
+            let err = child_resource(base, &blocked)
+                .expect_err(&format!("expected outside local resource to fail: {blocked}"));
+            assert!(
+                err.contains("Blocked local page resource"),
+                "unexpected error for {blocked}: {err}"
+            );
+        }
+
+        // Symlink escapes (both file symlink and directory symlink) are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let file_escape = doc_dir.join("link-secret.css");
+            symlink(&secret, &file_escape).unwrap();
+            let dir_escape = doc_dir.join("link-outside");
+            symlink(&outside_dir, &dir_escape).unwrap();
+            for blocked in [
+                resolve_reference(base, "link-secret.css"),
+                resolve_reference(base, "link-outside/secret.css"),
+                format!("file://{}", file_escape.display()),
+            ] {
+                let err = child_resource(base, &blocked)
+                    .expect_err(&format!("expected symlink escape to fail: {blocked}"));
+                assert!(
+                    err.contains("Blocked local page resource"),
+                    "unexpected symlink escape error for {blocked}: {err}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resource_limits_follow_mode_and_yolo_is_uncapped() {
+        use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+        let cap = MemoryCapacity {
+            system_total: 32 * 1024 * 1024 * 1024,
+            system_available: 24 * 1024 * 1024 * 1024,
+            accelerator_total: 0,
+            accelerator_available: 0,
+            unified: false,
+        };
+        let defaults = WebPageRequest::default();
+
+        let std_limits =
+            effective_resource_limits(&defaults, &BudgetPolicy::new(ResourceMode::Standard, cap));
+        assert_eq!(std_limits.max_http_bytes, Some(DEFAULT_MAX_HTTP_BYTES));
+        assert_eq!(
+            std_limits.fetch_timeout,
+            Some(Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS))
+        );
+        assert_eq!(std_limits.max_input_bytes, Some(DEFAULT_MAX_INPUT_BYTES));
+        assert_eq!(std_limits.max_refreshes, Some(DEFAULT_MAX_REFRESHES));
+
+        let perf_limits = effective_resource_limits(
+            &defaults,
+            &BudgetPolicy::new(ResourceMode::Performance, cap),
+        );
+        assert!(perf_limits.max_http_bytes.unwrap() > std_limits.max_http_bytes.unwrap());
+        assert_eq!(
+            perf_limits.fetch_timeout,
+            Some(Duration::from_millis(PERFORMANCE_FETCH_TIMEOUT_MS))
+        );
+        assert!(perf_limits.max_input_bytes.unwrap() > std_limits.max_input_bytes.unwrap());
+        assert_eq!(perf_limits.max_refreshes, Some(PERFORMANCE_MAX_REFRESHES));
+
+        // Explicit runtime configuration overrides Standard/Performance auto defaults without an upper cap.
+        let custom = WebPageRequest {
+            max_http_bytes: 512 * 1024 * 1024,
+            fetch_timeout_ms: 120_000,
+            max_input_bytes: 256,
+            max_refreshes: 500,
+            ..Default::default()
+        };
+        let custom_std =
+            effective_resource_limits(&custom, &BudgetPolicy::new(ResourceMode::Standard, cap));
+        assert_eq!(custom_std.max_http_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(custom_std.fetch_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(custom_std.max_input_bytes, Some(256));
+        assert_eq!(custom_std.max_refreshes, Some(500));
+
+        // YOLO mode lifts all four software limits to uncapped (None).
+        let yolo_limits =
+            effective_resource_limits(&custom, &BudgetPolicy::new(ResourceMode::Yolo, cap));
+        assert_eq!(yolo_limits.max_http_bytes, None);
+        assert_eq!(yolo_limits.fetch_timeout, None);
+        assert_eq!(yolo_limits.max_input_bytes, None);
+        assert_eq!(yolo_limits.max_refreshes, None);
     }
 }

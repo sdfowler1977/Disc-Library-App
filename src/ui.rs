@@ -146,6 +146,7 @@ struct App {
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
+    cs_web_page_url_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -266,6 +267,7 @@ impl App {
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
@@ -372,6 +374,7 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
+            cs_web_page_url_buf,
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,
@@ -3187,6 +3190,85 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn capture_studio_gui_configures_live_web_page_source() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
+        let page = data.path.join("overlay.html");
+        fs::write(
+            &page,
+            "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+        )
+        .unwrap();
+        let page_url = page.display().to_string();
+
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.capture_details = true;
+        app.draw(&mut canvas);
+        let url_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "capedit:cs_web_page_url")
+            .expect("Capture Studio web_page_url control rendered");
+        let apply_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "cs_web_page_apply")
+            .expect("Capture Studio web_page apply control rendered");
+        for hit in [url_hit, apply_hit] {
+            assert!(
+                hit.w >= 24 && hit.h >= 24 && hit.x >= 0 && hit.y >= 0 && hit.x + hit.w <= 1200 && hit.y + hit.h <= 750,
+                "invalid hit geometry for {:?}: ({},{},{}x{})",
+                hit.action,
+                hit.x,
+                hit.y,
+                hit.w,
+                hit.h
+            );
+            for other in &app.hits {
+                if other.action == hit.action {
+                    continue;
+                }
+                let overlap = hit.x < other.x + other.w
+                    && other.x < hit.x + hit.w
+                    && hit.y < other.y + other.h
+                    && other.y < hit.y + hit.h;
+                assert!(
+                    !overlap,
+                    "hit {:?} overlaps {:?}",
+                    hit.action,
+                    other.action
+                );
+            }
+        }
+
+        app.action("capedit:cs_web_page_url").unwrap();
+        app.input(&page_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(app.capture_studio.web_page_url(), page_url);
+
+        let (_, _, layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            layers.iter().any(|(_, id, visible)| id == &page_url && *visible),
+            "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
+        );
+
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
+        assert_eq!(
+            relaunched.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(relaunched.capture_studio.web_page_url(), page_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page_url);
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {

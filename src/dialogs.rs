@@ -1472,6 +1472,23 @@ impl App {
             return;
         }
         if self.page == Page::Capture && self.capture.is_none() {
+            if self.cap_editing == "cs_web_page_url" {
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        self.cs_web_page_url_buf.pop();
+                        continue;
+                    }
+                    if ch == '\r' || ch == '\n' {
+                        let _ = self.action("cs_web_page_apply");
+                        continue;
+                    }
+                    if ch.is_control() {
+                        continue;
+                    }
+                    self.cs_web_page_url_buf.push(ch);
+                }
+                return;
+            }
             // The Capture Studio's two text controls carry digits with no artificial
             // digit cap and write each parsed value straight through to the widget
             // state, the live capture engine settings, and the persisted store.
@@ -1978,6 +1995,7 @@ impl App {
                             pad.sync_playbooks(&self.mcp.studio_playbooks());
                             self.cs_frame_rate_buf = studio.frame_rate().to_string();
                             self.cs_bitrate_buf = studio.bitrate_kbps().to_string();
+                            self.cs_web_page_url_buf = studio.web_page_url().to_owned();
                             self.pad_clip_window_buf = pad.clip_window_seconds().to_string();
                             self.capture_studio = studio;
                             self.stream_deck = pad;
@@ -2689,6 +2707,17 @@ impl App {
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
+            "cs_web_page_apply" => {
+                let url = self.cs_web_page_url_buf.trim().to_owned();
+                match self.capture_studio.configure_web_page(&url, None) {
+                    Ok(_) => {
+                        self.cs_web_page_url_buf = self.capture_studio.web_page_url().to_owned();
+                        self.sync_selected_widget_source();
+                        self.status = format!("Web page source set: {}", self.cs_web_page_url_buf);
+                    }
+                    Err(e) => self.status = format!("Web page source error: {e}"),
+                }
+            }
             "cs_rescan" => {
                 self.cap_sources = crate::capture::list_sources();
                 let mut discovered: Vec<crate::capture_studio_widgets::SourceEntry> = self
@@ -2706,6 +2735,12 @@ impl App {
                     discovered.push(crate::capture_studio_widgets::SourceEntry {
                         kind: crate::capture_studio_widgets::SourceKind::Color,
                         name: "Color".into(),
+                    });
+                }
+                if !discovered.iter().any(|s| s.kind == crate::capture_studio_widgets::SourceKind::WebPage) {
+                    discovered.push(crate::capture_studio_widgets::SourceEntry {
+                        kind: crate::capture_studio_widgets::SourceKind::WebPage,
+                        name: "Web Page".into(),
                     });
                 }
                 match self.capture_studio.rescan_sources(discovered) {
@@ -3499,9 +3534,14 @@ impl App {
         if let Some(pos) = self.cap_sources.iter().position(|s| s.label == src.name) {
             self.cap_idx = pos;
         }
-        let _ = self
-            .mcp
-            .studio_select_widget_source(src.kind.label(), &src.name);
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        let _ = self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        );
         self.persist_capture_studio_widgets();
         self.status = format!("Capture source: {}.", src.name);
     }
@@ -3619,8 +3659,14 @@ impl App {
         }
         self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
         let src = self.capture_studio.selected_source().clone();
-        self.mcp
-            .studio_select_widget_source(src.kind.label(), &src.name)?;
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        )?;
         self.start_real_engine_capture(
             crate::screen_capture::engine::EngineMode::Studio,
             "Studio",
@@ -3707,10 +3753,14 @@ impl App {
             return;
         }
         let src = self.capture_studio.selected_source().clone();
-        if let Err(e) = self
-            .mcp
-            .studio_select_widget_source(src.kind.label(), &src.name)
-        {
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        if let Err(e) = self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        ) {
             self.status = format!("Stream error: {e}");
             return;
         }
