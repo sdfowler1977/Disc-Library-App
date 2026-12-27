@@ -759,8 +759,8 @@ fn open_with_cdsp(path: &Path, cdsp_dll: &Path) -> Result<Library, String> {
 }
 
 /// Discover or validate cached QNN provider and CDSP transport paths outside
-/// `HtpSessionLock` and `StdoutSilence` so registry/SetupAPI enumeration never
-/// extends the cross-process HTP mutex critical section.
+/// `NpuSessionLock` and `StdoutSilence` so registry/SetupAPI enumeration never
+/// extends the cross-process NPU mutex critical section.
 #[cfg(windows)]
 pub(super) fn prepare() -> Result<PreparedProvider, String> {
     let user_repo_store = registry_key_stamp(HKCU, USER_REPOSITORY_PACKAGES_KEY);
@@ -842,7 +842,7 @@ fn prepare_uncached(
 }
 
 /// Load the prepared QNN execution provider DLL inside an active
-/// `HtpSessionLock` + `StdoutSilence` guard.
+/// `NpuSessionLock` + `StdoutSilence` guard.
 #[cfg(windows)]
 pub(super) fn load_prepared(prepared: &PreparedProvider) -> Result<Library, String> {
     let _stdout_silence = super::StdoutSilence::enter();
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    #[ignore = "inspects live Windows QNN WinML package discovery without acquiring HTP device"]
+    #[ignore = "inspects live Windows QNN WinML package discovery without acquiring NPU device"]
     fn live_windows_discovers_newest_winml_qnn_package_and_provider_version() {
         let prepared = prepare().expect("prepare failed");
         let PreparedProvider::Discovered {
@@ -985,7 +985,7 @@ mod tests {
             }
         }
         let winner = super::super::npu_provider::negotiate(&cands, count)
-            .expect("no compatible HTP provider negotiated");
+            .expect("no compatible NPU provider negotiated");
         let v = cands.iter().find(|c| c.index == winner).unwrap().header.versions;
         eprintln!(
             "[LIVE WINML QNN LOADED] path={} core={}.{}.{} backend={}.{}.{} (providers={count})",
