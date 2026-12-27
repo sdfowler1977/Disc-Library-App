@@ -56,16 +56,11 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
-// ---------------------------------------------------------------------------
-
-#[path = "recording_camera.rs"]
-mod recording_camera;
-use recording_camera::{live_vcam_slot, LiveVcamState};
-pub(crate) use recording_camera::publish_live_recorder_vcam_frame;
+mod camera;
+use camera::{live_vcam_slot, LiveVcamState};
+pub(crate) use camera::publish_live_recorder_vcam_frame;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -715,7 +710,8 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+                let (compressed, _receipt) =
+                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,

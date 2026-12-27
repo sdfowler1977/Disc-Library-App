@@ -228,7 +228,25 @@ fn both_declarations_carry_the_five_positional_slots() {
             catalog.get("catalog").and_then(|v| v.as_str()),
             Some("slot_catalog.widget")
         );
-        assert_eq!(catalog.get("schema_version").and_then(|v| v.as_u64()), Some(2));
+        assert!(
+            catalog.get("schema_version").is_none(),
+            "{widget} active neutral declaration must not carry numbered schema_version"
+        );
+        assert!(
+            document
+                .get("host_contract")
+                .and_then(|h| h.get("host_version"))
+                .is_none(),
+            "{widget} active neutral declaration must not carry versioned host_version"
+        );
+        assert_eq!(
+            document.get("format").and_then(|v| v.as_str()),
+            Some(capture_studio_widgets::WIDGET_FORMAT)
+        );
+        let low = source.to_ascii_lowercase();
+        assert!(!low.contains("dazzle"), "{widget} active source must not carry branded format tokens");
+        assert!(!low.contains("component.v3"), "{widget} active source must not carry numbered component.v3 tokens");
+        assert!(!low.contains("stream-deck"), "{widget} active source must not carry stream-deck identifier");
         // The host contract binds the catalog's five slots, in order.
         let bound: Vec<String> = catalog
             .get("slots")
@@ -1248,14 +1266,14 @@ fn the_product_modes_parse_and_label() {
 #[test]
 fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
-    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
+    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.macro-pad");
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
         "design/widgets/widget.disc-library.capture-studio.dzv3"
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.macro-pad.dzv3"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1354,7 +1372,7 @@ fn enable_mcp_settings(data_dir: &std::path::Path) {
     std::fs::write(data_dir.join("settings"), rows.join("\n")).unwrap();
 }
 
-fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
+fn verify_replay_clip(path: &std::path::Path) {
     assert!(path.is_file(), "media output does not exist: {}", path.display());
     assert!(
         std::fs::metadata(path).unwrap().len() > 0,
@@ -1376,49 +1394,18 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         video.height,
         video.sizes.len()
     );
-    // Optional external ffprobe/ffmpeg cross-check when installed on host PATH.
-    if let Ok(probe) = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=format_name,nb_streams:stream=codec_type,codec_name,width,height",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-    {
-        assert!(
-            probe.status.success(),
-            "ffprobe failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&probe.stderr)
-        );
-        let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-        let streams = info["streams"].as_array().expect("streams array");
-        let ext_video = streams
-            .iter()
-            .find(|s| s["codec_type"] == "video")
-            .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-        assert!(
-            ext_video["width"].as_u64().unwrap_or(0) > 0
-                && ext_video["height"].as_u64().unwrap_or(0) > 0,
-            "invalid video dimensions: {ext_video}"
-        );
-    }
-    if let Ok(decode) = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "null", "-"])
-        .output()
-    {
-        assert!(
-            decode.status.success(),
-            "ffmpeg decode failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&decode.stderr)
-        );
+    assert_eq!(video.codec, "avc1");
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut decoder = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+        &video.avcc_record,
+    )
+    .expect("replay clip must include a readable AVC configuration");
+    for index in 0..video.sizes.len() {
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, index)
+            .unwrap_or_else(|e| panic!("invalid replay sample {index}: {e}"));
+        let frame = decoder.decode_avcc_sample(&sample)
+            .unwrap_or_else(|e| panic!("replay sample {index} did not decode: {e}"));
+        assert_eq!((frame.width, frame.height), (video.width as usize, video.height as usize));
     }
 }
 
@@ -1518,7 +1505,7 @@ fn operations_and_pad_declarations_are_clean_and_uncapped() {
     let pad: Value = serde_json::from_str(STREAM_DECK_PAD_SOURCE).expect("pad parses");
     let clip_node = nodes_of(&pad["object_tree"])
         .into_iter()
-        .find(|n| n["id"] == "widget.disc-library.stream-deck-pad.content.clip-window")
+        .find(|n| n["id"] == "widget.disc-library.macro-pad.content.clip-window")
         .expect("clip-window node");
     assert!(
         clip_node["properties"].get("minimum").is_none(),
@@ -1639,7 +1626,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 }
 
 #[test]
-fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
+fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
@@ -1742,11 +1729,21 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
-    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    // Wait for the recorder to publish real frames before saving the ring.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = call1("studio_status", json!({}));
+        if status["structuredContent"]["capture"]["frames"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "No replay frames: {status}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window),
+    // retrying briefly until ReplayBuffer has flushed an encoded keyframe.
     let mut saved_clip = Value::Null;
     for _ in 0..25 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
         saved_clip = call1(
             "capture_studio_widgets",
             json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
@@ -1754,13 +1751,14 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         if saved_clip["isError"] == false {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
     assert_eq!(saved_clip["isError"], false, "press_key clip save failed: {saved_clip}");
     let clip_path = saved_clip["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
         ["saved"]
         .as_str()
         .expect("saved clip path");
-    verify_mp4_with_ffprobe_and_ffmpeg(std::path::Path::new(clip_path));
+    verify_replay_clip(std::path::Path::new(clip_path));
 
     // Stop capture via Macro Pad press_key (key 1 -> stop_capture) on next call.
     let stopped = call1(
@@ -1867,7 +1865,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
 }
 
 #[test]
-fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_serve_and_gui() {
+fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");
@@ -1887,7 +1885,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -1925,38 +1923,53 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST NOT block live CLI, --serve, or GUI startup (R5/R8
-    // closure-gate eradication: live surfaces bind embedded declarations), while explicit
-    // offline declaration validation still detects corrupt .dzv3 documents.
-    let corrupt_text = "{corrupt-widget-json";
+    // 2. Corrupt on-disk declarations MUST NOT block live CLI, --serve, or GUI startup
+    // (R5/R8 closure-gate eradication: live surfaces bind embedded declarations), while
+    // explicit offline declaration validation still detects corrupt documents.
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
-        corrupt_text,
+        "{corrupt-widget-json",
     )
     .unwrap();
+    std::fs::write(
+        widgets_dir.join("widget.disc-library.capture-monitor-picker.dzv3"),
+        "{corrupt-picker-json",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.dzv3")).unwrap();
     assert!(
         capture_studio_widgets::validate_declaration(
-            corrupt_text,
+            &text,
             CAPTURE_STUDIO_WIDGET,
-            &capture_studio_widgets::CAPTURE_STUDIO_COMMANDS,
+            &CAPTURE_STUDIO_COMMANDS,
         )
         .is_err(),
-        "offline validator must reject corrupt .dzv3 JSON"
+        "offline validator must reject corrupt widget JSON"
     );
     let cli_ok = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
-        .args(["--capture-studio-widgets", "{}"])
+        .args(["--capture-studio-widgets", r#"{"commands":[{"command":"set_frame_rate","parameter":"48"}]}"#])
         .output()
         .unwrap();
     assert!(
         cli_ok.status.success(),
-        "CLI must not be gated by corrupt on-disk .dzv3: {}",
+        "CLI must not be gated by corrupt on-disk widget file: {}",
         String::from_utf8_lossy(&cli_ok.stderr)
     );
     let (serve_corrupt, port_c, key_c) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
     let tools_c = rpc_call(port_c, &key_c, "tools/list", json!({}));
     assert!(tools_c["tools"].as_array().is_some_and(|a| !a.is_empty()));
+    let state_c = rpc_call(
+        port_c,
+        &key_c,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {}}),
+    );
+    assert_eq!(
+        state_c["structuredContent"]["state"][CAPTURE_STUDIO_WIDGET]["frame_rate"], 48,
+        "{state_c}"
+    );
     drop(serve_corrupt);
     let gui_ok = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
@@ -1970,9 +1983,10 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         .unwrap();
     assert!(
         gui_ok.status.success(),
-        "GUI must not be gated by corrupt on-disk .dzv3: {}",
+        "GUI must not be gated by corrupt on-disk widget file: {}",
         String::from_utf8_lossy(&gui_ok.stderr)
     );
+    assert!(root.join("capture-corrupt-cwd.png").is_file());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2101,7 +2115,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
 }
 
 #[test]
-fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
+fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution() {
     let root = scratch_dir("cwd-widgets-no-fallthrough");
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -2131,6 +2145,8 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             tools["tools"].as_array().is_some_and(|a| !a.is_empty()),
             "--serve failed for {label}"
         );
+        let settings = rpc_call(port, &key, "settings.get", json!({"key": "audio.attack_ms"}));
+        assert_eq!(settings["value"], 1.0, "{label}: {settings}");
         drop(serve);
         let gui = std::process::Command::new(binary)
             .current_dir(cwd)
@@ -2147,6 +2163,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             "GUI was blocked by non-safety design/widgets state ({label}): {}",
             String::from_utf8_lossy(&gui.stderr)
         );
+        assert!(root.join(format!("snap-{label}.png")).is_file());
     };
 
     // 1. Empty CWD design/widgets directory still claims path resolution deterministically,
@@ -2163,7 +2180,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     );
     assert_all_entrypoints_succeed(bin, &empty_cwd, "empty-cwd");
 
-    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    // 2. Incomplete CWD design/widgets (only capture-studio present, macro-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
@@ -2182,12 +2199,12 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     );
     assert_all_entrypoints_succeed(bin, &incomplete_pad, "incomplete-pad");
 
-    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    // 3. Incomplete CWD design/widgets (only macro-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.macro-pad.dzv3"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();

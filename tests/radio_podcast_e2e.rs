@@ -1006,7 +1006,7 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
             .to_string(),
         ],
     );
-    let radio_files = rec["files"].as_array().expect("radio files array");
+    let radio_files = rec["tracks"].as_array().expect("radio tracks array");
     assert!(!radio_files.is_empty(), "radio m4b capture must write files: {rec}");
     for entry in radio_files {
         let p = PathBuf::from(entry["path"].as_str().unwrap());
@@ -1048,7 +1048,7 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
         ],
     );
     let sub_id = sub["subscription_id"].as_str().unwrap().to_owned();
-    assert_eq!(sub["subscription"]["output_format"], "m4b", "{sub}");
+    assert_eq!(sub["output_format"], "m4b", "{sub}");
 
     let p_sched = cli(
         &dir,
@@ -1090,5 +1090,17 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
             .expect("rendered podcast m4b must decode cleanly");
     assert!(ep_pcm.frames() > 0);
 
+    let mcp = ServedMcp::start(&dir);
+    for tool in ["radio_recorder", "podcast_manager"] {
+        let (ok, status) = mcp.call_tool(tool, json!({"action": "status", "output_format": "m4b"}));
+        assert!(ok, "{tool}: {status}");
+        assert_eq!(status["output_format"], "m4b", "{tool}: {status}");
+        let (ok, _) = mcp.call_tool(tool, json!({"action": "status", "output_format": "invalid"}));
+        assert!(!ok, "{tool} accepted an invalid format");
+        let (ok, status) = mcp.call_tool(tool, json!({"action": "status"}));
+        assert!(ok, "{tool}: {status}");
+        assert_eq!(status["output_format"], "m4b", "{tool}: {status}");
+    }
+    drop(mcp);
     let _ = fs::remove_dir_all(&dir);
 }

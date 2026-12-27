@@ -3145,6 +3145,7 @@ fn podcast_list_subscriptions() -> R<Value> {
                 "author": s.author,
                 "feed_url": s.feed_url,
                 "language": s.language,
+                "output_format": s.output_format,
                 "episodes_count": s.episodes.len(),
                 "downloaded_count": downloaded,
                 "poll_interval_minutes": s.poll_interval_minutes,
@@ -3239,6 +3240,7 @@ fn podcast_subscribe(req: &PodcastRequest) -> R<Value> {
         return Ok(json!({
             "action": "subscribe",
             "subscription_id": merged.id,
+            "output_format": merged.output_format,
             "title": merged.title,
             "author": merged.author,
             "episodes_count": merged.episodes.len(),
@@ -3251,6 +3253,7 @@ fn podcast_subscribe(req: &PodcastRequest) -> R<Value> {
     Ok(json!({
         "action": "subscribe",
         "subscription_id": sub.id,
+        "output_format": sub.output_format,
         "title": sub.title,
         "author": sub.author,
         "episodes_count": sub.episodes.len(),

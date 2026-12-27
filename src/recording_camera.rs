@@ -1,18 +1,5 @@
+use super::{live_vcam_slot, LiveVcamState};
 use disc_library::streaming_outputs::{CameraConfig, Frame, PixelFormat};
-use std::sync::{Mutex, OnceLock};
-
-pub(super) struct LiveVcamState {
-    pub(super) camera: disc_library::streaming_outputs::VirtualCamera,
-    pub(super) config: CameraConfig,
-    #[cfg(windows)]
-    pub(super) win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
-}
-
-static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-pub(super) fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
-    LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
-}
 
 /// Publish a live compositor BGRA frame from `capture::studio::recorder` into
 /// the shared persistent virtual camera ring so both recorder and
