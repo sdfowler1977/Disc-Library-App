@@ -5952,6 +5952,7 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                     language: extra.language,
                     sample_rate: extra.sample_rate,
                     channels: extra.channels,
+                    source: crate::container_recording::AudioTrackSource::default(),
                 });
             }
 

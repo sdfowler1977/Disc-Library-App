@@ -70,11 +70,19 @@ pub enum StreamProtocol {
     Srt,
     /// WHIP over an HTTP connection.
     Whip,
+    /// RIST (Reliable Internet Stream Transport) over UDP/RTP/RTCP/GRE.
+    Rist,
 }
 
 impl StreamProtocol {
     /// Every transport, in the order the program offers them.
-    pub const ALL: [StreamProtocol; 4] = [Self::Rtmp, Self::Rtmps, Self::Srt, Self::Whip];
+    pub const ALL: [StreamProtocol; 5] = [
+        Self::Rtmp,
+        Self::Rtmps,
+        Self::Srt,
+        Self::Whip,
+        Self::Rist,
+    ];
 
     /// The name the transport is stored under.
     pub fn id(self) -> &'static str {
@@ -83,6 +91,7 @@ impl StreamProtocol {
             Self::Rtmps => "rtmps",
             Self::Srt => "srt",
             Self::Whip => "whip",
+            Self::Rist => "rist",
         }
     }
 
@@ -93,6 +102,7 @@ impl StreamProtocol {
             Self::Rtmps => "RTMPS",
             Self::Srt => "SRT",
             Self::Whip => "WHIP",
+            Self::Rist => "RIST",
         }
     }
 
@@ -103,6 +113,7 @@ impl StreamProtocol {
             Self::Rtmp | Self::Rtmps => 1935,
             Self::Srt => 9000,
             Self::Whip => 443,
+            Self::Rist => crate::transport_rist::DEFAULT_RIST_PORT,
         }
     }
 
@@ -125,6 +136,7 @@ impl StreamProtocol {
             "rtmps" => Some(Self::Rtmps),
             "srt" => Some(Self::Srt),
             "whip" => Some(Self::Whip),
+            "rist" => Some(Self::Rist),
             _ => None,
         }
     }
@@ -5191,7 +5203,7 @@ fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option
         }
         None => None,
     };
-    let (authority, remainder) = match rest.find('/') {
+    let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };

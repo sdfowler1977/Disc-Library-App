@@ -528,7 +528,7 @@ fn write_aac_fill_to_target(bw: &mut AacBitWriter, target_frame_bytes: usize) {
 }
 
 /// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state `prev_pcm`.
-pub(crate) fn encode_aac_lc_frame(
+pub fn encode_aac_lc_frame(
     chunk: &[i16],
     prev_pcm: &mut [[f64; 1024]],
     channels: usize,
@@ -1921,6 +1921,7 @@ pub struct AacLcStreamDecoder {
 }
 
 impl AacLcStreamDecoder {
+    /// Initialize a streaming AAC-LC decoder for `channels` channels at `sample_rate` Hz.
     pub fn new(channels: usize, sample_rate: u32) -> Result<Self, String> {
         let layout: &'static [usize] = match channels {
             1 => &[0],
@@ -1950,6 +1951,7 @@ impl AacLcStreamDecoder {
         (self.states.len() * std::mem::size_of::<ChannelState>()) as u64
     }
 
+    /// Decode one raw AAC-LC access unit and append `1024 * channels` interleaved PCM samples to `output`.
     pub fn decode_frame(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
         let stride = 1024 * self.channels;
         let offset = output.len();

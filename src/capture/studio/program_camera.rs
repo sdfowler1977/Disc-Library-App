@@ -137,7 +137,7 @@ pub struct Status {
 struct Input {
     latest: Option<(Arc<Frame>, u32, String)>,
     revision: u64,
-    transition: Option<(String, u64)>,
+    transition: Option<super::PreparedTransition>,
     producers: usize,
     feed_source: FeedSource,
     preview_scene: Option<String>,
@@ -256,7 +256,7 @@ impl Camera {
         self.standalone = false;
     }
 
-    pub fn scene(&self, transition: Option<(String, u64)>) {
+    pub fn scene(&self, transition: Option<super::PreparedTransition>) {
         let mut input = self.input.lock().unwrap();
         input.revision = input.revision.wrapping_add(1);
         input.transition = transition;
@@ -353,8 +353,8 @@ fn run(
                 if let Some((rev, transition)) = change {
                     revision = rev;
                     if feed_source == FeedSource::Program {
-                        if let (Some(index), Some((kind, ms))) = (previous, transition) {
-                            next.begin_transition(index, &kind, ms, Some(pts));
+                        if let (Some(index), Some(effect)) = (previous, transition) {
+                            next.begin_transition(index, effect, pts);
                         }
                     }
                 }

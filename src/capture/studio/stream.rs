@@ -53,7 +53,7 @@ impl StreamTracks {
     }
 }
 
-/// A parsed stream endpoint: rtmp, rtmps, srt, or whip (RFC 9725 WebRTC ingest).
+/// A parsed stream endpoint: rtmp, rtmps, srt, rist, or whip (RFC 9725 WebRTC ingest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Rtmp {
@@ -74,6 +74,12 @@ pub enum Endpoint {
         stream_id: String,
         mode: Option<String>,
     },
+    Rist {
+        host: String,
+        port: u16,
+        stream_id: String,
+        url: String,
+    },
     Whip {
         secure: bool,
         host: String,
@@ -84,7 +90,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Parse an rtmp, rtmps, srt, whip, whips, or HTTPS WHIP ingest address.
+    /// Parse an rtmp, rtmps, srt, rist, whip, whips, or HTTPS WHIP ingest address.
     pub fn parse(url: &str) -> R<Self> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -94,6 +100,14 @@ impl Endpoint {
             ("rtmp", &trimmed["rtmp://".len()..])
         } else if lower.starts_with("srt://") {
             ("srt", &trimmed["srt://".len()..])
+        } else if lower.starts_with("rist://") {
+            let parsed = crate::transport_rist::RistUrl::parse(trimmed)?;
+            return Ok(Endpoint::Rist {
+                host: parsed.host,
+                port: parsed.port,
+                stream_id: parsed.stream_id,
+                url: trimmed.to_owned(),
+            });
         } else if lower.starts_with("whips://") {
             ("whips", &trimmed["whips://".len()..])
         } else if lower.starts_with("whip://") {
@@ -107,7 +121,8 @@ impl Endpoint {
             ("whips", &trimmed["https://".len()..])
         } else {
             return Err(format!(
-                "The stream endpoint must be an rtmp, rtmps, srt, whip, or whips address: {url}"
+                "The stream endpoint must be an rtmp, rtmps, srt, rist, whip, or whips address: {}",
+                crate::transport_rist::redact_rist_url(url)
             ));
         };
         let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
@@ -219,6 +234,7 @@ impl Endpoint {
             Endpoint::Rtmp { .. } => "rtmp",
             Endpoint::Rtmps { .. } => "rtmps",
             Endpoint::Srt { .. } => "srt",
+            Endpoint::Rist { .. } => "rist",
             Endpoint::Whip { secure: true, .. } => "whips",
             Endpoint::Whip { secure: false, .. } => "whip",
         }
@@ -229,6 +245,7 @@ impl Endpoint {
             Endpoint::Rtmp { host, .. } => host,
             Endpoint::Rtmps { host, .. } => host,
             Endpoint::Srt { host, .. } => host,
+            Endpoint::Rist { host, .. } => host,
             Endpoint::Whip { host, .. } => host,
         }
     }
@@ -238,6 +255,7 @@ impl Endpoint {
             Endpoint::Rtmp { port, .. } => *port,
             Endpoint::Rtmps { port, .. } => *port,
             Endpoint::Srt { port, .. } => *port,
+            Endpoint::Rist { port, .. } => *port,
             Endpoint::Whip { port, .. } => *port,
         }
     }
@@ -247,7 +265,7 @@ impl Endpoint {
         match self {
             Endpoint::Rtmp { app, stream, .. } => Some((app, stream)),
             Endpoint::Rtmps { app, stream, .. } => Some((app, stream)),
-            Endpoint::Srt { .. } | Endpoint::Whip { .. } => None,
+            Endpoint::Srt { .. } | Endpoint::Rist { .. } | Endpoint::Whip { .. } => None,
         }
     }
 }
@@ -325,7 +343,7 @@ pub fn flv_tag(kind: u8, timestamp_ms: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The FLV video-tag payload for one AVC packet (Adobe FLV v10.1 spec):
+/// The FLV video-tag payload for one AVC packet (FLV v10.1 spec):
 /// byte 0 = `(frame_type << 4) | (codec_id & 0x0F)` (e.g. `0x17` keyframe AVC,
 /// `0x27` interframe AVC), byte 1 = `AVCPacketType` (`0` sequence header, `1`
 /// NALU, `2` end of sequence), bytes 2..5 = 24-bit signed big-endian
@@ -366,12 +384,12 @@ pub fn flv_video_payload(
     out
 }
 
-/// Adobe FLV v10.1 AVC Sequence Header (`0x17 0x00 0x00 0x00 0x00` + raw `avcC`).
+/// FLV v10.1 AVC Sequence Header (`0x17 0x00 0x00 0x00 0x00` + raw `avcC`).
 pub fn flv_avc_sequence_header(avcc_record: &[u8]) -> Vec<u8> {
     flv_video_payload(1, 7, 0, 0, &[avcc_record])
 }
 
-/// Adobe FLV v10.1 AVC NALU payload for an ALREADY 4-byte length-prefixed AVCC
+/// FLV v10.1 AVC NALU payload for an ALREADY 4-byte length-prefixed AVCC
 /// sample (as produced by `RealH264Encoder::encode_yuv420p`), avoiding double
 /// length-prefixing.
 pub fn flv_avc_avcc_sample(keyframe: bool, composition_time: i32, avcc_sample: &[u8]) -> Vec<u8> {
@@ -389,7 +407,7 @@ pub fn flv_avc_avcc_sample(keyframe: bool, composition_time: i32, avcc_sample: &
 
 /// Video codec negotiated on an RTMP/RTMPS connection.
 ///
-/// `H264` uses classic Adobe FLV v10.1 AVC tags (`0x17`/`0x27`), while `Hevc`
+/// `H264` uses classic FLV v10.1 AVC tags (`0x17`/`0x27`), while `Hevc`
 /// (`hvc1`) and `Av1` (`av01`) negotiate Enhanced RTMP v2 (`fourCcList` +
 /// `IsExHeader = 1` extended video headers).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -505,7 +523,7 @@ pub fn flv_video_coded_frame(
 }
 
 /// The FLV audio-tag payload for one block of little-endian 16-bit PCM
-/// (Adobe FLV v10.1 spec):
+/// (FLV v10.1 spec):
 /// bits 7..4 = SoundFormat (3 = linear PCM LE), bits 3..2 = SoundRate
 /// (3 = 44 kHz slot), bit 1 = SoundSize (1 = 16-bit), bit 0 = SoundType
 /// (1 = stereo, 0 = mono), followed directly by raw PCM bytes.
@@ -518,7 +536,7 @@ pub fn flv_audio_payload(samples_le: &[u8], channels: u16) -> Vec<u8> {
     out
 }
 
-/// Adobe FLV v10.1 AAC Sequence Header (`0xAF 0x00` + ISO 14496-3 AudioSpecificConfig).
+/// FLV v10.1 AAC Sequence Header (`0xAF 0x00` + ISO 14496-3 AudioSpecificConfig).
 pub fn flv_aac_sequence_header(audio_specific_config: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + audio_specific_config.len());
     out.push(0xAF); // SoundFormat=10 (AAC), SoundRate=3 (44kHz), SoundSize=1 (16-bit), SoundType=1 (stereo)
@@ -527,7 +545,7 @@ pub fn flv_aac_sequence_header(audio_specific_config: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Adobe FLV v10.1 AAC Raw Frame (`0xAF 0x01` + raw ISO 14496-3 AAC-LC payload).
+/// FLV v10.1 AAC Raw Frame (`0xAF 0x01` + raw ISO 14496-3 AAC-LC payload).
 pub fn flv_aac_frame_payload(aac_raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + aac_raw.len());
     out.push(0xAF);
@@ -630,7 +648,7 @@ pub fn amf0_strict_array(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Read one AMF0 value at `offset`: its marker and the offset just past it.
-/// Follows Adobe AMF0 specification byte offsets accurately for Number,
+/// Follows AMF0 specification byte offsets accurately for Number,
 /// Boolean, String, Object, Null, Undefined, and ECMA Array.
 fn amf0_value_at(payload: &[u8], offset: usize) -> Option<(u8, usize)> {
     let marker = *payload.get(offset)?;
@@ -753,7 +771,7 @@ fn parse_stream_id(payload: &[u8]) -> Option<u32> {
 
 // -- RTMP -------------------------------------------------------------------
 
-/// The RTMP message type ids the white-room stream path speaks (Adobe RTMP 1.0 spec).
+/// The RTMP message type ids the white-room stream path speaks (RTMP 1.0 spec).
 pub const RTMP_MSG_SET_CHUNK_SIZE: u8 = 0x01;
 pub const RTMP_MSG_ACK: u8 = 0x03;
 pub const RTMP_MSG_USER_CONTROL: u8 = 0x04;
@@ -973,7 +991,7 @@ fn read_basic_header<S: Read>(stream: &mut S) -> R<(u8, u32)> {
 }
 
 /// Read one RTMP message back, handling every chunk format (0..3) and extended
-/// timestamps per Adobe RTMP spec §5.3.1. Returns `(msg_type, csid, timestamp, payload)`.
+/// timestamps per RTMP spec §5.3.1. Returns `(msg_type, csid, timestamp, payload)`.
 fn read_message<S: Read>(
     stream: &mut S,
     chunk_size: u32,
@@ -1301,20 +1319,20 @@ impl RtmpConnection {
         Err("The RTMP server did not answer the command within 32 control messages".into())
     }
 
-    /// Standard Adobe RTMP / FMLE `connect` -> `createStream` -> `publish`
+    /// Standard RTMP / FMLE `connect` -> `createStream` -> `publish`
     /// sequence with valid AMF0 Transaction IDs and leading `/` on `tcUrl`.
     pub fn publish(&mut self, endpoint: &Endpoint) -> R<()> {
         self.publish_with_codec(endpoint, RtmpVideoCodec::H264)
     }
 
-    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// Standard RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
     /// sequence, announcing `fourCcList` (`["hvc1", "av01"]`) in the `connect` command
     /// object whenever streaming HEVC or AV1.
     pub fn publish_with_codec(&mut self, endpoint: &Endpoint, codec: RtmpVideoCodec) -> R<()> {
         self.publish_with_capabilities(endpoint, codec, false)
     }
 
-    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// Standard RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
     /// sequence, announcing `fourCcList` in the `connect` command object whenever
     /// streaming HEVC, AV1, or Enhanced RTMP v2 multitrack AAC audio (`mp4a`).
     pub fn publish_with_capabilities(
@@ -1422,7 +1440,7 @@ pub enum RtmpAudioMode {
     PcmLe,
 }
 
-/// The RTMP / RTMPS streaming output: standard Adobe FLV video/audio tags
+/// The RTMP / RTMPS streaming output: standard FLV video/audio tags
 /// chunked onto a live plain or OS-TLS connection with real H.264 AVCC framing,
 /// pure-Rust ISO/IEC 14496-3 AAC-LC audio encoding, `@setDataFrame`/`onMetaData`,
 /// and automatic background reconnect via `streaming_outputs::ReconnectController`.
@@ -2579,6 +2597,405 @@ impl SrtStreamSource {
     pub fn generation(&self) -> u64 { self.generation }
 }
 
+// -- RIST (VSF TR-06-1 Simple & VSF TR-06-2 Main) ---------------------------
+
+/// Build a `RistConfig` from runtime settings and optional `rist://` URL parameters.
+pub fn configured_rist_transport(
+    url_override: Option<&crate::transport_rist::RistUrl>,
+    passphrase_override: Option<&str>,
+) -> R<(crate::transport_rist::RistConfig, Duration)> {
+    let mut cfg = crate::transport_rist::RistConfig::default();
+    if let Ok(settings) = crate::engine_cli::runtime_settings() {
+        let get_u64 = |name: &str| -> Option<u64> {
+            if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
+                return raw.trim().parse::<u64>().ok();
+            }
+            settings.get_int(name).ok().and_then(|v| u64::try_from(v).ok())
+        };
+        let get_text = |name: &str| -> Option<String> {
+            if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
+                return Some(raw);
+            }
+            settings.get_text(name).ok()
+        };
+        if let Some(p) = get_text("rist.profile").filter(|s| !s.is_empty()) {
+            cfg.profile = crate::transport_rist::RistProfile::parse(&p)?;
+        }
+        if let Some(v) = get_u64("rist.buffer_ms") {
+            cfg.buffer_ms = u32::try_from(v).map_err(|_| "invalid rist.buffer_ms")?;
+        }
+        if let Some(v) = get_u64("rist.mtu") {
+            cfg.mtu = usize::try_from(v).map_err(|_| "invalid rist.mtu")?;
+        }
+        if let Some(v) = get_u64("rist.reorder_window_packets") {
+            cfg.reorder_window_packets =
+                usize::try_from(v).map_err(|_| "invalid rist.reorder_window_packets")?;
+        }
+        if let Some(v) = get_u64("rist.nack_interval_ms") {
+            cfg.nack_interval_ms = u32::try_from(v).map_err(|_| "invalid rist.nack_interval_ms")?;
+        }
+        if let Some(v) = get_u64("rist.max_retransmits") {
+            cfg.max_retransmits = u32::try_from(v).map_err(|_| "invalid rist.max_retransmits")?;
+        }
+        if let Some(v) = get_u64("rist.rtcp_interval_ms") {
+            cfg.rtcp_interval_ms = u32::try_from(v).map_err(|_| "invalid rist.rtcp_interval_ms")?;
+        }
+        if let Some(v) = get_u64("rist.keepalive_ms") {
+            cfg.keepalive_ms = u32::try_from(v).map_err(|_| "invalid rist.keepalive_ms")?;
+        }
+        if let Some(v) = get_u64("rist.keepalive_startup_burst") {
+            cfg.keepalive_startup_burst =
+                u32::try_from(v).map_err(|_| "invalid rist.keepalive_startup_burst")?;
+        }
+        if let Some(v) = get_u64("rist.keepalive_startup_interval_ms") {
+            cfg.keepalive_startup_interval_ms =
+                u32::try_from(v).map_err(|_| "invalid rist.keepalive_startup_interval_ms")?;
+        }
+        if let Some(v) = get_u64("rist.peer_idle_timeout_ms") {
+            cfg.peer_idle_timeout_ms = v;
+        }
+        if let Some(v) = get_u64("rist.reassembly_max_bytes") {
+            cfg.reassembly_max_bytes =
+                usize::try_from(v).map_err(|_| "invalid rist.reassembly_max_bytes")?;
+        }
+        if let Some(v) = get_u64("rist.reassembly_timeout_ms") {
+            cfg.reassembly_timeout_ms = v;
+        }
+        if let Some(v) = get_u64("rist.drain_ms") {
+            cfg.drain_ms = v;
+        }
+        if let Some(v) = get_u64("rist.timeout_ms") {
+            cfg.timeout_ms = v;
+        }
+        if let Some(enc) = get_text("rist.encryption").filter(|s| !s.is_empty()) {
+            cfg.encryption = crate::transport_rist::RistEncryption::parse(&enc)?;
+        }
+        if let Some(tm) = get_text("rist.tunnel_mode").filter(|s| !s.is_empty()) {
+            cfg.tunnel_mode = crate::transport_rist::TunnelMode::parse(&tm)?;
+        }
+        if let Some(ip) = get_text("rist.tunnel_src_ip").filter(|s| !s.trim().is_empty()) {
+            cfg.tunnel_src_ip = ip
+                .trim()
+                .parse()
+                .map_err(|_| "invalid rist.tunnel_src_ip")?;
+        }
+        if let Some(ip) = get_text("rist.tunnel_dst_ip").filter(|s| !s.trim().is_empty()) {
+            cfg.tunnel_dst_ip = ip
+                .trim()
+                .parse()
+                .map_err(|_| "invalid rist.tunnel_dst_ip")?;
+        }
+        if let Some(nm) = get_text("rist.nack_mode").filter(|s| !s.is_empty()) {
+            cfg.nack_mode = crate::transport_rist::NackMode::parse(&nm)?;
+        }
+        if let Some(v) = get_u64("rist.virt_src_port") {
+            cfg.virt_src_port = u16::try_from(v).map_err(|_| "invalid rist.virt_src_port")?;
+        }
+        if let Some(v) = get_u64("rist.virt_dst_port") {
+            cfg.virt_dst_port = u16::try_from(v).map_err(|_| "invalid rist.virt_dst_port")?;
+        }
+        if let Some(v) = get_u64("rist.bandwidth_kbps") {
+            cfg.bandwidth_kbps = u32::try_from(v).map_err(|_| "invalid rist.bandwidth_kbps")?;
+        }
+        if let Some(v) = get_u64("rist.pbkdf2_iterations") {
+            cfg.pbkdf2_iterations =
+                u32::try_from(v).map_err(|_| "invalid rist.pbkdf2_iterations")?;
+        }
+        if let Some(v) = get_u64("rist.key_rotation_packets") {
+            cfg.key_rotation_packets = v;
+        }
+        if let Some(c) = get_text("rist.cname").filter(|s| !s.is_empty()) {
+            cfg.cname = c;
+        }
+    }
+    if let Some(u) = url_override {
+        u.apply_to(&mut cfg);
+    }
+    if let Some(pass) = passphrase_override.filter(|s| !s.is_empty()) {
+        cfg.passphrase = pass.to_owned();
+        if cfg.encryption == crate::transport_rist::RistEncryption::None
+            && cfg.profile == crate::transport_rist::RistProfile::Main
+        {
+            cfg.encryption = crate::transport_rist::RistEncryption::Aes256;
+        }
+    } else if cfg.passphrase.is_empty() {
+        if let Ok(Some(secret)) = crate::engine_cli::rist_passphrase() {
+            if !secret.is_empty() {
+                cfg.passphrase = secret;
+                if cfg.encryption == crate::transport_rist::RistEncryption::None
+                    && cfg.profile == crate::transport_rist::RistProfile::Main
+                {
+                    cfg.encryption = crate::transport_rist::RistEncryption::Aes256;
+                }
+            }
+        }
+    }
+    cfg.payload_type = crate::transport_rist::RTP_PT_LIVE_FRAME;
+    cfg.validate()?;
+    let timeout = Duration::from_millis(cfg.timeout_ms);
+    Ok((cfg, timeout))
+}
+
+/// RIST streaming output sink implementing `PacketSink` for live Studio & fan-out destinations.
+pub struct RistStreamSink {
+    sender: crate::transport_rist::RistSender,
+    tracks: StreamTracks,
+    wire_bytes_sent: u64,
+}
+
+impl RistStreamSink {
+    pub fn connect(endpoint: &Endpoint, tracks: StreamTracks, timeout: Duration) -> R<Self> {
+        Self::connect_with_passphrase(endpoint, tracks, "", timeout)
+    }
+
+    pub fn connect_with_passphrase(
+        endpoint: &Endpoint,
+        tracks: StreamTracks,
+        passphrase: &str,
+        timeout: Duration,
+    ) -> R<Self> {
+        let Endpoint::Rist { url, host, port, .. } = endpoint else {
+            return Err("RIST endpoint required".into());
+        };
+        let parsed = crate::transport_rist::RistUrl::parse(url)?;
+        let (cfg, configured_timeout) = configured_rist_transport(
+            Some(&parsed),
+            (!passphrase.is_empty()).then_some(passphrase),
+        )?;
+        let effective_timeout = timeout.max(configured_timeout);
+
+        let role = parsed.role.unwrap_or_else(|| {
+            crate::engine_cli::runtime_settings()
+                .ok()
+                .and_then(|s| s.get_text("rist.role").ok())
+                .filter(|r| !r.is_empty())
+                .and_then(|r| crate::transport_rist::RistRole::parse(&r).ok())
+                .unwrap_or(crate::transport_rist::RistRole::Caller)
+        });
+        let endpoint_addr = (host.as_str(), *port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve RIST endpoint: {e}"))?
+            .next()
+            .ok_or("RIST endpoint has no address")?;
+
+        let (bind, peer) = match role {
+            crate::transport_rist::RistRole::Caller => {
+                let bind = if endpoint_addr.is_ipv4() {
+                    "0.0.0.0:0".parse().expect("v4 bind")
+                } else {
+                    "[::]:0".parse().expect("v6 bind")
+                };
+                (bind, Some(endpoint_addr))
+            }
+            crate::transport_rist::RistRole::Listener => (endpoint_addr, None),
+            crate::transport_rist::RistRole::Rendezvous => {
+                let bind_str = crate::engine_cli::runtime_settings()
+                    .ok()
+                    .and_then(|s| s.get_text("rist.bind").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("RIST rendezvous requires rist.bind")?;
+                let bind = bind_str
+                    .parse()
+                    .map_err(|e| format!("invalid rist.bind: {e}"))?;
+                (bind, Some(endpoint_addr))
+            }
+        };
+
+        let mut sender = crate::transport_rist::RistSender::open(role, bind, peer, cfg)?;
+        if role == crate::transport_rist::RistRole::Listener {
+            sender.wait_for_peer(effective_timeout)?;
+        }
+        Ok(Self {
+            sender,
+            tracks,
+            wire_bytes_sent: 0,
+        })
+    }
+
+    pub fn send_packet(&mut self, packet: &Packet) -> R<()> {
+        if !self.tracks.carries(packet.kind) {
+            return Ok(());
+        }
+        let kind = match packet.kind {
+            PacketKind::Config => 0,
+            PacketKind::KeyFrame => 1,
+            PacketKind::DeltaFrame => 2,
+            PacketKind::Audio => 3,
+        };
+        self.send_live_kind(kind, packet.pts_ms, packet.bytes.clone())
+    }
+
+    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=7`).
+    pub fn send_aux_audio(&mut self, track_id: u8, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        if !self.tracks.audio || track_id == 0 {
+            return Ok(());
+        }
+        self.send_live_kind(0x80 | track_id.min(7), pts_ms, bytes)
+    }
+
+    fn send_live_kind(&mut self, kind: u8, pts_ms: u64, payload: Vec<u8>) -> R<()> {
+        let live = crate::transport_rist::RistLivePacket {
+            kind,
+            pts_ms,
+            payload,
+        };
+        let written = self.sender.send_message(
+            crate::transport_rist::RTP_PT_LIVE_FRAME,
+            pts_ms,
+            &live.encode(),
+        )?;
+        self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(written as u64);
+        Ok(())
+    }
+
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_sent
+    }
+
+    pub fn stats(&self) -> crate::transport_rist::RistStats {
+        self.sender.stats()
+    }
+
+    /// Live measured RIST wire telemetry for the stream health monitor.
+    /// Preserves unavailable peer readings as `None` until RTCP RR / Echo feedback arrives.
+    pub fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        use disc_library::stream_health::{MetricOrigin, MetricSources, ProtocolCounters};
+        let stats = self.sender.stats();
+        let bitrate_kbps = local_tx_bitrate_kbps.filter(|v| v.is_finite() && *v >= 0.0);
+        let has_feedback = self.sender.has_peer_feedback();
+        let rtt_ms = (has_feedback && stats.rtt_ms > 0.0).then_some(stats.rtt_ms);
+        let jitter_ms = (has_feedback && stats.jitter_ms > 0.0).then_some(stats.jitter_ms);
+        let packet_loss_percent = if has_feedback && stats.packets_sent > 0 {
+            let pct = ((stats.retransmitted_packets as f64 / stats.packets_sent as f64) * 100.0)
+                .clamp(0.0, 100.0);
+            Some(pct)
+        } else {
+            None
+        };
+        let send_buffer_percent = self.sender.history_fill_percent();
+        ProtocolCounters {
+            rtt_ms,
+            jitter_ms,
+            packet_loss_percent,
+            bitrate_kbps,
+            dropped_frames: Some(stats.rtx_not_found),
+            send_buffer_percent,
+            measurement_sources: MetricSources {
+                rtt_ms: rtt_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                jitter_ms: jitter_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                packet_loss_percent: packet_loss_percent.map(|_| MetricOrigin::ReceiverMeasured),
+                bitrate_kbps: bitrate_kbps.map(|_| MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: send_buffer_percent.map(|_| MetricOrigin::LocalEstimate),
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+        }
+    }
+}
+
+impl PacketSink for RistStreamSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        self.send_packet(packet)
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        Some(RistStreamSink::telemetry_counters(self, None))
+    }
+
+    fn finish(&mut self) -> R<()> {
+        let drain_ms = self.sender.config().effective_drain_ms();
+        self.sender.drain(Duration::from_millis(drain_ms))
+    }
+}
+
+/// RIST live capture input source receiving RTP/RTCP (Simple & Main profiles) into Studio scenes.
+pub struct RistStreamSource {
+    receiver: crate::transport_rist::RistReceiver,
+    generation: u64,
+}
+
+impl RistStreamSource {
+    pub fn open_from_url(url: &str, passphrase: Option<&str>) -> R<Self> {
+        let parsed = crate::transport_rist::RistUrl::parse(url)?;
+        let (cfg, _) = configured_rist_transport(Some(&parsed), passphrase)?;
+        let role = parsed
+            .role
+            .unwrap_or(crate::transport_rist::RistRole::Listener);
+        let addr = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve RIST source address: {e}"))?
+            .next()
+            .ok_or("RIST source endpoint has no address")?;
+        let (bind, peer) = match role {
+            crate::transport_rist::RistRole::Listener => (addr, None),
+            crate::transport_rist::RistRole::Caller => {
+                let b = if addr.is_ipv4() {
+                    "0.0.0.0:0".parse().expect("v4 bind")
+                } else {
+                    "[::]:0".parse().expect("v6 bind")
+                };
+                (b, Some(addr))
+            }
+            crate::transport_rist::RistRole::Rendezvous => (addr, Some(addr)),
+        };
+        let receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, cfg)?;
+        Ok(Self {
+            receiver,
+            generation: 0,
+        })
+    }
+
+    pub fn open(
+        role: crate::transport_rist::RistRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        config: crate::transport_rist::RistConfig,
+    ) -> R<Self> {
+        let receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, config)?;
+        Ok(Self {
+            receiver,
+            generation: 0,
+        })
+    }
+
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.receiver.local_addr()
+    }
+
+    pub fn receive(&mut self, wait: Duration) -> R<Vec<Packet>> {
+        let messages = self.receiver.receive_messages(wait)?;
+        let mut out = Vec::with_capacity(messages.len());
+        for (_id, _ts, msg) in messages {
+            let live = crate::transport_rist::RistLivePacket::decode(&msg)?;
+            let kind = match live.kind {
+                0 => PacketKind::Config,
+                1 => PacketKind::KeyFrame,
+                2 => PacketKind::DeltaFrame,
+                3 => PacketKind::Audio,
+                k if (k & 0x80) != 0 => continue, // Auxiliary audio track handled separately
+                _ => return Err("unknown encoded RIST live packet kind".into()),
+            };
+            out.push(Packet {
+                kind,
+                pts_ms: live.pts_ms,
+                bytes: live.payload,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> crate::transport_rist::RistStats {
+        self.receiver.stats()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2717,7 +3134,7 @@ mod tests {
 
     #[test]
     fn flv_payloads_carry_spec_compliant_avc_enhanced_and_aac_framing() {
-        // Adobe FLV v10.1 AVC keyframe NALU: 0x17, packet_type=0x01, 24-bit BE CTS=0, 4-byte NALU len + bytes.
+        // FLV v10.1 AVC keyframe NALU: 0x17, packet_type=0x01, 24-bit BE CTS=0, 4-byte NALU len + bytes.
         let payload = flv_video_payload(1, 7, 1, 0, &[&[0xAA, 0xBB]]);
         assert_eq!(&payload[0..5], &[0x17, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(&payload[5..9], &[0, 0, 0, 2]);
@@ -2742,14 +3159,14 @@ mod tests {
         let hevc = flv_enhanced_video_payload(1, 0, *b"hvc1", &[0x01, 0x02]);
         assert_eq!(hevc, vec![0x90, b'h', b'v', b'c', b'1', 0x01, 0x02]);
 
-        // Adobe FLV v10.1 PCM LE audio header: SoundFormat=3 (0x30), Rate=3 (0x0C), Size=1 (0x02), Type=1/0.
+        // FLV v10.1 PCM LE audio header: SoundFormat=3 (0x30), Rate=3 (0x0C), Size=1 (0x02), Type=1/0.
         let audio = flv_audio_payload(&[0x34, 0x12], 2);
         assert_eq!(audio[0], 0x3F);
         assert_eq!(&audio[1..], &[0x34, 0x12]);
         let mono = flv_audio_payload(&[1], 1);
         assert_eq!(mono[0], 0x3E);
 
-        // Adobe FLV v10.1 AAC sequence header (0xAF 0x00 + ASC) and raw AAC frame (0xAF 0x01 + data).
+        // FLV v10.1 AAC sequence header (0xAF 0x00 + ASC) and raw AAC frame (0xAF 0x01 + data).
         assert_eq!(flv_aac_sequence_header(&[0x11, 0x90]), vec![0xAF, 0x00, 0x11, 0x90]);
         assert_eq!(flv_aac_frame_payload(&[0xDE, 0xAD]), vec![0xAF, 0x01, 0xDE, 0xAD]);
     }

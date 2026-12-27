@@ -94,6 +94,17 @@ mod media_pipeline {
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_dsp.rs"]
+    pub mod av1_dsp;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
+    #[path = "../../src/media_pipeline/hardware_decode.rs"]
+    pub mod hardware_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
@@ -792,27 +803,22 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The file does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The file does not hold H.264 or AV1 video".into());
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(source).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut samples: Vec<u8> = Vec::new();
     let mut taken = 0usize;
     let mut index = 0usize;
-    for sample_index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, sample_index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
         index += 1;
         if step > 1 && index % step == 0 {
-            continue;
+            return Ok(true);
         }
         measure_block(&mut samples, &frame.y, frame.width, frame.height);
         taken += 1;
-        if taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4 {
-            break;
-        }
-    }
+        Ok(!(taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4))
+    })?;
     if samples.len() < 320 * 240 * 4 {
         return Err("No frames available to check for blocking".into());
     }
@@ -2631,8 +2637,8 @@ fn encode_movie(
         .iter()
         .find(|t| t.is_video())
         .ok_or("The movie has no video track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The movie does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The movie does not hold H.264 or AV1 video".into());
     }
     let sound = tracks.iter().find(|t| t.handler == *b"soun");
     if let Some(track) = sound {
@@ -2733,7 +2739,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
+    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -2754,7 +2760,7 @@ fn encode_movie(
             encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
-        request.progress(index as f32 / total)?;
+        request.progress((index as f32 / total).min(1.0))?;
         Ok(true)
     })?;
     if pictures_written == 0 {
@@ -3208,7 +3214,15 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &src_chapters,
     )?;
-    writer.set_video_config(video.avcc_record.clone());
+    if video.timescale > 0 && video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+    match video.codec.as_str() {
+        "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
+        "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
+        "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
+        _ => writer.set_video_config(video.avcc_record.clone()),
+    }
     let audio_track = audio.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
@@ -3277,14 +3291,14 @@ pub fn preview_stream(
         let tracks = mp4::read_tracks(source)?;
         let video = tracks
             .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
-            .ok_or("Preview requires an AVC picture track")?;
+            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01"))
+            .ok_or("Preview requires an AVC or AV1 picture track")?;
         if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = active_topology(false);
-        analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
+        analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)
@@ -3521,8 +3535,34 @@ mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
-#[path = "../src/replay_buffer.rs"]
-mod replay_buffer;
+use disc_library::replay_buffer;
+
+#[cfg(windows)]
+#[test]
+fn legacy_hevc_intake_rejects_incomplete_parameter_sets() {
+    let incomplete = [0, 0, 0, 1, 0x40, 1];
+    assert!(legacy_footage::hevc::decode_annexb_timed(&incomplete).is_err());
+    assert!(legacy_footage::hevc::decode_hvcc_samples(&[1, 1], &[]).is_err());
+}
+
+static LIVE_VCAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+#[test]
+fn recorder_frames_reach_the_streaming_camera_ring() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    streaming_outputs::reset_live_vcam_ring();
+    let bgra = [11, 22, 33, 255].repeat(64 * 48);
+    let receipt = streaming_outputs::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra)
+        .expect("recorder frame publishes through shared streaming camera ring");
+    assert!(receipt.accepted);
+    assert_eq!(receipt.frames_published, 1);
+    assert_eq!(receipt.width, 64);
+    assert_eq!(receipt.height, 48);
+    assert_eq!(receipt.pts_ms, 40);
+    streaming_outputs::reset_live_vcam_ring();
+}
+
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3588,11 +3628,7 @@ mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
-
-#[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
+pub use disc_library::{monitor_picker, streaming_outputs, transport_rist, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3719,6 +3755,36 @@ mod engine_cli {
     }
 
     #[cfg(windows)]
+    pub(crate) fn rist_passphrase() -> Result<Option<String>, String> {
+        use std::io::Read;
+        if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+            return Ok(Some(value));
+        }
+        let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+            Some((_, value)) => value,
+            None => runtime_settings()?
+                .get_text("rist.passphrase_file")
+                .map_err(|e| e.to_string())?,
+        };
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let mut input =
+            std::fs::File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+        let meta = input
+            .metadata()
+            .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+        if !meta.is_file() {
+            return Err("Expected a regular RIST passphrase file".into());
+        }
+        let mut text = String::new();
+        input
+            .read_to_string(&mut text)
+            .map_err(|_| "Unable to read the RIST passphrase")?;
+        Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
@@ -3787,7 +3853,7 @@ impl ScratchDir {
             .unwrap()
             .subsec_nanos();
         let path = root()
-            .join("target")
+            .join("bloat").join("tmp")
             .join("sota-e2e-scratch")
             .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).unwrap_or_else(|e| panic!("create scratch {}: {e}", path.display()));
@@ -5240,6 +5306,7 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
 
 #[test]
 fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     disc_library::streaming_outputs::reset_live_vcam_ring();
     // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
     assert!(
@@ -5282,4 +5349,100 @@ fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
     assert_eq!(last.frames_published, 2);
     assert_eq!(last.pts_ms, 33);
     disc_library::streaming_outputs::reset_live_vcam_ring();
+}
+
+#[test]
+fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
+    let dir = media_pipeline::scratch_dir("av1-convert-e2e", "mp4");
+    let src_mp4 = dir.join("input_av1.mp4");
+    let transcoded_mp4 = dir.join("transcoded_h264.mp4");
+    let remuxed_mp4 = dir.join("remuxed_av1.mp4");
+
+    let (w, h) = (128usize, 128usize);
+    let mut enc = media_pipeline::av1::RealAv1Encoder::new(w, h, 30, 16, 1);
+    let y0: Vec<u8> = (0..(w * h)).map(|i| (40 + (i % 160)) as u8).collect();
+    let y1: Vec<u8> = (0..(w * h)).map(|i| (56 + ((i * 3) % 150)) as u8).collect();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+    let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+    let mut writer = media_pipeline::mp4::Mp4Writer::create(
+        &src_mp4,
+        w as u32,
+        h as u32,
+        30,
+        &media_pipeline::MediaTags::default(),
+        &[],
+    )
+    .expect("create AV1 input MP4");
+    writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+    writer.write_video_sample(&tu0, true).unwrap();
+    writer.write_video_sample(&tu1, false).unwrap();
+    writer.finish().unwrap();
+
+    // 1. Source probe identifies AV1.
+    let info = media_pipeline::source::probe(&src_mp4).expect("probe AV1 MP4");
+    assert_eq!(info.video, media_pipeline::source::VIDEO_AV1);
+    assert_eq!(info.size, (w as u32, h as u32));
+
+    // 2. Normal transcode path (used by --convert) decodes AV1 and writes valid H.264 MP4.
+    let mut progress = |_p: f32| Ok(());
+    let mut req = media_pipeline::EncodeRequest {
+        source: &src_mp4,
+        output: &transcoded_mp4,
+        height: 0,
+        bitrate_kbps: 800,
+        tags: media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup: media_pipeline::cleanup::Cleanup::default(),
+        deinterlace: None,
+        resampler: media_pipeline::scale::Resampler::Lanczos,
+        frame_rate: None,
+        target: None,
+        pad: None,
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        neural: None,
+        progress: &mut progress,
+    };
+    let summary = media_pipeline::transcode(&mut req).expect("AV1 MP4 transcode succeeds");
+    assert!(summary.contains("2 pictures"), "unexpected summary: {summary}");
+    let decoded = media_pipeline::analysis::decode_video(&transcoded_mp4)
+        .expect("transcoded output decodes cleanly");
+    assert_eq!(decoded.frames.len(), 2);
+    assert_eq!((decoded.width, decoded.height), (w, h));
+
+    // 3. Lossless remux preserves av01 / av1C codec identity.
+    let mut remux_progress = |_p: f32| Ok(());
+    let mut remux_req = media_pipeline::EncodeRequest {
+        source: &src_mp4,
+        output: &remuxed_mp4,
+        height: 0,
+        bitrate_kbps: 0,
+        tags: media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup: media_pipeline::cleanup::Cleanup::default(),
+        deinterlace: None,
+        resampler: media_pipeline::scale::Resampler::Lanczos,
+        frame_rate: None,
+        target: None,
+        pad: None,
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        neural: None,
+        progress: &mut remux_progress,
+    };
+    media_pipeline::remux(&mut remux_req).expect("AV1 MP4 lossless remux succeeds");
+    let remux_tracks = media_pipeline::mp4::read_tracks(&remuxed_mp4).unwrap();
+    let remux_video = remux_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(remux_video.codec, "av01");
+    let remux_decoded = media_pipeline::analysis::decode_video(&remuxed_mp4)
+        .expect("remuxed AV1 MP4 decodes cleanly");
+    assert_eq!(remux_decoded.frames.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -128,3 +128,22 @@ An explicit binding in the active hotkey profile takes precedence for that strok
 - **Broadcast & Streaming**: `stream.extra_endpoints` (semicolon-separated RTMP/RTMPS/SRT/WHIP simulcast URLs), `stream.whip_bearer_token` (redacted everywhere), `stream.dynamic_bitrate`, `stream.audio_track`, `stream.vod_track_enabled`, `stream.vod_track_index`, `capture.auto_skip_ads`, `capture.auto_chapter_markers`.
 - **Audio & Video**: `audio.restoration_preset` (`off`, `voice`, `broadcast`, `vinyl_tape`, `aggressive`), `video.filter_preset` (`none`, `cinema_warm`, `broadcast_crisp`, `noir`, `hdr_punch`, `vintage_film`), `video.overlay_lower_third` (`"Headline | Subtitle"`), `upscale.capture_live_vsr`, `upscale.capture_latency_budget_ms`.
 - **Pro Studio UI (`src/ui_pro_workspace.rs`)**: Live VSR architecture badge in the Broadcast Pipeline deck, one-click Audio Restoration toggle in the Audio Mixer footer with live K-weighted LUFS readout, and 16-bit Filter Grade / Lower-Third / Ad Auto-Skip / Live VSR controls in the Edit & Color dock.
+
+## Scene transitions
+
+Standard starts with a 300 ms fade. In Professional, cue a scene in Preview, open **More…** beside the transition buttons, and choose **Global default** or **Cued scene**. The latter edits the destination only. **Default** on a scene row restores inheritance for that field. **Use global settings** clears that scene's overrides. **Automatic fade** restores the global fade and automatic timing. The same choices apply to recording, streaming and automatic scene rules.
+
+For a local take, pass a JSON object to `--studio-transition`. For a running studio, send the same object to `studio_transition` or `scene_switch`. A take uses the global settings, then the destination's saved fields, then any one-time fields in the request. The last supplied value for each field wins. An invalid clip or transition point leaves Program on its current scene.
+
+| Operation | Example request |
+| --- | --- |
+| Replace the destination settings with `--studio-transition-override` or `studio_transition_override` | `{"scene":"Closing","transition":"stinger","stinger_path":"C:/Media/end.avi","point_ms":425,"audio":"fade_out_in"}` |
+| Inspect a frame without changing Program using `--studio-transition-frame` or `studio_transition_frame` | `{"from":"Camera","scene":"Closing","elapsed_ms":425}` |
+| Take with a one-time wipe | `{"scene":"Camera","transition":"luma_wipe","luma_path":"C:/Media/gradient.png","invert":true,"softness_px":32,"duration_ms":600}` |
+| Restore inheritance with the override command | `{"scene":"Closing","clear":true}` |
+
+Frame inspection returns the canvas size, interleaved RGBA8 in `rgba_base64`, effective kind and duration, and outgoing and incoming gains from 0 to 65535. Omit `from` to use Program. Use `--settings-describe` to find the corresponding `video.transition_*` settings, their choices and their `scene_parameter` names. For example, `--settings-set video.transition_kind=slide` sets the global slide.
+
+- Choose `cut`, `fade`, `fade_to_color`, `swipe`, `slide`, `luma_wipe` or `stinger`. Cut is immediate. Fade color accepts RRGGBB or RRGGBBAA. Direction is left, right, up or down. Luma accepts PNG, BMP or PPM, or uses a directional gradient when the path is empty. Zero softness gives a hard edge and −1 selects automatic softness.
+- For `matte=embedded`, supply straight-alpha, uncompressed 32-bit BGRA AVI. For `side_by_side` or `top_bottom`, use equal halves in a video the built-in picture decoder can read. Put color on the left or top and a grayscale matte on the right or bottom. White is opaque. Automatic duration follows the clip's frame rate. A manual duration stretches the clip to fit. The point defaults to the midpoint (−1). Overlay fade times are measured from the start and back from the end.
+- Stinger scene audio can switch at the point (`none`), fade down then up (`fade_out_in`), or mix across the clip (`crossfade`). Choose a linear, equal-power or smooth curve. Automatic fade-out ends at the transition point and automatic fade-in uses the remaining time. Shared sources, desktop audio and the microphone keep their normal fader levels. The clip supplies the picture and matte. Its own soundtrack is not added to the mix.

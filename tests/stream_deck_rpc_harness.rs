@@ -23,6 +23,9 @@ use std::time::Duration;
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 
+#[path = "support/transition_frames.rs"]
+mod transition_frames;
+
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A fresh data folder inside the target directory, named by a counter so
@@ -347,9 +350,9 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio, picture and monitor-capture tools plus
     // registered file operations. The product group carries the guided
     // workflow tool (16) and the studio group carries the radio, podcast,
-    // streaming, hotkey, and program-camera tools (38).
+    // streaming, hotkey, transition, replay and program-camera tools (40).
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 16 + 38 + 4 + 7 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 16 + 40 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -400,8 +403,15 @@ fn stream_deck_rpc_harness() {
         "settings_describe",
         "capture_start",
         "capture_stop",
+        "radio_capture",
+        "radio_catalog",
+        "radio_wishlist",
+        "podcast_subscriptions",
         "scene_switch",
         "studio_transition",
+        "studio_transition_override",
+        "studio_transition_frame",
+        "guided_start",
         "scene_new",
         "source_switch",
         "layer_transform",
@@ -556,15 +566,20 @@ fn stream_deck_rpc_harness() {
     assert_eq!(started["mode"], "Studio");
     assert!(server.fails("capture_start", json!({})).contains("already"));
     let status = server.ok("studio_status", json!({}));
-    assert_eq!(status["capture"]["running"], json!(true));
     assert_eq!(status["capture"]["name"], "harness-cap");
+    let still_running = status["capture"]["running"] == json!(true);
+    assert!(
+        still_running || status["capture"]["state"] == json!("finished"),
+        "unexpected capture status: {status}"
+    );
     let stopped = server.call("capture_stop", json!({}));
     if stopped["isError"] == json!(true) {
-        // This platform has no video encoder; the stop report carries the
-        // reason and the studio stops honestly.
+        // Capture may fail asynchronously (e.g. missing display/encoder or placeholder media);
+        // the stop report carries the reason and the studio stops honestly.
         let text = stopped["content"][0]["text"].as_str().expect("the error text");
         assert!(!text.is_empty());
     } else {
+        assert!(still_running, "a live capture stopped cleanly must have been running");
         assert_eq!(stopped["structuredContent"]["stopped"], json!(true));
         assert_eq!(stopped["structuredContent"]["name"], "harness-cap");
     }
