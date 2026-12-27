@@ -512,7 +512,7 @@ fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
         .round()
         .clamp(1.0, 120.0) as u32;
     let mut encoder = RealH264Encoder::new(vid.width, vid.height, fps_f, 4000);
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut samples = Vec::with_capacity(vid.frames.len());
     let mut keyframes = Vec::with_capacity(vid.frames.len());
     for (idx, rgb) in vid.frames.iter().enumerate() {

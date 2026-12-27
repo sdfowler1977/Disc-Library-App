@@ -136,7 +136,7 @@ fn conversion_profiles_settings_and_action_form_preserve_explicit_choices() {
     let d = Scratch::new("defaults");
     let settings = d.cli(&["--settings-describe"]);
     assert!(settings.as_array().unwrap().iter().any(
-        |s| s["key"] == "conversion_profiles" && s["modes"] == json!(["basic", "professional"])
+        |s| s["key"] == "conversion_profiles" && s["modes"] == json!(["standard", "professional"])
     ));
     d.cli(&[
         "--settings-set",

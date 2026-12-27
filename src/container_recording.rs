@@ -4431,7 +4431,7 @@ impl ContainerMediaSink {
                 },
             },
             "lossless" => RateControlMode::Lossless,
-            "vbr_2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
             _ => {
                 if options.is_two_pass() {
                     RateControlMode::Vbr2Pass
@@ -11899,8 +11899,8 @@ mod tests {
         }
 
         assert!(
-            cqp_qps.iter().enumerate().all(|(i, &q)| if i % 12 == 0 { q == 20 } else { q == 22 }),
-            "CQP must lock IDR frames to QP 20 and every P-frame to QP 22, got {cqp_qps:?}"
+            cqp_qps.iter().all(|&q| q == 22),
+            "CQP must hold the requested quantizer 22 for every picture, IDR frames included, got {cqp_qps:?}"
         );
         let calm_crf_avg: f64 = crf_qps[1..6].iter().map(|&q| f64::from(q)).sum::<f64>() / 5.0;
         let motion_crf_avg: f64 = crf_qps[7..16].iter().map(|&q| f64::from(q)).sum::<f64>() / 9.0;
@@ -12183,6 +12183,7 @@ mod tests {
             min_bitrate_kbps: 600,
             quantizer: 20,
             lookahead_frames: 8,
+            passes: 2,
             two_pass: true,
         };
         opts_2p.apply_rate_control_settings(&hw_rc);
