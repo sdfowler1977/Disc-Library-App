@@ -983,3 +983,170 @@ fn replay_buffer_error_isolates_while_recording_and_srt_stream_continue_e2e() {
 
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
+    use disc_library::capture_tray_replay::{
+        read_clip_file, PacketKind, KEEP_MEDIUM_MS, MENU_KEEP_MEDIUM, MENU_SAVE_REPLAY,
+    };
+
+    let root = scratch_root("tray-replay-mcp-e2e");
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let rpc = |method: &str, params: Value| -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+    let call = |name: &str, arguments: Value| -> Value {
+        rpc("tools/call", json!({"name": name, "arguments": arguments}))
+    };
+
+    // 1. tools/list advertises tray_replay with a strict schema.
+    let listed = rpc("tools/list", json!({}));
+    let tray_tool = listed["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "tray_replay")
+        .expect("tray_replay must be listed in tools/list");
+    assert_eq!(tray_tool["inputSchema"]["additionalProperties"], json!(false));
+
+    // 2. Start a real 64x64 Color capture and verify real packets flow into
+    //    both the main ReplayBuffer and TrayReplayController.
+    assert_eq!(
+        call("scene_new", json!({"name":"Tray_e2e","width":64,"height":64}))["isError"],
+        false
+    );
+    assert_eq!(
+        call("source_switch", json!({"kind":"color","id":"color","layer":"Foreground"}))["isError"],
+        false
+    );
+    assert_eq!(
+        call("capture_start", json!({"name":"tray-e2e-capture"}))["isError"],
+        false
+    );
+
+    let mut tray_ready = false;
+    for _ in 0..120 {
+        let status = call("studio_status", json!({}))["structuredContent"].clone();
+        let tray = &status["tray_replay"];
+        if tray["feed"] == "running"
+            && tray["packet_count"].as_u64().unwrap_or(0) >= 2
+            && tray["accounting"]["config_packets"].as_u64().unwrap_or(0) >= 1
+            && tray["accounting"]["key_frames"].as_u64().unwrap_or(0) >= 1
+        {
+            tray_ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(tray_ready, "TrayReplayController must receive real capture packets over MCP");
+
+    // 3. Retention preset via tray menu dispatch (`MENU_KEEP_MEDIUM`).
+    let keep = call(
+        "tray_replay",
+        json!({"action": "dispatch_menu", "menu_id": MENU_KEEP_MEDIUM}),
+    );
+    assert_eq!(keep["isError"], false, "tray retention preset failed: {keep}");
+    assert_eq!(keep["structuredContent"]["retention_ms"], json!(KEEP_MEDIUM_MS));
+
+    // 4. Existing replay_save (MP4 & MOV) continues working alongside tray replay.
+    let out_dir = root.join("clips");
+    fs::create_dir_all(&out_dir).unwrap();
+    for container in ["mp4", "mov"] {
+        let saved = call(
+            "replay_save",
+            json!({
+                "duration_seconds": 3,
+                "name": format!("alongside-tray-{container}"),
+                "container": container,
+                "output_dir": out_dir.display().to_string()
+            }),
+        );
+        assert_eq!(saved["isError"], false, "replay_save {container} failed: {saved}");
+        let path = PathBuf::from(saved["structuredContent"]["saved"].as_str().unwrap());
+        assert!(path.is_file());
+    }
+
+    // 5. Save real captured packets through TrayReplayController's save adapter
+    //    (`MENU_SAVE_REPLAY`) and round-trip the `.dclip` file.
+    let dclip_dir = root.join("tray-dclips");
+    fs::create_dir_all(&dclip_dir).unwrap();
+    let tray_saved = call(
+        "tray_replay",
+        json!({
+            "action": "dispatch_menu",
+            "menu_id": MENU_SAVE_REPLAY,
+            "output_dir": dclip_dir.display().to_string()
+        }),
+    );
+    assert_eq!(tray_saved["isError"], false, "tray_replay save failed: {tray_saved}");
+    let saved_info = &tray_saved["structuredContent"]["saved"];
+    assert_eq!(saved_info["starts_at_keyframe"], json!(true));
+    let dclip_path = PathBuf::from(saved_info["path"].as_str().expect("dclip path"));
+    assert_eq!(
+        dclip_path.file_name().unwrap().to_string_lossy(),
+        "replay-000000.dclip"
+    );
+    let packets = read_clip_file(&dclip_path).expect("round-trip real captured .dclip");
+    assert!(packets.iter().any(|p| p.kind == PacketKind::Config));
+    assert!(packets.iter().any(|p| p.kind == PacketKind::KeyFrame));
+
+    // 6. Scoped failure on invalid output directory stays local and never disrupts studio.
+    let bad = call(
+        "tray_replay",
+        json!({
+            "action": "save",
+            "output_dir": root.join("does-not-exist").display().to_string()
+        }),
+    );
+    assert_eq!(bad["isError"], true, "missing output dir must fail cleanly: {bad}");
+    assert_eq!(call("studio_status", json!({}))["isError"], false);
+
+    // 7. Stopping capture transitions tray feed to stopped cleanly.
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(stopped["isError"], false, "capture_stop failed: {stopped}");
+    let after = call("studio_status", json!({}))["structuredContent"]["tray_replay"].clone();
+    assert_eq!(after["feed"], json!("stopped"));
+    assert_eq!(after["saves"], json!(1));
+
+    fs::remove_dir_all(&root).ok();
+}

@@ -310,6 +310,17 @@ pub fn GetClientRect(w: H, r: &mut Rect) {
         }
     })
 }
+pub fn focus_window(w: H) {
+    if w == 0 {
+        return;
+    }
+    state(|s| {
+        if !s.d.is_null() {
+            ffi::safe_XMapWindow(s.d, w);
+            ffi::safe_XFlush(s.d);
+        }
+    });
+}
 pub fn cursor(hand: bool) {
     state(|s| {
         let c = if hand { s.hand } else { s.arrow };

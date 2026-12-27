@@ -22,7 +22,7 @@ mod capture_studio_widgets;
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
 mod screen_capture;
-mod replay_buffer;
+use disc_library::{capture_tray_replay, replay_buffer};
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;

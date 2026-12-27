@@ -45,10 +45,8 @@
 // The dependencies
 // ---------------------------------------------------------------------------
 
-/// The rolling replay ring. The module carries its own path so it compiles
-/// standalone and stays one file away from the ring it drives.
-#[path = "replay_buffer.rs"]
-mod replay_ring;
+/// The rolling replay ring shared with the product capture and bridge layers.
+use crate::replay_buffer as replay_ring;
 
 use disc_os_ffi::tray_win::{MenuItemSpec, Tray, TrayEvent, TraySpec};
 use std::path::{Path, PathBuf};
@@ -573,6 +571,26 @@ impl ReplaySaveAdapter {
         Ok(())
     }
 
+    /// Change the resident byte budget in place while preserving retained
+    /// packets and any waiting configuration packet.
+    pub fn set_budget_bytes(&mut self, budget_bytes: u64) -> Result<(), ReplayError> {
+        let mode = self.ring.config().mode();
+        let retention = self.ring.config().retention_ms();
+        let config = ReplayConfig::new(mode, retention, budget_bytes)?;
+        self.ring.reconfigure(config);
+        Ok(())
+    }
+
+    /// Change the capture mode in place while preserving retained packets and
+    /// any waiting configuration packet.
+    pub fn set_mode(&mut self, mode: CaptureMode) -> Result<(), ReplayError> {
+        let retention = self.ring.config().retention_ms();
+        let budget = self.ring.config().budget_bytes();
+        let config = ReplayConfig::new(mode, retention, budget)?;
+        self.ring.reconfigure(config);
+        Ok(())
+    }
+
     /// Save the window ending at `end_ms`: the ring's flush, keyframe
     /// aligned, multi track. The packets newer than the window stay in the
     /// ring; an empty ring yields an empty clip.
@@ -759,6 +777,13 @@ impl TrayReplayController {
     /// Whether a tray is shown.
     pub fn tray_shown(&self) -> bool {
         self.tray.is_some()
+    }
+
+    /// Remove the tray icon if currently shown. Safe to call when hidden.
+    pub fn hide_tray(&mut self) {
+        if let Some(mut tray) = self.tray.take() {
+            tray.remove();
+        }
     }
 
     /// Drain the shell's pending tray events into the dispatch. This never
@@ -953,6 +978,29 @@ impl TrayReplayController {
     /// The retention window in force.
     pub fn retention_ms(&self) -> u64 {
         self.adapter.ring().config().retention_ms()
+    }
+
+    /// Update the resident byte budget in place, preserving retained packets.
+    pub fn set_budget_bytes(&mut self, budget_bytes: u64) -> Result<(), CaptureError> {
+        self.adapter.set_budget_bytes(budget_bytes)?;
+        Ok(())
+    }
+
+    /// Update the capture mode in place, preserving retained packets.
+    pub fn set_mode(&mut self, mode: CaptureMode) -> Result<(), CaptureError> {
+        self.adapter.set_mode(mode)?;
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// The session's cumulative track accounting across all ingested packets.
+    pub fn accounting(&self) -> &TrackAccounting {
+        self.adapter.accounting()
+    }
+
+    /// The underlying save adapter, for read-only inspection.
+    pub fn adapter(&self) -> &ReplaySaveAdapter {
+        &self.adapter
     }
 
     // -- the save ------------------------------------------------------------

@@ -243,6 +243,43 @@ pub struct LiveCaptureControl {
     pub virtual_camera_status: String,
     pub replay_error: Option<String>,
     pub replay_dropped_packets: u64,
+    pub replay_packet_taps: Vec<std::sync::mpsc::Sender<ReplayPacket>>,
+    pub frame_observation_taps:
+        Vec<std::sync::mpsc::Sender<crate::capture_tray_replay::FrameObservation>>,
+}
+
+pub(crate) fn forward_replay_packet(
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    packet: &ReplayPacket,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    if let Ok(mut guard) = control.lock() {
+        if guard.replay_packet_taps.is_empty() {
+            return;
+        }
+        guard
+            .replay_packet_taps
+            .retain(|tx| tx.send(packet.clone()).is_ok());
+    }
+}
+
+pub(crate) fn forward_frame_observation(
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    obs: crate::capture_tray_replay::FrameObservation,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    if let Ok(mut guard) = control.lock() {
+        if guard.frame_observation_taps.is_empty() {
+            return;
+        }
+        guard
+            .frame_observation_taps
+            .retain(|tx| tx.send(obs).is_ok());
+    }
 }
 
 /// Track one is the program bus. Additional inputs follow the visible
@@ -1250,10 +1287,17 @@ fn run(
                 }
             }
         }
+        let step_started = Instant::now();
         let frame = session.step_with_audio_pts(
             pts,
             aligned_program.as_ref().map(|(apts, c)| (*apts, c)),
         )?;
+        let encode_ms = step_started.elapsed().as_millis() as u64;
+        let budget_ms = (1000 / u64::from(settings.studio.fps.max(1))).max(1);
+        forward_frame_observation(
+            control.as_ref(),
+            crate::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
+        );
         let replay_audio_pts = aligned_program
             .as_ref()
             .map(|(apts, _)| *apts)
@@ -1269,29 +1313,35 @@ fn run(
                 match replay_ring.lock() {
                     Ok(mut ring) => {
                         if let Some(ref mic_iso) = mixed.isolated_mic {
-                            if let Err(err) = ring.push(ReplayPacket {
+                            let pkt = ReplayPacket {
                                 kind: ReplayKind::AudioAux(1),
                                 pts_ms: replay_audio_pts,
                                 bytes: super::encoder::audio_packet_bytes(mic_iso),
-                            }) {
+                            };
+                            forward_replay_packet(control.as_ref(), &pkt);
+                            if let Err(err) = ring.push(pkt) {
                                 record_replay_error(&replay_errors, control.as_ref(), err.to_string());
                             }
                         }
                         if let Some(ref vod_bytes) = vod_replay_bytes {
-                            if let Err(err) = ring.push(ReplayPacket {
+                            let pkt = ReplayPacket {
                                 kind: ReplayKind::AudioAux(2),
                                 pts_ms: replay_audio_pts,
                                 bytes: vod_bytes.clone(),
-                            }) {
+                            };
+                            forward_replay_packet(control.as_ref(), &pkt);
+                            if let Err(err) = ring.push(pkt) {
                                 record_replay_error(&replay_errors, control.as_ref(), err.to_string());
                             }
                         }
                         if let Some(ref desk_iso) = mixed.isolated_desktop {
-                            if let Err(err) = ring.push(ReplayPacket {
+                            let pkt = ReplayPacket {
                                 kind: ReplayKind::AudioAux(3),
                                 pts_ms: replay_audio_pts,
                                 bytes: super::encoder::audio_packet_bytes(desk_iso),
-                            }) {
+                            };
+                            forward_replay_packet(control.as_ref(), &pkt);
+                            if let Err(err) = ring.push(pkt) {
                                 record_replay_error(&replay_errors, control.as_ref(), err.to_string());
                             }
                         }
@@ -1583,13 +1633,15 @@ fn run(
             session.flush_audio(tail_pts_ms, &tail_chunk)?;
             if let Some(ref replay_ring) = replay_aux {
                 if let Some(ref vod_bytes) = vod_tail_bytes {
+                    let pkt = ReplayPacket {
+                        kind: ReplayKind::AudioAux(2),
+                        pts_ms: tail_pts_ms,
+                        bytes: vod_bytes.clone(),
+                    };
+                    forward_replay_packet(control.as_ref(), &pkt);
                     match replay_ring.lock() {
                         Ok(mut ring) => {
-                            if let Err(err) = ring.push(ReplayPacket {
-                                kind: ReplayKind::AudioAux(2),
-                                pts_ms: tail_pts_ms,
-                                bytes: vod_bytes.clone(),
-                            }) {
+                            if let Err(err) = ring.push(pkt) {
                                 record_replay_error(&replay_errors, control.as_ref(), err.to_string());
                             }
                         }
@@ -5237,6 +5289,12 @@ impl PacketSink for ReplaySink {
             super::encoder::PacketKind::DeltaFrame => ReplayKind::DeltaFrame,
             super::encoder::PacketKind::Audio => ReplayKind::Audio,
         };
+        let replay_packet = ReplayPacket {
+            kind,
+            pts_ms: packet.pts_ms,
+            bytes: packet.bytes.clone(),
+        };
+        forward_replay_packet(self.control.as_ref(), &replay_packet);
         let mut ring = match self.ring.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -5252,11 +5310,7 @@ impl PacketSink for ReplaySink {
             *ring = ReplayBuffer::new(*ring.config());
             self.first = false;
         }
-        if let Err(error) = ring.push(ReplayPacket {
-            kind,
-            pts_ms: packet.pts_ms,
-            bytes: packet.bytes.clone(),
-        }) {
+        if let Err(error) = ring.push(replay_packet) {
             record_replay_error(&self.errors, self.control.as_ref(), error.to_string());
         }
         Ok(())

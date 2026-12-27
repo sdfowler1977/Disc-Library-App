@@ -9,10 +9,7 @@
 //! the owner action queue, and the tray no-op parity on platforms without
 //! a shell notification area.
 
-#[path = "../src/capture_tray_replay.rs"]
-mod capture_tray_replay;
-
-use capture_tray_replay::{
+use disc_library::capture_tray_replay::{
     read_clip_file, tray_available, CaptureError, EncodeTier, FeedState, FrameObservation,
     OwnerAction, PacketKind, ReplayPacket, TrayReplayController, CaptureMode,
     MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,

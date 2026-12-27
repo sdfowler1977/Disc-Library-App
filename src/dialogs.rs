@@ -2961,6 +2961,41 @@ impl App {
                 let window = self.stream_deck.clip_window_seconds();
                 self.save_real_replay_clip(window);
             }
+            "tray_replay_toggle_feed" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_START_STOP,
+                ));
+            }
+            "tray_replay_save" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_SAVE_REPLAY,
+                ));
+            }
+            "tray_replay_keep_short" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_SHORT,
+                ));
+            }
+            "tray_replay_keep_medium" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_MEDIUM,
+                ));
+            }
+            "tray_replay_keep_long" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_LONG,
+                ));
+            }
+            "tray_replay_open_window" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_OPEN_WINDOW,
+                ));
+            }
+            "tray_replay_quit" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_QUIT,
+                ));
+            }
             k if k.starts_with("pad_key:") => {
                 match k["pad_key:".len()..].parse::<usize>() {
                     Ok(index) => {
@@ -3586,6 +3621,12 @@ impl App {
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
         let (replay, control) = self.mcp.capture_bindings()?;
+        let (pkt_tx, pkt_rx) = mpsc::channel();
+        let (obs_tx, obs_rx) = mpsc::channel();
+        if let Ok(mut ctrl) = control.lock() {
+            ctrl.replay_packet_taps.push(pkt_tx);
+            ctrl.frame_observation_taps.push(obs_tx);
+        }
         let handle = crate::screen_capture::engine::start_capture_with_replay(
             engine_mode,
             &settings,
@@ -3594,6 +3635,15 @@ impl App {
             Some(replay),
             Some(control),
         )?;
+        self.tray_packet_rx = Some(pkt_rx);
+        self.tray_obs_rx = Some(obs_rx);
+        if self.tray_replay.save_directory().is_none() {
+            let dir = self.replay_save_dir();
+            let _ = fs::create_dir_all(&dir);
+            self.tray_replay.set_save_directory(dir);
+        }
+        self.tray_replay.start_feed();
+        self.tray_last_feed = self.tray_replay.feed_state();
         self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
@@ -3639,6 +3689,11 @@ impl App {
                         .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
+            self.drain_tray_capture_packets();
+            self.tray_packet_rx = None;
+            self.tray_obs_rx = None;
+            self.tray_replay.stop_feed();
+            self.tray_last_feed = self.tray_replay.feed_state();
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);

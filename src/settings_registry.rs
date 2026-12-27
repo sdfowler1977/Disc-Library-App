@@ -5523,6 +5523,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
+        ("output.tray_replay_enabled", "Show system tray replay icon", true),
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
         ("audio.noise_suppression_enabled", "Audio noise suppression filter", false),
         ("audio.noise_gate_enabled", "Audio noise gate filter", false),

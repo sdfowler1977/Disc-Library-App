@@ -146,6 +146,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    if a.studio_settings
+        .get_bool("output.tray_replay_enabled")
+        .unwrap_or(true)
+    {
+        let _ = a.tray_replay.show_tray();
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -429,6 +435,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    if a.capture.is_some() {
+        a.stop_real_capture();
+    }
+    a.tray_replay.hide_tray();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();

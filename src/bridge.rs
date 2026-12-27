@@ -225,6 +225,9 @@ struct StudioState {
     configured_replay_budget_bytes: (u64, crate::settings_registry::Origin),
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
+    tray_replay: crate::capture_tray_replay::TrayReplayController,
+    tray_packet_rx: Option<mpsc::Receiver<ReplayPacket>>,
+    tray_obs_rx: Option<mpsc::Receiver<crate::capture_tray_replay::FrameObservation>>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
     hotkeys: Option<crate::hotkey_macros::Engine>,
     hotkey_profile_path: Option<PathBuf>,
@@ -517,6 +520,18 @@ impl StudioState {
         };
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
+        let mut tray_replay =
+            crate::capture_tray_replay::TrayReplayController::new(replay_config.mode());
+        let _ = tray_replay.set_retention(replay_config.retention_ms());
+        let _ = tray_replay.set_budget_bytes(replay_config.budget_bytes());
+        let configured_dir = limits
+            .get_text("output.replay_directory")
+            .unwrap_or_default();
+        tray_replay.set_save_directory(replay_output_directory(
+            None,
+            &configured_dir,
+            &home().join("replay-clips"),
+        ));
         Ok(Self {
             scene_stamp: Self::scene_stamp(),
             scenes: SceneSet::load_or_default(),
@@ -536,6 +551,9 @@ impl StudioState {
             configured_replay_budget_bytes,
             replay_config,
             replay: Arc::new(Mutex::new(ReplayBuffer::new(replay_config))),
+            tray_replay,
+            tray_packet_rx: None,
+            tray_obs_rx: None,
             control,
             hotkeys,
             hotkey_profile_path,
@@ -701,6 +719,33 @@ struct ReplayAudioTrack {
     frames: Vec<(u64, Vec<u8>)>,
 }
 
+fn replay_audio_track_start_ms(track: &ReplayAudioTrack, video_fallback_pts: u64) -> Option<u64> {
+    let base = track.first_pts_ms.unwrap_or(video_fallback_pts);
+    track
+        .frames
+        .iter()
+        .map(|(pts_us, _)| base.saturating_add((pts_us.saturating_add(500)) / 1000))
+        .min()
+}
+
+fn replay_origin_ms(
+    video: &[ReplayVideoSample],
+    audio: &std::collections::BTreeMap<u8, ReplayAudioTrack>,
+) -> u64 {
+    let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(0);
+    let min_video_pts = video.iter().map(|sample| sample.pts_ms).min();
+    let min_audio_pts = audio
+        .values()
+        .filter_map(|track| replay_audio_track_start_ms(track, video_fallback_pts))
+        .min();
+    match (min_video_pts, min_audio_pts) {
+        (Some(v), Some(a)) => v.min(a),
+        (Some(v), None) => v,
+        (None, Some(a)) => a,
+        (None, None) => 0,
+    }
+}
+
 /// Package one collected replay flush as an MKV. Every track is rebased to
 /// epoch origin 0 by subtracting the earliest presentation timestamp across
 /// all selected video and audio tracks (preserving A/V sync offset), and every
@@ -718,24 +763,7 @@ fn write_replay_mkv(
 ) -> R<()> {
     use crate::media_pipeline::mkv::{MkvAudioTrack, MkvPacket, MkvVideoTrack, write_mkv};
     let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(0);
-    let min_video_pts = video.iter().map(|sample| sample.pts_ms).min();
-    let min_audio_pts = audio
-        .values()
-        .filter_map(|track| {
-            let base = track.first_pts_ms.unwrap_or(video_fallback_pts);
-            track
-                .frames
-                .iter()
-                .map(|(pts_us, _)| base.saturating_add((pts_us.saturating_add(500)) / 1000))
-                .min()
-        })
-        .min();
-    let origin_ms = match (min_video_pts, min_audio_pts) {
-        (Some(v), Some(a)) => v.min(a),
-        (Some(v), None) => v,
-        (None, Some(a)) => a,
-        (None, None) => 0,
-    };
+    let origin_ms = replay_origin_ms(video, audio);
     let tail_video_dur = nominal_frame_ms.max(1);
     let video_packets: Vec<MkvPacket> = video
         .iter()
@@ -807,6 +835,79 @@ fn write_replay_mkv(
         .collect();
     write_mkv(path, Some(&video_track), &audio_tracks)
         .map_err(|error| format!("Cannot write the replay MKV: {error}"))
+}
+
+/// Package one collected replay flush as an MP4 or MOV (QuickTime brand is
+/// selected automatically by `Mp4Writer` for `.mov` targets). Every track is
+/// rebased to epoch origin 0 by subtracting the earliest presentation
+/// timestamp across video and all audio tracks: tracks that start later than
+/// the common origin receive exact ISO BMFF presentation offsets via
+/// `set_video_delay_ms` / `set_audio_lead_ms`, preserving relative A/V timing
+/// whether video or audio starts first.
+fn write_replay_mp4(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    nominal_ms: u32,
+    video_config: &[u8],
+    video: &[ReplayVideoSample],
+    audio: &std::collections::BTreeMap<u8, ReplayAudioTrack>,
+) -> R<()> {
+    use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+    let origin_ms = replay_origin_ms(video, audio);
+    let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(origin_ms);
+    let video_delay_ms = video
+        .first()
+        .map_or(0, |s| s.pts_ms.saturating_sub(origin_ms));
+
+    let mut writer = Mp4Writer::create(path, width, height, fps, &Default::default(), &[])?;
+    writer.set_video_config(video_config.to_vec());
+    writer.set_picture_rate(1000, nominal_ms)?;
+    if video_delay_ms > 0 {
+        writer.set_video_delay_ms(video_delay_ms)?;
+    }
+
+    let mut track_of: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+    for (tid, track) in audio.iter() {
+        let index = writer.add_audio(AudioTrackSpec::aac(
+            &track.label,
+            track.language,
+            track.sample_rate as u32,
+            u16::from(track.channels),
+            track.configuration,
+        ));
+        if let Some(audio_start_ms) = replay_audio_track_start_ms(track, video_fallback_pts) {
+            let lead_ms = audio_start_ms.saturating_sub(origin_ms);
+            if lead_ms > 0 {
+                writer.set_audio_lead_ms(index, lead_ms);
+            }
+        }
+        track_of.insert(*tid, index);
+    }
+
+    for sample in video {
+        writer.write_video_sample(&sample.bytes, sample.keyframe)?;
+    }
+    for (tid, track) in audio.iter() {
+        let index = track_of[tid];
+        for frame in &track.frames {
+            writer.set_audio_frame_samples(index, 1024);
+            writer.write_audio_sample(index, &frame.1)?;
+        }
+    }
+
+    let mut durations = video
+        .windows(2)
+        .map(|pair| {
+            u32::try_from(pair[1].pts_ms.saturating_sub(pair[0].pts_ms).max(1))
+                .map_err(|_| "Replay picture interval exceeds the media clock")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    durations.push(nominal_ms);
+    writer.set_video_durations(&durations)?;
+    writer.finish()?;
+    Ok(())
 }
 
 fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
@@ -883,6 +984,80 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             })
         })
         .collect()
+}
+
+fn drain_tray_replay(st: &mut StudioState) {
+    if let Some(rx) = st.tray_packet_rx.as_ref() {
+        let mut drained = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            drained.push(pkt);
+        }
+        for pkt in drained {
+            let _ = st.tray_replay.ingest(pkt);
+        }
+    }
+    if let Some(rx) = st.tray_obs_rx.as_ref() {
+        let mut drained = Vec::new();
+        while let Ok(obs) = rx.try_recv() {
+            drained.push(obs);
+        }
+        for obs in drained {
+            let _ = st.tray_replay.observe_frame(obs);
+        }
+    }
+}
+
+fn tray_replay_json(st: &StudioState) -> V {
+    let status = st.tray_replay.status();
+    let acct = st.tray_replay.accounting();
+    let feed = match status.feed {
+        crate::capture_tray_replay::FeedState::Running => "running",
+        crate::capture_tray_replay::FeedState::Stopped => "stopped",
+    };
+    let tier = match status.tier {
+        crate::capture_tray_replay::EncodeTier::Full => "full",
+        crate::capture_tray_replay::EncodeTier::Reduced => "reduced",
+        crate::capture_tray_replay::EncodeTier::Minimal => "minimal",
+    };
+    json!({
+        "available": crate::capture_tray_replay::tray_available(),
+        "shown": st.tray_replay.tray_shown(),
+        "mode": status.mode.label(),
+        "feed": feed,
+        "tier": tier,
+        "retention_ms": status.retention_ms,
+        "tooltip": st.tray_replay.tooltip(),
+        "save_directory": st.tray_replay.save_directory().map(|p| p.display().to_string()),
+        "saves": status.saves,
+        "tier_changes": status.tier_changes,
+        "packet_count": status.window.packet_count,
+        "resident_bytes": status.window.resident_bytes,
+        "span_ms": status.window.span_ms,
+        "oldest_pts_ms": status.window.oldest_pts_ms,
+        "newest_pts_ms": status.window.newest_pts_ms,
+        "accounting": {
+            "config_packets": acct.config_packets,
+            "config_bytes": acct.config_bytes,
+            "key_frames": acct.key_frames,
+            "key_frame_bytes": acct.key_frame_bytes,
+            "delta_frames": acct.delta_frames,
+            "delta_frame_bytes": acct.delta_frame_bytes,
+            "audio_blocks": acct.audio_blocks,
+            "audio_bytes": acct.audio_bytes,
+            "total_packets": acct.total_packets(),
+            "total_bytes": acct.total_bytes(),
+        },
+        "last_save": st.tray_replay.last_save().map(|saved| json!({
+            "path": saved.path.display().to_string(),
+            "packet_count": saved.clip.packet_count,
+            "byte_count": saved.clip.byte_count,
+            "video_packet_count": saved.clip.video_packet_count,
+            "audio_packet_count": saved.clip.audio_packet_count,
+            "starts_at_keyframe": saved.clip.starts_at_keyframe,
+            "front_trimmed": saved.clip.front_trimmed,
+        })),
+        "last_error": st.tray_replay.last_error().map(|e| e.to_string()),
+    })
 }
 
 fn replay_json(st: &StudioState) -> V {
@@ -1836,6 +2011,20 @@ impl Studio {
         }
         st.limits = limits;
         st.sync_replay_budget();
+        let _ = st.tray_replay.set_mode(st.replay_config.mode());
+        let _ = st.tray_replay.set_retention(st.replay_config.retention_ms());
+        let _ = st.tray_replay.set_budget_bytes(st.replay_config.budget_bytes());
+        let configured_dir = st
+            .limits
+            .get_text("output.replay_directory")
+            .unwrap_or_default();
+        if !configured_dir.trim().is_empty() || st.tray_replay.save_directory().is_none() {
+            st.tray_replay.set_save_directory(replay_output_directory(
+                None,
+                &configured_dir,
+                &home().join("replay-clips"),
+            ));
+        }
         Ok(())
     }
 
@@ -2208,7 +2397,8 @@ impl Studio {
 
     fn status(&self, offset: u64) -> R<V> {
         self.sync_capture_switches();
-        let st = self.lock();
+        let mut st = self.lock();
+        drain_tray_replay(&mut st);
         let scenes = st.scene_set()?;
         let (capture, pause) = match &st.capture {
             Some(running) => {
@@ -2357,6 +2547,7 @@ impl Studio {
                 },
             },
             "replay": replay_json(&st),
+            "tray_replay": tray_replay_json(&st),
             "pause": pause,
             "playbooks": playbooks_json(&dir, listing),
             "hotkeys": hotkeys,
@@ -2463,6 +2654,13 @@ impl Studio {
                 .get_bool("output.replay_buffer_enabled")
                 .unwrap_or(true);
             let replay_handle = replay_enabled.then(|| st.replay.clone());
+            let (pkt_tx, pkt_rx) = mpsc::channel();
+            let (obs_tx, obs_rx) = mpsc::channel();
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.replay_packet_taps.push(pkt_tx);
+                ctrl.frame_observation_taps.push(obs_tx);
+            }
             let handle = capture_engine::start_capture_with_replay(
                 EngineMode::Studio,
                 &settings,
@@ -2471,6 +2669,9 @@ impl Studio {
                 replay_handle,
                 Some(st.control.clone()),
             )?;
+            st.tray_packet_rx = Some(pkt_rx);
+            st.tray_obs_rx = Some(obs_rx);
+            st.tray_replay.start_feed();
             let audio_source_count = st.source_count();
             st.capture = Some(RunningCapture {
                 handle,
@@ -2576,7 +2777,12 @@ impl Studio {
         let outcome = {
             let mut st = self.lock();
             let running = st.capture.take().ok_or("No capture is running")?;
-            match running.handle.stop() {
+            let stopped_res = running.handle.stop();
+            drain_tray_replay(&mut st);
+            st.tray_packet_rx = None;
+            st.tray_obs_rx = None;
+            st.tray_replay.stop_feed();
+            match stopped_res {
                 Ok(summary) => {
                     let started_at_ms = st
                         .events
@@ -3340,11 +3546,10 @@ impl Studio {
         let nominal_ms = (1000.0 / f64::from(st.settings.studio.fps)).round().max(1.0) as u32;
         let audio_track_ids = clip.audio_track_indices();
         let has_audio = !audio_track_ids.is_empty();
-        use crate::media_pipeline::{aac::{AacEncoder, AacPcmStream}, mp4::{AudioTrackSpec, Mp4Writer}};
+        use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
         // The program is encoded once; the selected container then packages
         // the same samples, capture timestamps and keyframe flags.
         let mut video_samples: Vec<ReplayVideoSample> = Vec::new();
-        let mut picture_times: Vec<u64> = Vec::new();
         let mut audio_tracks: std::collections::BTreeMap<u8, ReplayAudioTrack> =
             std::collections::BTreeMap::new();
         let mut audio_streams: std::collections::BTreeMap<u8, AacPcmStream> =
@@ -3382,7 +3587,6 @@ impl Studio {
                         keyframe: packet.kind == PacketKind::KeyFrame,
                         bytes: packet.bytes.clone(),
                     });
-                    picture_times.push(packet.pts_ms);
                 }
                 PacketKind::Audio | PacketKind::AudioAux(_) => {
                     let tid = packet
@@ -3489,39 +3693,16 @@ impl Studio {
                 &audio_tracks,
             )?;
         } else {
-            let mut writer = Mp4Writer::create(&path, picture.width as u32, picture.height as u32,
-                st.settings.studio.fps, &Default::default(), &[])?;
-            writer.set_video_config(config.bytes.clone());
-            writer.set_picture_rate(1000, nominal_ms)?;
-            let mut track_of: std::collections::BTreeMap<u8, usize> =
-                std::collections::BTreeMap::new();
-            for (tid, track) in audio_tracks.iter() {
-                let index = writer.add_audio(AudioTrackSpec::aac(
-                    &track.label,
-                    track.language,
-                    48_000,
-                    2,
-                    track.configuration,
-                ));
-                track_of.insert(*tid, index);
-            }
-            for sample in &video_samples {
-                writer.write_video_sample(&sample.bytes, sample.keyframe)?;
-            }
-            for (tid, track) in audio_tracks.iter() {
-                let index = track_of[tid];
-                for frame in &track.frames {
-                    writer.set_audio_frame_samples(index, 1024);
-                    writer.write_audio_sample(index, &frame.1)?;
-                }
-            }
-            let mut durations = picture_times.windows(2).map(|pair| {
-                u32::try_from(pair[1].saturating_sub(pair[0]).max(1))
-                    .map_err(|_| "Replay picture interval exceeds the media clock")
-            }).collect::<Result<Vec<_>, _>>()?;
-            durations.push(nominal_ms);
-            writer.set_video_durations(&durations)?;
-            writer.finish()?;
+            write_replay_mp4(
+                &path,
+                picture.width as u32,
+                picture.height as u32,
+                st.settings.studio.fps,
+                nominal_ms,
+                &config.bytes,
+                &video_samples,
+                &audio_tracks,
+            )?;
         }
         let mut receipt = clip_receipt(
             &clip,
@@ -3549,6 +3730,101 @@ impl Studio {
         drop(st);
         self.evaluate_event_playbooks(&event);
         Ok(receipt)
+    }
+
+    fn tray_replay(
+        &self,
+        action: &str,
+        retention_ms: Option<u64>,
+        menu_id: Option<u32>,
+        output_dir: Option<&str>,
+    ) -> R<V> {
+        let mut st = self.lock();
+        drain_tray_replay(&mut st);
+        if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            st.tray_replay.set_save_directory(PathBuf::from(dir));
+        }
+        let mut saved_receipt: Option<V> = None;
+        let mut owner_actions: Vec<&'static str> = Vec::new();
+        match action.trim().to_ascii_lowercase().as_str() {
+            "" | "status" => {}
+            "start_feed" => st.tray_replay.start_feed(),
+            "stop_feed" => st.tray_replay.stop_feed(),
+            "toggle_feed" => st.tray_replay.toggle_feed(),
+            "set_save_directory" => {
+                let dir = output_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Provide output_dir for set_save_directory")?;
+                st.tray_replay.set_save_directory(PathBuf::from(dir));
+            }
+            "set_retention" => {
+                let requested = retention_ms.ok_or("Provide retention_ms for set_retention")?;
+                st.tray_replay
+                    .set_retention(requested)
+                    .map_err(|e| e.to_string())?;
+            }
+            "save" => {
+                if let Some(dir) = st.tray_replay.save_directory().map(Path::to_path_buf) {
+                    if output_dir.is_none() {
+                        let _ = fs::create_dir_all(&dir);
+                    }
+                }
+                let saved = st.tray_replay.save_replay().map_err(|e| e.to_string())?;
+                saved_receipt = Some(json!({
+                    "path": saved.path.display().to_string(),
+                    "packet_count": saved.clip.packet_count,
+                    "byte_count": saved.clip.byte_count,
+                    "video_packet_count": saved.clip.video_packet_count,
+                    "audio_packet_count": saved.clip.audio_packet_count,
+                    "starts_at_keyframe": saved.clip.starts_at_keyframe,
+                    "front_trimmed": saved.clip.front_trimmed,
+                }));
+            }
+            "dispatch_menu" => {
+                let id = menu_id.ok_or("Provide menu_id for dispatch_menu")?;
+                if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
+                    if let Some(dir) = st.tray_replay.save_directory().map(Path::to_path_buf) {
+                        if output_dir.is_none() {
+                            let _ = fs::create_dir_all(&dir);
+                        }
+                    }
+                }
+                st.tray_replay
+                    .dispatch_tray_event(disc_os_ffi::tray_win::TrayEvent::Menu(id));
+                for act in st.tray_replay.drain_owner_actions() {
+                    owner_actions.push(match act {
+                        crate::capture_tray_replay::OwnerAction::OpenWindow => "open_window",
+                        crate::capture_tray_replay::OwnerAction::Quit => "quit",
+                    });
+                }
+                if id == crate::capture_tray_replay::MENU_SAVE_REPLAY {
+                    if let Some(err) = st.tray_replay.last_error() {
+                        return Err(err.to_string());
+                    }
+                    if let Some(saved) = st.tray_replay.last_save() {
+                        saved_receipt = Some(json!({
+                            "path": saved.path.display().to_string(),
+                            "packet_count": saved.clip.packet_count,
+                            "byte_count": saved.clip.byte_count,
+                            "video_packet_count": saved.clip.video_packet_count,
+                            "audio_packet_count": saved.clip.audio_packet_count,
+                            "starts_at_keyframe": saved.clip.starts_at_keyframe,
+                            "front_trimmed": saved.clip.front_trimmed,
+                        }));
+                    }
+                }
+            }
+            other => return Err(format!("Unknown tray_replay action '{other}'")),
+        }
+        let mut out = tray_replay_json(&st);
+        if let Some(saved) = saved_receipt {
+            out["saved"] = saved;
+        }
+        if !owner_actions.is_empty() {
+            out["owner_actions"] = json!(owner_actions);
+        }
+        Ok(out)
     }
 
     fn export(&self) -> R<V> {
@@ -5922,6 +6198,7 @@ impl Desktop {
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas. container selects mp4, mkv or mov; output_dir and name_pattern override the configured replay folder and file name pattern.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance|yolo container?:mp4|mkv|mov output_dir? name_pattern?"),
+ tool("tray_replay","Control the headless tray replay controller, feed lifecycle, retention presets, menu dispatch, and clip save adapter.","action?:status|start_feed|stop_feed|toggle_feed|save|set_retention|set_save_directory|dispatch_menu retention_ms?:n menu_id?:n output_dir?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder with optional variable overrides.","name vars? variables?"),
  tool("playbook_list","List capture playbooks from the playbooks folder with parsed titles and trigger counts.",""),
@@ -7279,6 +7556,7 @@ impl App for Desktop {
                     | "audio_gain"
                     | "encode_profile"
                     | "replay_save"
+                    | "tray_replay"
                     | "playbook_run"
                     | "playbook_list"
                     | "hotkey_profile_load"
@@ -7875,6 +8153,12 @@ impl App for Desktop {
                 x["container"].as_str().filter(|v| !v.is_empty()),
                 x["output_dir"].as_str().filter(|v| !v.is_empty()),
                 x["name_pattern"].as_str().filter(|v| !v.is_empty()),
+            ),
+            "tray_replay" => self.studio.tray_replay(
+                x["action"].as_str().unwrap_or("status"),
+                x["retention_ms"].as_u64(),
+                x["menu_id"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                x["output_dir"].as_str().filter(|v| !v.is_empty()),
             ),
             "studio_export" => self.studio.export(),
             "playbook_run" => {
@@ -9426,6 +9710,320 @@ mod tests {
             demuxed.duration_ms, 114,
             "MKV duration must be rebased span (15 + 66 + 33 = 114 ms)"
         );
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn replay_save_preserves_av_offsets_in_mp4_and_mov_when_video_leads() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            mp4::read_tracks,
+            types::MemoryPolicy,
+        };
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("replay-save-av-offsets-mp4-mov");
+        let out = replay_test_dir("av-offsets-mp4-mov");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+
+        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
+        let mut enc = RealH264Encoder::new(w, h, fps, br);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+
+        let base_pts: u64 = 3_600_000;
+        let video_offsets: [u64; 5] = [0, 33, 100, 133, 200];
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let pcm_one_frame = {
+            let mut buf = Vec::with_capacity(1024 * 4);
+            for s in 0..1024 {
+                let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin()
+                    * 12_000.0) as i16;
+                buf.extend_from_slice(&v.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+        {
+            let st = studio.lock();
+            let mut ring = st.replay.lock().unwrap();
+            *ring = ReplayBuffer::new(
+                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
+            );
+            ring.push(ReplayPacket {
+                kind: PacketKind::Config,
+                pts_ms: base_pts,
+                bytes: avcc,
+            })
+            .unwrap();
+            for (idx, &offset) in video_offsets.iter().enumerate() {
+                let pts_ms = base_pts + offset;
+                let y = vec![(40 + idx * 25) as u8; w * h];
+                let (frame, _) =
+                    enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, idx == 0);
+                ring.push(ReplayPacket {
+                    kind: if frame.keyframe {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: frame.avcc_sample,
+                })
+                .unwrap();
+            }
+            // Track 0 starts +20 ms after first video frame; Track 1 starts +5 ms after.
+            ring.push(ReplayPacket {
+                kind: PacketKind::Audio,
+                pts_ms: base_pts + 20,
+                bytes: pcm_one_frame.clone(),
+            })
+            .unwrap();
+            ring.push(ReplayPacket {
+                kind: PacketKind::Audio,
+                pts_ms: base_pts + 41,
+                bytes: pcm_one_frame.clone(),
+            })
+            .unwrap();
+            ring.push(ReplayPacket {
+                kind: PacketKind::AudioAux(1),
+                pts_ms: base_pts + 5,
+                bytes: pcm_one_frame,
+            })
+            .unwrap();
+        }
+
+        for container in ["mp4", "mov"] {
+            let receipt = studio
+                .replay_save(
+                    5,
+                    None,
+                    None,
+                    Some(&format!("video-leads-{container}")),
+                    None,
+                    None,
+                    Some(container),
+                    Some(out.to_str().unwrap()),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("save {container} replay clip: {e}"));
+            let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+            assert_eq!(receipt["format"], json!(container));
+            if container == "mov" {
+                let raw = fs::read(&saved).expect("read mov");
+                assert!(raw.windows(4).any(|w| w == b"qt  "), "MOV carries qt brand");
+            }
+            let tracks = read_tracks(&saved).expect("read saved MP4/MOV tracks");
+            let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(audios.len(), 2, "{container}: both audio tracks preserved");
+            assert_eq!(
+                video.start_delay_ms, 0,
+                "{container}: video starts at origin 0"
+            );
+            assert_eq!(
+                video.sample_durations,
+                vec![33, 67, 33, 67, 33],
+                "{container}: irregular capture video durations preserved"
+            );
+            assert_eq!(
+                audios[0].start_delay_ms, 20,
+                "{container}: track 0 +20 ms audio start offset must be preserved via elst"
+            );
+            assert_eq!(
+                audios[1].start_delay_ms, 5,
+                "{container}: track 1 +5 ms audio start offset must be preserved via elst"
+            );
+            for (idx, audio) in audios.iter().enumerate() {
+                assert!(
+                    audio.sample_durations.iter().all(|&d| d == 1024),
+                    "{container}: audio track {idx} stts durations must remain 1024 ticks"
+                );
+            }
+            let decoded = crate::footage::read(&saved)
+                .unwrap_or_else(|e| panic!("{container}: saved file must decode cleanly: {e}"));
+            assert_eq!(decoded.frames.len(), 5, "{container}: all 5 video frames decode");
+        }
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn replay_save_preserves_av_offsets_in_mp4_and_mov_when_audio_leads_video() {
+        use crate::media_pipeline::{
+            aac::{AacEncoder, AacPcmStream},
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            mp4::read_tracks,
+            types::MemoryPolicy,
+        };
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("replay-save-audio-leads-mp4-mov");
+        let out = replay_test_dir("audio-leads-mp4-mov");
+
+        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
+        let mut enc = RealH264Encoder::new(w, h, fps, br);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+
+        // 1) Direct write_replay_mp4 with two audio tracks starting BEFORE video:
+        //    Audio 0 at t - 15 ms, Audio 1 at t - 5 ms, Video at t.
+        let video_base: u64 = 7_200_000;
+        let mut video_samples = Vec::new();
+        for i in 0..3u64 {
+            let pts_ms = video_base + i * 33;
+            let y = vec![(60 + i * 20) as u8; w * h];
+            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
+            video_samples.push(ReplayVideoSample {
+                pts_ms,
+                keyframe: frame.keyframe,
+                bytes: frame.avcc_sample,
+            });
+        }
+        let make_aac_track = |label: &str, first_pts_ms: u64| {
+            let aac = AacEncoder::new(48_000, 2, 128);
+            let asc = aac.audio_specific_config();
+            let mut aac_stream = AacPcmStream::new(aac);
+            let frames: Vec<(u64, Vec<u8>)> = aac_stream
+                .push(&vec![0i16; 1024 * 2])
+                .into_iter()
+                .map(|f| (f.pts_us, f.data))
+                .collect();
+            ReplayAudioTrack {
+                label: label.to_owned(),
+                language: *b"und",
+                sample_rate: 48_000,
+                channels: 2,
+                configuration: asc,
+                first_pts_ms: Some(first_pts_ms),
+                frames,
+            }
+        };
+        let mut audio_tracks = std::collections::BTreeMap::new();
+        audio_tracks.insert(0u8, make_aac_track("Program Mix", video_base - 15));
+        audio_tracks.insert(1u8, make_aac_track("Microphone", video_base - 5));
+
+        for ext in ["mp4", "mov"] {
+            let saved = out.join(format!("audio-leads.{ext}"));
+            write_replay_mp4(
+                &saved,
+                w as u32,
+                h as u32,
+                fps,
+                33,
+                &avcc,
+                &video_samples,
+                &audio_tracks,
+            )
+            .unwrap_or_else(|e| panic!("write audio-leading {ext}: {e}"));
+            if ext == "mov" {
+                let raw = fs::read(&saved).expect("read mov");
+                assert!(raw.windows(4).any(|w| w == b"qt  "), "MOV carries qt brand");
+            }
+            let tracks = read_tracks(&saved).expect("read audio-leading MP4/MOV");
+            let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(audios.len(), 2, "{ext}: two audio tracks present");
+            assert_eq!(audios[0].start_delay_ms, 0, "{ext}: earliest audio starts at 0");
+            assert_eq!(
+                audios[1].start_delay_ms, 10,
+                "{ext}: second audio starts at +10 ms relative to earliest audio"
+            );
+            assert_eq!(
+                video.start_delay_ms, 15,
+                "{ext}: video delayed by +15 ms to preserve audio lead"
+            );
+            for (idx, audio) in audios.iter().enumerate() {
+                assert!(
+                    audio.sample_durations.iter().all(|&d| d == 1024),
+                    "{ext}: audio track {idx} stts durations must remain 1024 ticks"
+                );
+            }
+            let decoded = crate::footage::read(&saved)
+                .unwrap_or_else(|e| panic!("{ext}: audio-leading file must decode cleanly: {e}"));
+            assert_eq!(decoded.frames.len(), 3, "{ext}: all 3 video frames decode");
+        }
+
+        // 2) End-to-end Studio::replay_save with mixed zero and non-zero track
+        //    offsets (Track 0 aligned with video at 0 ms, Track 1 offset +35 ms).
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let pcm_one_frame = {
+            let mut buf = Vec::with_capacity(1024 * 4);
+            for s in 0..1024 {
+                let v = ((2.0 * std::f64::consts::PI * 330.0 * s as f64 / 48_000.0).sin()
+                    * 10_000.0) as i16;
+                buf.extend_from_slice(&v.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+        {
+            let st = studio.lock();
+            let mut ring = st.replay.lock().unwrap();
+            *ring = ReplayBuffer::new(
+                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
+            );
+            ring.push(ReplayPacket {
+                kind: PacketKind::Config,
+                pts_ms: video_base,
+                bytes: avcc,
+            })
+            .unwrap();
+            for sample in &video_samples {
+                ring.push(ReplayPacket {
+                    kind: if sample.keyframe {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms: sample.pts_ms,
+                    bytes: sample.bytes.clone(),
+                })
+                .unwrap();
+            }
+            ring.push(ReplayPacket {
+                kind: PacketKind::Audio,
+                pts_ms: video_base,
+                bytes: pcm_one_frame.clone(),
+            })
+            .unwrap();
+            ring.push(ReplayPacket {
+                kind: PacketKind::AudioAux(1),
+                pts_ms: video_base + 35,
+                bytes: pcm_one_frame,
+            })
+            .unwrap();
+        }
+        for container in ["mp4", "mov"] {
+            let receipt = studio
+                .replay_save(
+                    5,
+                    None,
+                    None,
+                    Some(&format!("studio-mixed-offsets-{container}")),
+                    None,
+                    None,
+                    Some(container),
+                    Some(out.to_str().unwrap()),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("studio mixed-offset {container} save: {e}"));
+            let saved = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+            let tracks = read_tracks(&saved).expect("read studio mixed-offset MP4/MOV");
+            let video = tracks.iter().find(|t| t.is_video()).expect("video");
+            let audios: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(audios.len(), 2, "{container}: both audio tracks preserved");
+            assert_eq!(video.start_delay_ms, 0, "{container}: video at 0 ms");
+            assert_eq!(audios[0].start_delay_ms, 0, "{container}: aligned track 0 at 0 ms");
+            assert_eq!(
+                audios[1].start_delay_ms, 35,
+                "{container}: auxiliary track 1 offset +35 ms preserved"
+            );
+        }
 
         let _ = fs::remove_dir_all(&out);
     }
