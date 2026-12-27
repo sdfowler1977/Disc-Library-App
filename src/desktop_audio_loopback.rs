@@ -14,13 +14,13 @@ use crate::memory_budget::{self, ResourceMode};
 use crate::studio_audio_mixer::{Block, MixReport, Mixer, TrackSettings};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -268,7 +268,8 @@ pub trait CaptureSource: Send {
 
 /// Shared selection for routing a specific desktop monitor or application
 /// audio source into the live Studio mixer and recorder.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StudioDesktopSelection {
     pub enabled: bool,
     pub device: Option<String>,
@@ -322,6 +323,36 @@ impl StudioDesktopSelection {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
     }
+
+    /// Persist this selection into `dir/desktop_audio_selection.json` so
+    /// cross-process CLI `select` -> `status` / Studio invocations preserve
+    /// the full selection (including sample rate, uncapped channel count,
+    /// sync offset, queue limit, and resource mode).
+    pub fn save_to_dir(&self, dir: &Path) -> R<()> {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("create studio selection directory {}: {e}", dir.display()))?;
+        let path = dir.join("desktop_audio_selection.json");
+        let tmp = dir.join(format!(
+            ".desktop_audio_selection.{}.tmp",
+            std::process::id()
+        ));
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("serialize desktop audio selection: {e}"))?;
+        fs::write(&tmp, &json)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&path);
+            fs::rename(&tmp, &path)
+                .map_err(|_| format!("replace {}: {err}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Load a previously persisted selection from `dir/desktop_audio_selection.json`.
+    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(dir.join("desktop_audio_selection.json")).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()
+    }
 }
 
 fn studio_selection_cell() -> &'static Mutex<StudioDesktopSelection> {
@@ -339,6 +370,8 @@ fn studio_selection_cell() -> &'static Mutex<StudioDesktopSelection> {
     &SELECTION
 }
 
+static STUDIO_SELECTION_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
 /// Read the active Studio desktop/app audio source selection.
 pub fn selected_studio_source() -> StudioDesktopSelection {
     lock(studio_selection_cell()).clone()
@@ -347,11 +380,23 @@ pub fn selected_studio_source() -> StudioDesktopSelection {
 /// Set the active Studio desktop/app audio source selection.
 pub fn select_studio_source(selection: StudioDesktopSelection) {
     *lock(studio_selection_cell()) = selection;
+    STUDIO_SELECTION_EXPLICIT.store(true, Ordering::Release);
 }
 
 /// Reset the Studio desktop audio selection back to default system loopback.
 pub fn clear_studio_source() {
     *lock(studio_selection_cell()) = StudioDesktopSelection::default();
+    STUDIO_SELECTION_EXPLICIT.store(false, Ordering::Release);
+}
+
+/// Hydrate the in-process Studio desktop selection from `dir` when the process
+/// has not yet explicitly set an in-memory selection.
+pub fn hydrate_studio_source_from_dir(dir: &Path) {
+    if !STUDIO_SELECTION_EXPLICIT.load(Ordering::Acquire) {
+        if let Some(loaded) = StudioDesktopSelection::load_from_dir(dir) {
+            *lock(studio_selection_cell()) = loaded;
+        }
+    }
 }
 
 /// Compute the effective capture queue limit in interleaved samples according
@@ -2058,7 +2103,7 @@ pub fn capture_to_file_with_progress(
 
     let target_frames: Option<u64> =
         duration.map(|d| ((d.as_secs_f64() * dst_rate as f64).round() as u64).max(1));
-    let grace = duration.map(|d| d + Duration::from_secs(10));
+    let grace = duration.map(|d| d + Duration::from_secs(2));
 
     let mut writer = StreamingWavWriter::create(
         &request.output,
@@ -2089,6 +2134,7 @@ pub fn capture_to_file_with_progress(
     let mut captured_dst_frames: u64 = 0;
     let mut peak = 0.0f32;
     let poll_sleep = Duration::from_millis(request.poll_interval_ms);
+    let mut last_packet_at = started;
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -2097,6 +2143,15 @@ pub fn capture_to_file_with_progress(
         if target_frames.is_some_and(|target| captured_dst_frames >= target) {
             break;
         }
+        if let Some(d) = duration {
+            let elapsed = started.elapsed();
+            if elapsed >= d
+                && (captured_dst_frames == 0
+                    || last_packet_at.elapsed() >= Duration::from_millis(250))
+            {
+                break;
+            }
+        }
         if let Some(limit) = grace {
             if started.elapsed() > limit {
                 break;
@@ -2104,6 +2159,7 @@ pub fn capture_to_file_with_progress(
         }
         match source.read() {
             Ok(chunk) if !chunk.is_empty() => {
+                last_packet_at = Instant::now();
                 // Count each distinct heap allocation once. `source.queued_memory_bytes()`
                 // represents only separate memory still resident inside the source's
                 // internal queue (0 for WASAPI, which transfers `chunk` ownership here).
@@ -2446,6 +2502,7 @@ struct Session {
     progress: Arc<CaptureProgress>,
     finished_elapsed_ms: Arc<Mutex<Option<u64>>>,
     report: Arc<Mutex<Option<CaptureReport>>>,
+    finished_cvar: Arc<Condvar>,
     handle: Option<JoinHandle<()>>,
     started: Instant,
 }
@@ -2529,6 +2586,7 @@ pub fn start_with_source(
     let progress = Arc::new(CaptureProgress::default());
     let finished_elapsed_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
+    let finished_cvar = Arc::new(Condvar::new());
 
     let worker_source = source;
     let worker_stop = stop.clone();
@@ -2536,6 +2594,7 @@ pub fn start_with_source(
     let worker_progress = progress.clone();
     let worker_finished_elapsed = finished_elapsed_ms.clone();
     let worker_report = report.clone();
+    let worker_cvar = finished_cvar.clone();
     let worker_request = request.clone();
     let worker_describe = describe.clone();
     let worker_mode = effective_mode.key().to_string();
@@ -2583,6 +2642,7 @@ pub fn start_with_source(
             *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
             *lock(&worker_report) = Some(final_report);
             worker_running.store(false, Ordering::Release);
+            worker_cvar.notify_all();
         })
         .map_err(|e| format!("desktop audio worker: {e}"))?;
 
@@ -2598,6 +2658,7 @@ pub fn start_with_source(
         progress,
         finished_elapsed_ms,
         report,
+        finished_cvar,
         handle: Some(handle),
         started,
     };
@@ -2652,12 +2713,14 @@ fn start(
     let progress = Arc::new(CaptureProgress::default());
     let finished_elapsed_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
+    let finished_cvar = Arc::new(Condvar::new());
 
     let worker_stop = stop.clone();
     let worker_running = running.clone();
     let worker_progress = progress.clone();
     let worker_finished_elapsed = finished_elapsed_ms.clone();
     let worker_report = report.clone();
+    let worker_cvar = finished_cvar.clone();
     let worker_request = request.clone();
     let worker_label = label.clone();
 
@@ -2746,6 +2809,7 @@ fn start(
             *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
             *lock(&worker_report) = Some(final_report);
             worker_running.store(false, Ordering::Release);
+            worker_cvar.notify_all();
         })
         .map_err(|e| format!("desktop audio worker: {e}"))?;
 
@@ -2781,6 +2845,7 @@ fn start(
         progress,
         finished_elapsed_ms,
         report,
+        finished_cvar,
         handle: Some(handle),
         started,
     };
@@ -2819,6 +2884,69 @@ pub fn stop_session(label: &str) -> R<CaptureReport> {
         .ok_or_else(|| format!("no desktop audio session {label}"))?;
     finish_and_join_session(session)
         .ok_or_else(|| format!("desktop audio session {label} produced no report"))
+}
+
+/// Wait for a one-shot CLI capture session to finish its requested duration or
+/// stop cleanly on a console interrupt (`SIGINT`/`SIGTERM`/Ctrl-C/Ctrl-Break),
+/// finalize the output file, and return the truthful final report.
+///
+/// Never returns `Ok` when the capture failed, stayed running, or did not
+/// produce the requested output file on disk.
+pub fn wait_for_console(label: &str) -> R<Value> {
+    let signals = disc_os_ffi::stop_signal::StopSignalGuard::install();
+    let (stop_flag, running_flag, report_lock, finished_cvar) = {
+        let session = lock(sessions())
+            .get(label)
+            .cloned()
+            .ok_or_else(|| format!("no desktop audio session {label}"))?;
+        let guard = lock(&session);
+        (
+            guard.stop.clone(),
+            guard.running.clone(),
+            guard.report.clone(),
+            guard.finished_cvar.clone(),
+        )
+    };
+    {
+        let mut guard = lock(&report_lock);
+        while guard.is_none() && running_flag.load(Ordering::Acquire) {
+            if disc_os_ffi::stop_signal::stop_requested() {
+                stop_flag.store(true, Ordering::Release);
+                break;
+            }
+            let (next_guard, _) = finished_cvar
+                .wait_timeout(guard, Duration::from_millis(10))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_guard;
+        }
+    }
+    let report = stop_session(label)?;
+    drop(signals);
+    if let Some(error) = report.error {
+        return Err(error);
+    }
+    if report.running {
+        return Err(format!("desktop audio session {label} did not finish"));
+    }
+    if !report.output.is_file() || report.bytes == 0 {
+        return Err(format!(
+            "desktop audio capture did not produce an output file at {}",
+            report.output.display()
+        ));
+    }
+    Ok(report.to_json())
+}
+
+/// Stop and finalize every active desktop audio session (used on server/UI exit).
+pub fn shutdown() {
+    let _lifecycle = lock(lifecycle_lock());
+    let active: Vec<Arc<Mutex<Session>>> = {
+        let mut map = lock(sessions());
+        std::mem::take(&mut *map).into_values().collect()
+    };
+    for session in active {
+        let _ = finish_and_join_session(session);
+    }
 }
 
 /// Inspect the current state of one session by label.

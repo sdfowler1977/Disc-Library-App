@@ -193,11 +193,13 @@ fn goertzel_power(samples: &[f32], channels: usize, channel: usize, rate: u32, f
 
 #[cfg(windows)]
 fn spawn_real_dual_tone_player(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let handle = std::thread::spawn(move || {
         let mut sink = disc_os_ffi::audio_out::AudioOutputSink::open(48_000, true);
         let chunk_frames = 960usize;
         let mut buf = vec![0i16; chunk_frames * 2];
         let mut frame_idx = 0u64;
+        let mut signaled = false;
         while !stop.load(Ordering::Acquire) {
             for f in 0..chunk_frames {
                 let t = (frame_idx + f as u64) as f32 / 48_000.0;
@@ -208,9 +210,18 @@ fn spawn_real_dual_tone_player(stop: Arc<AtomicBool>) -> std::thread::JoinHandle
             }
             frame_idx += chunk_frames as u64;
             sink.write_pcm_i16(&buf, 48_000, 2);
+            if !signaled && frame_idx >= (chunk_frames as u64) * 3 {
+                signaled = true;
+                let _ = tx.send(());
+            }
             std::thread::sleep(Duration::from_millis(12));
         }
-    })
+        if !signaled {
+            let _ = tx.send(());
+        }
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(3));
+    handle
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -784,7 +795,34 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "unexpected Windows app source: {start_val}"
         );
 
-        std::thread::sleep(Duration::from_millis(320));
+        let poll_start = Instant::now();
+        while poll_start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(60));
+            let (st_code, st_resp) = server.post_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_audio_loopback",
+                    "arguments": {
+                        "action": "status",
+                        "label": app_label
+                    }
+                }
+            }));
+            if st_code == 200 {
+                let st_text = st_resp["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("");
+                if let Ok(st_val) = serde_json::from_str::<Value>(st_text) {
+                    if st_val["frames"].as_u64().unwrap_or(0) >= 6_000
+                        && st_val["peak"].as_f64().unwrap_or(0.0) > 0.02
+                    {
+                        break;
+                    }
+                }
+            }
+        }
         let (code, stop_resp) = server.post_rpc(&json!({
             "jsonrpc": "2.0",
             "id": 7,
@@ -1084,4 +1122,194 @@ fn unlimited_queue_and_twelve_channel_native_format_e2e() {
     assert_eq!(parsed.sample_rate, 96_000);
     assert_eq!(parsed.channels, 12);
     assert_eq!(parsed.bit_depth, 32);
+}
+
+#[test]
+fn cli_select_persists_sample_rate_and_uncapped_channels_across_processes() {
+    let scratch = Scratch::new("cli-select-format");
+    let data = scratch.data_dir();
+
+    // 1. Standard 5.1 layout + 96 kHz persists into both studio.json and cross-process status.
+    let sel_6ch = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--desktop-audio-loopback",
+            "select",
+            r#"{"device":"Default","sample_rate":96000,"channels":6,"sync_offset_ms":25.0,"resource_mode":"yolo"}"#,
+        ])
+        .output()
+        .expect("run CLI select 6ch");
+    assert!(
+        sel_6ch.status.success(),
+        "CLI select 6ch failed: {}",
+        String::from_utf8_lossy(&sel_6ch.stderr)
+    );
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(data.join("studio.json")).unwrap()).unwrap();
+    assert_eq!(saved["overrides"]["audio.sample_rate_hz"], json!(96000));
+    assert_eq!(saved["overrides"]["audio.channels"], json!("surround_5_1"));
+    assert_eq!(saved["overrides"]["audio.sync_offset_ms"], json!(25));
+
+    // 2. Above-8-channel selection (12 channels @ 96 kHz) persists cleanly without capping at 8.
+    let sel_12ch = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--desktop-audio-loopback",
+            "select",
+            r#"{"device":"Default","sample_rate":96000,"channels":12,"resource_mode":"yolo"}"#,
+        ])
+        .output()
+        .expect("run CLI select 12ch");
+    assert!(
+        sel_12ch.status.success(),
+        "CLI select 12ch failed: {}",
+        String::from_utf8_lossy(&sel_12ch.stderr)
+    );
+    let status_out = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--desktop-audio-loopback", "status"])
+        .output()
+        .expect("run CLI status after select");
+    assert!(
+        status_out.status.success(),
+        "CLI status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["studio_selection"]["sample_rate"], json!(96000));
+    assert_eq!(status_json["studio_selection"]["channels"], json!(12));
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_one_shot_start_completes_real_capture_and_never_fakes_success() {
+    let scratch = Scratch::new("cli-oneshot-real");
+    let data = scratch.data_dir();
+
+    // 1. One-shot CLI `start` with duration_ms on live Windows WASAPI monitor
+    //    must wait until completion, write & finalize the real WAV on disk,
+    //    and report running=false with real non-zero frames and bytes.
+    let stop_play = Arc::new(AtomicBool::new(false));
+    let player = spawn_real_dual_tone_player(stop_play.clone());
+
+    let out_wav = scratch.path().join("cli_oneshot_live.wav");
+    let args_json = json!({
+        "duration_ms": 400,
+        "queue_limit_ms": 0,
+        "bit_depth": 32,
+        "native_format": true,
+        "output": out_wav.to_string_lossy(),
+    })
+    .to_string();
+    let started = Instant::now();
+    let cli = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--desktop-audio-loopback", "start", &args_json])
+        .output()
+        .expect("run one-shot CLI start");
+    let elapsed = started.elapsed();
+    stop_play.store(true, Ordering::Release);
+    let _ = player.join();
+
+    assert!(
+        cli.status.success(),
+        "one-shot CLI start failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let report: Value = serde_json::from_slice(&cli.stdout).unwrap_or_else(|e| {
+        panic!(
+            "CLI start did not emit JSON ({e}): {}",
+            String::from_utf8_lossy(&cli.stdout)
+        )
+    });
+    assert_eq!(
+        report["running"],
+        json!(false),
+        "one-shot CLI start must complete before returning instead of reporting running=true: {report}"
+    );
+    assert!(
+        report["frames"].as_u64().unwrap_or(0) > 0,
+        "one-shot CLI start must report captured frames: {report}"
+    );
+    assert!(
+        report["bytes"].as_u64().unwrap_or(0) > 44,
+        "one-shot CLI start must report finalized WAV bytes: {report}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "one-shot CLI start returned prematurely in {elapsed:?}"
+    );
+    assert!(
+        out_wav.is_file(),
+        "one-shot CLI start must produce the requested WAV on disk"
+    );
+    let (hdr, decoded) = decode_wav_f32_samples(&fs::read(&out_wav).unwrap());
+    assert!(hdr.sample_rate >= 8_000);
+    assert!(hdr.channels >= 2);
+    let ch = usize::from(hdr.channels);
+    assert!(
+        decoded.len() >= ch * 4_000,
+        "one-shot CLI WAV has too few frames: {}",
+        decoded.len() / ch
+    );
+    let peak = decoded.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(
+        peak > 0.01,
+        "one-shot CLI WAV captured silence instead of live desktop tone (peak={peak})"
+    );
+    let p_440 = goertzel_power(&decoded, ch, 0, hdr.sample_rate, 440.0);
+    let p_off = goertzel_power(&decoded, ch, 0, hdr.sample_rate, 1750.0);
+    assert!(
+        p_440 > p_off * 5.0,
+        "one-shot CLI WAV missing live 440 Hz tone (440={p_440}, 1750={p_off})"
+    );
+
+    // 2. Idle-desktop one-shot CLI start (no tone playing) must still complete cleanly
+    //    and produce a valid finalized WAV with non-zero frames via WASAPI silent keepalive.
+    let idle_wav = scratch.path().join("cli_oneshot_idle.wav");
+    let idle_args = json!({
+        "duration_ms": 250,
+        "queue_limit_ms": 0,
+        "output": idle_wav.to_string_lossy(),
+    })
+    .to_string();
+    let idle_cli = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--desktop-audio-loopback", "start", &idle_args])
+        .output()
+        .expect("run idle one-shot CLI start");
+    assert!(
+        idle_cli.status.success(),
+        "idle one-shot CLI start failed: {}",
+        String::from_utf8_lossy(&idle_cli.stderr)
+    );
+    let idle_report: Value = serde_json::from_slice(&idle_cli.stdout).unwrap();
+    assert_eq!(idle_report["running"], json!(false));
+    assert!(idle_report["frames"].as_u64().unwrap_or(0) > 0, "{idle_report}");
+    assert!(idle_report["bytes"].as_u64().unwrap_or(0) > 44, "{idle_report}");
+    assert!(idle_wav.is_file());
+    let idle_hdr = parse_wav_header(&fs::read(&idle_wav).unwrap()).unwrap();
+    assert!(idle_hdr.data_size > 0);
+
+    // 3. Failure path: an existing directory as output path cannot be opened as a WAV file;
+    //    one-shot CLI start must exit non-zero and never report success.
+    let bad_output = scratch.path().join("existing_dir_not_a_file");
+    fs::create_dir_all(&bad_output).unwrap();
+    let bad_args = json!({
+        "duration_ms": 100,
+        "output": bad_output.to_string_lossy(),
+    })
+    .to_string();
+    let bad_cli = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--desktop-audio-loopback", "start", &bad_args])
+        .output()
+        .expect("run unwritable CLI start");
+    assert!(
+        !bad_cli.status.success(),
+        "unwritable output path must fail, got stdout={} stderr={}",
+        String::from_utf8_lossy(&bad_cli.stdout),
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+    assert!(bad_output.is_dir());
 }

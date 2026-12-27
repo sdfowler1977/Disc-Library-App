@@ -154,6 +154,20 @@ pub fn cli(a: &[String]) -> R<String> {
         } else {
             run()?
         };
+        if name == "per_app_audio" && result["recording"] == true {
+            // A one-shot process must retain the endpoint and writer until interruption.
+            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+        }
+        if name == "desktop_audio_loopback" && result["running"] == true {
+            // A one-shot CLI process cannot leave a process-local worker alive after exit:
+            // complete the requested duration or stay alive until SIGINT/SIGTERM/Ctrl-C,
+            // finalize the WAV on disk, and return the truthful final capture report.
+            let label = result["label"]
+                .as_str()
+                .ok_or("Missing desktop audio session label")?;
+            return disc_library::desktop_audio_loopback::wait_for_console(label)
+                .map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
@@ -172,7 +186,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes"
+            | "legacy_intake" | "restore_presets" | "color_scopes" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }

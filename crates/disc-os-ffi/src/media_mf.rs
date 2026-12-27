@@ -1612,6 +1612,7 @@ pub struct MfH264LiveEncoder {
     width: u32,
     height: u32,
     fps: u32,
+    applied_bitrate_bps: u32,
     hardware: bool,
     d3d11_aware: bool,
     friendly_name: String,
@@ -1754,7 +1755,7 @@ impl MfH264LiveEncoder {
                 width,
                 height,
                 fps.max(1),
-                bitrate_kbps.max(128),
+                crate::encode_settings::normalize_live_bitrate_kbps(bitrate_kbps),
                 gop_frames.max(1),
                 use_d3d11,
                 external_d3d11_device,
@@ -1964,7 +1965,7 @@ impl MfH264LiveEncoder {
         // forced before stream start, so AV1 only applies mean bitrate and GOP size.
         // SAFETY: query optional ICodecAPI on the live MFT.
         let codec_api = unsafe { com_qi(mft.0, &IID_ICODECAPI) };
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let bitrate_bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
         if let Some(ref api) = codec_api {
             // SAFETY: `api` is a valid ICodecAPI handle.
             unsafe {
@@ -2070,6 +2071,7 @@ impl MfH264LiveEncoder {
             width,
             height,
             fps,
+            applied_bitrate_bps: bitrate_bps,
             hardware: is_hw,
             d3d11_aware,
             friendly_name,
@@ -2077,6 +2079,7 @@ impl MfH264LiveEncoder {
             pending_need_input: 0,
             emitted_any: false,
         };
+        enc.refresh_applied_bitrate_bps();
         enc.seed_sequence_header_from_output_type();
         enc.process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
         enc.process_message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
@@ -2122,14 +2125,50 @@ impl MfH264LiveEncoder {
         self.packer.config_record()
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(self.applied_bitrate_bps))
+    }
+
     /// Dynamically adjust target bitrate while streaming without restarting the MFT.
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         if let Some(ref api) = self.codec_api {
-            let bps = bitrate_kbps.max(128).saturating_mul(1_000);
+            let bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
             // SAFETY: `api` is live for the lifetime of `self`.
-            unsafe { codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps)) }
+            let ok = unsafe {
+                codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps))
+            };
+            if ok {
+                self.applied_bitrate_bps = bps;
+            }
+            ok
         } else {
             false
+        }
+    }
+
+    fn refresh_applied_bitrate_bps(&mut self) {
+        let mut ty_ptr = nil();
+        // SAFETY: slot 18 on IMFTransform is GetOutputCurrentType.
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(18));
+            get_ty(self.mft.0, self.out_stream_id, &mut ty_ptr)
+        };
+        if hr < 0 || ty_ptr.is_null() {
+            return;
+        }
+        let ty = RawCom(ty_ptr);
+        let mut actual_bps: u32 = 0;
+        // SAFETY: slot 7 on IMFAttributes is GetUINT32.
+        let got_hr = unsafe {
+            let table = *ty.0.cast::<*const P>();
+            let get_u32: unsafe extern "system" fn(P, *const G, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(7));
+            get_u32(ty.0, &AVERAGE_BITRATE, &mut actual_bps)
+        };
+        if got_hr >= 0 && actual_bps > 0 {
+            self.applied_bitrate_bps = actual_bps;
         }
     }
 
