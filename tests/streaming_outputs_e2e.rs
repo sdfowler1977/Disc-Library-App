@@ -28,7 +28,7 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp");
         let dir = root.join(format!(
             "streaming-outputs-e2e-{tag}-{}-{id}",
             std::process::id()

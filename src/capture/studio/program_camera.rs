@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 // The producer owns two publication slots. The monitor Arc already belongs
 // to capture. Account for shared pages once, independent of reader count.
-struct CameraMemory;
+struct CameraMemory {
+    _lease: memory_budget::BudgetLease,
+}
 
 impl CameraMemory {
     fn acquire(w: u32, h: u32) -> R<Self> {
@@ -23,19 +25,9 @@ impl CameraMemory {
             .saturating_mul(u64::from(h.max(64)))
             .saturating_mul(if cfg!(windows) { 8 } else { 4 })
             .saturating_add(64);
-        memory_budget::load_shared("studio.program_camera", bytes, 0).map_err(|e| {
-            format!(
-                "Camera needs {bytes} bytes under the current {} byte budget",
-                e.ceiling
-            )
-        })?;
-        Ok(Self)
-    }
-}
-
-impl Drop for CameraMemory {
-    fn drop(&mut self) {
-        memory_budget::unload_shared("studio.program_camera");
+        Ok(Self {
+            _lease: memory_budget::BudgetLease::reserve("studio.program_camera", bytes, false)?,
+        })
     }
 }
 
@@ -172,6 +164,8 @@ impl Camera {
             input.preview_scene = preview_scene;
             input.revision = input.revision.wrapping_add(1);
             input.latest = None;
+            input.transition = None;
+            self.status.lock().unwrap_or_else(|e| e.into_inner()).resolved_scene.clear();
             if let Some((_, worker)) = &self.worker {
                 worker.thread().unpark();
             }
@@ -185,6 +179,7 @@ impl Camera {
             if input.feed_source == FeedSource::Preview {
                 input.revision = input.revision.wrapping_add(1);
                 input.latest = None;
+                self.status.lock().unwrap_or_else(|e| e.into_inner()).resolved_scene.clear();
                 if let Some((_, worker)) = &self.worker {
                     worker.thread().unpark();
                 }
@@ -199,6 +194,7 @@ impl Camera {
 
     pub fn report_source_error(&self, message: String) {
         let mut state = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
         state.detail = format!("Camera unavailable. {message}");
         state.resolved_scene.clear();
     }
@@ -252,6 +248,7 @@ impl Camera {
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             status.active = false;
             status.detail.clear();
+            status.resolved_scene.clear();
         }
         self.standalone = false;
     }
@@ -259,7 +256,13 @@ impl Camera {
     pub fn scene(&self, transition: Option<super::PreparedTransition>) {
         let mut input = self.input.lock().unwrap();
         input.revision = input.revision.wrapping_add(1);
-        input.transition = transition;
+        input.latest = None;
+        // Attached recorders blend the program themselves. Only an active
+        // camera-only session needs to retain the prepared media until take.
+        input.transition = transition.filter(|_| self.standalone && input.producers == 0 && self.is_running());
+        if let Some((_, worker)) = &self.worker {
+            worker.thread().unpark();
+        }
     }
 
     pub fn attach(&mut self, enabled: bool, settings: &EngineSettings) {
@@ -283,10 +286,6 @@ impl Camera {
         if remaining == 0 && !self.standalone {
             self.stop();
         }
-    }
-
-    pub fn publish(&self, frame: &Arc<Frame>, fps: u32) {
-        self.publish_with_scene(frame, fps, String::new());
     }
 
     pub fn publish_with_scene(&self, frame: &Arc<Frame>, fps: u32, resolved_scene: String) {
@@ -325,7 +324,7 @@ fn run(
         let (live, producers, change, feed_source, preview_scene) = {
             let mut slot = input.lock().unwrap();
             let change =
-                (slot.revision != revision).then(|| (slot.revision, slot.transition.clone()));
+                (slot.revision != revision).then(|| (slot.revision, slot.transition.take()));
             (
                 slot.latest.take(),
                 slot.producers,
@@ -347,13 +346,19 @@ fn run(
             // transitions and output scaling, with no audio or file encoder.
             clock.store(pts, Ordering::Relaxed);
             if session.is_none() || change.is_some() {
-                let previous = session.as_ref().map(|s| s.scenes().active);
+                let previous = session.as_ref().and_then(|s| s.scenes().active_scene());
                 let mut next = StudioSession::load(settings)?;
+                let from = previous.and_then(|scene| next.scenes().scenes.iter()
+                    .position(|candidate| candidate.name == scene.name));
+                // Register the selected camera bus, including inputs that are
+                // opened only on the active scene (e.g. network receivers).
+                next.scenes_mut().active = feed_source
+                    .resolve_scene_index(next.scenes(), preview_scene.as_deref())?;
                 recorder::register_scene_sources(&mut next, settings, &clock, None, stop)?;
                 if let Some((rev, transition)) = change {
                     revision = rev;
                     if feed_source == FeedSource::Program {
-                        if let (Some(index), Some(effect)) = (previous, transition) {
+                        if let (Some(index), Some(effect)) = (from, transition) {
                             next.begin_transition(index, effect, pts);
                         }
                     }
@@ -371,8 +376,7 @@ fn run(
                     (active_session.step(pts, None)?.canvas, scene_name)
                 }
                 FeedSource::Preview | FeedSource::Scene(_) => {
-                    let idx = feed_source
-                        .resolve_scene_index(active_session.scenes(), preview_scene.as_deref())?;
+                    let idx = active_session.scenes().active;
                     let scene_name = active_session.scenes().scenes[idx].name.clone();
                     (active_session.render_scene_frame(idx, pts)?, scene_name)
                 }

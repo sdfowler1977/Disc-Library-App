@@ -1570,8 +1570,10 @@ impl App {
         if let Some(idx_str) = key.strip_prefix("pro:scene:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if self.pro_studio_mode_enabled() {
+                    if let Err(error) = self.mcp.set_preview_scene(Some(&idx.to_string())) {
+                        return Some(Err(error));
+                    }
                     self.pro_preview_scene = idx;
-                    let _ = self.mcp.set_preview_scene(Some(&idx.to_string()));
                     self.status = format!("Cued scene #{} in Preview. Click Transition to push to Program.", idx + 1);
                     return Some(Ok(()));
                 }
@@ -1651,9 +1653,11 @@ impl App {
                 };
                 let name = format!("Scene_{}", scenes.len() + 1);
                 self.pro_scene_frame_cache.clear();
-                Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
+                Some(self.mcp.studio_scene_new(&name, None, None).and_then(|_| {
+                    self.mcp.set_preview_scene(Some(&name))?;
                     self.pro_preview_scene = scenes.len();
                     self.status = format!("Created studio scene '{name}'.");
+                    Ok(())
                 }))
             }
             "pro:collection_next" => {
@@ -1699,6 +1703,9 @@ impl App {
                             Err(error) => return Some(Err(error)),
                         };
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
+                        if let Err(error) = self.mcp.set_preview_scene(Some(&self.pro_preview_scene.to_string())) {
+                            return Some(Err(error));
+                        }
                         self.pro_scene_page = 0;
                         self.pro_scene_frame_cache.clear();
                         self.status = format!("Switched scene collection to '{next}'.");

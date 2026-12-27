@@ -9025,7 +9025,11 @@ fn push_collection_item_layers(
         "window" => "window",
         "camera" => "camera",
         "microphone" => "microphone",
+        "media" if item.source_id.as_deref() == Some("image_source") => "image",
         "media" => "media",
+        "image" => "image",
+        "text" => "text",
+        "rist" => "rist",
         "sdi" => "sdi",
         "color" => "color",
         "srt" => "srt",
@@ -9042,7 +9046,19 @@ fn push_collection_item_layers(
                 .map(str::to_owned)
         })
     };
-    let source_id = if kind == "network_stream" {
+    // Interchange source IDs describe the input type. The file or endpoint
+    // actually used by the compositor lives in the source settings.
+    let source_id = if matches!(kind, "media" | "image" | "text" | "srt" | "rist") {
+        let keys: &[&str] = match kind {
+            "image" => &["file", "image_path", "image_file", "path", "local_file"],
+            "media" => &["local_file", "path", "file", "input"],
+            "text" => &["text", "file"],
+            _ => &["url", "stream_url", "input"],
+        };
+        setting_str(keys)
+            .or_else(|| item.source_id.clone().filter(|id| !id.trim().is_empty()))
+            .ok_or_else(|| format!("Missing {kind} source for '{}'", item.name))?
+    } else if kind == "network_stream" {
         setting_str(&["url", "stream_url", "input", "path"])
             .or_else(|| {
                 item.source_id

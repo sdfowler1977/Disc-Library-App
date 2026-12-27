@@ -56,12 +56,15 @@ pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
 }
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 12] = [
     "screen",
     "window",
     "camera",
     "microphone",
     "media",
+    "image",
+    "text",
+    "rist",
     "sdi",
     "color",
     "srt",
@@ -106,7 +109,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 40] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -135,7 +138,11 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
     ("coreaudio_output_capture", "microphone"),
     ("ffmpeg_source", "media"),
     ("file_source", "media"),
-    ("image_source", "media"),
+    ("image_source", "image"),
+    ("text", "text"),
+    ("image", "image"),
+    ("rist_stream", "rist"),
+    ("srt_stream", "srt"),
     ("color_source", "color"),
     ("color_source_v3", "color"),
     ("network_stream", "network_stream"),
@@ -147,12 +154,14 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 9] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 11] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
     ("camera", "video_capture_device"),
     ("microphone", "audio_input_capture"),
     ("media", "ffmpeg_source"),
+    ("image", "image_source"),
+    ("rist", "rist_stream"),
     ("color", "color_source"),
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),

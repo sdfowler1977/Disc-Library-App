@@ -1045,16 +1045,12 @@ pub fn start_outputs(
             .err()
             .unwrap_or_else(|| "Studio stopped before opening application audio".to_owned()));
     }
-    if output == Output::Stream {
-        if startup.recv().is_err() {
-            worker.join().map_err(|_| "Stream worker panicked")??;
-            return Err("Stream ended before sending a picture".into());
-        }
-    } else {
-        // Wait until one-time platform encoder/audio initialization completes (or
-        // exits early on error / blocking SRT listener wait) so callers immediately
-        // receive live frames and replay packets once `start_capture` returns.
-        let _ = startup.recv_timeout(Duration::from_secs(10));
+    // The worker signals when recording is initialized (or armed for input),
+    // and only after actual video delivery for a stream. A disconnected
+    // channel means startup failed, never a running capture.
+    if startup.recv().is_err() {
+        worker.join().map_err(|_| "Studio worker panicked")??;
+        return Err("Studio output ended before startup".into());
     }
     Ok(StudioHandle {
         stop,
@@ -1146,8 +1142,10 @@ fn run(
                 layer.visible && matches!(layer.source.kind, SourceKind::Srt | SourceKind::Rist)
             })
     });
-    if has_blocking_srt_source && role != Output::Stream {
-        // Release the caller before waiting for a remote SRT peer to connect.
+    if (has_blocking_srt_source || settings.automation.start || settings.automation.crop)
+        && role != Output::Stream
+    {
+        // Release the caller before waiting for a peer or an input signal.
         let _ = ready.try_send(());
     }
     let mut media: Option<(String, Box<dyn FrameSource>)> = None;

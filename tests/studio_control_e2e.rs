@@ -483,6 +483,71 @@ static VCAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 #[test]
+fn live_collection_switch_delivers_file_pixels_and_survives_local_errors() {
+    use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
+    let _guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = data("camera-file");
+    // A real binary PPM with two distinct halves. Its path, not the
+    // interchange type tag, must reach the image decoder.
+    let path = dir.join("chart.ppm");
+    let mut bytes = b"P6\n128 96\n255\n".to_vec();
+    for _ in 0..96 {
+        bytes.extend([180, 67, 29].repeat(64));
+        bytes.extend([41, 93, 197].repeat(64));
+    }
+    fs::write(&path, bytes).unwrap();
+    let input = dir.join("collection.json");
+    fs::write(&input, json!({
+        "name":"Chart", "current_program_scene":"Picture", "scene_order":[{"name":"Picture"}],
+        "sources":[
+            {"id":"scene","name":"Picture","settings":{"width":128,"height":96,
+                "items":[{"name":"Card","visible":true,"width":128,"height":96}]}},
+            {"id":"image_source","name":"Card","settings":{"file":path}}
+        ]
+    }).to_string()).unwrap();
+    let import = process(&dir).args(["--scene-collections",
+        &json!({"action":"import","path":input}).to_string()]).output().unwrap();
+    assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    client.call("capture_start", json!({"name":"chart"}));
+    client.call("studio_camera", json!({"enabled":true,"preview_scene":"Side"}));
+    let mapping = probe_windows_virtual_camera().shared_mapping_name;
+    let wait_for_pixels = |left: [u8; 3], right: [u8; 3]| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(reader) = WindowsVirtualCameraReader::open_named(&mapping) {
+                if let Some((w, h, _, pixels)) = reader.read_latest() {
+                    let row = (h / 2 * w) as usize;
+                    let sample = |x: u32| {
+                        let offset = 4 * (row + x as usize);
+                        &pixels[offset..offset + 3]
+                    };
+                    if sample(w / 4) == left && sample(3 * w / 4) == right {
+                        break;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "Camera never delivered {left:?} / {right:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_pixels([0, 0, 255], [0, 0, 255]);
+    client.call("scene_collections", json!({"action":"switch","collection":"Chart"}));
+    wait_for_pixels([29, 67, 180], [197, 93, 41]);
+    assert!(client.request("studio_camera", json!({"source":"scene","scene":"Missing"}))["error"].is_object());
+    assert!(client.request("scene_collections", json!({"action":"switch","collection":"Missing"}))["error"].is_object());
+    let status = client.call("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], true);
+    assert_eq!(status["workspace"]["virtual_camera"]["preview_scene"], "Picture");
+    assert_eq!(status["workspace"]["virtual_camera"]["source"], "program");
+    client.call("studio_camera", json!({"enabled":false}));
+    let stopped = client.call("capture_stop", json!({}));
+    assert!(fs::metadata(stopped["output"].as_str().unwrap()).unwrap().len() > 0);
+}
+
+#[cfg(windows)]
+#[test]
 fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
     let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};

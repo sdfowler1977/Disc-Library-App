@@ -429,6 +429,28 @@ impl StudioState {
         Some((metadata.modified().ok()?, metadata.len()))
     }
 
+    // Explicit collection switches and settings polling can observe the same
+    // write in either order. Publish on the first actual scene change only.
+    fn reload_scene_set(&mut self, stamp: Option<(std::time::SystemTime, u64)>) {
+        let next = SceneSet::load_or_default();
+        self.scene_stamp = stamp;
+        if next == self.scenes {
+            return;
+        }
+        self.scenes = next;
+        let Ok(scenes) = &self.scenes else { return };
+        if self.preview_scene.as_ref().is_some_and(|name| find_scene(scenes, name).is_none()) {
+            self.preview_scene = None;
+        }
+        let count = self.source_count();
+        for running in self.capture.iter_mut().chain(self.stream.iter_mut()) {
+            running.audio_source_count = count;
+        }
+        let mut ctrl = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.camera.set_preview_scene(self.preview_scene.clone());
+        ctrl.publish_scenes(scenes, None);
+    }
+
     fn scene_set(&self) -> R<&SceneSet> {
         self.scenes.as_ref().map_err(Clone::clone)
     }
@@ -2489,17 +2511,7 @@ impl Studio {
         // Notice external repairs and edits without parsing the file on every UI frame.
         let stamp = StudioState::scene_stamp();
         if stamp != st.scene_stamp {
-            st.scene_stamp = stamp;
-            st.scenes = SceneSet::load_or_default();
-            if st.scenes.is_ok() {
-                let count = st.source_count();
-                if let Some(cap) = st.capture.as_mut() {
-                    cap.audio_source_count = count;
-                }
-                if let Some(stream) = st.stream.as_mut() {
-                    stream.audio_source_count = count;
-                }
-            }
+            st.reload_scene_set(stamp);
         }
         let new_mode = limits.mode().key().to_owned();
         let new_configured_retention = configured_replay_retention_ms(&limits)?;
@@ -2678,16 +2690,8 @@ impl Studio {
     /// collection switch, import or rename wrote it.
     fn reload_scenes_from_disk(&self) -> R<()> {
         let mut st = self.lock();
-        let prev = st.scenes.as_ref().ok().cloned();
-        st.scene_stamp = StudioState::scene_stamp();
-        st.scenes = SceneSet::load_or_default();
-        let set = st.scene_set()?.clone();
-        if prev.as_ref() != Some(&set) {
-            if set.active_scene().is_some() {
-                let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.publish_scenes(&set, None);
-            }
-        }
+        st.reload_scene_set(StudioState::scene_stamp());
+        st.scene_set()?;
         crate::output_projector::notify_live_refresh();
         Ok(())
     }
