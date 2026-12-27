@@ -175,19 +175,9 @@ use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
 
-/// The active media-pipeline memory policy matching the shared R16 resource mode.
-pub fn active_memory_policy() -> MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    }
-}
-
-/// Discover the host compute topology under the active R16 resource mode.
-pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
-}
+#[path = "../../src/media_pipeline/topology.rs"]
+mod topology;
+pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -925,7 +915,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
 }
 
 /// Encode a source using a pre-opened multi-accelerator neural pool when
-/// encoding an MPEG-2 program stream (e.g. Hexagon NPU + Adreno GPU in
+/// encoding an MPEG-2 program stream (e.g. NPU + Adreno GPU in
 /// parallel, or multi-GPU RTX 3090/4090/5090 desktops).
 pub fn encode_with_neural_pool(
     request: &mut EncodeRequest,
@@ -2090,7 +2080,7 @@ fn encode_program_stream(
         // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
         // encoding and MP4 muxing on a dedicated scoped thread via a bounded
         // 2-frame channel. At 1080p and 4K, H.264 encoding hides completely
-        // behind the Hexagon NPU frame window.
+        // behind the NPU frame window.
         enum PreparedItem {
             Video {
                 y: Vec<u8>,
@@ -3441,7 +3431,7 @@ mod active_topology_tests {
         assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
         assert_eq!(
             std_topo.memory.resident_ceiling_bytes,
-            std_topo.memory.total_system_bytes / 2
+            crate::memory_budget::shared_system_policy().system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
@@ -3449,7 +3439,7 @@ mod active_topology_tests {
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            crate::memory_budget::shared_system_policy().system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
@@ -3585,9 +3575,15 @@ mod planner {
 /// The one crate reference the capture tree consumes.
 mod queue {
     pub fn home() -> std::path::PathBuf {
-        std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
+        std::env::var_os("DISC_LIBRARY_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("disc-library-sota-e2e-capture-data"))
     }
 }
+
+#[cfg(windows)]
+#[path = "../src/queue_device.rs"]
+mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
@@ -3596,6 +3592,9 @@ pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
+#[cfg(windows)]
+#[path = "../src/streaming_backend.rs"]
+mod streaming_backend;
 #[cfg(windows)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
@@ -3647,6 +3646,20 @@ mod engine_cli {
     }
 
     #[cfg(windows)]
+    pub fn settings_command(args: &[String]) -> Result<String, String> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(args)
+            .env("DISC_LIBRARY_DATA", crate::queue::home())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            String::from_utf8(output.stdout).map_err(|error| error.to_string())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn stream_passphrase() -> Result<Option<String>, String> {
         use std::io::Read;
         if let Some((_, value)) = crate::overrides::studio_environment("srt.passphrase")? {
@@ -3693,18 +3706,6 @@ mod engine_cli {
         }
         std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
     }
-}
-
-#[cfg(windows)]
-mod streaming_backend {
-    pub(crate) fn publish_live_recorder_vcam_frame(
-        _sequence: u64,
-        _width: u32,
-        _height: u32,
-        _fps: u32,
-        _pts_ms: u64,
-        _bgra: &[u8],
-    ) {}
 }
 
 /// The capture leaf modules the multi-monitor geometry lives in.
@@ -3917,7 +3918,13 @@ fn os_accelerator(kind: Kind, preference: ComputePreference, compute: bool, devi
         vendor_id: 0,
         device_id: 0,
         device_bytes,
+        available_bytes: 0,
         shared_bytes: 0,
+        dispatch_identity: None,
+        headroom_bytes: None,
+        backing: disc_os_ffi::accel::MemoryBacking::Device,
+        vector_bytes: 0,
+        workgroup: (0, 0, 0),
         unified: false,
         compute,
         preference,
@@ -4913,7 +4920,7 @@ fn sr_topology_bounds_workers_by_cores_and_memory() {
 #[test]
 fn npu_scheduler_routes_deterministically_and_relocates() {
     let devices = vec![
-        DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false),
+        DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 8u64 << 30, false),
         DeviceProfile::accelerator(NpuEngine::Vulkan, FORMAT_ALL, 4u64 << 30, false),
     ];
     let router = ComputeRouter::new(devices, standard_policy());
@@ -4922,7 +4929,7 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // carries it, and the same inputs always produce the same decision.
     let quantized = compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25));
     let first = router.route(&quantized).expect("routes");
-    assert_eq!(first.engine, NpuEngine::HexagonNpu);
+    assert_eq!(first.engine, NpuEngine::Npu);
     assert_eq!(first.per_sample_bytes, quantized.per_sample_bytes().unwrap());
     assert!(!first.preferred_honored);
     assert_eq!(first.budget_bytes, 4u64 << 30);
@@ -4947,22 +4954,24 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // A failure relocates the job to the next eligible engine, and the
     // relocation is recorded with its cause.
     let relocated = router
-        .route_after_failure(&quantized, NpuEngine::HexagonNpu, RelocationCause::ExecutionFailed)
+        .route_after_failure(&quantized, NpuEngine::Npu, RelocationCause::ExecutionFailed)
         .expect("relocates");
     assert_eq!(relocated.engine, NpuEngine::Vulkan);
     let relocation = relocated.relocated.expect("the relocation is recorded");
-    assert_eq!(relocation.from, NpuEngine::HexagonNpu);
+    assert_eq!(relocation.from, NpuEngine::Npu);
     assert_eq!(relocation.to, NpuEngine::Vulkan);
     assert_eq!(relocation.cause, RelocationCause::ExecutionFailed);
 
     // A budget that cannot hold one sample leaves no eligible engine, and
-    // every engine says why it was passed over.
+    // every engine says why it was passed over. The unmeasured pool
+    // aggregate stands aside for the device's own measured memory, so the
+    // device is made too small to hold a sample as well.
     let tiny = BudgetPolicy::new(
         ResourceMode::Standard,
         MemoryCapacity::new(64, 32, 0, 0, false),
     );
     let tight = ComputeRouter::new(
-        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false)],
+        vec![DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 64, false)],
         tiny,
     );
     match tight.route(&quantized) {
@@ -5043,8 +5052,8 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     // the quantized path, a graphics device exposed for compute work drives
     // the graphics-compute path, and one that is not exposed for compute
     // work makes no engine.
-    assert_eq!(engine_for(&npu), Some(NpuEngine::HexagonNpu));
-    assert_eq!(engine_for(&gpu), Some(NpuEngine::Vulkan));
+    assert_eq!(engine_for(&npu), Some(NpuEngine::Npu));
+    assert_eq!(engine_for(&gpu), Some(NpuEngine::Graphics));
     assert_eq!(engine_for(&idle), None);
 
     // The router over the operating system report routes the quantized job
@@ -5053,11 +5062,11 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     let half = router
         .route(&compute_request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
         .expect("routes");
-    assert_eq!(half.engine, NpuEngine::Vulkan);
+    assert_eq!(half.engine, NpuEngine::Graphics);
     let quantized = router
         .route(&compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
         .expect("routes");
-    assert_eq!(quantized.engine, NpuEngine::HexagonNpu);
+    assert_eq!(quantized.engine, NpuEngine::Npu);
 
     // A machine without accelerators keeps the CPU baseline, and the report
     // says why the other engines were passed over.
@@ -5070,7 +5079,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         decision
             .skipped
             .iter()
-            .any(|s| s.engine == NpuEngine::HexagonNpu && s.reason == SkipReason::NotPresent)
+            .any(|s| s.engine == NpuEngine::Npu && s.reason == SkipReason::NotPresent)
     );
 
     // The system's compute preference puts the discrete adapter ahead of
@@ -5096,7 +5105,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         assert!(!accelerator.device.name.is_empty());
         match accelerator.device.kind {
             Kind::Npu => {
-                assert_eq!(engine_for(&accelerator), Some(NpuEngine::HexagonNpu));
+                assert_eq!(engine_for(&accelerator), Some(NpuEngine::Npu));
             }
             Kind::Gpu if accelerator.compute => {
                 assert!(engine_for(&accelerator).is_some());

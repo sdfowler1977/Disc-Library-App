@@ -22,7 +22,8 @@
 //!   carried state is motion-compensated onto the incoming frame, pixels
 //!   the motion cannot explain are refreshed from the frame, and the rest
 //!   keeps the temporal average. The fusion and the enlargement dispatch
-//!   through the tile-batching scheduler and the accelerator kernel layer.
+//!   through the tile-batching scheduler. Graph bindings describe possible
+//!   accelerator work; the recurrent tensor handoff runs on the CPU.
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -97,7 +98,7 @@ pub struct ModelReceipt {
     pub device_precision: Option<&'static str>,
 }
 
-/// Raw fused Hexagon NPU NHWC FP16 output paired with its CHW input for
+/// Raw fused NPU NHWC FP16 output paired with its CHW input for
 /// overlapped Stage-3 CPU PixelShuffle + bicubic resize + RGB packing.
 pub(crate) struct NpuRawOutput {
     pub nhwc_f16: Vec<u16>,
@@ -119,13 +120,13 @@ impl ModelBackend {
 
     /// Return verified fast hardware accelerators for the ordered 3-stage neural
     /// pipeline.
-    /// - Multi-GPU desktops (e.g. dual RTX 3090/4090/5090): returns every
+    /// - Multi-GPU desktops (e.g. dual discrete GPUs): returns every
     ///   verified GPU so frames scale linearly across all discrete GPUs.
-    /// - Unified-memory NPU+iGPU SoCs (e.g. Snapdragon X Elite): returns ONLY
-    ///   the Hexagon NPU (avoiding iGPU LPDDR5X/TDP contention that throttles
+    /// - Unified-memory NPU+iGPU SoC platforms: returns ONLY
+    ///   the NPU (avoiding iGPU shared-memory/TDP contention that throttles
     ///   the NPU from 9.0 fps down to 3.1 fps), overlapped with Stage 1/Stage 3
     ///   CPU work so the NPU stays ~99% busy.
-    /// - Single-GPU desktops (RTX 3090/4090/5090, Radeon, Arc): returns that
+    /// - Single-GPU desktops: returns that
     ///   GPU overlapped with Stage 1/Stage 3 CPU work.
     pub(crate) fn parallel_workers() -> Vec<(Self, Option<String>)> {
         if !crate::accelerator::hardware_selected() {
@@ -570,7 +571,7 @@ impl SrModel {
         self.upscale_with_report(rgb, w, h, ow, oh, Execution::Float, ModelBackend::selected())
     }
 
-    /// Execute ONLY the fused 34-layer Hexagon NPU graph and return the raw
+    /// Execute ONLY the fused 34-layer NPU graph and return the raw
     /// NHWC FP16 output + CHW skip input so a downstream CPU thread can run
     /// PixelShuffle, bicubic resize, and RGB packing while the NPU immediately
     /// begins the next frame (~99% NPU duty cycle).
@@ -1377,8 +1378,8 @@ impl SrModel {
             }
         }
 
-        // Fused GPU path (Windows DirectML: RTX 3090/4090/5090, AMD, Intel, Adreno;
-        // Linux CUDA: RTX 3090/4090/5090 and future NVIDIA GPUs): runs all 34 layers
+        // Fused GPU path (Windows GPU or Linux CUDA; discrete and integrated
+        // GPUs): runs all 34 layers
         // in GPU VRAM with zero per-layer CPU round-trips.
         if selected == ModelBackend::Gpu && !self.layers.is_empty() {
             let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = self
@@ -1967,12 +1968,15 @@ fn cubic_weight(t: f32) -> f32 {
     }
 }
 
-pub(crate) fn bicubic_tile_chw(plane: &[f32], sw: usize, sh: usize, scale: usize, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<f32> {
+pub(crate) fn bicubic_tile_chw(
+    plane: &[f32], sw: usize, sh: usize, scale: usize,
+    x0: usize, y0: usize, tw: usize, th: usize,
+    dst: &mut [f32], stride: usize,
+) {
     let dw = sw * scale;
     let dh = sh * scale;
     let tile_w = tw * scale;
     let tile_h = th * scale;
-    let mut dst = vec![0.0; tile_w * tile_h];
     for y in 0..tile_h {
         let gy = ((y0 * scale + y) as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
         let iy = gy.floor() as isize;
@@ -1991,10 +1995,9 @@ pub(crate) fn bicubic_tile_chw(plane: &[f32], sw: usize, sh: usize, scale: usize
                     weights += weight;
                 }
             }
-            dst[y * tile_w + x] = if weights != 0.0 { sum / weights } else { sum };
+            dst[y * stride + x] = if weights != 0.0 { sum / weights } else { sum };
         }
     }
-    dst
 }
 
 #[derive(Default)]
@@ -2751,6 +2754,17 @@ pub struct RecurrentDispatch {
     halo: u32,
 }
 
+fn capability_for_plan<'a>(
+    capabilities: &'a [EngineCapability],
+    engine: Engine,
+    device_id: Option<&str>,
+) -> Option<&'a EngineCapability> {
+    let id = device_id?;
+    capabilities.iter().find(|capability| {
+        capability.engine == engine && capability.device_id.as_deref() == Some(id)
+    })
+}
+
 impl RecurrentDispatch {
     /// Build the dispatch from the machine's report: the router routes on
     /// the accelerators the operating system reports, and the capabilities
@@ -2761,8 +2775,7 @@ impl RecurrentDispatch {
         let halo = dispatch_halo(config);
         let report = npu_scheduler::os_accelerators();
         let scheduler = Scheduler::from_os_report(&report, policy, tile, halo);
-        let devices: Vec<_> = report.into_iter().map(|device| device.device).collect();
-        let capabilities = accel_kernels::capability_scan(&devices);
+        let capabilities = accel_kernels::capability_scan(&report);
         Self {
             scheduler,
             capabilities,
@@ -2822,9 +2835,9 @@ impl RecurrentDispatch {
     }
 
     /// Plan and run one recurrent job over a carried tensor. The route and
-    /// the tile grid come from the scheduler; an accelerator engine takes
-    /// the job's compute graph binding; the deterministic CPU fallback
-    /// produces the handoff buffer every engine consumes.
+    /// the tile grid come from the scheduler. A selected accelerator may
+    /// receive a graph binding; the deterministic CPU fallback produces the
+    /// handoff buffer. A binding is a plan, not execution.
     fn run_job(
         &self,
         job_id: u64,
@@ -2857,17 +2870,13 @@ impl RecurrentDispatch {
             .plan(&request)
             .map_err(|e| format!("the job's plan: {e}"))?;
 
-        // An accelerator engine takes the job's graph; the CPU baseline
-        // executes the dispatch directly and carries no binding.
+        // The graph binding describes a possible accelerator execution.
+        // This operation does not submit that binding to a device.
         let mut binding = None;
         let mut refusal = None;
         if plan.engine != Engine::Cpu {
             let graph = self.recurrent_graph(width, height, enlarge)?;
-            match self
-                .capabilities
-                .iter()
-                .find(|capability| capability.engine == plan.engine)
-            {
+            match capability_for_plan(&self.capabilities, plan.engine, plan.device_id.as_deref()) {
                 Some(capability) => {
                     match accel_kernels::bind(
                         plan.engine,
@@ -2882,8 +2891,9 @@ impl RecurrentDispatch {
                 }
                 None => {
                     refusal = Some(format!(
-                        "no measured capability for {}",
-                        plan.engine.label()
+                        "no measured capability for {} on planned device {:?}",
+                        plan.engine.label(),
+                        plan.device_id
                     ));
                 }
             }
@@ -2902,6 +2912,7 @@ impl RecurrentDispatch {
         Ok(RecurrentDispatchReport {
             job: job_id,
             engine: plan.engine,
+            device_id: plan.device_id,
             batch: plan.batch,
             columns: plan.tiles.columns,
             rows: plan.tiles.rows,
@@ -2916,13 +2927,13 @@ impl RecurrentDispatch {
     }
 }
 
-/// What the dispatch did with one recurrent job: the route, the tile grid,
-/// the binding an accelerator took, and the handoff the CPU fallback
-/// produced.
+/// What one recurrent job planned and executed. The graph binding is only a
+/// plan; the tensor handoff is executed by the CPU fallback.
 #[derive(Clone, Debug)]
 pub struct RecurrentDispatchReport {
     job: u64,
     engine: Engine,
+    device_id: Option<String>,
     batch: u32,
     columns: u32,
     rows: u32,
@@ -2941,14 +2952,24 @@ impl RecurrentDispatchReport {
         self.job
     }
 
-    /// The engine the job routed to.
+    /// The engine that executed the tensor handoff.
     pub fn engine(&self) -> Engine {
+        Engine::Cpu
+    }
+
+    /// The engine selected by the scheduler for a possible graph execution.
+    pub fn planned_engine(&self) -> Engine {
         self.engine
     }
 
-    /// The engine's label.
+    /// The selected device, when a device-specific route was planned.
+    pub fn planned_device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
+    /// The executed tensor handoff engine's label.
     pub fn engine_label(&self) -> &'static str {
-        self.engine.label()
+        self.engine().label()
     }
 
     /// The batch the budget allows.
@@ -2986,7 +3007,7 @@ impl RecurrentDispatchReport {
         &self.skipped
     }
 
-    /// Whether an accelerator engine took a compute graph binding.
+    /// Whether an accelerator graph plan was bound. This does not imply execution.
     pub fn bound(&self) -> bool {
         self.binding.is_some()
     }
@@ -3008,13 +3029,16 @@ impl RecurrentDispatchReport {
 
     /// A one-line truthful summary for logs.
     pub fn describe(&self) -> String {
-        let route = if self.engine == Engine::Cpu {
-            format!("job {} on {}", self.job, self.engine.label())
-        } else {
-            format!("job {} routed to {}", self.job, self.engine.label())
-        };
+        let route = format!(
+            "job {} planned for {}{}; handoff executed on CPU",
+            self.job,
+            self.engine.label(),
+            self.device_id
+                .as_deref()
+                .map_or(String::new(), |id| format!(" device {id}")),
+        );
         let binding = match (&self.binding, &self.binding_refusal) {
-            (Some(binding), _) => format!(", {}", binding.describe()),
+            (Some(binding), _) => format!(", graph plan: {}", binding.describe()),
             (None, Some(refusal)) => format!(", binding refused ({refusal})"),
             (None, None) => String::new(),
         };
@@ -3236,7 +3260,7 @@ impl RecurrentSrEngine {
         let out_height = height * factor;
         let frame = match model {
             Some(model) => {
-                if enlarge.engine() == Engine::Cpu {
+                if enlarge.planned_engine() == Engine::Cpu {
                     model.upscale_rgb24(&last.frame, width, height, out_width, out_height)?
                 } else {
                     model
@@ -3245,7 +3269,7 @@ impl RecurrentSrEngine {
                 }
             }
             None => {
-                if factor == 2 && enlarge.engine() != Engine::Cpu {
+                if factor == 2 && enlarge.planned_engine() != Engine::Cpu {
                     match hardware_upscale_rgb24_report(&last.frame, width, height) {
                         Ok(Some((pixels, _))) => pixels,
                         _ => bicubic_enlarge(&last.frame, width, height, factor)?,
@@ -4441,6 +4465,8 @@ mod tests {
         assert_eq!(result.frame.len(), width * height * 3);
         let report = engine.fusion_report().expect("the fusion job reports");
         assert_eq!(report.engine(), Engine::Cpu);
+        assert_eq!(report.planned_engine(), Engine::Cpu);
+        assert_eq!(report.planned_device_id(), None);
         assert_eq!(report.engine_label(), "CPU");
         assert!(report.batch() >= 1);
         assert!(report.total_dispatches() >= 1);
@@ -4465,6 +4491,49 @@ mod tests {
         let description = report.describe();
         assert!(description.contains("CPU"));
         assert!(description.contains("handoff"));
+        assert!(description.contains("executed on CPU"));
+    }
+
+    #[test]
+    fn a_planned_accelerator_does_not_become_an_execution_receipt() {
+        let report = RecurrentDispatchReport {
+            job: 7,
+            engine: Engine::Gpu,
+            device_id: Some("gpu/selected".into()),
+            batch: 1,
+            columns: 1,
+            rows: 1,
+            halo: 0,
+            total_dispatches: 1,
+            budget_bytes: 4096,
+            skipped: Vec::new(),
+            binding: None,
+            binding_refusal: Some("device unavailable".into()),
+            handoff_bytes: 128,
+        };
+        assert_eq!(report.planned_engine(), Engine::Gpu);
+        assert_eq!(report.planned_device_id(), Some("gpu/selected"));
+        assert_eq!(report.engine(), Engine::Cpu);
+        assert_eq!(report.engine_label(), "CPU");
+        assert!(!report.bound());
+        assert!(report.describe().contains("handoff executed on CPU"));
+        assert!(report.describe().contains("binding refused"));
+    }
+
+    #[test]
+    fn graph_binding_requires_the_exact_planned_device() {
+        let mut first = EngineCapability::gpu((8, 8, 1), 4096);
+        first.device_id = Some("gpu/first".into());
+        let mut second = EngineCapability::gpu((16, 16, 1), 8192);
+        second.device_id = Some("gpu/second".into());
+        let capabilities = [first, second];
+        let selected = capability_for_plan(&capabilities, Engine::Gpu, Some("gpu/second"))
+            .expect("the matching device is available");
+        assert_eq!(selected.device_bytes, 8192);
+        assert!(
+            capability_for_plan(&capabilities, Engine::Gpu, Some("gpu/missing")).is_none()
+        );
+        assert!(capability_for_plan(&capabilities, Engine::Gpu, None).is_none());
     }
 
     #[test]
@@ -4579,7 +4648,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live Hexagon NPU hardware and general.safetensors"]
+    #[ignore = "requires live NPU hardware and general.safetensors"]
     fn live_npu_fused_srvgg_matches_cpu_and_benchmarks_dvd_frame() {
         let weights = std::env::var_os("DISC_SR_WEIGHTS")
             .map(std::path::PathBuf::from)
@@ -4822,7 +4891,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live GPU (Windows DirectML or Linux CUDA) and general.safetensors"]
+    #[ignore = "requires live GPU hardware and general.safetensors"]
     fn live_gpu_fused_srvgg_matches_cpu_and_benchmarks_dvd_frame() {
         let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -4967,7 +5036,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live Snapdragon NPU and general.safetensors"]
+    #[ignore = "requires live NPU hardware and general.safetensors"]
     fn live_overlapped_npu_stage3_pipeline_throughput() {
         let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();

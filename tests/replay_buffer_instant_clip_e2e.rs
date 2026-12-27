@@ -335,6 +335,491 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
             "the A/V timeline is one continuous window: {mkv_receipt}"
         );
     }
+    let parsed_mkv = parse_mkv_timing(&mkv_bytes);
+    assert_eq!(
+        parsed_mkv.min_block_pts_ms,
+        Some(0),
+        "saved MKV timeline must start at epoch origin 0: {parsed_mkv:?}"
+    );
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[derive(Debug)]
+struct ParsedMkvTiming {
+    duration_ms: u64,
+    first_cluster_ts_ms: Option<u64>,
+    min_block_pts_ms: Option<u64>,
+    max_block_pts_ms: Option<u64>,
+    block_count: usize,
+}
+
+fn read_ebml_vint_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[pos..pos + len] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, pos + len))
+}
+
+fn read_ebml_vint_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for &b in &data[pos + 1..pos + len] {
+        if b != 0xFF {
+            all_ones = false;
+        }
+        val = (val << 8) | u64::from(b);
+    }
+    Some((if all_ones { None } else { Some(val) }, pos + len))
+}
+
+fn read_ebml_uint(buf: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for &b in buf.iter().take(8) {
+        out = (out << 8) | u64::from(b);
+    }
+    out
+}
+
+fn read_ebml_f64(buf: &[u8]) -> f64 {
+    match buf.len() {
+        4 => f64::from(f32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        8 => f64::from_be_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]),
+        _ => 0.0,
+    }
+}
+
+fn parse_mkv_timing(bytes: &[u8]) -> ParsedMkvTiming {
+    let mut timestamp_scale = 1_000_000u64;
+    let mut duration_raw = 0.0f64;
+    let mut first_cluster_ts_ms: Option<u64> = None;
+    let mut min_block_pts_ms: Option<u64> = None;
+    let mut max_block_pts_ms: Option<u64> = None;
+    let mut block_count = 0usize;
+
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = read_ebml_vint_id(bytes, pos) {
+        let Some((sz, data_start)) = read_ebml_vint_size(bytes, after_id) else {
+            break;
+        };
+        let end = sz
+            .map(|s| data_start.saturating_add(s as usize).min(bytes.len()))
+            .unwrap_or(bytes.len());
+        if id != 0x1853_8067 {
+            pos = end;
+            continue;
+        }
+        let mut child = data_start;
+        while child < end {
+            let Some((cid, after_cid)) = read_ebml_vint_id(bytes, child) else {
+                break;
+            };
+            let Some((csz, cdata)) = read_ebml_vint_size(bytes, after_cid) else {
+                break;
+            };
+            let cend = csz
+                .map(|s| cdata.saturating_add(s as usize).min(end))
+                .unwrap_or(end);
+            match cid {
+                0x1549_A966 => {
+                    let info = &bytes[cdata..cend];
+                    let mut ip = 0usize;
+                    while let Some((iid, ai)) = read_ebml_vint_id(info, ip) {
+                        let Some((isz, idata)) = read_ebml_vint_size(info, ai) else {
+                            break;
+                        };
+                        let iend = isz
+                            .map(|s| idata.saturating_add(s as usize).min(info.len()))
+                            .unwrap_or(info.len());
+                        match iid {
+                            0x2AD7_B1 => timestamp_scale = read_ebml_uint(&info[idata..iend]).max(1),
+                            0x4489 => duration_raw = read_ebml_f64(&info[idata..iend]),
+                            _ => {}
+                        }
+                        ip = iend;
+                    }
+                }
+                0x1F43_B675 => {
+                    let cluster = &bytes[cdata..cend];
+                    let mut cp = 0usize;
+                    let mut cluster_ts_ms = 0u64;
+                    while let Some((bid, ab)) = read_ebml_vint_id(cluster, cp) {
+                        let Some((bsz, bdata)) = read_ebml_vint_size(cluster, ab) else {
+                            break;
+                        };
+                        let bend = bsz
+                            .map(|s| bdata.saturating_add(s as usize).min(cluster.len()))
+                            .unwrap_or(cluster.len());
+                        match bid {
+                            0xE7 => {
+                                let raw = read_ebml_uint(&cluster[bdata..bend]);
+                                cluster_ts_ms = raw.saturating_mul(timestamp_scale) / 1_000_000;
+                                if first_cluster_ts_ms.is_none() {
+                                    first_cluster_ts_ms = Some(cluster_ts_ms);
+                                }
+                            }
+                            0xA3 | 0xA1 => {
+                                let blk = &cluster[bdata..bend];
+                                if let Some((_, after_trk)) = read_ebml_vint_size(blk, 0) {
+                                    if after_trk + 3 <= blk.len() {
+                                        let rel = i16::from_be_bytes([blk[after_trk], blk[after_trk + 1]]);
+                                        let rel_ms = (i128::from(rel) * i128::from(timestamp_scale))
+                                            / 1_000_000;
+                                        let pts_ms =
+                                            (i128::from(cluster_ts_ms) + rel_ms).max(0) as u64;
+                                        min_block_pts_ms = Some(
+                                            min_block_pts_ms.map_or(pts_ms, |m| m.min(pts_ms)),
+                                        );
+                                        max_block_pts_ms = Some(
+                                            max_block_pts_ms.map_or(pts_ms, |m| m.max(pts_ms)),
+                                        );
+                                        block_count += 1;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        cp = bend;
+                    }
+                }
+                _ => {}
+            }
+            child = cend;
+        }
+        break;
+    }
+
+    let duration_ms = if duration_raw > 0.0 {
+        (duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64
+    } else {
+        max_block_pts_ms.unwrap_or(0)
+    };
+    ParsedMkvTiming {
+        duration_ms,
+        first_cluster_ts_ms,
+        min_block_pts_ms,
+        max_block_pts_ms,
+        block_count,
+    }
+}
+
+fn write_short_stereo_wav(path: &std::path::Path, frames: usize, sample_rate: u32) {
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let data_bytes = (frames * usize::from(block_align)) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let sample = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sample_rate))
+            .sin()
+            * 10_000.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn late_session_rolling_replay_mkv_starts_at_zero_end_to_end() {
+    let root = scratch_root("replay-late-session-mkv-e2e");
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let call = |name: &str, arguments: Value| -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+
+    // Configure a 1-second rolling window and run capture long enough (>2.2 s)
+    // so the ring rolls past the session origin and the retained clip begins
+    // well after t = 0.
+    let retention = call(
+        "settings_set",
+        json!({"key":"replay.retention_seconds","value":"1"}),
+    );
+    assert_eq!(retention["isError"], false, "{retention}");
+    let scene = call("scene_new", json!({"name":"Late_session","width":64,"height":64}));
+    assert_eq!(scene["isError"], false, "{scene}");
+    let source = call(
+        "source_switch",
+        json!({"kind":"color","id":"color","layer":"Foreground"}),
+    );
+    assert_eq!(source["isError"], false, "{source}");
+    let started = call("capture_start", json!({"name":"late-session-capture"}));
+    assert_eq!(started["isError"], false, "{started}");
+
+    // Wait until the rolling ring has genuinely advanced beyond session start.
+    // Media Foundation + WASAPI capture setup can take a few seconds on first
+    // launch, so allow up to 25 seconds while breaking as soon as the ring rolls.
+    let mut rolled = false;
+    for _ in 0..250 {
+        thread::sleep(Duration::from_millis(100));
+        let ring = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
+        let newest = ring["newest_pts_ms"].as_u64().unwrap_or(0);
+        let oldest = ring["oldest_pts_ms"].as_u64().unwrap_or(0);
+        let count = ring["packet_count"].as_u64().unwrap_or(0);
+        if newest >= 2000 && oldest >= 400 && count >= 6 {
+            rolled = true;
+            break;
+        }
+    }
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(stopped["isError"], false, "{stopped}");
+    assert!(rolled, "rolling replay ring must advance past epoch origin");
+
+    let out_dir = root.join("late-clips");
+    fs::create_dir_all(&out_dir).unwrap();
+    let saved = call(
+        "replay_save",
+        json!({
+            "duration_seconds": 1,
+            "name": "late-mkv",
+            "container": "mkv",
+            "output_dir": out_dir.display().to_string()
+        }),
+    );
+    assert_eq!(saved["isError"], false, "late-session MKV save failed: {saved}");
+    let receipt = &saved["structuredContent"];
+    let clip_start_ms = receipt["start_ms"].as_u64().expect("start_ms");
+    let clip_end_ms = receipt["end_ms"].as_u64().expect("end_ms");
+    let clip_span_ms = receipt["duration_ms"].as_u64().expect("duration_ms");
+    assert!(
+        clip_start_ms >= 300,
+        "expected rolled late-session clip with start_ms >= 300, got receipt: {receipt}"
+    );
+
+    let mkv_path = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+    let mkv_bytes = fs::read(&mkv_path).unwrap();
+    let parsed = parse_mkv_timing(&mkv_bytes);
+    assert!(parsed.block_count > 0, "MKV has media blocks: {parsed:?}");
+    assert_eq!(
+        parsed.first_cluster_ts_ms,
+        Some(0),
+        "late-session MKV first cluster must be rebased to 0: {parsed:?} receipt={receipt}"
+    );
+    assert_eq!(
+        parsed.min_block_pts_ms,
+        Some(0),
+        "late-session MKV earliest block must start at 0: {parsed:?} receipt={receipt}"
+    );
+    assert!(
+        parsed.max_block_pts_ms.unwrap_or(0) <= parsed.duration_ms,
+        "MKV segment duration ({} ms) must cover max block timestamp ({:?}): {parsed:?}",
+        parsed.duration_ms,
+        parsed.max_block_pts_ms
+    );
+    assert!(
+        parsed.duration_ms < clip_end_ms,
+        "MKV segment duration ({} ms) must not equal absolute session end ({clip_end_ms} ms): {parsed:?}",
+        parsed.duration_ms
+    );
+    assert!(
+        parsed.duration_ms <= clip_span_ms.max(1000) + 500,
+        "MKV segment duration ({} ms) must stay bounded by clip window (span {clip_span_ms} ms): {parsed:?}",
+        parsed.duration_ms
+    );
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn short_audio_under_one_aac_frame_replay_save_end_to_end() {
+    let root = scratch_root("replay-short-audio-e2e");
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let call = |name: &str, arguments: Value| -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+
+    let out_dir = root.join("short-clips");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1) Short source_wav (< 1 AAC frame: 300 stereo samples @ 48 kHz = 6.25 ms)
+    //    must save cleanly across MKV, MP4 and MOV over MCP.
+    let short_wav = root.join("short-300-samples.wav");
+    write_short_stereo_wav(&short_wav, 300, 48_000);
+    for container in ["mkv", "mp4", "mov"] {
+        let res = call(
+            "replay_save",
+            json!({
+                "duration_seconds": 1,
+                "name": format!("short-wav-{container}"),
+                "source_wav": short_wav.display().to_string(),
+                "container": container,
+                "output_dir": out_dir.display().to_string()
+            }),
+        );
+        assert_eq!(
+            res["isError"], false,
+            "short-audio (<1 AAC frame) {container} replay_save failed: {res}"
+        );
+        let receipt = &res["structuredContent"];
+        assert_eq!(receipt["format"], container);
+        assert!(receipt["audio_packet_count"].as_u64().unwrap_or(0) >= 1);
+        let saved_path = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+        assert!(saved_path.is_file());
+        if container == "mkv" {
+            let parsed = parse_mkv_timing(&fs::read(&saved_path).unwrap());
+            assert_eq!(parsed.min_block_pts_ms, Some(0));
+        }
+    }
+
+    // 2) Brief live capture stopped immediately after first keyframe (minimal/short
+    //    audio window) must save cleanly to MKV and MP4 without soundtrack errors.
+    let scene = call("scene_new", json!({"name":"Brief_clip","width":64,"height":64}));
+    assert_eq!(scene["isError"], false, "{scene}");
+    let source = call(
+        "source_switch",
+        json!({"kind":"color","id":"color","layer":"Foreground"}),
+    );
+    assert_eq!(source["isError"], false, "{source}");
+    let started = call("capture_start", json!({"name":"brief-capture"}));
+    assert_eq!(started["isError"], false, "{started}");
+    for _ in 0..80 {
+        let ring = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
+        if ring["packet_count"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(stopped["isError"], false, "{stopped}");
+
+    for container in ["mkv", "mp4"] {
+        let res = call(
+            "replay_save",
+            json!({
+                "duration_seconds": 1,
+                "name": format!("brief-live-{container}"),
+                "container": container,
+                "output_dir": out_dir.display().to_string()
+            }),
+        );
+        assert_eq!(
+            res["isError"], false,
+            "brief live replay_save ({container}) failed: {res}"
+        );
+        let saved_path = PathBuf::from(res["structuredContent"]["saved"].as_str().unwrap());
+        assert!(saved_path.is_file());
+        if container == "mkv" {
+            let parsed = parse_mkv_timing(&fs::read(&saved_path).unwrap());
+            assert_eq!(parsed.min_block_pts_ms, Some(0));
+        }
+    }
 
     fs::remove_dir_all(&root).ok();
 }

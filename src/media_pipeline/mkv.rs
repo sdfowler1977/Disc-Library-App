@@ -2073,18 +2073,47 @@ pub fn write_mkv(
     ebml_body.extend_from_slice(&elem_uint(0x4285, 2)); // DocTypeReadVersion
     let ebml_hdr = elem(0x1A45_DFA3, &ebml_body);
 
-    // 2. Compute total segment duration in ms (TimestampScale = 1_000_000 ns = 1 ms)
-    let mut total_dur_ms = 0u64;
+    // 2. Rebase timestamps to epoch origin 0 across all tracks (preserving A/V
+    //    sync offsets) and compute total segment duration in ms
+    //    (TimestampScale = 1_000_000 ns = 1 ms).
+    let mut origin_ms: Option<u64> = None;
     if let Some(v) = video {
         for pkt in &v.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
         }
     }
     for a in audio {
         for pkt in &a.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
+        }
+    }
+    let origin_ms = origin_ms.unwrap_or(0);
+
+    let mut total_dur_ms = 0u64;
+    if let Some(v) = video {
+        for (idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
+        }
+    }
+    for a in audio {
+        for (idx, pkt) in a.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = a.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
     let total_dur_ms = total_dur_ms.max(1);
@@ -2183,8 +2212,21 @@ pub fn write_mkv(
         let is_hevc = v.codec_id == "V_MPEGH/ISO/HEVC";
         // Monotonic decode clock for interleaving with audio so video packet
         // order is strictly preserved even when PTS carries B-frame reordering.
-        let mut dts_ms = 0u64;
-        for pkt in &v.packets {
+        let mut dts_ms = v
+            .packets
+            .iter()
+            .map(|p| p.timestamp_ms.saturating_sub(origin_ms))
+            .min()
+            .unwrap_or(0);
+        for (idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
             let cleaned = if is_avc {
                 super::h264::strip_non_playback_sei(&pkt.data)
             } else if is_hevc {
@@ -2197,25 +2239,26 @@ pub fn write_mkv(
                 is_video: true,
                 mux_order_ms: dts_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
                 keyframe: pkt.keyframe,
                 data: cleaned,
             });
             seq += 1;
-            dts_ms = dts_ms.saturating_add(pkt.duration_ms.max(1));
+            dts_ms = dts_ms.saturating_add(pkt_dur);
         }
     }
     for (a, &anum) in audio.iter().zip(audio_track_nums.iter()) {
         let mut prev_ms = 0u64;
         for pkt in &a.packets {
-            let order_ms = pkt.timestamp_ms.max(prev_ms);
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let order_ms = rebased_pts.max(prev_ms);
             prev_ms = order_ms;
             timeline.push(TaggedPacket {
                 track_num: anum,
                 is_video: false,
                 mux_order_ms: order_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
                 keyframe: pkt.keyframe,
                 data: pkt.data.clone(),
             });

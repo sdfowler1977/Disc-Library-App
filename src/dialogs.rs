@@ -1673,7 +1673,7 @@ impl App {
             crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
         );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
-        crate::accelerator::configure(
+        crate::accelerator::configure_from_settings(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
             accelerator.accelerator_halo,
@@ -1698,18 +1698,12 @@ impl App {
         .into();
         Ok(())
     }
-    #[cfg(target_os="linux")]
-    fn open(&self,p:PathBuf)->R<()>{
-        if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
-        std::thread::spawn(move || {let _=child.wait();});
-        Ok(())
-    }
-    #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
+        #[cfg(target_os="linux")]
+        let p = p.canonicalize().msg()?;
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
@@ -1725,6 +1719,9 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(action) = key.strip_prefix("guided:") {
+            return self.guided_action(action);
         }
         if let Some(res) = self.handle_settings_studio_json_action(key) {
             return res;
@@ -2060,6 +2057,7 @@ impl App {
                 );
             }
             "capmode:basic" => {
+                self.capture_details = false;
                 self.edit.extra.capture_mode = "basic".into();
                 self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
                 self.capture_studio
@@ -2090,7 +2088,9 @@ impl App {
                 self.status = "Professional Mode active — full multi-pane studio workspace (Hybrid MP4 default).".into();
             }
             "capautorec" => {
-                self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;
+                let next = !self.studio_settings.get_bool("studio.auto_record_when_streaming").unwrap_or(false);
+                self.apply_studio_json_setting("studio.auto_record_when_streaming", if next { "true" } else { "false" })?;
+                self.edit.extra.capture_auto_record = next;
             }
             "aifx" => self.edit.extra.ai_assist = !self.edit.extra.ai_assist,
             "cap_camfx" => {
@@ -2527,6 +2527,13 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if self.is_professional() && self.automation_selected() {
+                        if !self.studio_settings.get_bool("capture.auto_grab").unwrap_or(false) {
+                            self.try_apply_cap_selection()?;
+                        }
+                        return self.start_real_engine_capture(
+                            crate::screen_capture::engine::EngineMode::Studio, "Studio");
+                    }
                     // Validate and persist the picker's selection and region
                     // upfront so an out-of-bounds crop is refused before any
                     // output path or settings store is touched.
@@ -2768,6 +2775,9 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if !self.is_professional() && !self.capture_details {
+                        return self.guided_action("record");
+                    }
                     if let Err(e) = self.start_real_studio_capture() {
                         self.status = format!("Capture error: {e}");
                     }
@@ -3592,10 +3602,11 @@ impl App {
             &self.capture_studio,
             &mut self.stream_deck,
         );
-        self.status = format!(
-            "{mode_label} capture running ({} at {} fps, {} kbps).",
-            settings.studio.video_codec, settings.studio.fps, settings.studio.video_bitrate_kbps
-        );
+        self.status = if settings.automation.start {
+            "Waiting for playback or sound.".into()
+        } else {
+            format!("{mode_label} capture starting.")
+        };
         Ok(())
     }
 
@@ -3668,7 +3679,7 @@ impl App {
                     );
                 }
                 Err(e) => {
-                    self.status = format!("Capture error: {e}");
+                    self.status = self.recording_error(&e);
                 }
             }
         } else if self.capture_studio.recording() {

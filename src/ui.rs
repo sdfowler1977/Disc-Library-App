@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -120,6 +123,7 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     /// The serve surface controls: the endpoint switches, the binding, the
@@ -245,7 +249,14 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Basic
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -313,6 +324,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -331,6 +345,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -698,9 +713,9 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -739,6 +754,7 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -1867,12 +1883,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1897,6 +1918,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -2259,6 +2281,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
     }
 
     #[test]
@@ -2670,6 +2718,41 @@ mod ui_tests {
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
         assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
     }
 
     #[test]
@@ -3734,6 +3817,31 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    /// True when a maximal run of digits and dots is a version rather than an
+    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
+    fn dotted_run_is_version(run: &[char]) -> bool {
+        let dotted = run
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+        if !dotted {
+            return false;
+        }
+        let text: String = run.iter().collect();
+        let parts: Vec<&str> = text.split('.').collect();
+        let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| numeric(p) && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            return false;
+        }
+        if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        true
+    }
+
     /// The audio mastering panel drives the real engine over a real soundtrack
     /// file: it loads the file, measures its loudness, masters it to a typed
     /// target with a chosen arrangement and routing, saves the mastered file
@@ -3972,21 +4080,44 @@ mod ui_tests {
         assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
-    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    /// True when s contains a version-like label: a lowercase `v<digit>`
+    /// sequence label on an authored name (e.g. harness-v2.key), or a
+    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// A letter before the v makes it part of a standard technical name
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-                let parts: Vec<&str> = s.split('.').collect();
-                let ipv4 = parts.len() == 4
-                    && parts.iter().all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 3
-                            && p.chars().all(|ch| ch.is_ascii_digit())
-                            && p.parse::<u8>().is_ok()
-                    });
-                return !ipv4;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != 'v' || !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            let tail: String = chars[i..].iter().collect();
+            if tail.starts_with("v4l2") {
+                continue;
+            }
+            return true;
+        }
+        let mut run_start: Option<usize> = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            let in_run = ch.is_ascii_digit() || ch == '.';
+            if in_run {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if dotted_run_is_version(&chars[start..i]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            return dotted_run_is_version(&chars[start..]);
         }
         false
     }
@@ -3994,12 +4125,15 @@ mod ui_tests {
     #[test]
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
-        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 8] = [
+        // literal in the UI sources; IPv4 quads are addresses, bare decimals are
+        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_operation_tab.rs", include_str!("ui_operation_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
             ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
@@ -4027,13 +4161,43 @@ mod ui_tests {
                     in_str = true;
                 }
             }
+            // A bounded legacy migration map may name the old state file once
+            // (R22); build the expected token at runtime so this file's own
+            // scan stays clean.
+            let legacy_state_name = format!("harness-v{}.key", 2);
             for lit in &literals {
+                if *lit == legacy_state_name {
+                    continue;
+                }
                 assert!(
                     !has_version_like_number(lit),
                     "{name}: UI text {lit:?} contains a version number"
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_scan_detector_catches_sequence_labels_and_spares_standards() {
+        // The detector must catch the `v<digit>` label class that the old
+        // digit-dot-digit-only scan missed (harness-v2.key) and multi-part
+        // dotted versions, while sparing addresses, measurements, and the
+        // standard technical names that carry digits.
+        // Built at runtime: this file is itself scanned, so the expected
+        // version-like literals must not appear as literals here.
+        assert!(has_version_like_number(&format!("harness-v{}.key", 2)));
+        assert!(has_version_like_number(&format!("studio {}.{}.{} settings", 1, 2, 3)));
+        assert!(has_version_like_number(&format!("widget {}.{}.{}", 0, 4, 10)));
+        assert!(!has_version_like_number("127.0.0.1"));
+        assert!(!has_version_like_number("127.0.0.1:{}\\n{key}"));
+        assert!(!has_version_like_number("actual 4.967 s"));
+        assert!(!has_version_like_number("pinned 2.0 on 2560x1440"));
+        assert!(!has_version_like_number("IPv4"));
+        assert!(!has_version_like_number("NV12"));
+        assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
+        assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("codec h264, hevc or av1"));
     }
 
     #[test]
