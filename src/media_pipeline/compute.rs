@@ -164,6 +164,9 @@ struct JobCtx {
     /// Captures the first task panic payload so workers unwind cleanly without
     /// leaving `remaining > 0` and deadlocking `wait_done()`.
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// Number of distinct OS threads (caller + pool workers) that executed at
+    /// least one task in this dispatch.
+    participated: AtomicUsize,
 }
 
 struct FinishGuard<'a>(&'a ThreadPool);
@@ -265,14 +268,18 @@ impl ThreadPool {
     }
 
     fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
+        let _ = self.run_measured(tasks, f);
+    }
+
+    fn run_measured<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) -> usize {
         if tasks == 0 {
-            return;
+            return 0;
         }
         if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
             for index in 0..tasks {
                 f(index);
             }
-            return;
+            return 1;
         }
         let _submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let static_dispatch = tasks <= self.workers + 1;
@@ -284,6 +291,7 @@ impl ThreadPool {
             tasks,
             static_dispatch,
             panic: Mutex::new(None),
+            participated: AtomicUsize::new(0),
         };
         self.ctx
             .store((&ctx as *const JobCtx) as usize, Ordering::Release);
@@ -299,12 +307,18 @@ impl ThreadPool {
             let _nested = NestedJobGuard::enter();
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if static_dispatch {
+                    ctx.participated.fetch_add(1, Ordering::Relaxed);
                     f(0);
                 } else {
+                    let mut ran_any = false;
                     loop {
                         let index = ctx.next.fetch_add(1, Ordering::Relaxed);
                         if index >= tasks {
                             break;
+                        }
+                        if !ran_any {
+                            ran_any = true;
+                            ctx.participated.fetch_add(1, Ordering::Relaxed);
                         }
                         f(index);
                     }
@@ -323,6 +337,7 @@ impl ThreadPool {
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
         }
+        ctx.participated.load(Ordering::Acquire).max(1)
     }
 }
 
@@ -365,13 +380,19 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if ctx.static_dispatch {
                 if worker_id < ctx.tasks {
+                    ctx.participated.fetch_add(1, Ordering::Relaxed);
                     (ctx.f)(worker_id);
                 }
             } else {
+                let mut ran_any = false;
                 loop {
                     let index = ctx.next.fetch_add(1, Ordering::Relaxed);
                     if index >= ctx.tasks {
                         break;
+                    }
+                    if !ran_any {
+                        ran_any = true;
+                        ctx.participated.fetch_add(1, Ordering::Relaxed);
                     }
                     (ctx.f)(index);
                 }
@@ -391,10 +412,15 @@ fn pool() -> &'static ThreadPool {
             .unwrap_or(1)
             .max(1);
         // The calling thread joins every job and the pipeline keeps one
-        // producer thread decoding the next picture, so one worker slot per
-        // core would oversubscribe the machine and a preempted worker would
-        // stall the barrier for a full scheduler quantum.
-        ThreadPool::new(cores.saturating_sub(2))
+        // producer thread decoding the next picture, so on 3+ core hosts we
+        // reserve one slot to avoid barrier stalls while guaranteeing at least
+        // 2 participating threads on every multicore host (R4).
+        let background_workers = match cores {
+            0 | 1 => 0,
+            2 => 1,
+            n => n - 2,
+        };
+        ThreadPool::new(background_workers)
     })
 }
 
@@ -414,9 +440,32 @@ impl<T> SyncPtr<T> {
     }
 }
 
+/// Maximum number of threads that will participate in a `parallel_for`
+/// dispatch from the current thread (1 when nested or single-core).
+pub fn active_pool_threads(tasks: usize) -> usize {
+    if tasks == 0 {
+        return 0;
+    }
+    if tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
+        return 1;
+    }
+    let p = pool();
+    if p.workers == 0 {
+        1
+    } else {
+        tasks.min(p.workers + 1)
+    }
+}
+
 /// Run `tasks` independent indexed jobs across the worker pool.
 pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
     pool().run(tasks, f);
+}
+
+/// Run `tasks` independent indexed jobs across the worker pool and return the
+/// measured number of distinct OS threads that executed at least one task.
+pub fn parallel_for_measured<F: Fn(usize) + Sync>(tasks: usize, f: F) -> usize {
+    pool().run_measured(tasks, f)
 }
 
 /// Bounded multicore parallel map preserving deterministic output order.
@@ -433,8 +482,8 @@ where
 {
     let start = Instant::now();
     let workers = topology.active_workers(items.len());
-    let results = if workers <= 1 || items.len() <= 1 {
-        items.iter().map(&f).collect()
+    let (results, actual_threads) = if workers <= 1 || items.len() <= 1 {
+        (items.iter().map(&f).collect(), usize::from(!items.is_empty()))
     } else {
         struct ResultCell<T>(UnsafeCell<Vec<T>>);
         unsafe impl<T> Sync for ResultCell<T> {}
@@ -451,7 +500,7 @@ where
         }
         let cells: Vec<ResultCell<R>> = (0..workers).map(|_| ResultCell::new()).collect();
         let chunk_size = items.len().div_ceil(workers);
-        parallel_for(workers, |worker| {
+        let used = parallel_for_measured(workers, |worker| {
             let offset = worker * chunk_size;
             let values = if offset < items.len() {
                 let end = (offset + chunk_size).min(items.len());
@@ -467,13 +516,17 @@ where
         for cell in cells {
             out.extend(cell.take());
         }
-        out
+        (out, used)
     };
     let receipt = ExecReceipt {
         operation: operation.to_string(),
         device_id: "cpu:0".to_string(),
-        engine: "cpu-multicore".to_string(),
-        threads: workers,
+        engine: if actual_threads > 1 {
+            "cpu-multicore".to_string()
+        } else {
+            "cpu-single".to_string()
+        },
+        threads: actual_threads.max(1),
         bytes_processed: (std::mem::size_of_val(items)) as u64,
         host_device_transfers: 0,
         fallback_used: !topology.accelerators_enabled,

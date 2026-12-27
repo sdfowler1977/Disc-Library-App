@@ -119,6 +119,7 @@ pub fn cli(a: &[String]) -> R<String> {
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
+    a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
     if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
@@ -154,6 +155,10 @@ pub fn cli(a: &[String]) -> R<String> {
         } else {
             run()?
         };
+        if name == "per_app_audio" && result["recording"] == true {
+            // A one-shot process must retain the endpoint and writer until interruption.
+            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
@@ -175,7 +180,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes"
-            | "streaming_outputs" | "disc_mastering") {
+            | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

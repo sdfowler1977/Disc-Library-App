@@ -3453,6 +3453,7 @@ impl SocketOptions {
 /// for.
 pub struct SocketLink {
     socket: UdpSocket,
+    pending_reset: Option<std::io::Error>,
     peer: Option<SocketAddr>,
     socket_connected: bool,
     link: Link,
@@ -3607,6 +3608,7 @@ impl SocketLink {
         let link = Link::new(config, options.key, now_us())?;
         Ok(Self {
             socket,
+            pending_reset: None,
             peer,
             socket_connected,
             link,
@@ -3919,10 +3921,28 @@ impl SocketLink {
     /// they are produced. The wait ends when the timeout the caller states
     /// has passed; the messages that arrived before then are returned.
     pub fn receive(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        self.receive_batch(timeout, ReceivePhase::Active)
+    }
+
+    /// Listen for duplicate end packets after a complete, synced file was
+    /// acknowledged. The sender can close as soon as it receives that ACK.
+    pub fn receive_after_file_ack(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        self.receive_batch(timeout, ReceivePhase::FileAcknowledged)
+    }
+
+    fn receive_batch(
+        &mut self,
+        timeout: Duration,
+        phase: ReceivePhase,
+    ) -> R<Vec<ReassembledMessage>> {
         let mut messages: Vec<ReassembledMessage> = self.buffered_messages.drain(..).collect();
         if !messages.is_empty() {
             self.flush()?;
             return Ok(messages);
+        }
+        if let Some(error) = self.pending_reset.take() {
+            phase.read_error(error, false, &mut self.pending_reset)?;
+            return Ok(Vec::new());
         }
         messages.extend(self.pump_nonblocking()?);
         let deadline = Instant::now() + timeout;
@@ -3956,13 +3976,12 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                // A peer can close immediately after its final datagram.
-                // On Windows the resulting UDP reset may arrive during this
-                // same read slice. Deliver complete messages already received.
-                #[cfg(windows)]
-                Err(error) if error.kind() == ErrorKind::ConnectionReset && !messages.is_empty() => break,
-                Err(error) if transient_udp_error(&error) => {}
-                Err(error) => return Err(format!("read from the socket: {error}")),
+                Err(error) if wait_expired(&error) => {}
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                Err(error) => {
+                    phase.read_error(error, !messages.is_empty(), &mut self.pending_reset)?;
+                    return Ok(messages);
+                }
             }
         }
         self.flush()?;
@@ -4167,6 +4186,35 @@ fn wait_expired(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+#[derive(Clone, Copy)]
+enum ReceivePhase {
+    Active,
+    FileAcknowledged,
+}
+
+impl ReceivePhase {
+    fn read_error(
+        self,
+        error: std::io::Error,
+        has_messages: bool,
+        pending_reset: &mut Option<std::io::Error>,
+    ) -> R<()> {
+        // Winsock reports a late UDP packet to a closed port on the next
+        // recv_from. Deliver any complete messages before surfacing that
+        // reset to a caller that still needs more data.
+        if cfg!(windows) && error.kind() == ErrorKind::ConnectionReset {
+            if matches!(self, Self::FileAcknowledged) {
+                return Ok(());
+            }
+            if has_messages {
+                *pending_reset = Some(error);
+                return Ok(());
+            }
+        }
+        Err(format!("read from the socket: {error}"))
+    }
+}
+
 /// Whether a UDP `recv_from` error is transient (timeout or an ICMP
 /// Port Unreachable reset delivered asynchronously as `ConnectionReset` on
 /// Windows or `ConnectionRefused` on Unix).
@@ -4176,5 +4224,23 @@ fn transient_udp_error(error: &std::io::Error) -> bool {
             error.kind(),
             ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
         )
+}
+
+#[test]
+fn late_udp_resets_preserve_complete_messages_and_fail_incomplete_reads() {
+    let reset = || std::io::Error::from(ErrorKind::ConnectionReset);
+    let mut pending = None;
+    let active = ReceivePhase::Active;
+    assert!(active.read_error(reset(), false, &mut pending).is_err());
+    assert_eq!(active.read_error(reset(), true, &mut pending).is_ok(), cfg!(windows));
+    assert_eq!(pending.is_some(), cfg!(windows));
+    if let Some(error) = pending.take() {
+        assert!(active.read_error(error, false, &mut pending).is_err());
+    }
+    let done = ReceivePhase::FileAcknowledged;
+    assert_eq!(done.read_error(reset(), false, &mut pending).is_ok(), cfg!(windows));
+    assert!(pending.is_none());
+    let failed = std::io::Error::from(ErrorKind::PermissionDenied);
+    assert!(done.read_error(failed, true, &mut pending).is_err());
 }
 
