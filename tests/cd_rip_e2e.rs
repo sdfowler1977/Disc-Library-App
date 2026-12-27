@@ -25,7 +25,7 @@ const SECTOR_SAMPLES: usize = 588;
 /// The number of bytes one CD-DA sector holds.
 const SECTOR_BYTES: usize = 2352;
 
-/// A fresh folder inside the project work tree, removed when the guard drops.
+/// A fresh folder inside `bloat/tmp/`, removed when the guard drops.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -33,7 +33,8 @@ impl Scratch {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+            .join("bloat")
+            .join("tmp")
             .join("cd-rip-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -2003,4 +2004,456 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         declared_digest, computed_digest,
         "widget.disc-library.operations.dzv3 content_digest must match document"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Audit repair regressions: R16 memory accounting, exclusive no-follow staging,
+// directory refusal, CUE chronology, CD-TEXT album performer & UTF-8 decoding.
+// ---------------------------------------------------------------------------
+
+struct BudgetGuard(disc_library::memory_budget::BudgetConfig);
+
+impl BudgetGuard {
+    fn apply(config: disc_library::memory_budget::BudgetConfig) -> Self {
+        let previous = disc_library::memory_budget::shared_config();
+        disc_library::memory_budget::apply_shared_config(config);
+        Self(previous)
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        disc_library::memory_budget::apply_shared_config(self.0);
+    }
+}
+
+#[test]
+fn memory_accounting_enforces_r16_budget_with_scoped_errors_and_leaves_yolo_uncapped() {
+    use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+    use std::sync::atomic::AtomicBool;
+
+    let scratch = Scratch::new("memory-budget");
+    let disc = author_disc(&scratch);
+
+    // 1. Tight Standard ceiling (64 KiB): 1-second FLAC track needs ~352 KiB of
+    //    f32 PCM samples and a 75-frame read block needs ~176 KiB, so Standard
+    //    mode refuses with a scoped cd_rip budget error and leaves zero files
+    //    or leaked reservations behind.
+    let before_resident = memory_budget::shared_status().resident_system;
+    {
+        let _guard = BudgetGuard::apply(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024),
+            reserve: None,
+        });
+
+        let constrained = cd_rip::operation(&json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": scratch.join("tight_lib").to_string_lossy(),
+            "output_format": "flac",
+            "tracks": [1],
+            "block_frames": 75,
+        }))
+        .expect("per-track memory budget refusal returns truthful failed report");
+        assert_eq!(constrained["status"], "failed");
+        assert_eq!(constrained["written"], 0);
+        assert_eq!(constrained["failed"], 1);
+        let err = constrained["tracks"][0]["error"]
+            .as_str()
+            .expect("failed track carries scoped error");
+        assert!(
+            err.contains("cd_rip:") && err.contains("memory budget"),
+            "error must be scoped to cd_rip and name memory budget: {err}"
+        );
+        assert!(
+            !scratch
+                .join("tight_lib")
+                .join("Music")
+                .join("The Lantern")
+                .join("Night Sessions")
+                .join("01 - Opening.flac")
+                .exists(),
+            "failed track must not leave output behind"
+        );
+
+        // Unrelated operations remain unaffected after scoped refusal.
+        let status = cd_rip::operation(&json!({"action": "status"}))
+            .expect("status remains available after scoped memory refusal");
+        assert_eq!(status["action"], "status");
+    }
+    assert!(
+        memory_budget::shared_status().resident_system <= before_resident,
+        "cd_rip leases must be completely released on error"
+    );
+
+    // 2. YOLO mode lifts software memory budget ceilings while keeping fallible
+    //    allocations: the exact same FLAC rip succeeds with uncapped settings.
+    {
+        let _guard = BudgetGuard::apply(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(64 * 1024),
+            reserve: None,
+        });
+        let yolo_resp = cd_rip::operation(&json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": scratch.join("yolo_lib").to_string_lossy(),
+            "output_format": "flac",
+            "tracks": [1],
+            "block_frames": 75,
+            "transfer_frames": 75,
+        }))
+        .expect("YOLO mode lifts software memory caps cleanly");
+        assert_eq!(yolo_resp["status"], "completed");
+        assert_eq!(yolo_resp["written"], 1);
+        assert_eq!(yolo_resp["failed"], 0);
+        let out_path = PathBuf::from(yolo_resp["tracks"][0]["output"].as_str().unwrap());
+        assert!(out_path.is_file());
+        assert!(fs::metadata(&out_path).unwrap().len() > 0);
+    }
+
+    // 3. Cooperative cancellation stops cleanly without leaving staging files
+    //    or leaked memory reservations.
+    let t1 = sine(440.0, 0.4);
+    let t2 = sine(660.0, 0.4);
+    let mut media = TestDriveMedia::two_tracks(&t1, &t2);
+    let cancel = AtomicBool::new(true);
+    let cancel_req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": scratch.join("cancel_lib").to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "album": "Cancelled Album",
+        "artist": "Cancelled Artist",
+    }))
+    .unwrap();
+    let cancel_resp = cd_rip::rip_with_media_cancellable(&cancel_req, &mut media, &cancel)
+        .expect("cancelled rip reports per-track cancellation");
+    assert_eq!(cancel_resp["status"], "failed");
+    assert_eq!(cancel_resp["written"], 0);
+    assert!(cancel_resp["tracks"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("cancelled"));
+}
+
+#[test]
+fn rip_refuses_to_overwrite_existing_directories_for_tracks_and_track_sheet() {
+    let scratch = Scratch::new("refuse-dir");
+    let disc = author_disc(&scratch);
+
+    // 1. Pre-existing directory at the track output path must be refused for
+    //    both overwrite=false and overwrite=true, leaving its contents intact.
+    let lib = scratch.join("dir_track_lib");
+    let album = lib
+        .join("Music")
+        .join("The Lantern")
+        .join("Night Sessions");
+    let blocking_track_dir = album.join("01 - Opening.wav");
+    fs::create_dir_all(&blocking_track_dir).unwrap();
+    let sentinel = blocking_track_dir.join("keep.txt");
+    fs::write(&sentinel, b"precious-user-data").unwrap();
+
+    for overwrite in [false, true] {
+        let err = cd_rip::operation(&json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": lib.to_string_lossy(),
+            "output_format": "wav",
+            "tracks": [1],
+            "overwrite": overwrite,
+        }))
+        .expect_err("directory at track output path must be refused");
+        assert!(
+            err.contains("directory"),
+            "refusal (overwrite={overwrite}) must explain directory protection: {err}"
+        );
+        assert!(blocking_track_dir.is_dir(), "directory must remain intact");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"precious-user-data");
+    }
+
+    // 2. Pre-existing directory at track-sheet.json must be refused without
+    //    hiding completed tracks, even when overwrite=true.
+    let sheet_lib = scratch.join("dir_sheet_lib");
+    let sheet_album = sheet_lib
+        .join("Music")
+        .join("The Lantern")
+        .join("Night Sessions");
+    let blocking_sheet_dir = sheet_album.join("track-sheet.json");
+    fs::create_dir_all(&blocking_sheet_dir).unwrap();
+    let sheet_sentinel = blocking_sheet_dir.join("keep.txt");
+    fs::write(&sheet_sentinel, b"do-not-clobber").unwrap();
+
+    for overwrite in [false, true] {
+        let resp = cd_rip::operation(&json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": sheet_lib.to_string_lossy(),
+            "output_format": "wav",
+            "tracks": [1],
+            "overwrite": overwrite,
+        }))
+        .expect("completed track must remain visible when track-sheet path is a directory");
+        assert_eq!(resp["status"], "completed");
+        assert_eq!(resp["written"], 1);
+        assert!(resp["track_sheet"].is_null());
+        assert_eq!(resp["track_sheet_status"], "refused");
+        assert!(
+            resp["track_sheet_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("directory"),
+            "sidecar refusal must mention directory: {resp}"
+        );
+        assert!(blocking_sheet_dir.is_dir());
+        assert_eq!(fs::read(&sheet_sentinel).unwrap(), b"do-not-clobber");
+    }
+}
+
+#[test]
+fn exclusive_nofollow_staging_files_skip_preplanted_entries_and_symlinks() {
+    let scratch = Scratch::new("staging-nofollow");
+    let disc = author_disc(&scratch);
+    let lib = scratch.join("staging_lib");
+    let album = lib
+        .join("Music")
+        .join("The Lantern")
+        .join("Night Sessions");
+    fs::create_dir_all(&album).unwrap();
+
+    // Plant files at several staging-like names (and a symlink on Unix) to
+    // verify exclusive no-follow creation never overwrites or follows them.
+    let sentinel = scratch.join("outside-sentinel.txt");
+    fs::write(&sentinel, b"untouched-sentinel").unwrap();
+    let planted_file = album.join(format!(".01 - Opening.wav.staging-{}-0.tmp", std::process::id()));
+    fs::write(&planted_file, b"preexisting-staging-file").unwrap();
+
+    #[cfg(unix)]
+    {
+        let planted_link = album.join(format!(
+            ".01 - Opening.wav.staging-{}-1.tmp",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&sentinel, &planted_link).unwrap();
+    }
+
+    let resp = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+    }))
+    .expect("exclusive staging skips pre-existing staging paths and succeeds");
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["written"], 1);
+    assert_eq!(wav_samples(&album.join("01 - Opening.wav")), disc.first);
+    assert_eq!(fs::read(&planted_file).unwrap(), b"preexisting-staging-file");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched-sentinel");
+}
+
+#[test]
+fn inconsistent_cue_index_chronology_is_rejected_end_to_end() {
+    let scratch = Scratch::new("cue-chronology");
+    let image = scratch.join("image");
+    fs::create_dir_all(&image).unwrap();
+
+    let samples = sine(440.0, 1.0); // 75 frames
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for &s in &samples {
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(image.join("disc.bin"), &pcm).unwrap();
+
+    let cases = [
+        (
+            "t2_index00_before_t1_index01.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:20\n  TRACK 02 AUDIO\n    INDEX 00 00:00:10\n    INDEX 01 00:00:40\n",
+        ),
+        (
+            "t2_index00_equals_t1_index01.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:20\n  TRACK 02 AUDIO\n    INDEX 00 00:00:20\n    INDEX 01 00:00:40\n",
+        ),
+        (
+            "index00_after_index01.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:10\n    INDEX 00 00:00:20\n",
+        ),
+        (
+            "subindex_before_index01.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:20\n    INDEX 02 00:00:15\n",
+        ),
+        (
+            "missing_index01.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:00:20\n",
+        ),
+    ];
+
+    for (name, content) in cases {
+        let cue = image.join(name);
+        fs::write(&cue, content).unwrap();
+        let err = cd_rip::operation(&json!({
+            "action": "inspect",
+            "source": cue.to_string_lossy(),
+        }))
+        .expect_err(&format!("{name} must be rejected"));
+        assert!(
+            err.contains("chronology") || err.contains("INDEX"),
+            "{name} returned clear chronology refusal: {err}"
+        );
+    }
+}
+
+fn make_raw_cdtext_packs(raw_type: u8, items: &[&[u8]], seq: &mut u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 12];
+    let mut pos = 0usize;
+    let mut current_track = 0u8;
+    let mut char_pos = 0u8;
+
+    for (idx, item) in items.iter().enumerate() {
+        let track_id = idx as u8;
+        let mut item_byte_idx = 0usize;
+        for &b in item.iter().chain(std::iter::once(&0u8)) {
+            if pos == 0 {
+                current_track = track_id;
+                char_pos = item_byte_idx.min(15) as u8;
+            }
+            buf[pos] = b;
+            pos += 1;
+            item_byte_idx += 1;
+            if pos == 12 {
+                let mut body = [0u8; 16];
+                body[0] = raw_type;
+                body[1] = current_track;
+                body[2] = *seq;
+                body[3] = char_pos & 0x0f;
+                body[4..16].copy_from_slice(&buf);
+                let crc = disc_mastering::cdda::cdtext_crc16(&body);
+                out.extend_from_slice(&body);
+                out.extend_from_slice(&crc.to_be_bytes());
+                *seq = seq.wrapping_add(1);
+                buf = [0u8; 12];
+                pos = 0;
+            }
+        }
+    }
+    if pos > 0 {
+        let mut body = [0u8; 16];
+        body[0] = raw_type;
+        body[1] = current_track;
+        body[2] = *seq;
+        body[3] = char_pos & 0x0f;
+        body[4..16].copy_from_slice(&buf);
+        let crc = disc_mastering::cdda::cdtext_crc16(&body);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+        *seq = seq.wrapping_add(1);
+    }
+    out
+}
+
+#[test]
+fn cd_text_preserves_album_performer_and_decodes_utf8_end_to_end() {
+    let scratch = Scratch::new("cdtext-utf8");
+    let image = scratch.join("image");
+    fs::create_dir_all(&image).unwrap();
+
+    let t1 = sine(440.0, 0.2); // 15 frames
+    let t2 = sine(660.0, 0.2); // 15 frames
+    let mut pcm = Vec::with_capacity((t1.len() + t2.len()) * 2);
+    for &s in t1.iter().chain(t2.iter()) {
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(image.join("utf8.bin"), &pcm).unwrap();
+
+    // Build MMC CD-TEXT (0x81 titles, 0x82 performers) containing UTF-8 strings
+    // that span 12-byte pack boundaries AND a distinct album performer (track 0).
+    let mut seq = 0u8;
+    let mut cdt = Vec::new();
+    cdt.extend_from_slice(&make_raw_cdtext_packs(
+        0x81,
+        &[
+            "Café Nocturne — 東京".as_bytes(),
+            "Prélude".as_bytes(),
+            "Nocturne #2".as_bytes(),
+        ],
+        &mut seq,
+    ));
+    cdt.extend_from_slice(&make_raw_cdtext_packs(
+        0x82,
+        &[
+            "Björk & Ensemble".as_bytes(),
+            "Solist Élodie".as_bytes(),
+            "Dvořák Quartet".as_bytes(),
+        ],
+        &mut seq,
+    ));
+    fs::write(image.join("utf8.cdt"), &cdt).unwrap();
+
+    // Intentionally omit TITLE/PERFORMER in the CUE sheet so all metadata comes
+    // solely from the binary CD-TEXT pack area.
+    let cue = image.join("utf8.cue");
+    fs::write(
+        &cue,
+        "\
+FILE \"utf8.bin\" BINARY
+CDTEXTFILE \"utf8.cdt\"
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 00:00:15
+",
+    )
+    .unwrap();
+
+    let inspected = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": cue.to_string_lossy(),
+    }))
+    .expect("UTF-8 CD-TEXT disc inspects cleanly");
+    assert_eq!(inspected["album"], "Café Nocturne — 東京");
+    assert_eq!(inspected["artist"], "Björk & Ensemble");
+    assert_eq!(inspected["cd_text"]["album_title"], "Café Nocturne — 東京");
+    assert_eq!(inspected["cd_text"]["album_performer"], "Björk & Ensemble");
+    assert_eq!(inspected["tracks"][0]["title"], "Prélude");
+    assert_eq!(inspected["tracks"][0]["performer"], "Solist Élodie");
+    assert_eq!(inspected["tracks"][1]["title"], "Nocturne #2");
+    assert_eq!(inspected["tracks"][1]["performer"], "Dvořák Quartet");
+
+    let cdtext_resp = cd_rip::operation(&json!({
+        "action": "cdtext",
+        "source": cue.to_string_lossy(),
+    }))
+    .expect("cdtext action succeeds");
+    assert_eq!(cdtext_resp["artist"], "Björk & Ensemble");
+    assert_eq!(
+        cdtext_resp["cd_text"]["album_performer"],
+        "Björk & Ensemble"
+    );
+
+    let lib = scratch.join("utf8_lib");
+    let ripped = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+    }))
+    .expect("UTF-8 CD-TEXT rip succeeds");
+    assert_eq!(ripped["status"], "completed");
+    assert_eq!(ripped["written"], 2);
+    assert_eq!(ripped["album"], "Café Nocturne — 東京");
+    assert_eq!(ripped["artist"], "Björk & Ensemble");
+    assert_eq!(
+        ripped["tracks"][0]["tags"]["album_artist"],
+        "Björk & Ensemble"
+    );
+    assert_eq!(ripped["tracks"][0]["tags"]["artist"], "Solist Élodie");
+    assert_eq!(ripped["tracks"][1]["tags"]["artist"], "Dvořák Quartet");
+    let out1 = PathBuf::from(ripped["tracks"][0]["output"].as_str().unwrap());
+    assert_eq!(wav_samples(&out1), t1);
+    let tags1 = wav_info(&out1);
+    assert!(tags1.contains(&("INAM".to_owned(), "Prélude".to_owned())));
+    assert!(tags1.contains(&("IART".to_owned(), "Solist Élodie".to_owned())));
+    assert!(tags1.contains(&("IPRD".to_owned(), "Café Nocturne — 東京".to_owned())));
 }

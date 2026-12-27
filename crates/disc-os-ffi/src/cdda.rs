@@ -35,6 +35,27 @@ pub const DEFAULT_TRANSFER_FRAMES: u32 = 26;
 /// and SCSI pass-through descriptors (`u32::MAX / 2352` = 1,826,091 frames).
 pub const WIN32_MAX_TRANSFER_FRAMES: u32 = u32::MAX / CDDA_FRAME_BYTES as u32;
 
+/// Upper bound imposed by Linux `cdrom_read_audio.nframes: i32` and host
+/// addressable transfer length.
+pub const LINUX_MAX_TRANSFER_FRAMES: u32 =
+    if (usize::MAX / CDDA_FRAME_BYTES) > (i32::MAX as usize) {
+        i32::MAX as u32
+    } else {
+        (usize::MAX / CDDA_FRAME_BYTES) as u32
+    };
+
+fn alloc_zeroed_bytes(len: usize, what: &str) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("cannot allocate {what} ({len} bytes): {err}"),
+        )
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 /// Measured transfer sizing statistics for optical drive CD-DA reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TransferStats {
@@ -166,7 +187,14 @@ where
             "CD-DA transfer_frames must be at least 1",
         ));
     }
-    let wanted = total_frames as usize * CDDA_FRAME_BYTES;
+    let wanted = (total_frames as usize)
+        .checked_mul(CDDA_FRAME_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("CD-DA transfer length for {total_frames} frames overflows host memory"),
+            )
+        })?;
     if buf.len() < wanted {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -209,8 +237,21 @@ where
 
     while remaining > 0 {
         let chunk = remaining.min(active_limit);
-        let chunk_bytes = chunk as usize * CDDA_FRAME_BYTES;
-        let dest = &mut buf[byte_offset..byte_offset + chunk_bytes];
+        let chunk_bytes = (chunk as usize)
+            .checked_mul(CDDA_FRAME_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("CD-DA chunk size for {chunk} frames overflows host memory"),
+                )
+            })?;
+        let end_offset = byte_offset.checked_add(chunk_bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CD-DA transfer buffer offset overflows host memory",
+            )
+        })?;
+        let dest = &mut buf[byte_offset..end_offset];
         match transfer_fn(frame_cursor, chunk, dest) {
             Ok(got) => {
                 if got != chunk_bytes {
@@ -655,8 +696,9 @@ pub fn optical_drives() -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        build_read_cd_text_cdb, cd_text_total_length, execute_chunked_transfer, CddaDrive, Msf,
-        TocHeader, TrackAddress, TransferFailure, CDDA_FRAME_BYTES, DEFAULT_TRANSFER_FRAMES,
+        alloc_zeroed_bytes, build_read_cd_text_cdb, cd_text_total_length, execute_chunked_transfer,
+        CddaDrive, Msf, TocHeader, TrackAddress, TransferFailure, CDDA_FRAME_BYTES,
+        DEFAULT_TRANSFER_FRAMES, LINUX_MAX_TRANSFER_FRAMES,
     };
     use std::io;
     use std::os::fd::AsRawFd;
@@ -873,6 +915,13 @@ mod imp {
             transfer_frames: u32,
             buf: &mut [u8],
         ) -> io::Result<usize> {
+            let hw_limit = match self.adapter_limit_frames {
+                Some(hw) => Some(hw.min(LINUX_MAX_TRANSFER_FRAMES)),
+                None if transfer_frames > LINUX_MAX_TRANSFER_FRAMES => {
+                    Some(LINUX_MAX_TRANSFER_FRAMES)
+                }
+                None => None,
+            };
             let learned = if transfer_frames == self.transfer_frames() {
                 self.learned_limit()
             } else {
@@ -882,7 +931,7 @@ mod imp {
                 address.frame_number(),
                 frames,
                 transfer_frames,
-                self.adapter_limit_frames,
+                hw_limit,
                 learned,
                 buf,
                 |frame_cursor, chunk, dest| {
@@ -985,7 +1034,7 @@ mod imp {
             let Some(total_len) = cd_text_total_length(&probe[..probe_received]) else {
                 return Ok(Vec::new());
             };
-            let mut buffer = vec![0u8; total_len];
+            let mut buffer = alloc_zeroed_bytes(total_len, "CD-TEXT response buffer")?;
             let mut cdb = build_read_cd_text_cdb(total_len as u16);
             let received = self.sg_io_read(&mut cdb, &mut buffer)?;
             buffer.truncate(received.min(total_len));
@@ -997,9 +1046,10 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{
-        adapter_max_transfer_frames, build_read_cd_cdda_cdb, build_read_cd_text_cdb,
-        cd_text_total_length, execute_chunked_transfer, is_scsi_transfer_size_sense,
-        is_windows_transfer_size_error, normalize_windows_device_path, parse_windows_cdrom_toc,
+        adapter_max_transfer_frames, alloc_zeroed_bytes, build_read_cd_cdda_cdb,
+        build_read_cd_text_cdb, cd_text_total_length, execute_chunked_transfer,
+        is_scsi_transfer_size_sense, is_windows_transfer_size_error,
+        normalize_windows_device_path, parse_windows_cdrom_toc,
         parse_windows_storage_adapter_descriptor, CddaDrive, Msf, TocHeader, TrackAddress,
         TransferFailure, DEFAULT_TRANSFER_FRAMES, LEAD_IN_FRAMES, MMC_TOC_FORMAT_CD_TEXT,
         WIN32_MAX_TRANSFER_FRAMES,
@@ -1526,7 +1576,7 @@ mod imp {
             let Some(total_len) = cd_text_total_length(&probe[..(returned as usize).min(4)]) else {
                 return Ok(Vec::new());
             };
-            let mut buffer = vec![0u8; total_len];
+            let mut buffer = alloc_zeroed_bytes(total_len, "CD-TEXT ioctl response buffer")?;
             let mut full_returned = 0u32;
             // SAFETY: `buffer` has length `total_len`, matching `out_len`.
             let ok = unsafe {
@@ -1564,7 +1614,7 @@ mod imp {
                     let Some(total_len) = cd_text_total_length(&probe[..probe_received]) else {
                         return Ok(Vec::new());
                     };
-                    let mut buffer = vec![0u8; total_len];
+                    let mut buffer = alloc_zeroed_bytes(total_len, "CD-TEXT SCSI response buffer")?;
                     let cdb = build_read_cd_text_cdb(total_len as u16);
                     let received = self.sptd_read(&cdb, &mut buffer, 10)?;
                     buffer.truncate(received.min(total_len));

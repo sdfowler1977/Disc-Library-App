@@ -6,11 +6,82 @@
 
 use super::cdtext::{self, CdText};
 use super::toc::{msf_to_frame, Toc};
+use crate::memory_budget::{AccountedVec, BudgetLease};
 use disc_os_ffi::cdda::{CddaDrive, Msf, TransferStats};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Prefix a memory-budget or allocation error with the `cd_rip:` scope.
+pub(crate) fn scoped_err(err: String) -> String {
+    if err.starts_with("cd_rip:") {
+        err
+    } else {
+        format!("cd_rip: {err}")
+    }
+}
+
+/// Read an entire regular file under the active R16 memory budget with
+/// fallible allocation and a bounded size probe so a growing file cannot
+/// allocate past its reserved byte count.
+pub(crate) fn read_file_budgeted(
+    path: &Path,
+    scope: &'static str,
+    what: &str,
+) -> Result<(Vec<u8>, BudgetLease), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("cd_rip: cannot open {what} {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cd_rip: cannot stat {what} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "cd_rip: {what} {} is not a regular file",
+            path.display()
+        ));
+    }
+    let len = meta.len();
+    let len_usize = usize::try_from(len).map_err(|_| {
+        format!(
+            "cd_rip: {what} {} ({len} bytes) exceeds host address space",
+            path.display()
+        )
+    })?;
+    let lease = BudgetLease::reserve(scope, len, false).map_err(scoped_err)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len_usize).map_err(|e| {
+        format!(
+            "cd_rip: cannot allocate {what} buffer for {} ({len_usize} bytes): {e}",
+            path.display()
+        )
+    })?;
+    Read::by_ref(&mut file)
+        .take(len)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cd_rip: cannot read {what} {}: {e}", path.display()))?;
+    let mut extra = [0u8; 1];
+    let more = file
+        .read(&mut extra)
+        .map_err(|e| format!("cd_rip: cannot read {what} {}: {e}", path.display()))?;
+    if more > 0 {
+        return Err(format!(
+            "cd_rip: {what} {} grew past {len} bytes while reading",
+            path.display()
+        ));
+    }
+    Ok((buf, lease))
+}
+
+/// Checked byte length for `frames` CD-DA audio frames.
+pub(crate) fn checked_frame_bytes(frames: u64, what: &str) -> Result<usize, String> {
+    let bytes = frames
+        .checked_mul(FRAME_BYTES)
+        .ok_or_else(|| format!("cd_rip: {what} byte count for {frames} frames overflows u64"))?;
+    usize::try_from(bytes).map_err(|_| {
+        format!("cd_rip: {what} byte count ({bytes} bytes) exceeds host address space")
+    })
+}
 
 /// The size of one CD-DA audio frame.
 pub const FRAME_BYTES: u64 = 2352;
@@ -29,6 +100,28 @@ pub trait CddaMedia {
     fn cd_text(&mut self) -> Result<Option<CdText>, String>;
     /// Read `frames` raw audio frames starting at `frame`.
     fn read_frames(&mut self, frame: u64, frames: u32) -> Result<Vec<u8>, String>;
+    /// Read `frames` raw audio frames starting at `frame` directly into `dest`.
+    ///
+    /// Local image and optical drive backends override this to write straight
+    /// into the caller's accounted buffer without an extra allocation.
+    fn read_frames_into(&mut self, frame: u64, frames: u32, dest: &mut [u8]) -> Result<(), String> {
+        let expected = checked_frame_bytes(u64::from(frames), "CD-DA read")?;
+        if dest.len() != expected {
+            return Err(format!(
+                "cd_rip: read buffer holds {} bytes, expected {expected} for {frames} frames",
+                dest.len()
+            ));
+        }
+        let raw = self.read_frames(frame, frames)?;
+        if raw.len() < expected {
+            return Err(format!(
+                "cd_rip: short read at frame {frame}: got {} bytes, expected {expected}",
+                raw.len()
+            ));
+        }
+        dest.copy_from_slice(&raw[..expected]);
+        Ok(())
+    }
     /// Where the media comes from, for the receipt.
     fn describe(&self) -> String;
     /// Total readable frame count of the medium, when known in advance.
@@ -117,6 +210,13 @@ impl CddaMedia for Source {
         match self {
             Source::Image(image) => image.read_frames(frame, frames),
             Source::Drive(drive) => drive.read_frames(frame, frames),
+        }
+    }
+
+    fn read_frames_into(&mut self, frame: u64, frames: u32, dest: &mut [u8]) -> Result<(), String> {
+        match self {
+            Source::Image(image) => image.read_frames_into(frame, frames, dest),
+            Source::Drive(drive) => drive.read_frames_into(frame, frames, dest),
         }
     }
 
@@ -285,16 +385,32 @@ impl ImageSegment {
 
     /// Read `count` frames starting at `local_frame` inside this segment into `dest`.
     fn read_local_frames(&mut self, local_frame: u64, count: u32, dest: &mut [u8]) -> Result<(), String> {
-        let wanted_bytes = count as usize * FRAME_BYTES as usize;
-        debug_assert_eq!(dest.len(), wanted_bytes);
-        let rel_byte_start = local_frame * FRAME_BYTES;
+        let wanted_bytes = checked_frame_bytes(u64::from(count), "disc image segment read")?;
+        if dest.len() != wanted_bytes {
+            return Err(format!(
+                "cd_rip: segment buffer length {} does not match {count} frames ({wanted_bytes} bytes)",
+                dest.len()
+            ));
+        }
+        let rel_byte_start = local_frame.checked_mul(FRAME_BYTES).ok_or_else(|| {
+            format!(
+                "cd_rip: byte offset for local frame {local_frame} in {} overflows u64",
+                self.path.display()
+            )
+        })?;
         if rel_byte_start >= self.data_len {
             dest.fill(0);
             return Ok(());
         }
         let avail = (self.data_len - rel_byte_start).min(wanted_bytes as u64) as usize;
+        let seek_pos = self.data_offset.checked_add(rel_byte_start).ok_or_else(|| {
+            format!(
+                "cd_rip: seek position in {} overflows u64",
+                self.path.display()
+            )
+        })?;
         self.file
-            .seek(SeekFrom::Start(self.data_offset + rel_byte_start))
+            .seek(SeekFrom::Start(seek_pos))
             .map_err(|e| format!("Cannot seek in {}: {e}", self.path.display()))?;
         self.file
             .read_exact(&mut dest[..avail])
@@ -512,12 +628,26 @@ pub struct ImageMedia {
 impl ImageMedia {
     /// Open the disc image the `.cue` sheet at `cue_path` describes.
     pub fn open(cue_path: &Path) -> Result<Self, String> {
-        let sheet = fs::read_to_string(cue_path)
-            .map_err(|e| format!("Cannot read the CUE sheet {}: {e}", cue_path.display()))?;
+        let (sheet_bytes, _sheet_lease) =
+            read_file_budgeted(cue_path, "cd_rip:cue_sheet", "CUE sheet")?;
+        let sheet = String::from_utf8(sheet_bytes).map_err(|e| {
+            format!(
+                "cd_rip: the CUE sheet {} is not valid UTF-8: {e}",
+                cue_path.display()
+            )
+        })?;
         let parsed = parse_cue(&sheet)?;
+        drop(sheet);
+        drop(_sheet_lease);
         let base = cue_path.parent().unwrap_or_else(|| Path::new("."));
 
-        let mut segments: Vec<ImageSegment> = Vec::with_capacity(parsed.files.len());
+        let mut segments: Vec<ImageSegment> = Vec::new();
+        segments.try_reserve_exact(parsed.files.len()).map_err(|e| {
+            format!(
+                "cd_rip: cannot allocate image segment table for {}: {e}",
+                cue_path.display()
+            )
+        })?;
         let mut total_frames = 0u64;
         for cue_file in &parsed.files {
             let resolved = crate::disc_mastering::cdda::resolve_contained_cue_reference(
@@ -526,7 +656,12 @@ impl ImageMedia {
                 "FILE",
             )?;
             let segment = ImageSegment::open(resolved, cue_file.kind, total_frames)?;
-            total_frames = total_frames.saturating_add(segment.frame_count);
+            total_frames = total_frames.checked_add(segment.frame_count).ok_or_else(|| {
+                format!(
+                    "cd_rip: total frame count of {} overflows u64",
+                    cue_path.display()
+                )
+            })?;
             segments.push(segment);
         }
 
@@ -544,60 +679,105 @@ impl ImageMedia {
             ));
         }
 
-        let mut descriptors: Vec<(u8, u64, Option<u64>, u64, u8)> =
-            Vec::with_capacity(parsed.tracks.len());
-        for track in &parsed.tracks {
-            let seg = segments.get(track.index01.file_index).ok_or_else(|| {
+        let mut descriptors: Vec<(u8, u64, Option<u64>, u64, u8)> = Vec::new();
+        descriptors
+            .try_reserve_exact(parsed.tracks.len())
+            .map_err(|e| {
                 format!(
-                    "track {} of {} references missing FILE index {}",
-                    track.number,
-                    cue_path.display(),
-                    track.index01.file_index
+                    "cd_rip: cannot allocate track descriptors for {}: {e}",
+                    cue_path.display()
                 )
             })?;
-            if track.index01.frame >= seg.frame_count {
-                return Err(format!(
-                    "track {} of {} starts at frame {} in {} which holds {} frames",
-                    track.number,
-                    cue_path.display(),
-                    track.index01.frame,
-                    seg.path.display(),
-                    seg.frame_count
-                ));
-            }
-            let abs_index01 = seg.base_frame + track.index01.frame;
-            let abs_index00 = match track.index00 {
-                Some(pos) => {
-                    let pregap_seg = segments.get(pos.file_index).ok_or_else(|| {
-                        format!(
-                            "track {} INDEX 00 of {} references missing FILE index {}",
-                            track.number,
-                            cue_path.display(),
-                            pos.file_index
-                        )
-                    })?;
-                    if pos.frame > pregap_seg.frame_count {
+        let mut prev_track_last_index: Option<(u8, u64)> = None;
+        for track in &parsed.tracks {
+            let mut abs_index00: Option<u64> = None;
+            let mut abs_index01: Option<u64> = None;
+            let mut prev_in_track: Option<(u8, u64)> = None;
+
+            for &(idx_num, pos) in &track.indices {
+                let seg = segments.get(pos.file_index).ok_or_else(|| {
+                    format!(
+                        "cd_rip: track {} INDEX {idx_num:02} of {} references missing FILE index {}",
+                        track.number,
+                        cue_path.display(),
+                        pos.file_index
+                    )
+                })?;
+                if idx_num == 0 {
+                    if pos.frame > seg.frame_count {
                         return Err(format!(
-                            "track {} INDEX 00 of {} is at frame {} past {} ({} frames)",
+                            "cd_rip: track {} INDEX 00 of {} is at frame {} past {} ({} frames)",
                             track.number,
                             cue_path.display(),
                             pos.frame,
-                            pregap_seg.path.display(),
-                            pregap_seg.frame_count
+                            seg.path.display(),
+                            seg.frame_count
                         ));
                     }
-                    let abs = pregap_seg.base_frame + pos.frame;
-                    if abs > abs_index01 {
-                        return Err(format!(
-                            "track {} INDEX 00 ({abs}) of {} comes after INDEX 01 ({abs_index01})",
-                            track.number,
-                            cue_path.display()
-                        ));
-                    }
-                    Some(abs)
+                } else if pos.frame >= seg.frame_count {
+                    return Err(format!(
+                        "cd_rip: track {} INDEX {idx_num:02} of {} starts at frame {} in {} which holds {} frames",
+                        track.number,
+                        cue_path.display(),
+                        pos.frame,
+                        seg.path.display(),
+                        seg.frame_count
+                    ));
                 }
-                None => None,
-            };
+                let abs = seg.base_frame.checked_add(pos.frame).ok_or_else(|| {
+                    format!(
+                        "cd_rip: track {} INDEX {idx_num:02} of {} overflows disc frame count",
+                        track.number,
+                        cue_path.display()
+                    )
+                })?;
+                if let Some((prev_idx, prev_abs)) = prev_in_track {
+                    if idx_num == 1 {
+                        if abs < prev_abs {
+                            return Err(format!(
+                                "cd_rip: inconsistent CUE index chronology in {}: track {} INDEX 00 ({prev_abs}) comes after INDEX 01 ({abs})",
+                                cue_path.display(),
+                                track.number
+                            ));
+                        }
+                    } else if abs <= prev_abs {
+                        return Err(format!(
+                            "cd_rip: inconsistent CUE index chronology in {}: track {} INDEX {idx_num:02} ({abs}) does not advance past INDEX {prev_idx:02} ({prev_abs})",
+                            cue_path.display(),
+                            track.number
+                        ));
+                    }
+                }
+                if idx_num == 0 {
+                    abs_index00 = Some(abs);
+                } else if idx_num == 1 {
+                    abs_index01 = Some(abs);
+                }
+                prev_in_track = Some((idx_num, abs));
+            }
+
+            let abs_index01 = abs_index01.ok_or_else(|| {
+                format!(
+                    "cd_rip: track {} of {} has no INDEX 01",
+                    track.number,
+                    cue_path.display()
+                )
+            })?;
+            let earliest_abs = abs_index00.unwrap_or(abs_index01);
+            let latest_abs = prev_in_track.map(|(_, abs)| abs).unwrap_or(abs_index01);
+
+            if let Some((prev_num, prev_last)) = prev_track_last_index {
+                if earliest_abs <= prev_last {
+                    return Err(format!(
+                        "cd_rip: inconsistent CUE index chronology in {}: track {} starts at frame {earliest_abs}, at or before track {} index frame {prev_last}",
+                        cue_path.display(),
+                        track.number,
+                        prev_num
+                    ));
+                }
+            }
+            prev_track_last_index = Some((track.number, latest_abs));
+
             descriptors.push((
                 track.number,
                 abs_index01,
@@ -605,17 +785,6 @@ impl ImageMedia {
                 track.synthetic_pregap_frames,
                 1u8,
             ));
-        }
-
-        for window in descriptors.windows(2) {
-            if window[1].1 <= window[0].1 {
-                return Err(format!(
-                    "track {} of {} starts at or before track {}",
-                    window[1].0,
-                    cue_path.display(),
-                    window[0].0
-                ));
-            }
         }
 
         let toc = Toc::from_descriptors(&descriptors, total_frames);
@@ -686,8 +855,7 @@ impl CddaMedia for ImageMedia {
         let Some(path) = self.cdt_path.clone() else {
             return Ok(None);
         };
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("Cannot read the CD-TEXT file {}: {e}", path.display()))?;
+        let (bytes, _lease) = read_file_budgeted(&path, "cd_rip:cdtext", "CD-TEXT file")?;
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -695,16 +863,44 @@ impl CddaMedia for ImageMedia {
     }
 
     fn read_frames(&mut self, frame: u64, frames: u32) -> Result<Vec<u8>, String> {
-        let end = frame.saturating_add(frames as u64);
+        let total_bytes = checked_frame_bytes(u64::from(frames), "disc image read")?;
+        let mut buffer = AccountedVec::<u8>::try_with_exact_capacity(
+            total_bytes,
+            "cd_rip:image_read",
+            "disc image read buffer",
+            false,
+        )
+        .map_err(scoped_err)?;
+        buffer
+            .resize_filled(total_bytes, 0, "disc image read buffer")
+            .map_err(scoped_err)?;
+        self.read_frames_into(frame, frames, buffer.as_mut_slice())?;
+        let (vec, _lease) = buffer.into_parts();
+        Ok(vec)
+    }
+
+    fn read_frames_into(&mut self, frame: u64, frames: u32, dest: &mut [u8]) -> Result<(), String> {
+        let end = frame.checked_add(u64::from(frames)).ok_or_else(|| {
+            format!(
+                "cd_rip: frame {frame} plus {frames} frames overflows u64 for {}",
+                self.cue_path.display()
+            )
+        })?;
         if end > self.total_frames {
             return Err(format!(
-                "frame {frame} plus {frames} frames runs past the end of {} ({} frames)",
+                "cd_rip: frame {frame} plus {frames} frames runs past the end of {} ({} frames)",
                 self.cue_path.display(),
                 self.total_frames
             ));
         }
-        let mut buffer = vec![0u8; frames as usize * FRAME_BYTES as usize];
-        let mut remaining = frames as u64;
+        let expected_bytes = checked_frame_bytes(u64::from(frames), "disc image read")?;
+        if dest.len() != expected_bytes {
+            return Err(format!(
+                "cd_rip: read buffer length {} does not match {frames} frames ({expected_bytes} bytes)",
+                dest.len()
+            ));
+        }
+        let mut remaining = u64::from(frames);
         let mut cursor = frame;
         let mut out_offset = 0usize;
 
@@ -715,20 +911,23 @@ impl CddaMedia for ImageMedia {
                 .find(|s| cursor >= s.base_frame && cursor < s.base_frame + s.frame_count)
                 .ok_or_else(|| {
                     format!(
-                        "frame {cursor} is outside all audio files of {}",
+                        "cd_rip: frame {cursor} is outside all audio files of {}",
                         self.cue_path.display()
                     )
                 })?;
             let local_frame = cursor - seg.base_frame;
             let avail_frames = seg.frame_count - local_frame;
             let take = remaining.min(avail_frames) as u32;
-            let take_bytes = take as usize * FRAME_BYTES as usize;
-            seg.read_local_frames(local_frame, take, &mut buffer[out_offset..out_offset + take_bytes])?;
-            cursor += take as u64;
-            remaining -= take as u64;
-            out_offset += take_bytes;
+            let take_bytes = checked_frame_bytes(u64::from(take), "disc image segment read")?;
+            let end_offset = out_offset
+                .checked_add(take_bytes)
+                .ok_or_else(|| "cd_rip: disc image read buffer offset overflow".to_owned())?;
+            seg.read_local_frames(local_frame, take, &mut dest[out_offset..end_offset])?;
+            cursor += u64::from(take);
+            remaining -= u64::from(take);
+            out_offset = end_offset;
         }
-        Ok(buffer)
+        Ok(())
     }
 
     fn describe(&self) -> String {
@@ -818,12 +1017,35 @@ impl CddaMedia for DriveMedia {
     }
 
     fn read_frames(&mut self, frame: u64, frames: u32) -> Result<Vec<u8>, String> {
-        let address = frame_to_msf(frame);
-        let mut buffer = vec![0u8; frames as usize * FRAME_BYTES as usize];
+        let total_bytes = checked_frame_bytes(u64::from(frames), "optical drive read")?;
+        let mut buffer = AccountedVec::<u8>::try_with_exact_capacity(
+            total_bytes,
+            "cd_rip:drive_read",
+            "optical drive audio buffer",
+            false,
+        )
+        .map_err(scoped_err)?;
+        buffer
+            .resize_filled(total_bytes, 0, "optical drive audio buffer")
+            .map_err(scoped_err)?;
+        self.read_frames_into(frame, frames, buffer.as_mut_slice())?;
+        let (vec, _lease) = buffer.into_parts();
+        Ok(vec)
+    }
+
+    fn read_frames_into(&mut self, frame: u64, frames: u32, dest: &mut [u8]) -> Result<(), String> {
+        let expected_bytes = checked_frame_bytes(u64::from(frames), "optical drive read")?;
+        if dest.len() != expected_bytes {
+            return Err(format!(
+                "cd_rip: drive read buffer length {} does not match {frames} frames ({expected_bytes} bytes)",
+                dest.len()
+            ));
+        }
+        let address = checked_frame_to_msf(frame)?;
         self.drive
-            .read_audio(address, frames, &mut buffer)
-            .map_err(|e| format!("Cannot read the audio of {}: {e}", self.device.display()))?;
-        Ok(buffer)
+            .read_audio(address, frames, dest)
+            .map_err(|e| format!("cd_rip: cannot read the audio of {}: {e}", self.device.display()))?;
+        Ok(())
     }
 
     fn describe(&self) -> String {
@@ -850,6 +1072,18 @@ pub fn frame_to_msf(frame: u64) -> Msf {
     }
 }
 
+fn checked_frame_to_msf(frame: u64) -> Result<Msf, String> {
+    let minutes = frame / (60 * 75);
+    let minute = u8::try_from(minutes).map_err(|_| {
+        format!("cd_rip: frame {frame} exceeds Red Book MSF minute range ({minutes} minutes)")
+    })?;
+    Ok(Msf {
+        minute,
+        second: ((frame / 75) % 60) as u8,
+        frame: (frame % 75) as u8,
+    })
+}
+
 /// One `FILE` entry declared in a CUE sheet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CueFile {
@@ -868,9 +1102,26 @@ struct CuePosition {
 #[derive(Debug, Clone)]
 struct CueTrack {
     number: u8,
-    index01: CuePosition,
-    index00: Option<CuePosition>,
+    indices: Vec<(u8, CuePosition)>,
     synthetic_pregap_frames: u64,
+}
+
+#[cfg(test)]
+impl CueTrack {
+    fn index01(&self) -> CuePosition {
+        self.indices
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .map(|(_, pos)| *pos)
+            .expect("parsed track always has INDEX 01")
+    }
+
+    fn index00(&self) -> Option<CuePosition> {
+        self.indices
+            .iter()
+            .find(|(idx, _)| *idx == 0)
+            .map(|(_, pos)| *pos)
+    }
 }
 
 /// A parsed CUE sheet.
@@ -888,15 +1139,38 @@ struct CueSheet {
 
 /// Parse a CUE sheet, supporting single-file and multi-file sheets, declared
 /// file kinds (`BINARY`, `MOTOROLA`, `WAVE`, `AIFF`), stored `INDEX 00`
-/// pregaps, and synthetic `PREGAP` silence.
+/// pregaps, and synthetic `PREGAP` silence, while rejecting inconsistent
+/// track or index chronology.
 fn parse_cue(sheet: &str) -> Result<CueSheet, String> {
     let mut parsed = CueSheet::default();
     let mut current_file: Option<usize> = None;
     let mut current_track: Option<u8> = None;
     let mut current_title: Option<String> = None;
     let mut current_performer: Option<String> = None;
-    let mut current_index00: Option<CuePosition> = None;
+    let mut current_indices: Vec<(u8, CuePosition)> = Vec::new();
     let mut current_pregap_frames: u64 = 0;
+    let mut saw_pregap = false;
+
+    let finalize_track = |parsed: &mut CueSheet,
+                          number: u8,
+                          title: Option<String>,
+                          performer: Option<String>,
+                          indices: Vec<(u8, CuePosition)>,
+                          synthetic_pregap_frames: u64|
+     -> Result<(), String> {
+        if !indices.iter().any(|(idx, _)| *idx == 1) {
+            return Err(format!(
+                "cd_rip: inconsistent CUE index chronology: track {number} has no INDEX 01"
+            ));
+        }
+        parsed.titles.insert(number, (title, performer));
+        parsed.tracks.push(CueTrack {
+            number,
+            indices,
+            synthetic_pregap_frames,
+        });
+        Ok(())
+    };
 
     for raw_line in sheet.lines() {
         let line = raw_line.trim();
@@ -925,6 +1199,11 @@ fn parse_cue(sheet: &str) -> Result<CueSheet, String> {
                 .next()
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| format!("the CUE sheet names a track without a number: {line:?}"))?;
+            if number == 0 || number > 99 {
+                return Err(format!(
+                    "cd_rip: track number {number} in the CUE sheet is outside the Red Book 1..=99 range"
+                ));
+            }
             let kind = parts.next().unwrap_or_default();
             if !kind.eq_ignore_ascii_case("AUDIO") {
                 return Err(format!(
@@ -932,15 +1211,26 @@ fn parse_cue(sheet: &str) -> Result<CueSheet, String> {
                 ));
             }
             if let Some(previous) = current_track {
-                parsed
-                    .titles
-                    .insert(previous, (current_title.take(), current_performer.take()));
+                if number <= previous {
+                    return Err(format!(
+                        "cd_rip: inconsistent CUE track order: track {number} follows track {previous}"
+                    ));
+                }
+                finalize_track(
+                    &mut parsed,
+                    previous,
+                    current_title.take(),
+                    current_performer.take(),
+                    std::mem::take(&mut current_indices),
+                    std::mem::take(&mut current_pregap_frames),
+                )?;
             }
             current_track = Some(number);
             current_title = None;
             current_performer = None;
-            current_index00 = None;
+            current_indices.clear();
             current_pregap_frames = 0;
+            saw_pregap = false;
         } else if let Some(rest) = strip_cue_keyword(line, "TITLE") {
             let value = unquote(rest).trim().to_owned();
             if !value.is_empty() {
@@ -960,43 +1250,84 @@ fn parse_cue(sheet: &str) -> Result<CueSheet, String> {
                 }
             }
         } else if let Some(rest) = strip_cue_keyword(line, "PREGAP") {
-            current_track.ok_or("the CUE sheet has a PREGAP before any track")?;
+            let track = current_track.ok_or("the CUE sheet has a PREGAP before any track")?;
+            if saw_pregap {
+                return Err(format!(
+                    "cd_rip: track {track} in the CUE sheet declares multiple PREGAP directives"
+                ));
+            }
+            if !current_indices.is_empty() {
+                return Err(format!(
+                    "cd_rip: inconsistent CUE chronology: track {track} declares PREGAP after INDEX"
+                ));
+            }
             current_pregap_frames = cue_msf_to_frame(rest)?;
+            saw_pregap = true;
         } else if let Some(rest) = strip_cue_keyword(line, "INDEX") {
             let mut parts = rest.split_whitespace();
-            let index_num = parts.next().unwrap_or_default();
+            let index_raw = parts.next().unwrap_or_default();
+            let index_num: u8 = index_raw.parse().map_err(|_| {
+                format!("cd_rip: the CUE sheet INDEX line has an invalid index number: {line:?}")
+            })?;
+            if index_num > 99 {
+                return Err(format!(
+                    "cd_rip: the CUE sheet INDEX {index_num} is outside 00..=99"
+                ));
+            }
             let addr = parts
                 .next()
                 .ok_or_else(|| format!("the CUE sheet INDEX line is missing an address: {line:?}"))?;
-            if index_num == "00" {
-                current_track.ok_or("the CUE sheet has an INDEX 00 before any track")?;
-                let file_index = current_file
-                    .ok_or("the CUE sheet has an INDEX 00 before any FILE declaration")?;
-                current_index00 = Some(CuePosition {
-                    file_index,
-                    frame: cue_msf_to_frame(addr)?,
-                });
-            } else if index_num == "01" {
-                let track = current_track.ok_or("the CUE sheet has an INDEX 01 before any track")?;
-                let file_index = current_file
-                    .ok_or("the CUE sheet has an INDEX 01 before any FILE declaration")?;
-                let frame = cue_msf_to_frame(addr)?;
-                parsed.tracks.push(CueTrack {
-                    number: track,
-                    index01: CuePosition { file_index, frame },
-                    index00: current_index00.take(),
-                    synthetic_pregap_frames: std::mem::take(&mut current_pregap_frames),
-                });
+            let track = current_track.ok_or_else(|| {
+                format!("the CUE sheet has an INDEX {index_num:02} before any track")
+            })?;
+            let file_index = current_file.ok_or_else(|| {
+                format!("the CUE sheet has an INDEX {index_num:02} before any FILE declaration")
+            })?;
+            let frame = cue_msf_to_frame(addr)?;
+            let pos = CuePosition { file_index, frame };
+            if let Some(&(prev_idx, prev_pos)) = current_indices.last() {
+                if index_num <= prev_idx {
+                    return Err(format!(
+                        "cd_rip: inconsistent CUE index chronology: track {track} INDEX {index_num:02} follows INDEX {prev_idx:02}"
+                    ));
+                }
+                if pos.file_index < prev_pos.file_index {
+                    return Err(format!(
+                        "cd_rip: inconsistent CUE index chronology: track {track} INDEX {index_num:02} moves backwards to an earlier FILE"
+                    ));
+                }
+                if pos.file_index == prev_pos.file_index {
+                    if index_num == 1 {
+                        if pos.frame < prev_pos.frame {
+                            return Err(format!(
+                                "cd_rip: inconsistent CUE index chronology: track {track} INDEX 00 ({}) comes after INDEX 01 ({})",
+                                prev_pos.frame, pos.frame
+                            ));
+                        }
+                    } else if pos.frame <= prev_pos.frame {
+                        return Err(format!(
+                            "cd_rip: inconsistent CUE index chronology: track {track} INDEX {index_num:02} ({}) does not advance past INDEX {prev_idx:02} ({})",
+                            pos.frame, prev_pos.frame
+                        ));
+                    }
+                }
             }
+            current_indices.push((index_num, pos));
         }
     }
     if let Some(track) = current_track {
-        parsed.titles.insert(track, (current_title, current_performer));
+        finalize_track(
+            &mut parsed,
+            track,
+            current_title,
+            current_performer,
+            current_indices,
+            current_pregap_frames,
+        )?;
     }
     if parsed.files.is_empty() {
         return Err("the CUE sheet names no FILE".to_owned());
     }
-    parsed.tracks.sort_by_key(|t| t.number);
     Ok(parsed)
 }
 
@@ -1060,7 +1391,11 @@ fn cue_msf_to_frame(value: &str) -> Result<u64, String> {
     if second >= 60 || frame >= 75 {
         return Err(format!("the CUE sheet holds the address {value:?}, which is out of range"));
     }
-    Ok(minute * 60 * 75 + second * 75 + frame)
+    minute
+        .checked_mul(60 * 75)
+        .and_then(|m| m.checked_add(second * 75))
+        .and_then(|m| m.checked_add(frame))
+        .ok_or_else(|| format!("cd_rip: the CUE sheet address {value:?} overflows frame count"))
 }
 
 #[cfg(test)]
@@ -1087,9 +1422,9 @@ CDTEXTFILE \"album.cdt\"
         assert_eq!(parsed.files[0].kind, CueFileKind::Binary);
         assert_eq!(parsed.cdtext_file.as_deref(), Some("album.cdt"));
         assert_eq!(parsed.tracks.len(), 2);
-        assert_eq!(parsed.tracks[0].index01.frame, 0);
-        assert_eq!(parsed.tracks[1].index01.frame, 25 * 75);
-        assert_eq!(parsed.tracks[1].index00.map(|p| p.frame), Some(20 * 75));
+        assert_eq!(parsed.tracks[0].index01().frame, 0);
+        assert_eq!(parsed.tracks[1].index01().frame, 25 * 75);
+        assert_eq!(parsed.tracks[1].index00().map(|p| p.frame), Some(20 * 75));
         assert_eq!(
             parsed.titles.get(&1).and_then(|t| t.0.clone()),
             Some("Opening".to_owned())
@@ -1108,11 +1443,11 @@ FILE \"album.bin\" BINARY
     INDEX 01 00:10:00
 ";
         let parsed = parse_cue(sheet).expect("the sheet parses");
-        assert_eq!(parsed.tracks[0].index01.frame, 0);
-        assert_eq!(parsed.tracks[0].index00, None);
+        assert_eq!(parsed.tracks[0].index01().frame, 0);
+        assert_eq!(parsed.tracks[0].index00(), None);
         assert_eq!(parsed.tracks[0].synthetic_pregap_frames, 150);
-        assert_eq!(parsed.tracks[1].index01.frame, 750);
-        assert_eq!(parsed.tracks[1].index00, None);
+        assert_eq!(parsed.tracks[1].index01().frame, 750);
+        assert_eq!(parsed.tracks[1].index00(), None);
         assert_eq!(parsed.tracks[1].synthetic_pregap_frames, 75);
     }
 
@@ -1139,12 +1474,12 @@ FILE \"track02.bin\" MOTOROLA
         assert_eq!(parsed.files[0].kind, CueFileKind::Wave);
         assert_eq!(parsed.files[1].name, "track02.bin");
         assert_eq!(parsed.files[1].kind, CueFileKind::Motorola);
-        assert_eq!(parsed.tracks[0].index01, CuePosition { file_index: 0, frame: 0 });
+        assert_eq!(parsed.tracks[0].index01(), CuePosition { file_index: 0, frame: 0 });
         assert_eq!(
-            parsed.tracks[1].index00,
+            parsed.tracks[1].index00(),
             Some(CuePosition { file_index: 0, frame: 375 })
         );
-        assert_eq!(parsed.tracks[1].index01, CuePosition { file_index: 1, frame: 0 });
+        assert_eq!(parsed.tracks[1].index01(), CuePosition { file_index: 1, frame: 0 });
     }
 
     #[test]
@@ -1173,6 +1508,141 @@ FILE \"album.bin\" BINARY
     fn a_data_track_is_refused() {
         let sheet = "FILE \"data.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
         assert!(parse_cue(sheet).is_err());
+    }
+
+    #[test]
+    fn inconsistent_cue_index_chronology_is_rejected() {
+        // INDEX 00 after INDEX 01 in the same track.
+        let reversed_index = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    INDEX 00 00:02:00
+";
+        assert!(parse_cue(reversed_index).is_err());
+
+        // INDEX 00 timestamp greater than INDEX 01.
+        let pregap_after_start = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 00 00:05:00
+    INDEX 01 00:02:00
+";
+        assert!(parse_cue(pregap_after_start).is_err());
+
+        // Sub-index INDEX 02 moving backwards.
+        let backwards_subindex = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:05:00
+    INDEX 02 00:04:00
+";
+        assert!(parse_cue(backwards_subindex).is_err());
+
+        // Duplicate INDEX 01.
+        let dup_index = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    INDEX 01 00:01:00
+";
+        assert!(parse_cue(dup_index).is_err());
+
+        // Track without INDEX 01.
+        let missing_index01 = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 00 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 00:02:00
+";
+        assert!(parse_cue(missing_index01).is_err());
+
+        // Out-of-order track numbers.
+        let out_of_order_tracks = "\
+FILE \"album.bin\" BINARY
+  TRACK 02 AUDIO
+    INDEX 01 00:00:00
+  TRACK 01 AUDIO
+    INDEX 01 00:02:00
+";
+        assert!(parse_cue(out_of_order_tracks).is_err());
+
+        // PREGAP after INDEX 01.
+        let late_pregap = "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    PREGAP 00:02:00
+";
+        assert!(parse_cue(late_pregap).is_err());
+
+        // Cross-track INDEX 00 <= previous track INDEX 01 (must be rejected by ImageMedia::open).
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("cd-rip-cue-chron-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("album.bin");
+        fs::write(&bin, vec![0u8; 30 * FRAME_BYTES as usize]).unwrap();
+
+        let overlap_cue = dir.join("overlap.cue");
+        fs::write(
+            &overlap_cue,
+            "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:10
+  TRACK 02 AUDIO
+    INDEX 00 00:00:05
+    INDEX 01 00:00:20
+",
+        )
+        .unwrap();
+        let err = ImageMedia::open(&overlap_cue)
+            .err()
+            .expect("track 2 INDEX 00 before track 1 INDEX 01 must fail");
+        assert!(err.contains("chronology"), "clear chronology error: {err}");
+
+        let zero_len_cue = dir.join("zero_len.cue");
+        fs::write(
+            &zero_len_cue,
+            "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:10
+  TRACK 02 AUDIO
+    INDEX 00 00:00:10
+    INDEX 01 00:00:20
+",
+        )
+        .unwrap();
+        assert!(
+            ImageMedia::open(&zero_len_cue).is_err(),
+            "track 2 INDEX 00 equal to track 1 INDEX 01 must fail"
+        );
+
+        let subindex_overlap_cue = dir.join("subindex_overlap.cue");
+        fs::write(
+            &subindex_overlap_cue,
+            "\
+FILE \"album.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    INDEX 02 00:00:15
+  TRACK 02 AUDIO
+    INDEX 00 00:00:12
+    INDEX 01 00:00:20
+",
+        )
+        .unwrap();
+        assert!(
+            ImageMedia::open(&subindex_overlap_cue).is_err(),
+            "track 2 INDEX 00 before track 1 INDEX 02 must fail"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

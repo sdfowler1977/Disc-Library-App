@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The result type every entry point of this operation returns.
 pub type R<T> = Result<T, String>;
@@ -450,6 +450,7 @@ fn disc_meta(
     let mut tracks: std::collections::BTreeMap<u8, TrackMeta> = std::collections::BTreeMap::new();
     if let Some(text) = &info.cd_text {
         meta.album = text.album_title.clone();
+        meta.artist = text.album_performer.clone();
         meta.genre = text.genre.clone();
         for (number, track) in &text.tracks {
             tracks.insert(
@@ -560,6 +561,7 @@ fn inspect(request: &RipRequest) -> R<Value> {
         (Some(text), _) => json!({
             "present": true,
             "album_title": text.album_title,
+            "album_performer": text.album_performer,
             "pack_count": text.packs.len(),
             "convention": match text.convention {
                 cdtext::Convention::Mmc => "mmc",
@@ -615,6 +617,7 @@ fn cd_text_action(request: &RipRequest) -> R<Value> {
             json!({
                 "present": true,
                 "album_title": text.album_title,
+                "album_performer": text.album_performer,
                 "genre": text.genre,
                 "message": text.message,
                 "keywords": text.keywords,
@@ -650,6 +653,7 @@ fn cd_text_action(request: &RipRequest) -> R<Value> {
         "source": source_path,
         "source_kind": source_kind,
         "album": meta.album,
+        "artist": meta.artist,
         "genre": meta.genre,
         "cd_text": cd_text_value,
         "tracks": track_values,
@@ -697,8 +701,8 @@ struct RippedTrack {
     secure: Option<SecureTrackReport>,
 }
 
-/// RAII staged output file that deletes its temporary staging file on drop
-/// unless published to `final_path`.
+/// RAII staged output file created exclusively without following symlinks that
+/// deletes its temporary staging file on drop unless published to `final_path`.
 struct StagedOutput {
     staging_path: PathBuf,
     final_path: PathBuf,
@@ -706,7 +710,10 @@ struct StagedOutput {
 }
 
 impl StagedOutput {
-    fn new(final_path: PathBuf) -> R<Self> {
+    /// Create a brand-new exclusive no-follow staging file beside `final_path`
+    /// and return both the RAII guard and the open write handle so callers
+    /// never reopen the staging path by name.
+    fn create(final_path: PathBuf) -> R<(Self, File)> {
         let parent = final_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -725,14 +732,34 @@ impl StagedOutput {
                     final_path.display()
                 )
             })?;
-        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let staging_path = parent.join(format!(".{name}.staging-{pid}-{seq}.tmp"));
-        Ok(Self {
-            staging_path,
-            final_path,
-            published: false,
-        })
+        for _ in 0..64 {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging_path = parent.join(format!(".{name}.staging-{pid}-{seq}.tmp"));
+            match writer::open_exclusive_nofollow(&staging_path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            staging_path,
+                            final_path,
+                            published: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "cd_rip: cannot create staging file for {}: {e}",
+                        final_path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "cd_rip: exhausted unique staging file names for {}",
+            final_path.display()
+        ))
     }
 
     fn staging_path(&self) -> &Path {
@@ -742,9 +769,36 @@ impl StagedOutput {
     fn publish(mut self, overwrite: bool) -> R<()> {
         refuse_existing(&self.final_path, overwrite)?;
         if !overwrite {
+            #[cfg(unix)]
+            {
+                match fs::hard_link(&self.staging_path, &self.final_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&self.staging_path);
+                        self.published = true;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return refuse_existing(&self.final_path, false).and_then(|()| {
+                            Err(format!(
+                                "cd_rip: refusing to overwrite the existing file {}",
+                                self.final_path.display()
+                            ))
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        refuse_existing(&self.final_path, false)?;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cd_rip: cannot publish {} from staging file: {e}",
+                            self.final_path.display()
+                        ));
+                    }
+                }
+            }
             fs::rename(&self.staging_path, &self.final_path).map_err(|e| {
                 format!(
-                    "Cannot publish {} from staging file: {e}",
+                    "cd_rip: cannot publish {} from staging file: {e}",
                     self.final_path.display()
                 )
             })?;
@@ -753,28 +807,84 @@ impl StagedOutput {
         }
 
         // Overwrite path: try direct atomic rename first (succeeds on POSIX),
-        // and if the destination already exists (e.g. on Windows), swap via a
-        // temporary backup so an error never loses the pre-existing file.
+        // and if the destination already exists as a regular file (e.g. on
+        // Windows), swap via a unique hidden backup so an error never loses
+        // the pre-existing file and directories/symlinks are never displaced.
         match fs::rename(&self.staging_path, &self.final_path) {
             Ok(()) => {
                 self.published = true;
                 Ok(())
             }
             Err(first_err) => {
-                if fs::symlink_metadata(&self.final_path).is_err() {
+                let meta = match fs::symlink_metadata(&self.final_path) {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        return Err(format!(
+                            "cd_rip: cannot publish {} from staging file: {first_err}",
+                            self.final_path.display()
+                        ));
+                    }
+                };
+                if meta.file_type().is_symlink() {
                     return Err(format!(
-                        "Cannot publish {} from staging file: {first_err}",
+                        "cd_rip: refusing to write through the symlink {}",
                         self.final_path.display()
                     ));
                 }
-                let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-                let backup = self.final_path.with_extension(format!(
-                    "replace-{}-{seq}.tmp",
-                    std::process::id()
-                ));
+                if meta.is_dir() {
+                    return Err(format!(
+                        "cd_rip: refusing to overwrite the existing directory {}",
+                        self.final_path.display()
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "cd_rip: refusing to overwrite non-regular output path {}",
+                        self.final_path.display()
+                    ));
+                }
+                let parent = self
+                    .final_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "cd_rip: output path {} has no parent directory",
+                            self.final_path.display()
+                        )
+                    })?;
+                let name = self
+                    .final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "cd_rip: output path {} has no file name",
+                            self.final_path.display()
+                        )
+                    })?;
+                let pid = std::process::id();
+                let mut backup_path = None;
+                for _ in 0..64 {
+                    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate = parent.join(format!(".{name}.replace-{pid}-{seq}.tmp"));
+                    if matches!(
+                        fs::symlink_metadata(&candidate),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ) {
+                        backup_path = Some(candidate);
+                        break;
+                    }
+                }
+                let backup = backup_path.ok_or_else(|| {
+                    format!(
+                        "cd_rip: cannot stage replacement backup for {}",
+                        self.final_path.display()
+                    )
+                })?;
                 fs::rename(&self.final_path, &backup).map_err(|e| {
                     format!(
-                        "Cannot stage replacement of {}: {e}",
+                        "cd_rip: cannot stage replacement of {}: {e}",
                         self.final_path.display()
                     )
                 })?;
@@ -787,7 +897,7 @@ impl StagedOutput {
                     Err(e) => {
                         let _ = fs::rename(&backup, &self.final_path);
                         Err(format!(
-                            "Cannot publish {} from staging file: {e}",
+                            "cd_rip: cannot publish {} from staging file: {e}",
                             self.final_path.display()
                         ))
                     }
@@ -812,12 +922,54 @@ fn rip(request: &RipRequest, settings: &RipSettings) -> R<Value> {
         .as_deref()
         .ok_or("cd_rip: the rip action needs a source: an optical drive or a disc image")?;
     let mut disc = open_disc(source_path)?;
-    rip_loaded(request, settings, source_path, &mut disc.source, &disc.info, sha256_of)
+    rip_loaded(
+        request,
+        settings,
+        source_path,
+        &mut disc.source,
+        &disc.info,
+        None,
+        sha256_of,
+    )
 }
 
 /// Rip from any [`CddaMedia`] implementation (used for direct hardware/fault testing).
 pub fn rip_with_media<M: CddaMedia>(request: &RipRequest, media: &mut M) -> R<Value> {
     rip_with_media_and_hasher(request, media, sha256_of)
+}
+
+/// Rip from any [`CddaMedia`] implementation with cooperative cancellation.
+pub fn rip_with_media_cancellable<M: CddaMedia>(
+    request: &RipRequest,
+    media: &mut M,
+    cancel: &AtomicBool,
+) -> R<Value> {
+    let settings = settings_from(request)?;
+    let toc = media.toc()?;
+    let (cd_text, cd_text_error) = match media.cd_text() {
+        Ok(text) => (text, None),
+        Err(reason) => (None, Some(reason)),
+    };
+    let info = DiscInfo {
+        toc,
+        cd_text,
+        cd_text_error,
+        sheet_album: None,
+        sheet_artist: None,
+        sheet_titles: std::collections::BTreeMap::new(),
+        sheet_genre: None,
+        sheet_date: None,
+    };
+    let source_label = request.source.as_deref().unwrap_or("synthetic-media");
+    rip_loaded(
+        request,
+        &settings,
+        source_label,
+        media,
+        &info,
+        Some(cancel),
+        sha256_of,
+    )
 }
 
 /// Rip from any [`CddaMedia`] with a caller-supplied descriptive SHA-256 reader.
@@ -850,7 +1002,7 @@ where
         .source
         .as_deref()
         .unwrap_or("synthetic-media");
-    rip_loaded(request, &settings, source_label, media, &info, hasher)
+    rip_loaded(request, &settings, source_label, media, &info, None, hasher)
 }
 
 struct PlannedTrack {
@@ -872,6 +1024,7 @@ fn rip_loaded<M, H>(
     source_path: &str,
     media: &mut M,
     disc_info: &DiscInfo,
+    cancel: Option<&AtomicBool>,
     mut hasher: H,
 ) -> R<Value>
 where
@@ -1012,66 +1165,68 @@ where
     let mut failed_count: usize = 0;
 
     for plan in planned {
-        let staged = match StagedOutput::new(plan.output_path.clone()) {
-            Ok(s) => s,
-            Err(err) => {
-                failed_count += 1;
-                results.push(RippedTrack {
-                    number: plan.track.number,
-                    status: "failed".to_owned(),
-                    title: plan.title,
-                    performer: plan.performer,
-                    album: album.clone(),
-                    start_msf: plan.track.start_msf(),
-                    frames: plan.total_frames,
-                    duration_ms: plan.total_frames * 1000 / toc::FRAMES_PER_SECOND,
-                    output: None,
-                    bytes: 0,
-                    sha256: None,
-                    sha256_error: None,
-                    error: Some(err),
-                    tags: plan.tags,
-                    secure: None,
-                });
-                continue;
-            }
-        };
-        let stage_path = staged.staging_path().to_path_buf();
-
-        // Scope the writer inside the closure so its file handle is always
-        // closed before `staged` either publishes or removes `stage_path`.
-        let extract_result = (|| -> R<(u64, SecureTrackReport)> {
-            let mut writer = if matches!(output_format, OutputFormat::Wav) {
+        // Scope the writer and its exclusive staging handle inside the closure
+        // so all memory leases and file handles close before publish or cleanup.
+        let track_outcome = (|| -> R<(u64, SecureTrackReport)> {
+            if matches!(output_format, OutputFormat::Wav) {
+                let (staged, stage_file) = StagedOutput::create(plan.output_path.clone())?;
+                let stage_path = staged.staging_path().to_path_buf();
                 let wav_info: writer::InfoTags = plan.info_tags.into();
-                writer::TrackWriter::wav(
+                let mut writer = writer::TrackWriter::wav_from_file(
+                    stage_file,
                     &stage_path,
                     if settings.write_tags { Some(&wav_info) } else { None },
-                )?
+                )?;
+                let report = secure::extract_track_cancellable(
+                    media,
+                    plan.read_start,
+                    plan.read_frames,
+                    plan.synthetic_pregap_frames,
+                    disc_end_frame,
+                    &settings.secure,
+                    cancel,
+                    |pcm| writer.write_samples(pcm),
+                )?;
+                let bytes = writer.finish_into(None, &stage_path)?;
+                staged.publish(settings.overwrite)?;
+                Ok((bytes, report))
             } else {
-                writer::TrackWriter::encoded(
+                let expected_samples = plan
+                    .total_frames
+                    .checked_mul(secure::SAMPLES_PER_FRAME as u64)
+                    .and_then(|s| s.checked_mul(writer::CHANNELS as u64))
+                    .and_then(|s| usize::try_from(s).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "cd_rip: track {} sample count ({} frames) overflows host memory",
+                            plan.track.number, plan.total_frames
+                        )
+                    })?;
+                let mut writer = writer::TrackWriter::encoded_with_capacity(
                     output_format,
                     plan.tags.clone(),
                     settings.bitrate_kbps,
-                )
-            };
-
-            let report = secure::extract_track(
-                media,
-                plan.read_start,
-                plan.read_frames,
-                plan.synthetic_pregap_frames,
-                disc_end_frame,
-                &settings.secure,
-                |pcm| writer.write_samples(pcm),
-            )?;
-            let bytes = writer.finish(&stage_path)?;
-            Ok((bytes, report))
+                    expected_samples,
+                )?;
+                let report = secure::extract_track_cancellable(
+                    media,
+                    plan.read_start,
+                    plan.read_frames,
+                    plan.synthetic_pregap_frames,
+                    disc_end_frame,
+                    &settings.secure,
+                    cancel,
+                    |pcm| writer.write_samples(pcm),
+                )?;
+                let (staged, stage_file) = StagedOutput::create(plan.output_path.clone())?;
+                let stage_path = staged.staging_path().to_path_buf();
+                let bytes = writer.finish_into(Some(stage_file), &stage_path)?;
+                staged.publish(settings.overwrite)?;
+                Ok((bytes, report))
+            }
         })();
 
-        match extract_result.and_then(|(bytes, report)| {
-            staged.publish(settings.overwrite)?;
-            Ok((bytes, report))
-        }) {
+        match track_outcome {
             Ok((bytes, report)) => {
                 written_count += 1;
                 // Descriptive SHA-256 receipt only: a readback error after the
@@ -1398,6 +1553,18 @@ fn resolve_contained_output_file(
                 output_path.display()
             ));
         }
+        if meta.is_dir() {
+            return Err(format!(
+                "cd_rip: refusing to overwrite the existing directory {}",
+                output_path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "cd_rip: refusing to overwrite non-regular output path {}",
+                output_path.display()
+            ));
+        }
     }
     Ok(output_path)
 }
@@ -1562,13 +1729,26 @@ fn render_name(
     safe_component(trimmed)
 }
 
-/// Refuse to replace a file the caller did not ask to replace.
+/// Refuse to replace symlinks, directories, non-regular paths, or an existing
+/// file the caller did not ask to replace.
 fn refuse_existing(path: &Path, overwrite: bool) -> R<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err(format!(
                     "cd_rip: refusing to write through the symlink {}",
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(format!(
+                    "cd_rip: refusing to overwrite the existing directory {}",
+                    path.display()
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(format!(
+                    "cd_rip: refusing to overwrite non-regular output path {}",
                     path.display()
                 ));
             }
@@ -1580,7 +1760,11 @@ fn refuse_existing(path: &Path, overwrite: bool) -> R<()> {
             }
             Ok(())
         }
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cd_rip: cannot inspect output path {}: {e}",
+            path.display()
+        )),
     }
 }
 
@@ -1842,25 +2026,29 @@ fn write_track_sheet(
                     path.display()
                 ));
             }
-            if !md.is_file() {
-                return TrackSheetOutcome::failed(format!(
-                    "cd_rip: track sheet path {} exists and is not a regular file",
+            if md.is_dir() {
+                return TrackSheetOutcome::refused(format!(
+                    "cd_rip: refusing to overwrite the existing directory {}",
                     path.display()
                 ));
             }
-            let existing_bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    if overwrite {
-                        Vec::new()
-                    } else {
-                        return TrackSheetOutcome::failed(format!(
-                            "Cannot read the existing track sheet {}: {e}",
-                            path.display()
-                        ));
+            if !md.is_file() {
+                return TrackSheetOutcome::refused(format!(
+                    "cd_rip: refusing to overwrite non-regular track sheet path {}",
+                    path.display()
+                ));
+            }
+            let (existing_bytes, _existing_lease) =
+                match media::read_file_budgeted(&path, "cd_rip:track_sheet", "track sheet") {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if overwrite {
+                            (Vec::new(), crate::memory_budget::BudgetLease::empty())
+                        } else {
+                            return TrackSheetOutcome::failed(e);
+                        }
                     }
-                }
-            };
+                };
             match merge_existing_track_sheet(
                 &path,
                 &existing_bytes,
@@ -1887,25 +2075,24 @@ fn write_track_sheet(
         }
     };
 
-    let staged = match StagedOutput::new(path.clone()) {
-        Ok(s) => s,
+    let (staged, mut file) = match StagedOutput::create(path.clone()) {
+        Ok(pair) => pair,
         Err(err) => return TrackSheetOutcome::failed(err),
     };
     let bytes = match serde_json::to_vec_pretty(&document) {
         Ok(b) => b,
         Err(e) => {
-            return TrackSheetOutcome::failed(format!("Cannot render the track sheet: {e}"));
+            return TrackSheetOutcome::failed(format!("cd_rip: cannot render the track sheet: {e}"));
         }
     };
     let write_res = (|| -> R<()> {
-        let mut file = File::create(staged.staging_path())
-            .map_err(|e| format!("Cannot create the track sheet {}: {e}", path.display()))?;
         file.write_all(&bytes)
-            .map_err(|e| format!("Cannot write the track sheet {}: {e}", path.display()))?;
+            .map_err(|e| format!("cd_rip: cannot write the track sheet {}: {e}", path.display()))?;
         file.flush()
-            .map_err(|e| format!("Cannot flush the track sheet {}: {e}", path.display()))?;
+            .map_err(|e| format!("cd_rip: cannot flush the track sheet {}: {e}", path.display()))?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write_res {
         return TrackSheetOutcome::failed(err);
     }
@@ -1923,11 +2110,23 @@ fn write_track_sheet(
     }
 }
 
-/// The SHA-256 of a file.
+/// Stream the SHA-256 digest of a file using a fixed 64 KiB buffer.
 fn sha256_of(path: &Path) -> R<String> {
     use sha2::{Digest, Sha256};
-    let bytes = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    let mut file = File::open(path)
+        .map_err(|e| format!("cd_rip: cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cd_rip: cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
