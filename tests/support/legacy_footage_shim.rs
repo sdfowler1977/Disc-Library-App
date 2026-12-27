@@ -11,6 +11,7 @@ mod bink;
 mod dv;
 #[path = "../../src/legacy_footage/smacker.rs"]
 mod smacker;
+// Use the complete decoder tree, including its syntax and DSP modules.
 pub(crate) use disc_library::media_pipeline::hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {

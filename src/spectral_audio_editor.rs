@@ -42,9 +42,11 @@ use sha2::{Digest, Sha256};
 use crate::audio_io::{read_media, write_media, MediaProgram};
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
+use crate::native::Canvas;
+use crate::paint::{mix, CYAN, FIELD, LINE, MUTED, WHITE};
 use disc_library::audio_codecs::AudioFormat;
 use disc_library::audio_waveform_editor::{
-    measure, sound_regions, AudioBuffer, SilenceSettings,
+    measure, silence_regions as detect_silence_regions, AudioBuffer, SilenceSettings,
 };
 use disc_os_ffi::audio_out::AudioOutputSink;
 
@@ -543,14 +545,37 @@ impl Twiddles {
     }
 }
 
-/// The square-root Hann window the analysis and the synthesis share.
+/// The analysis and synthesis window for one transform size and hop.
 ///
-/// The product of the two windows is the Hann window, whose overlap-add sum
-/// is flat; dividing the synthesis by the measured window sum keeps an
-/// unedited region exact at any hop.
-fn sqrt_hann(size: usize) -> Vec<f64> {
-    let period = std::f64::consts::PI / size as f64;
-    (0..size).map(|n| (period * n as f64).sin()).collect()
+/// For standard overlapping hops (`hop_size <= size / 2`), this is the
+/// half-sample-shifted square-root Hann window `sin(pi * (n + 0.5) / N)`,
+/// which is strictly positive at every sample and satisfies exact
+/// constant-overlap-add for power-of-two overlaps. When `hop_size > size / 2`,
+/// adjacent frames overlap by `overlap = size - hop_size` samples; a
+/// square-root Tukey window with cosine tapers of width `overlap` and a flat
+/// interior keeps `sum(w^2) == 1.0` identically at every sample, reducing to a
+/// rectangular window (`1.0`) when `hop_size == size` so frame boundaries are
+/// never zeroed or amplified by overlap-add normalization.
+fn stft_window(size: usize, hop_size: usize) -> (Vec<f64>, &'static str) {
+    let overlap = size.saturating_sub(hop_size);
+    if overlap == 0 {
+        return (vec![1.0; size], "rectangular");
+    }
+    if hop_size <= size / 2 {
+        let period = std::f64::consts::PI / size as f64;
+        let window = (0..size)
+            .map(|n| (period * (n as f64 + 0.5)).sin())
+            .collect();
+        return (window, "sqrt-hann");
+    }
+    let period = std::f64::consts::PI / (2.0 * overlap as f64);
+    let mut window = vec![1.0f64; size];
+    for n in 0..overlap {
+        let ramp = (period * (n as f64 + 0.5)).sin();
+        window[n] = ramp;
+        window[size - 1 - n] = ramp;
+    }
+    (window, "sqrt-tukey")
 }
 
 /// The raised-cosine weight an edit carries at one frame centre.
@@ -846,7 +871,7 @@ pub fn render_edited(
     }
     let channels = track.channels;
     let twiddles = Twiddles::new(settings.fft_size);
-    let window = sqrt_hann(settings.fft_size);
+    let (window, _) = stft_window(settings.fft_size, settings.hop_size);
     let indices: Vec<usize> = (0..channels).collect();
     let topology = active_topology(false);
     let (rendered, _receipt) = parallel_map(
@@ -910,6 +935,19 @@ pub struct ChannelAnalysis {
     pub true_peak_dbfs: f64,
 }
 
+/// Per-channel spectrogram magnitude grid in dBFS.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChannelSpectrogram {
+    pub channel: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub min_db: f64,
+    pub max_db: f64,
+    /// `magnitudes_db[col][row]` in dBFS, where `col` spans `[0, duration]`
+    /// and `row` spans `[0, Nyquist]`.
+    pub magnitudes_db: Vec<Vec<f32>>,
+}
+
 /// What the analysis of one track measured.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SpectralAnalysis {
@@ -923,29 +961,56 @@ pub struct SpectralAnalysis {
     pub bin_count: usize,
     pub frame_count: usize,
     pub bin_resolution_hz: f64,
+    pub spectrogram_columns: usize,
+    pub spectrogram_rows: usize,
+    pub min_db: f64,
+    pub max_db: f64,
+    pub spectrogram_channels: Vec<ChannelSpectrogram>,
     pub channel_reports: Vec<ChannelAnalysis>,
     pub silence_regions: Vec<Value>,
     pub integrated_lufs: f64,
     pub true_peak_dbfs: f64,
 }
 
+/// Default spectrogram grid dimensions for serialized analysis responses.
+/// Callers needing higher resolution may invoke `analyze_with_resolution`
+/// without any hard cap.
+pub const DEFAULT_SPECTROGRAM_COLUMNS: usize = 128;
+pub const DEFAULT_SPECTROGRAM_ROWS: usize = 128;
+
 /// Analyse one track's spectrogram without editing it.
 pub fn analyze(
     track: &Soundtrack,
     settings: &SpectralEditorSettings,
 ) -> R<SpectralAnalysis> {
+    analyze_with_resolution(
+        track,
+        settings,
+        Some(DEFAULT_SPECTROGRAM_COLUMNS),
+        Some(DEFAULT_SPECTROGRAM_ROWS),
+    )
+}
+
+/// Analyse one track's spectrogram with optional display pooling limits.
+/// Passing `None` preserves every STFT frame and every FFT bin without caps.
+pub fn analyze_with_resolution(
+    track: &Soundtrack,
+    settings: &SpectralEditorSettings,
+    max_columns: Option<usize>,
+    max_rows: Option<usize>,
+) -> R<SpectralAnalysis> {
     settings.validate(track.sample_rate)?;
     let channels = track.channels;
     let frames = track.frames();
     let twiddles = Twiddles::new(settings.fft_size);
-    let window = sqrt_hann(settings.fft_size);
+    let (window, window_name) = stft_window(settings.fft_size, settings.hop_size);
     let indices: Vec<usize> = (0..channels).collect();
     let topology = active_topology(false);
     let (reports, _receipt) = parallel_map(
         &topology,
         OPERATION,
         &indices,
-        |&channel| -> R<ChannelAnalysis> {
+        |&channel| -> R<(ChannelAnalysis, ChannelSpectrogram)> {
             let samples: Vec<f32> = track
                 .samples
                 .iter()
@@ -953,22 +1018,40 @@ pub fn analyze(
                 .step_by(channels)
                 .copied()
                 .collect();
-            analyse_channel(&samples, track.sample_rate, channel, settings, &twiddles, &window)
+            analyse_channel(
+                &samples,
+                track.sample_rate,
+                channel,
+                settings,
+                &twiddles,
+                &window,
+                max_columns,
+                max_rows,
+            )
         },
     );
     let mut channel_reports = Vec::with_capacity(channels);
+    let mut spectrogram_channels = Vec::with_capacity(channels);
+    let mut max_db = -120.0f64;
     for result in reports {
-        channel_reports.push(result?);
+        let (report, grid) = result?;
+        max_db = max_db.max(grid.max_db);
+        channel_reports.push(report);
+        spectrogram_channels.push(grid);
     }
     let buffer = AudioBuffer::from_f32(&track.samples, channels, track.sample_rate)
         .map_err(|e| e.to_string())?;
     let loudness = measure(&buffer).map_err(|e| e.to_string())?;
-    let silence = sound_regions(
-        &buffer,
-        disc_library::audio_waveform_editor::Region::new(0, frames as u64)?,
-        &SilenceSettings::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let silence = if frames == 0 {
+        Vec::new()
+    } else {
+        detect_silence_regions(
+            &buffer,
+            disc_library::audio_waveform_editor::Region::new(0, frames as u64)?,
+            &SilenceSettings::default(),
+        )
+        .map_err(|e| e.to_string())?
+    };
     let silence_regions = silence
         .iter()
         .map(|region| {
@@ -980,6 +1063,13 @@ pub fn analyze(
         .collect::<Vec<Value>>();
     let nyquist = f64::from(track.sample_rate) / 2.0;
     let bin_count = settings.fft_size / 2 + 1;
+    let frame_count = if frames == 0 {
+        0
+    } else {
+        (frames - 1) / settings.hop_size + 1
+    };
+    let spectrogram_columns = spectrogram_channels.first().map_or(0, |c| c.columns);
+    let spectrogram_rows = spectrogram_channels.first().map_or(0, |c| c.rows);
     Ok(SpectralAnalysis {
         sample_rate: track.sample_rate,
         channels,
@@ -987,10 +1077,15 @@ pub fn analyze(
         duration_seconds: frames as f64 / f64::from(track.sample_rate),
         fft_size: settings.fft_size,
         hop_size: settings.hop_size,
-        window: "sqrt-hann",
+        window: window_name,
         bin_count,
-        frame_count: frames.div_ceil(settings.hop_size) + 1,
+        frame_count,
         bin_resolution_hz: nyquist / (settings.fft_size / 2) as f64,
+        spectrogram_columns,
+        spectrogram_rows,
+        min_db: -120.0,
+        max_db,
+        spectrogram_channels,
         channel_reports,
         silence_regions,
         integrated_lufs: loudness.integrated_lufs.unwrap_or(f64::NAN),
@@ -998,6 +1093,7 @@ pub fn analyze(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyse_channel(
     samples: &[f32],
     sample_rate: u32,
@@ -1005,7 +1101,9 @@ fn analyse_channel(
     settings: &SpectralEditorSettings,
     twiddles: &Twiddles,
     window: &[f64],
-) -> R<ChannelAnalysis> {
+    max_columns: Option<usize>,
+    max_rows: Option<usize>,
+) -> R<(ChannelAnalysis, ChannelSpectrogram)> {
     let n = settings.fft_size;
     let pad = n;
     let padded_len = 2 * pad + samples.len();
@@ -1016,6 +1114,7 @@ fn analyse_channel(
     let mut re = vec![0.0f64; n];
     let mut im = vec![0.0f64; n];
     let bins = n / 2 + 1;
+    let window_l1 = window.iter().sum::<f64>().max(1e-12);
     let mut peak_bin = 0usize;
     let mut peak_energy = 0.0f64;
     let mut sample_peak = 0.0f32;
@@ -1024,22 +1123,72 @@ fn analyse_channel(
         sample_peak = sample_peak.max(value.abs());
         square_sum += f64::from(value) * f64::from(value);
     }
-    let last_offset = (padded_len - n).min(pad + samples.len());
-    let mut offset = 0usize;
-    while offset <= last_offset {
+    let grid_frames = if samples.is_empty() {
+        0
+    } else {
+        (samples.len() - 1) / settings.hop_size + 1
+    };
+    let cols = match (grid_frames, max_columns) {
+        (0, _) => 0,
+        (f, Some(limit)) if limit > 0 => f.min(limit),
+        (f, _) => f,
+    };
+    let rows = match (bins, max_rows) {
+        (0, _) => 0,
+        (b, Some(limit)) if limit > 0 => b.min(limit),
+        (b, _) => b,
+    };
+    let floor_db = -120.0f32;
+    let mut magnitudes_db = if cols > 0 && rows > 0 {
+        vec![vec![floor_db; rows]; cols]
+    } else {
+        Vec::new()
+    };
+    let mut grid_max_db = f64::NEG_INFINITY;
+    let first_offset = pad - n / 2;
+    for frame_idx in 0..grid_frames {
+        let offset = first_offset + frame_idx * settings.hop_size;
         for k in 0..n {
             re[k] = padded[offset + k] * window[k];
             im[k] = 0.0;
         }
         twiddles.fft(&mut re, &mut im, false);
+        let col = if cols > 0 {
+            (frame_idx * cols) / grid_frames
+        } else {
+            0
+        };
         for b in 0..bins {
             let energy = re[b] * re[b] + im[b] * im[b];
             if energy > peak_energy {
                 peak_energy = energy;
                 peak_bin = b;
             }
+            if cols > 0 && rows > 0 {
+                let row = (b * rows) / bins;
+                let scale = if b == 0 || b == n / 2 {
+                    1.0 / window_l1
+                } else {
+                    2.0 / window_l1
+                };
+                let amp = energy.sqrt() * scale;
+                let db = if amp <= 1e-6 {
+                    -120.0
+                } else {
+                    (20.0 * amp.log10()).clamp(-120.0, 24.0)
+                };
+                let rounded = ((db * 10.0).round() / 10.0) as f32;
+                if rounded > magnitudes_db[col][row] {
+                    magnitudes_db[col][row] = rounded;
+                }
+                if f64::from(rounded) > grid_max_db {
+                    grid_max_db = f64::from(rounded);
+                }
+            }
         }
-        offset += settings.hop_size;
+    }
+    if !grid_max_db.is_finite() {
+        grid_max_db = -120.0;
     }
     let nyquist = f64::from(sample_rate) / 2.0;
     let peak_frequency_hz = peak_bin as f64 * nyquist / (n / 2) as f64;
@@ -1050,14 +1199,24 @@ fn analyse_channel(
     };
     let buffer = AudioBuffer::from_f32(samples, 1, sample_rate).map_err(|e| e.to_string())?;
     let loudness = measure(&buffer).map_err(|e| e.to_string())?;
-    Ok(ChannelAnalysis {
-        channel,
-        peak_frequency_hz,
-        peak_dbfs: dbfs(sample_peak),
-        rms_dbfs: dbfs(rms as f32),
-        integrated_lufs: loudness.integrated_lufs.unwrap_or(f64::NAN),
-        true_peak_dbfs: loudness.true_peak_dbfs,
-    })
+    Ok((
+        ChannelAnalysis {
+            channel,
+            peak_frequency_hz,
+            peak_dbfs: dbfs(sample_peak),
+            rms_dbfs: dbfs(rms as f32),
+            integrated_lufs: loudness.integrated_lufs.unwrap_or(f64::NAN),
+            true_peak_dbfs: loudness.true_peak_dbfs,
+        },
+        ChannelSpectrogram {
+            channel,
+            columns: cols,
+            rows,
+            min_db: -120.0,
+            max_db: grid_max_db,
+            magnitudes_db,
+        },
+    ))
 }
 
 fn dbfs(value: f32) -> f64 {
@@ -1420,6 +1579,17 @@ pub fn operation(x: &Value) -> R<Value> {
             let (_program, _index, track) = decode_track(&source, track_index)?;
             let analysis = analyze(&track, &settings)?;
             let session = SpectralSession::load(&source, track_index.unwrap_or(0))?;
+            let nyquist = f64::from(analysis.sample_rate) / 2.0;
+            let time_step_ms = if analysis.spectrogram_columns > 0 {
+                analysis.duration_seconds * 1000.0 / analysis.spectrogram_columns as f64
+            } else {
+                0.0
+            };
+            let frequency_step_hz = if analysis.spectrogram_rows > 0 {
+                nyquist / analysis.spectrogram_rows as f64
+            } else {
+                0.0
+            };
             Ok(json!({
                 "action": "analyze",
                 "source": source_text,
@@ -1435,6 +1605,15 @@ pub fn operation(x: &Value) -> R<Value> {
                     "bin_count": analysis.bin_count,
                     "frame_count": analysis.frame_count,
                     "bin_resolution_hz": analysis.bin_resolution_hz,
+                    "columns": analysis.spectrogram_columns,
+                    "rows": analysis.spectrogram_rows,
+                    "time_step_ms": time_step_ms,
+                    "frequency_step_hz": frequency_step_hz,
+                    "min_hz": 0.0,
+                    "max_hz": nyquist,
+                    "min_db": analysis.min_db,
+                    "max_db": analysis.max_db,
+                    "channels": analysis.spectrogram_channels,
                 },
                 "channel_reports": analysis.channel_reports,
                 "silence_regions": analysis.silence_regions,
@@ -1656,6 +1835,504 @@ fn load_required_session(source: &Path, track: usize) -> R<SpectralSession> {
     })
 }
 
+/// Run the operation and also build a high-resolution `SpectrogramSurface`
+/// for the native GUI so the operator sees the live spectrogram (reflecting
+/// any applied edits) and can select time–frequency regions with the pointer.
+pub fn operation_with_spectrogram(x: &Value) -> R<(Value, Option<SpectrogramSurface>)> {
+    let receipt = operation(x)?;
+    let source_text = field(x, "source")?.to_owned();
+    let source = PathBuf::from(&source_text);
+    let track_index = optional_usize(x, "track")?;
+    let settings = SpectralEditorSettings::from_request(x)?;
+    let (_program, index, track) = decode_track(&source, track_index)?;
+    let session = SpectralSession::load(&source, index)?;
+    let (display_track, edits, selection) = match session.as_ref() {
+        Some(s) if s.matches_track(&track) && !s.edits.is_empty() => {
+            let rendered = render_edited(s, &track, &settings)?;
+            (rendered.to_soundtrack(&track), s.edits.len(), s.selection)
+        }
+        Some(s) => (track.clone(), s.edits.len(), s.selection),
+        None => (track.clone(), 0, None),
+    };
+    let analysis = analyze_with_resolution(&display_track, &settings, Some(512), None)?;
+    let surface = SpectrogramSurface::from_analysis(
+        source_text,
+        index,
+        analysis,
+        selection,
+        edits,
+    );
+    Ok((receipt, Some(surface)))
+}
+
+// ---------------------------------------------------------------------------
+// Interactive spectrogram surface and pointer selection
+// ---------------------------------------------------------------------------
+
+/// Map a dBFS value in `[-96, 0]` onto a perceptually uniform dark workstation
+/// heatmap palette (obsidian → indigo → plum → burnt orange → gold → warm white).
+pub fn spectrogram_color(db: f32) -> u32 {
+    const FLOOR_DB: f32 = -96.0;
+    const CEIL_DB: f32 = 0.0;
+    let t = ((db - FLOOR_DB) / (CEIL_DB - FLOOR_DB)).clamp(0.0, 1.0);
+    const STOPS: [(f32, u32); 6] = [
+        (0.00, 0x080b14),
+        (0.25, 0x1d1b4b),
+        (0.50, 0x6b2266),
+        (0.75, 0xd45b2c),
+        (0.92, 0xf5b841),
+        (1.00, 0xfaf4d6),
+    ];
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let local = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            return mix(c0, c1, local);
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// Interactive visual spectrogram canvas state held by the native Operations UI.
+#[derive(Clone, Debug)]
+pub struct SpectrogramSurface {
+    pub source: String,
+    pub track: usize,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub duration_ms: f64,
+    pub nyquist_hz: f64,
+    pub fft_size: usize,
+    pub hop_size: usize,
+    pub window: &'static str,
+    pub edits: usize,
+    pub min_db: f64,
+    pub max_db: f64,
+    pub channel_grids: Vec<ChannelSpectrogram>,
+    /// `None` displays the maximum magnitude across all channels; `Some(ch)`
+    /// isolates one channel and scopes pointer selections to it.
+    pub display_channel: Option<usize>,
+    /// `true` displays a logarithmic frequency axis (20 Hz..Nyquist) for clear
+    /// separation of audible bands; `false` displays linear 0..Nyquist.
+    pub log_frequency: bool,
+    /// Last drawn logical plot rectangle `(x, y, w, h)` for pointer hit-testing.
+    pub plot_rect: (i32, i32, i32, i32),
+    /// Current time–frequency selection overlay.
+    pub selection: Option<SpectralSelection>,
+    drag_anchor: Option<(i32, i32)>,
+    drag_current: Option<(i32, i32)>,
+}
+
+impl SpectrogramSurface {
+    pub fn from_analysis(
+        source: String,
+        track: usize,
+        analysis: SpectralAnalysis,
+        selection: Option<SpectralSelection>,
+        edits: usize,
+    ) -> Self {
+        let nyquist_hz = f64::from(analysis.sample_rate) / 2.0;
+        Self {
+            source,
+            track,
+            sample_rate: analysis.sample_rate,
+            channels: analysis.channels,
+            duration_ms: analysis.duration_seconds * 1000.0,
+            nyquist_hz,
+            fft_size: analysis.fft_size,
+            hop_size: analysis.hop_size,
+            window: analysis.window,
+            edits,
+            min_db: analysis.min_db,
+            max_db: analysis.max_db,
+            channel_grids: analysis.spectrogram_channels,
+            display_channel: None,
+            log_frequency: true,
+            plot_rect: (0, 0, 0, 0),
+            selection,
+            drag_anchor: None,
+            drag_current: None,
+        }
+    }
+
+    /// The minimum displayed frequency on the logarithmic axis.
+    fn log_min_hz(&self) -> f64 {
+        20.0f64.min(self.nyquist_hz * 0.05).max(1.0)
+    }
+
+    /// Whether logical point `(x, y)` lies inside the interactive spectrogram plot.
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let (px, py, pw, ph) = self.plot_rect;
+        pw > 0 && ph > 0 && x >= px && x < px + pw && y >= py && y < py + ph
+    }
+
+    /// Convert a logical X coordinate inside the plot to milliseconds.
+    pub fn x_to_ms(&self, x: i32) -> f64 {
+        let (px, _, pw, _) = self.plot_rect;
+        if pw <= 0 || self.duration_ms <= 0.0 {
+            return 0.0;
+        }
+        let frac = ((x - px) as f64 / pw as f64).clamp(0.0, 1.0);
+        (frac * self.duration_ms * 10.0).round() / 10.0
+    }
+
+    /// Convert milliseconds to a logical X coordinate inside the plot.
+    pub fn ms_to_x(&self, ms: f64) -> i32 {
+        let (px, _, pw, _) = self.plot_rect;
+        if pw <= 0 || self.duration_ms <= 0.0 {
+            return px;
+        }
+        let frac = (ms / self.duration_ms).clamp(0.0, 1.0);
+        px + (frac * pw as f64).round() as i32
+    }
+
+    /// Convert a normalized vertical fraction `[0=bottom, 1=top]` to Hz.
+    fn frac_to_hz(&self, frac: f64) -> f64 {
+        let f = frac.clamp(0.0, 1.0);
+        if !self.log_frequency {
+            return f * self.nyquist_hz;
+        }
+        if f <= 0.001 {
+            return 0.0;
+        }
+        let min_hz = self.log_min_hz();
+        min_hz * (self.nyquist_hz / min_hz).powf(f)
+    }
+
+    /// Convert Hz to a normalized vertical fraction `[0=bottom, 1=top]`.
+    fn hz_to_frac(&self, hz: f64) -> f64 {
+        if self.nyquist_hz <= 0.0 {
+            return 0.0;
+        }
+        if !self.log_frequency {
+            return (hz / self.nyquist_hz).clamp(0.0, 1.0);
+        }
+        let min_hz = self.log_min_hz();
+        if hz <= min_hz {
+            return 0.0;
+        }
+        let ratio = (self.nyquist_hz / min_hz).ln();
+        if ratio <= 0.0 {
+            return 0.0;
+        }
+        ((hz / min_hz).ln() / ratio).clamp(0.0, 1.0)
+    }
+
+    /// Convert a logical Y coordinate inside the plot to Hz.
+    pub fn y_to_hz(&self, y: i32) -> f64 {
+        let (_, py, _, ph) = self.plot_rect;
+        if ph <= 0 || self.nyquist_hz <= 0.0 {
+            return 0.0;
+        }
+        let frac = (1.0 - (y - py) as f64 / ph as f64).clamp(0.0, 1.0);
+        let hz = self.frac_to_hz(frac).clamp(0.0, self.nyquist_hz);
+        (hz * 10.0).round() / 10.0
+    }
+
+    /// Convert Hz to a logical Y coordinate inside the plot.
+    pub fn hz_to_y(&self, hz: f64) -> i32 {
+        let (_, py, _, ph) = self.plot_rect;
+        if ph <= 0 {
+            return py;
+        }
+        let frac = self.hz_to_frac(hz);
+        py + ((1.0 - frac) * ph as f64).round() as i32
+    }
+
+    /// Build a valid `SpectralSelection` from two logical pointer coordinates.
+    fn selection_from_points(&self, a: (i32, i32), b: (i32, i32)) -> Option<SpectralSelection> {
+        let (px, py, pw, ph) = self.plot_rect;
+        if pw <= 0 || ph <= 0 || self.duration_ms <= 0.0 || self.nyquist_hz <= 0.0 {
+            return None;
+        }
+        let ax = a.0.clamp(px, px + pw);
+        let ay = a.1.clamp(py, py + ph);
+        let bx = b.0.clamp(px, px + pw);
+        let by = b.1.clamp(py, py + ph);
+        let (x0, x1) = if (bx - ax).abs() < 2 {
+            let half = (pw / 20).max(4);
+            ((ax - half).max(px), (ax + half).min(px + pw))
+        } else {
+            (ax.min(bx), ax.max(bx))
+        };
+        let (y0, y1) = if (by - ay).abs() < 2 {
+            let half = (ph / 16).max(4);
+            ((ay - half).max(py), (ay + half).min(py + ph))
+        } else {
+            (ay.min(by), ay.max(by))
+        };
+        let start_ms = self.x_to_ms(x0);
+        let mut end_ms = self.x_to_ms(x1);
+        if end_ms <= start_ms {
+            end_ms = (start_ms + (self.duration_ms * 0.01).max(1.0)).min(self.duration_ms);
+        }
+        let low_hz = self.y_to_hz(y1);
+        let mut high_hz = self.y_to_hz(y0);
+        if high_hz <= low_hz {
+            high_hz = (low_hz + (self.nyquist_hz * 0.02).max(20.0)).min(self.nyquist_hz);
+        }
+        let high_opt = if (self.nyquist_hz - high_hz).abs() < 0.5 {
+            None
+        } else {
+            Some(high_hz)
+        };
+        Some(SpectralSelection {
+            start_ms,
+            end_ms,
+            low_hz,
+            high_hz: high_opt,
+            channel: self.display_channel,
+        })
+    }
+
+    /// Begin a pointer drag selection if `(x, y)` hits the spectrogram plot.
+    pub fn press(&mut self, x: i32, y: i32) -> bool {
+        if !self.contains(x, y) {
+            return false;
+        }
+        self.drag_anchor = Some((x, y));
+        self.drag_current = Some((x, y));
+        true
+    }
+
+    /// Update the live pointer selection during a drag.
+    pub fn drag(&mut self, x: i32, y: i32) -> Option<SpectralSelection> {
+        let anchor = self.drag_anchor?;
+        self.drag_current = Some((x, y));
+        let sel = self.selection_from_points(anchor, (x, y));
+        if let Some(s) = sel {
+            self.selection = Some(s);
+        }
+        sel
+    }
+
+    /// Complete the pointer drag and return the finalized selection.
+    pub fn release(&mut self) -> Option<SpectralSelection> {
+        let anchor = self.drag_anchor.take()?;
+        let end = self.drag_current.take().unwrap_or(anchor);
+        let sel = self.selection_from_points(anchor, end);
+        if let Some(s) = sel {
+            self.selection = Some(s);
+        }
+        sel
+    }
+
+    /// Sample the maximum magnitude in dBFS across a column/row slice and active channel filter.
+    fn sample_max_db(&self, col_lo: usize, col_hi: usize, row_lo: usize, row_hi: usize) -> f32 {
+        let mut best = -120.0f32;
+        for grid in &self.channel_grids {
+            if let Some(only) = self.display_channel {
+                if grid.channel != only {
+                    continue;
+                }
+            }
+            if grid.columns == 0 || grid.rows == 0 {
+                continue;
+            }
+            let c0 = col_lo.min(grid.columns - 1);
+            let c1 = col_hi.min(grid.columns - 1);
+            let r0 = row_lo.min(grid.rows - 1);
+            let r1 = row_hi.min(grid.rows - 1);
+            for col in &grid.magnitudes_db[c0..=c1] {
+                for &db in &col[r0..=r1] {
+                    if db > best {
+                        best = db;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Render the spectrogram heatmap, frequency/time axes, dBFS color scale,
+    /// and live pointer selection rectangle into `canvas` within `(bx, by, bw, bh)`.
+    pub fn draw(&mut self, canvas: &mut Canvas, bx: i32, by: i32, bw: i32, bh: i32) {
+        if bw < 96 || bh < 48 {
+            self.plot_rect = (0, 0, 0, 0);
+            return;
+        }
+        canvas.panel(bx, by, bw, bh, 4, FIELD, LINE);
+        let left_pad = 58;
+        let right_pad = 22;
+        let top_pad = 6;
+        let bottom_pad = 20;
+        let px = bx + left_pad;
+        let py = by + top_pad;
+        let pw = (bw - left_pad - right_pad).max(16);
+        let ph = (bh - top_pad - bottom_pad).max(16);
+        self.plot_rect = (px, py, pw, ph);
+
+        let px0 = canvas.px(px).max(0);
+        let py0 = canvas.px(py).max(0);
+        let px1 = canvas.px(px + pw).min(canvas.w);
+        let py1 = canvas.px(py + ph).min(canvas.h);
+        let pw_px = (px1 - px0).max(0) as usize;
+        let ph_px = (py1 - py0).max(0) as usize;
+
+        let grid_cols = self.channel_grids.first().map_or(0, |g| g.columns);
+        let grid_rows = self.channel_grids.first().map_or(0, |g| g.rows);
+
+        if pw_px > 0 && ph_px > 0 && grid_cols > 0 && grid_rows > 0 && self.nyquist_hz > 0.0 {
+            let mut row_ranges = Vec::with_capacity(ph_px);
+            for dy in 0..ph_px {
+                let frac_top = 1.0 - (dy as f64) / (ph_px as f64);
+                let frac_bot = 1.0 - ((dy + 1) as f64) / (ph_px as f64);
+                let hz_lo = self.frac_to_hz(frac_bot);
+                let hz_hi = self.frac_to_hz(frac_top);
+                let r_lo = ((hz_lo / self.nyquist_hz) * (grid_rows.saturating_sub(1) as f64))
+                    .floor()
+                    .clamp(0.0, (grid_rows - 1) as f64) as usize;
+                let r_hi = ((hz_hi / self.nyquist_hz) * (grid_rows.saturating_sub(1) as f64))
+                    .ceil()
+                    .clamp(r_lo as f64, (grid_rows - 1) as f64) as usize;
+                row_ranges.push((r_lo, r_hi));
+            }
+            let mut col_ranges = Vec::with_capacity(pw_px);
+            for dx in 0..pw_px {
+                let c_lo = (dx * grid_cols) / pw_px;
+                let c_hi = (((dx + 1) * grid_cols).saturating_sub(1) / pw_px).max(c_lo);
+                col_ranges.push((c_lo.min(grid_cols - 1), c_hi.min(grid_cols - 1)));
+            }
+            let stride = canvas.w as usize;
+            let data = canvas.data();
+            for (dy, &(r_lo, r_hi)) in row_ranges.iter().enumerate() {
+                let row_offset = (py0 as usize + dy) * stride + px0 as usize;
+                for (dx, &(c_lo, c_hi)) in col_ranges.iter().enumerate() {
+                    let db = self.sample_max_db(c_lo, c_hi, r_lo, r_hi);
+                    data[row_offset + dx] = spectrogram_color(db);
+                }
+            }
+        } else {
+            canvas.fill_rect(px, py, pw, ph, 0x080b14);
+        }
+
+        // Frequency axis ticks and subtle horizontal grid lines.
+        let freq_ticks: Vec<f64> = if self.log_frequency {
+            [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0]
+                .into_iter()
+                .filter(|&hz| hz >= self.log_min_hz() * 0.99 && hz <= self.nyquist_hz * 1.01)
+                .collect()
+        } else {
+            let steps = 4usize;
+            (0..=steps)
+                .map(|i| self.nyquist_hz * i as f64 / steps as f64)
+                .collect()
+        };
+        let mut last_label_y = i32::MAX;
+        for &hz in freq_ticks.iter().rev() {
+            let ty = self.hz_to_y(hz).clamp(py, py + ph - 1);
+            if ty > py + 2 && ty < py + ph - 2 {
+                // Blend subtle horizontal gridline without overpowering signal.
+                let gy = canvas.px(ty);
+                if gy >= py0 && gy < py1 {
+                    let stride = canvas.w as usize;
+                    let data = canvas.data();
+                    let row = &mut data
+                        [gy as usize * stride + px0 as usize..gy as usize * stride + px1 as usize];
+                    for pixel in row.iter_mut() {
+                        *pixel = mix(*pixel, LINE, 0.28);
+                    }
+                }
+            }
+            if (last_label_y - ty).abs() >= 18 {
+                let label = if hz >= 1000.0 {
+                    if (hz / 1000.0 - (hz / 1000.0).round()).abs() < 0.05 {
+                        format!("{:.0} kHz", hz / 1000.0)
+                    } else {
+                        format!("{:.1} kHz", hz / 1000.0)
+                    }
+                } else {
+                    format!("{hz:.0} Hz")
+                };
+                canvas.txt(bx + 4, (ty - 6).clamp(py, py + ph - 12), left_pad - 8, &label, 11, false, MUTED);
+                last_label_y = ty;
+            }
+        }
+
+        // Time axis ticks along bottom.
+        let time_steps = 4usize;
+        for i in 0..=time_steps {
+            let frac = i as f64 / time_steps as f64;
+            let ms = self.duration_ms * frac;
+            let tx = px + (frac * pw as f64).round() as i32;
+            canvas.fill_rect(tx, py + ph, 1, 3, LINE);
+            let label = if self.duration_ms >= 10_000.0 {
+                format!("{:.1}s", ms / 1000.0)
+            } else {
+                format!("{ms:.0} ms")
+            };
+            let lx = if i == 0 {
+                tx
+            } else if i == time_steps {
+                (tx - 46).max(px)
+            } else {
+                (tx - 22).max(px)
+            };
+            canvas.txt(lx, py + ph + 4, 52, &label, 11, false, MUTED);
+        }
+
+        // Vertical dBFS legend bar on the right edge.
+        let bar_x = px + pw + 6;
+        let bar_w = 10;
+        let bx0 = canvas.px(bar_x).max(0);
+        let bx1 = canvas.px(bar_x + bar_w).min(canvas.w);
+        if bx1 > bx0 && ph_px > 0 {
+            let stride = canvas.w as usize;
+            let data = canvas.data();
+            for dy in 0..ph_px {
+                let db = -96.0 * (dy as f32 / ph_px as f32);
+                let color = spectrogram_color(db);
+                let row = (py0 as usize + dy) * stride;
+                data[row + bx0 as usize..row + bx1 as usize].fill(color);
+            }
+        }
+        canvas.stroke_rect(bar_x, py, bar_w, ph, LINE);
+        canvas.stroke_rect(px, py, pw, ph, LINE);
+
+        // Selection overlay (live drag or committed selection).
+        if let Some(sel) = self.selection {
+            let sx0 = self.ms_to_x(sel.start_ms).clamp(px, px + pw);
+            let sx1 = self.ms_to_x(sel.end_ms).clamp(px, px + pw).max((sx0 + 2).min(px + pw));
+            let high_hz = sel.high_hz.unwrap_or(self.nyquist_hz);
+            let sy0 = self.hz_to_y(high_hz).clamp(py, py + ph);
+            let sy1 = self.hz_to_y(sel.low_hz).clamp(py, py + ph).max((sy0 + 2).min(py + ph));
+
+            let rx0 = canvas.px(sx0).max(px0);
+            let rx1 = canvas.px(sx1).min(px1);
+            let ry0 = canvas.px(sy0).max(py0);
+            let ry1 = canvas.px(sy1).min(py1);
+            if rx1 > rx0 && ry1 > ry0 {
+                let stride = canvas.w as usize;
+                let data = canvas.data();
+                for ry in ry0..ry1 {
+                    let row = &mut data
+                        [ry as usize * stride + rx0 as usize..ry as usize * stride + rx1 as usize];
+                    for pixel in row.iter_mut() {
+                        *pixel = mix(*pixel, CYAN, 0.24);
+                    }
+                }
+            }
+            let sw = (sx1 - sx0).max(2);
+            let sh = (sy1 - sy0).max(2);
+            canvas.fill_rect(sx0, sy0, sw, 2, CYAN);
+            canvas.fill_rect(sx0, sy0 + sh - 2, sw, 2, CYAN);
+            canvas.fill_rect(sx0, sy0, 2, sh, CYAN);
+            canvas.fill_rect(sx0 + sw - 2, sy0, 2, sh, CYAN);
+
+            let badge = format!(
+                "{:.0}–{:.0} ms · {:.0}–{:.0} Hz",
+                sel.start_ms, sel.end_ms, sel.low_hz, high_hz
+            );
+            let badge_w = (badge.len() as i32 * 7 + 12).min(pw - 8);
+            let badge_x = sx0.clamp(px + 4, (px + pw - badge_w - 4).max(px + 4));
+            let badge_y = if sy0 >= py + 22 { sy0 - 20 } else { (sy0 + 4).min(py + ph - 18) };
+            canvas.panel(badge_x, badge_y, badge_w, 18, 3, 0x0b1622, CYAN);
+            canvas.txt(badge_x + 6, badge_y + 3, badge_w - 10, &badge, 11, true, WHITE);
+        }
+    }
+}
+
 /// The fields that may be persisted as saved defaults for
 /// `spectral_audio_editor`, and the validation that enforces them, live in
 /// the library crate so the settings registry can reach them; the binary
@@ -1854,7 +2531,7 @@ mod tests {
         let segment = &samples[start..end];
         let n = 512usize;
         let twiddles = Twiddles::new(n);
-        let window = sqrt_hann(n);
+        let (window, _) = stft_window(n, n / 4);
         let mut re = vec![0.0f64; n];
         let mut im = vec![0.0f64; n];
         let mut energy = 0.0f64;
@@ -2152,5 +2829,186 @@ mod tests {
         assert!(output.exists());
         assert!(exported["bytes_written"].as_u64().unwrap() > 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hop_equals_fft_size_reconstructs_audio_without_corruption() {
+        let rate = 44_100u32;
+        let frames = 44_100usize;
+        let left = tone(frames, rate, 440.0, 0.5);
+        let right = tone(frames, rate, 1000.0, 0.3);
+        let mut samples = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            samples[i * 2] = left[i];
+            samples[i * 2 + 1] = right[i];
+        }
+        let track = Soundtrack::new(rate, 2, samples);
+        let mut session = SpectralSession::open(Path::new("stereo.wav"), 0, &track);
+        session.source = "stereo.wav".to_string();
+
+        // Test hop == fft_size (both 2048 and 1024) as well as partial-overlap hops > fft_size / 2.
+        for (fft_size, hop_size) in [(2048, 2048), (1024, 1024), (2048, 1536), (2048, 2047)] {
+            let cfg = SpectralEditorSettings {
+                fft_size,
+                hop_size,
+                fade_ms: 10.0,
+                history_limit: 32,
+            };
+            let rendered = render_edited(&session, &track, &cfg).unwrap();
+            assert_eq!(rendered.frames, frames);
+            let mut corrupted = 0usize;
+            let mut worst = 0.0f32;
+            for (ch_out, ch_in) in rendered.channels.iter().zip([&left, &right]) {
+                for (&a, &b) in ch_out.iter().zip(ch_in.iter()) {
+                    let err = (a - b).abs();
+                    if err > 2e-5 {
+                        corrupted += 1;
+                    }
+                    worst = worst.max(err);
+                }
+            }
+            assert_eq!(
+                corrupted, 0,
+                "fft={fft_size}, hop={hop_size}: {corrupted} samples differed by >2e-5 (max_err={worst})"
+            );
+            assert!(
+                worst < 1e-5,
+                "fft={fft_size}, hop={hop_size}: max reconstruction error {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_regions_distinguishes_audible_tones_from_true_silence() {
+        let rate = 44_100u32;
+        let frames = 44_100usize;
+        // 1. Continuous audible stereo tones: zero silence regions.
+        let left = tone(frames, rate, 440.0, 0.5);
+        let right = tone(frames, rate, 1000.0, 0.3);
+        let mut stereo = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            stereo[i * 2] = left[i];
+            stereo[i * 2 + 1] = right[i];
+        }
+        let continuous = Soundtrack::new(rate, 2, stereo);
+        let cont_analysis = analyze(&continuous, &settings()).unwrap();
+        assert!(
+            cont_analysis.silence_regions.is_empty(),
+            "continuous audible audio must report no silence regions, got {:?}",
+            cont_analysis.silence_regions
+        );
+
+        // 2. Pure silence: entire 0..1000 ms is a silence region.
+        let silent = Soundtrack::new(rate, 2, vec![0.0f32; frames * 2]);
+        let silent_analysis = analyze(&silent, &settings()).unwrap();
+        assert_eq!(silent_analysis.silence_regions.len(), 1);
+        assert!(silent_analysis.silence_regions[0]["start_ms"].as_f64().unwrap() < 1.0);
+        assert!((silent_analysis.silence_regions[0]["end_ms"].as_f64().unwrap() - 1000.0).abs() < 1.0);
+
+        // 3. Tone (0..300 ms) + 400 ms silence (300..700 ms) + tone (700..1000 ms).
+        let mut gapped = tone(frames, rate, 440.0, 0.5);
+        let gap_start = (0.3 * rate as f64) as usize;
+        let gap_end = (0.7 * rate as f64) as usize;
+        for sample in &mut gapped[gap_start..gap_end] {
+            *sample = 0.0;
+        }
+        let gapped_track = Soundtrack::new(rate, 1, gapped);
+        let gapped_analysis = analyze(&gapped_track, &settings()).unwrap();
+        assert_eq!(
+            gapped_analysis.silence_regions.len(),
+            1,
+            "expected exactly one interior silence region, got {:?}",
+            gapped_analysis.silence_regions
+        );
+        let start_ms = gapped_analysis.silence_regions[0]["start_ms"].as_f64().unwrap();
+        let end_ms = gapped_analysis.silence_regions[0]["end_ms"].as_f64().unwrap();
+        assert!((start_ms - 300.0).abs() < 5.0, "gap start_ms={start_ms}");
+        assert!((end_ms - 700.0).abs() < 5.0, "gap end_ms={end_ms}");
+    }
+
+    #[test]
+    fn analyze_returns_per_channel_spectrogram_magnitudes_and_surface_pointer_selects() {
+        let rate = 44_100u32;
+        let frames = 44_100usize;
+        let left = tone(frames, rate, 440.0, 0.5);
+        let right = tone(frames, rate, 1000.0, 0.3);
+        let mut samples = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            samples[i * 2] = left[i];
+            samples[i * 2 + 1] = right[i];
+        }
+        let track = Soundtrack::new(rate, 2, samples);
+        let analysis = analyze(&track, &settings()).unwrap();
+        assert_eq!(analysis.spectrogram_channels.len(), 2);
+        let ch0 = &analysis.spectrogram_channels[0];
+        let ch1 = &analysis.spectrogram_channels[1];
+        assert!(ch0.columns > 10 && ch0.rows > 16);
+        assert_eq!(ch0.magnitudes_db.len(), ch0.columns);
+        assert_eq!(ch0.magnitudes_db[0].len(), ch0.rows);
+
+        // Find the loudest row at mid-time for each channel.
+        let mid_col = ch0.columns / 2;
+        let (peak_row_0, peak_db_0) = ch0.magnitudes_db[mid_col]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let (peak_row_1, peak_db_1) = ch1.magnitudes_db[mid_col]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert!(
+            peak_row_1 > peak_row_0,
+            "1000 Hz right channel row ({peak_row_1}) must sit above 440 Hz left channel row ({peak_row_0})"
+        );
+        assert!(*peak_db_0 > -10.0, "left 440 Hz peak_db={peak_db_0}");
+        assert!(*peak_db_1 > -15.0, "right 1000 Hz peak_db={peak_db_1}");
+        assert!(
+            ch0.magnitudes_db[mid_col][ch0.rows / 2] < -80.0,
+            "quiet high band must stay near the noise floor"
+        );
+
+        // Render SpectrogramSurface onto a real Canvas and verify pointer drag selection.
+        let mut surface = SpectrogramSurface::from_analysis(
+            "stereo.wav".into(),
+            0,
+            analysis,
+            None,
+            0,
+        );
+        let mut canvas = Canvas::new(960, 480);
+        surface.draw(&mut canvas, 20, 20, 760, 300);
+        let (px, py, pw, ph) = surface.plot_rect;
+        assert!(pw > 200 && ph > 100);
+        let before_pixels = canvas.data().to_vec();
+        // Verify heatmap rendered multiple distinct colors (signal bands vs floor).
+        let unique_colors: std::collections::HashSet<u32> = before_pixels.iter().copied().collect();
+        assert!(unique_colors.len() > 16, "heatmap must paint graded colors");
+
+        // Drag from (200 ms, 1200 Hz) to (800 ms, 800 Hz).
+        let x0 = surface.ms_to_x(200.0);
+        let x1 = surface.ms_to_x(800.0);
+        let y0 = surface.hz_to_y(1200.0);
+        let y1 = surface.hz_to_y(800.0);
+        assert!(surface.press(x0, y0));
+        let dragged = surface.drag(x1, y1).expect("drag produces a selection");
+        let committed = surface.release().expect("release commits selection");
+        assert_eq!(dragged, committed);
+        assert!((committed.start_ms - 200.0).abs() < 15.0, "{committed:?}");
+        assert!((committed.end_ms - 800.0).abs() < 15.0, "{committed:?}");
+        assert!((committed.low_hz - 800.0).abs() < 80.0, "{committed:?}");
+        assert!(
+            (committed.high_hz.unwrap() - 1200.0).abs() < 120.0,
+            "{committed:?}"
+        );
+
+        // Redraw with active selection and verify the overlay visually changed the plot.
+        surface.draw(&mut canvas, 20, 20, 760, 300);
+        assert_ne!(
+            canvas.data(),
+            before_pixels.as_slice(),
+            "active selection overlay must render visually on the spectrogram"
+        );
     }
 }

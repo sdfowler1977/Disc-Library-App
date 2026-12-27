@@ -1293,3 +1293,182 @@ fn served_mcp_carries_the_operation() {
         );
     }
 }
+
+#[test]
+fn hop_equals_fft_size_export_preserves_every_sample_without_corruption() {
+    let scratch = Scratch::new("hop-equals-fft");
+    let root = scratch.path();
+    let data = scratch.data();
+    let fixture = stereo_fixture(root);
+    let source = fixture.display().to_string();
+    let (orig_left, orig_right) = fixture_channels();
+
+    for (label, hop_size, expected_window) in [
+        ("hop2048", 2048, "rectangular"),
+        ("hop1536", 1536, "sqrt-tukey"),
+    ] {
+        let output = root.join(format!("unedited-{label}.wav"));
+        let analysis = cli_ok(
+            &data,
+            &[
+                "--spectral-audio-editor",
+                &json!({
+                    "action": "analyze",
+                    "source": source,
+                    "fft_size": 2048,
+                    "hop_size": hop_size,
+                })
+                .to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(analysis["spectrogram"]["window"], json!(expected_window));
+
+        let exported = cli_ok(
+            &data,
+            &[
+                "--spectral-audio-editor",
+                &json!({
+                    "action": "export",
+                    "source": source,
+                    "output": output.display().to_string(),
+                    "fft_size": 2048,
+                    "hop_size": hop_size,
+                })
+                .to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(exported["action"], json!("export"));
+        let (rate, channels, rendered) = read_wav(&output);
+        assert_eq!(rate, RATE);
+        assert_eq!(channels, 2);
+        assert_eq!(rendered[0].len(), FRAMES);
+        assert_eq!(rendered[1].len(), FRAMES);
+
+        let mut corrupted = 0usize;
+        let mut max_err = 0.0f32;
+        for i in 0..FRAMES {
+            let el = (rendered[0][i] - orig_left[i]).abs();
+            let er = (rendered[1][i] - orig_right[i]).abs();
+            if el > 2e-5 {
+                corrupted += 1;
+            }
+            if er > 2e-5 {
+                corrupted += 1;
+            }
+            max_err = max_err.max(el).max(er);
+        }
+        assert_eq!(
+            corrupted, 0,
+            "{label}: {corrupted} samples exceeded 2e-5 error (max_err={max_err})"
+        );
+    }
+}
+
+#[test]
+fn analyze_reports_true_silence_regions_and_spectrogram_magnitudes() {
+    let scratch = Scratch::new("silence-and-spectrogram");
+    let root = scratch.path();
+    let data = scratch.data();
+    let fixture = stereo_fixture(root);
+
+    // 1. Continuous audible stereo fixture must have zero silence_regions and rich spectrogram data.
+    let answer = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "analyze",
+                "source": fixture.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        answer["silence_regions"].as_array().expect("silence_regions array").len(),
+        0,
+        "continuous audible tones must not be reported as silence: {}",
+        answer["silence_regions"]
+    );
+    let spec = &answer["spectrogram"];
+    let cols = spec["columns"].as_u64().expect("spectrogram columns") as usize;
+    let rows = spec["rows"].as_u64().expect("spectrogram rows") as usize;
+    assert!(cols > 10 && rows > 16, "spectrogram grid dimensions {cols}x{rows}");
+    let chs = spec["channels"].as_array().expect("spectrogram channels");
+    assert_eq!(chs.len(), 2);
+    let mid = cols / 2;
+    let left_col = chs[0]["magnitudes_db"][mid].as_array().unwrap();
+    let right_col = chs[1]["magnitudes_db"][mid].as_array().unwrap();
+    let (l_peak_row, l_peak_db) = left_col
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i, v.as_f64().unwrap()))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let (r_peak_row, r_peak_db) = right_col
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i, v.as_f64().unwrap()))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(
+        r_peak_row > l_peak_row,
+        "right 1000 Hz band ({r_peak_row}) must sit above left 440 Hz band ({l_peak_row})"
+    );
+    assert!(l_peak_db > -10.0, "left peak dB {l_peak_db}");
+    assert!(r_peak_db > -15.0, "right peak dB {r_peak_db}");
+
+    // 2. Real WAV with a 400 ms silent gap between two audible stretches must report that exact gap.
+    let gapped_path = root.join("tone_with_silence_gap.wav");
+    let mut pcm = Vec::with_capacity(FRAMES);
+    let gap_start = (0.3 * RATE as f64) as usize;
+    let gap_end = (0.7 * RATE as f64) as usize;
+    for frame in 0..FRAMES {
+        if frame >= gap_start && frame < gap_end {
+            pcm.push(0i16);
+        } else {
+            let t = frame as f64 / f64::from(RATE);
+            let sample = (std::f64::consts::TAU * 440.0 * t).sin() * 0.5;
+            pcm.push((sample * 32_767.0).round() as i16);
+        }
+    }
+    let bytes = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(pcm.len() * 2 + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(bytes + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    for s in &pcm {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(&gapped_path, wav).unwrap();
+
+    let gapped = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "analyze",
+                "source": gapped_path.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    let regions = gapped["silence_regions"].as_array().unwrap();
+    assert_eq!(regions.len(), 1, "expected one 400 ms silent gap: {regions:?}");
+    let start_ms = regions[0]["start_ms"].as_f64().unwrap();
+    let end_ms = regions[0]["end_ms"].as_f64().unwrap();
+    assert!((start_ms - 300.0).abs() < 5.0, "start_ms={start_ms}");
+    assert!((end_ms - 700.0).abs() < 5.0, "end_ms={end_ms}");
+}
