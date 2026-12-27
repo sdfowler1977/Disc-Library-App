@@ -149,6 +149,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
             .remove("$defs");
         schema["$defs"] = defs;
     }
+    picture::schema_constraints(name, schema);
     if name == "render_queue" {
         let mut definitions = json!({});
         let mut choices = Vec::new();
@@ -339,5 +340,84 @@ mod tests {
         let nested =
             normalize_operation("dvd_nav", &json!({"input":{"input":{"title":1}}})).unwrap();
         assert!(check("dvd_nav", &nested, false).is_err());
+    }
+
+    #[test]
+    fn interchange_atoms_rejects_mixed_nested_and_flat_forms_while_keeping_single_forms() {
+        let entry = tool("interchange_atoms", "", "{}");
+        let direct_schema = &entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        assert!(entry["inputSchema"]["allOf"].is_array());
+        assert_eq!(entry["inputSchema"]["allOf"], direct_schema["allOf"]);
+
+        for (flat_key, flat_value) in [
+            ("timecode_rate", json!("29.97")),
+            ("timecode_hours", json!(2)),
+            ("timecode_minutes", json!(3)),
+            ("timecode_seconds", json!(4)),
+            ("timecode_frames", json!(5)),
+            ("timecode_drop_frame", json!(true)),
+            ("rate", json!("29.97")),
+            ("drop_frame", json!(true)),
+        ] {
+            let mixed = json!({
+                "source": "clip.mp4",
+                "output": "out.mp4",
+                "timecode": {"rate": "24", "hours": 1},
+                flat_key: flat_value
+            });
+            for defaults in [false, true] {
+                let err = check("interchange_atoms", &mixed, defaults).unwrap_err();
+                assert!(
+                    err.contains("Use either timecode or flat timecode fields"),
+                    "{flat_key} defaults={defaults}: {err}"
+                );
+            }
+            let err = validate(direct_schema, &mixed, "interchange_atoms").unwrap_err();
+            assert!(
+                err.contains("Use either timecode or flat timecode fields"),
+                "direct {flat_key}: {err}"
+            );
+            let step_err = check(
+                "render_queue",
+                &json!({"action":"submit","steps":[{"operation":"interchange_atoms","timecode":{"rate":"24"},flat_key:flat_value}]}),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                step_err.contains("Use either timecode or flat timecode fields"),
+                "render_queue {flat_key}: {step_err}"
+            );
+        }
+
+        for (flat_key, flat_value) in [("horizontal", json!(4)), ("vertical", json!(3))] {
+            let mixed = json!({
+                "source": "clip.mp4",
+                "output": "out.mp4",
+                "pixel_aspect_ratio": {"horizontal": 16, "vertical": 9},
+                flat_key: flat_value
+            });
+            for defaults in [false, true] {
+                let err = check("interchange_atoms", &mixed, defaults).unwrap_err();
+                assert!(
+                    err.contains("Use either pixel_aspect_ratio or flat spacing fields"),
+                    "{flat_key} defaults={defaults}: {err}"
+                );
+            }
+        }
+
+        for valid in [
+            json!({"timecode": {"rate": "24", "hours": 1, "drop_frame": false}}),
+            json!({"timecode_rate": "24", "timecode_hours": 1, "timecode_drop_frame": false}),
+            json!({"rate": 29.97, "drop_frame": true}),
+            json!({"pixel_aspect_ratio": {"horizontal": 4, "vertical": 3}}),
+            json!({"horizontal": 4, "vertical": 3}),
+            json!({"pixel_aspect_ratio": {"horizontal": 4, "vertical": 3}, "timecode_rate": "24", "timecode_hours": 1}),
+            json!({"horizontal": 4, "vertical": 3, "timecode": {"rate": "24", "hours": 1}}),
+        ] {
+            for defaults in [false, true] {
+                check("interchange_atoms", &valid, defaults)
+                    .unwrap_or_else(|e| panic!("valid={valid} defaults={defaults}: {e}"));
+            }
+        }
     }
 }

@@ -242,6 +242,44 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     t
 }
 
+pub(crate) const INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS: &[&str] = &["horizontal", "vertical"];
+pub(crate) const INTERCHANGE_FLAT_TIMECODE_FIELDS: &[&str] = &[
+    "timecode_rate",
+    "timecode_hours",
+    "timecode_minutes",
+    "timecode_seconds",
+    "timecode_frames",
+    "timecode_drop_frame",
+    "rate",
+    "drop_frame",
+];
+
+pub(crate) fn interchange_atoms_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    json!([
+        {
+            "description": "Use either pixel_aspect_ratio or flat spacing fields",
+            "not": {
+                "type": "object",
+                "required": ["pixel_aspect_ratio"],
+                "anyOf": any_of(INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS)
+            }
+        },
+        {
+            "description": "Use either timecode or flat timecode fields",
+            "not": {
+                "type": "object",
+                "required": ["timecode"],
+                "anyOf": any_of(INTERCHANGE_FLAT_TIMECODE_FIELDS)
+            }
+        }
+    ])
+}
+
 pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
@@ -495,6 +533,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
             }
             _ => {}
+        }
+        if name == "interchange_atoms" {
+            entry["inputSchema"]["allOf"] = interchange_atoms_constraints();
         }
     }
 }

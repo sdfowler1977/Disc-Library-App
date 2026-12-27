@@ -592,7 +592,26 @@ mod filter_tests {
         assert!(image.pixel(0, 0).expect("pixel").r > image.pixel(1, 0).expect("pixel").r);
     }
 }
+pub(crate) fn validate_interchange_forms(x: &Value) -> R<()> {
+    let flat_ratio = crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS
+        .iter()
+        .any(|key| x.get(*key).is_some());
+    if x.get("pixel_aspect_ratio").is_some() && flat_ratio {
+        return Err("Use either pixel_aspect_ratio or flat spacing fields".into());
+    }
+    let flat_timecode = crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS
+        .iter()
+        .any(|key| x.get(*key).is_some());
+    if x.get("timecode").is_some() && flat_timecode {
+        return Err("Use either timecode or flat timecode fields".into());
+    }
+    Ok(())
+}
+
 pub fn operation(name: &str, x: &Value) -> R<Value> {
+    if name == "interchange_atoms" {
+        validate_interchange_forms(x)?;
+    }
     let (source, output) = paths(x)?;
     if name == "interchange_atoms" && output.extension().is_none_or(|e| e != "mp4") {
         return Err("Interchange output must be an MP4 file".into());
@@ -939,6 +958,7 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     )
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    validate_interchange_forms(x)?;
     let original = crate::media_pipeline::mp4::read_tracks(source)?;
     let videos: Vec<_> = original
         .iter()
@@ -949,10 +969,9 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     }
     let input = fs::read(source).map_err(|e| e.to_string())?;
     let mut changed = input.clone();
-    let flat_ratio = x.get("horizontal").is_some() || x.get("vertical").is_some();
-    if x.get("pixel_aspect_ratio").is_some() && flat_ratio {
-        return Err("Use either pixel_aspect_ratio or flat spacing fields".into());
-    }
+    let flat_ratio = crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS
+        .iter()
+        .any(|key| x.get(*key).is_some());
     if flat_ratio || x.get("pixel_aspect_ratio").is_some() {
         let spacing = x.get("pixel_aspect_ratio").unwrap_or(x);
         let ratio = crate::interchange_atoms::PixelAspectRatio {
@@ -1049,11 +1068,12 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     }
     // Both public forms use the same reader. An absent component has its
     // documented zero/false default; an explicitly invalid value does not.
-    let flat_keys = ["timecode_rate", "timecode_hours", "timecode_minutes",
-        "timecode_seconds", "timecode_frames", "timecode_drop_frame", "rate", "drop_frame"];
+    let flat_timecode = crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS
+        .iter()
+        .any(|key| x.get(*key).is_some());
     let timecode_request = if let Some(value) = x.get("timecode") {
         Some((value.as_object().ok_or("Invalid timecode")?, false))
-    } else if flat_keys.iter().any(|key| x.get(*key).is_some()) {
+    } else if flat_timecode {
         Some((x.as_object().ok_or("Invalid timecode")?, true))
     } else {
         None
@@ -1602,4 +1622,56 @@ fn adjust_offsets(bytes: &mut [u8], start: usize, end: usize, insert: usize, del
         pos += size;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interchange_form_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_interchange_forms_fail_before_media_work() {
+        let missing = Path::new("definitely-missing-interchange-source.mp4");
+        let output = Path::new("definitely-uncreated-interchange-output.mp4");
+        for (flat_key, flat_value) in [
+            ("timecode_rate", json!("29.97")),
+            ("timecode_hours", json!(2)),
+            ("timecode_minutes", json!(3)),
+            ("timecode_seconds", json!(4)),
+            ("timecode_frames", json!(5)),
+            ("timecode_drop_frame", json!(true)),
+            ("rate", json!("29.97")),
+            ("drop_frame", json!(true)),
+        ] {
+            let err = operation(
+                "interchange_atoms",
+                &json!({
+                    "source": missing,
+                    "output": output,
+                    "timecode": {"rate": "24", "hours": 1},
+                    flat_key: flat_value
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Use either timecode or flat timecode fields"),
+                "{flat_key}: {err}"
+            );
+            assert!(!output.exists());
+        }
+        let ratio_err = operation(
+            "interchange_atoms",
+            &json!({
+                "source": missing,
+                "output": output,
+                "pixel_aspect_ratio": {"horizontal": 4, "vertical": 3},
+                "horizontal": 16
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            ratio_err.contains("Use either pixel_aspect_ratio or flat spacing fields"),
+            "{ratio_err}"
+        );
+        assert!(!output.exists());
+    }
 }

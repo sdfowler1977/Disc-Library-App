@@ -695,6 +695,21 @@ fn rejected_saved_defaults_leave_last_working_values_in_place() {
             json!({"limits":{"playbook_lines":5}}),
             json!({"limits":{"playbok_lines":5}}),
         ),
+        (
+            "interchange_atoms",
+            json!({"timecode":{"rate":"24","hours":1}}),
+            json!({"timecode":{"rate":"24","hours":1},"timecode_hours":2}),
+        ),
+        (
+            "interchange_atoms",
+            json!({"timecode_rate":"24","timecode_hours":1}),
+            json!({"timecode":{"rate":"24"},"drop_frame":true}),
+        ),
+        (
+            "interchange_atoms",
+            json!({"pixel_aspect_ratio":{"horizontal":4,"vertical":3}}),
+            json!({"pixel_aspect_ratio":{"horizontal":4,"vertical":3},"horizontal":16}),
+        ),
     ] {
         let result = command(&data, &["--settings-set", &format!("{key}={good}")])
             .output()
@@ -722,4 +737,123 @@ fn rejected_saved_defaults_leave_last_working_values_in_place() {
         assert_eq!(fs::read(data.join("studio.json")).unwrap(), previous);
         server.call("list_jobs", json!({}));
     }
+}
+
+#[test]
+fn interchange_atoms_rejects_mixed_timecode_and_par_before_media_work_and_preserves_valid_forms() {
+    let data = scratch("strict-interchange-timecode");
+    let server = Server::start(&data);
+    let catalog = server.handshake();
+    let tools = catalog["tools"].as_array().expect("the tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "interchange_atoms")
+        .expect("interchange_atoms tool");
+    let schema = &tool["inputSchema"];
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert!(
+        schema["allOf"].as_array().is_some_and(|a| a.len() == 2),
+        "interchange_atoms must advertise mutual-exclusion constraints: {schema}"
+    );
+    assert_eq!(schema["allOf"], direct["allOf"]);
+
+    // Build a real MP4 source via photo_slideshow so media writes are genuine.
+    let ppm = data.join("frame.ppm");
+    let mut bytes = b"P6\n64 32\n255\n".to_vec();
+    for y in 0..32u8 {
+        for x in 0..64u8 {
+            bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 40]);
+        }
+    }
+    fs::write(&ppm, bytes).unwrap();
+    let movie = data.join("source.mp4");
+    server.call(
+        "photo_slideshow",
+        json!({
+            "images": [ppm],
+            "output": movie,
+            "width": 64,
+            "height": 32,
+            "fps": 24,
+            "duration_ms": 200
+        }),
+    );
+    assert!(fs::metadata(&movie).unwrap().len() > 200);
+
+    // Mixed nested + flat timecode and mixed nested + flat PAR must be rejected
+    // before media work on MCP tools/call, direct JSON-RPC (-32602), and CLI.
+    let missing_source = data.join("never-exists.mp4");
+    for (mixed, expected) in [
+        (
+            json!({
+                "source": missing_source,
+                "output": data.join("mixed-hours.mp4"),
+                "timecode": {"rate": "24", "hours": 1},
+                "timecode_hours": 2
+            }),
+            "Use either timecode or flat timecode fields",
+        ),
+        (
+            json!({
+                "source": movie,
+                "output": data.join("mixed-rate.mp4"),
+                "timecode": {"rate": "24", "hours": 1},
+                "timecode_rate": "29.97"
+            }),
+            "Use either timecode or flat timecode fields",
+        ),
+        (
+            json!({
+                "source": movie,
+                "output": data.join("mixed-drop.mp4"),
+                "timecode": {"rate": "29.97", "hours": 1},
+                "drop_frame": true
+            }),
+            "Use either timecode or flat timecode fields",
+        ),
+        (
+            json!({
+                "source": movie,
+                "output": data.join("mixed-par.mp4"),
+                "pixel_aspect_ratio": {"horizontal": 4, "vertical": 3},
+                "horizontal": 16
+            }),
+            "Use either pixel_aspect_ratio or flat spacing fields",
+        ),
+    ] {
+        let out = PathBuf::from(mixed["output"].as_str().unwrap());
+        for payload in forms(&mixed) {
+            server.rejects("interchange_atoms", payload, expected);
+            assert!(!out.exists());
+        }
+        let err = cli_failure(&data, "--interchange-atoms", mixed);
+        assert!(err.contains(expected), "{err}");
+        assert!(!out.exists());
+    }
+
+    // Valid nested-only and flat-only forms succeed on real MP4 across MCP,
+    // direct JSON-RPC, and CLI, producing identical MP4 bytes and tmcd atoms.
+    let nested_out = data.join("valid-nested.mp4");
+    let flat_out = data.join("valid-flat.mp4");
+    let rpc_out = data.join("valid-rpc.mp4");
+    let nested_res = server.call(
+        "interchange_atoms",
+        json!({"source": movie, "output": nested_out, "timecode": {"rate": "24", "hours": 1}}),
+    );
+    let flat_res = server.call(
+        "interchange_atoms",
+        json!({"input": {"source": movie, "output": flat_out, "timecode_rate": "24", "timecode_hours": 1}}),
+    );
+    let rpc_res = server.rpc(
+        "interchange_atoms",
+        json!({"source": movie, "output": rpc_out, "rate": "24", "timecode_hours": 1}),
+    );
+    assert_eq!(nested_res["atoms"]["timecode"], flat_res["atoms"]["timecode"]);
+    assert_eq!(nested_res["atoms"]["timecode"], rpc_res["atoms"]["timecode"]);
+    assert_eq!(
+        nested_res["atoms"]["timecode"],
+        json!({"rate": "24", "hours": 1, "minutes": 0, "seconds": 0, "frames": 0, "drop_frame": false})
+    );
+    assert_eq!(fs::read(&nested_out).unwrap(), fs::read(&flat_out).unwrap());
+    assert_eq!(fs::read(&nested_out).unwrap(), fs::read(&rpc_out).unwrap());
 }

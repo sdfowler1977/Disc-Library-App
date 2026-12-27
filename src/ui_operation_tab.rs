@@ -9121,6 +9121,12 @@ mod operation_tests {
         assert_eq!(payload["timecode"]["rate"], "24");
         assert_eq!(payload["timecode"]["hours"], 1);
         assert_eq!(payload["track_name"], "Picture");
+        for flat_key in crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS {
+            assert!(
+                payload.get(*flat_key).is_none(),
+                "GUI nested timecode payload must not include flat {flat_key}: {payload}"
+            );
+        }
         app.action("op:kind:motion_graphics").unwrap();
         app.action("op:list:layers").unwrap();
         for (name, value) in [("title","Caption"),("start_frame","2"),("end_frame","8"),("start_x","10"),("start_y","20"),("end_x","30"),("end_y","40"),("start_opacity","0.2"),("end_opacity","1")] {
@@ -13897,5 +13903,91 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn interchange_atoms_gui_requests_work_with_saved_single_form_defaults_on_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("interchange-gui-timecode");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 200
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Save flat timecode + nested pixel aspect ratio defaults via the Settings tab,
+        // and verify mixed nested/flat defaults are rejected without altering studio.json.
+        let mut app = App::new(start(true));
+        app.action(
+            r#"cfg:set:interchange_atoms:{"timecode_rate":"24","timecode_hours":1,"pixel_aspect_ratio":{"horizontal":4,"vertical":3}}"#,
+        )
+        .unwrap();
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        assert!(app
+            .action(
+                r#"cfg:set:interchange_atoms:{"timecode":{"rate":"24","hours":1},"timecode_hours":2}"#,
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&studio_path).unwrap(), saved_bytes);
+
+        // 1. GUI request omitting timecode/PAR inherits the saved single forms cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:interchange_atoms").unwrap();
+        let inherited = data.path.join("gui-inherited.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(inherited.to_str().unwrap());
+        app.action("op:field:track_name").unwrap();
+        app.input("Inherited");
+        let payload = app.operation.payload().unwrap();
+        let res = crate::engine_cli::gui_operation("interchange_atoms", &payload).unwrap();
+        assert_eq!(res["atoms"]["timecode"]["rate"], "24");
+        assert_eq!(res["atoms"]["timecode"]["hours"], 1);
+        assert_eq!(res["horizontal"], 4);
+        assert_eq!(res["vertical"], 3);
+        assert_eq!(res["atoms"]["track_name"], "Inherited");
+
+        // 2. GUI request setting nested timecode + flat horizontal/vertical overrides
+        // the saved alternate forms cleanly without colliding into a mixed-form error.
+        let overridden = data.path.join("gui-overridden.mp4");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:interchange_atoms").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(movie.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(overridden.to_str().unwrap());
+        app2.action("op:choice:timecode_rate:29.97").unwrap();
+        app2.action("op:field:timecode_hours").unwrap();
+        app2.input("2");
+        app2.action("op:field:horizontal").unwrap();
+        app2.input("16");
+        app2.action("op:field:vertical").unwrap();
+        app2.input("9");
+        let payload2 = app2.operation.payload().unwrap();
+        let res2 = crate::engine_cli::gui_operation("interchange_atoms", &payload2).unwrap();
+        assert_eq!(res2["atoms"]["timecode"]["rate"], "29.97");
+        assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
+        assert_eq!(res2["horizontal"], 16);
+        assert_eq!(res2["vertical"], 9);
     }
 }

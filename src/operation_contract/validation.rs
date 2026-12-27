@@ -44,6 +44,19 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
         }
         return Err(invalid());
     }
+    if let Some(clauses) = schema["allOf"].as_array() {
+        for clause in clauses {
+            check(clause, value, path, root)?;
+        }
+    }
+    if let Some(forbidden) = schema.get("not").filter(|v| v.is_object()) {
+        if check(forbidden, value, path, root).is_ok() {
+            if let Some(message) = schema["description"].as_str() {
+                return Err(message.to_owned());
+            }
+            return Err(invalid());
+        }
+    }
     for kind in ["oneOf", "anyOf"] {
         let Some(choices) = schema[kind].as_array() else {
             continue;
@@ -189,6 +202,20 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                 ));
             }
             return Err(invalid());
+        }
+        None => {
+            if let Some(fields) = value.as_object() {
+                for key in schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(V::as_str)
+                {
+                    if !fields.contains_key(key) {
+                        return Err(format!("Missing {key} ({path}.{key})"));
+                    }
+                }
+            }
         }
         _ => {}
     }

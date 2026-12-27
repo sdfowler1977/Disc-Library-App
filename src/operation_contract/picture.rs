@@ -199,6 +199,12 @@ pub(super) fn properties(name: &str, props: &mut Value) {
     }
 }
 
+pub(super) fn schema_constraints(name: &str, schema: &mut Value) {
+    if name == "interchange_atoms" {
+        schema["allOf"] = crate::net::interchange_atoms_constraints();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +220,18 @@ mod tests {
         properties("interchange_atoms", &mut props);
         assert_eq!(props["timecode"]["additionalProperties"], false);
         assert_eq!(props["chapters"]["items"]["additionalProperties"], false);
+        let mut schema = json!({"type":"object","properties":props});
+        schema_constraints("interchange_atoms", &mut schema);
+        let all_of = schema["allOf"].as_array().unwrap();
+        assert_eq!(all_of.len(), 2);
+        assert_eq!(
+            all_of[0]["not"]["required"],
+            json!(["pixel_aspect_ratio"])
+        );
+        assert_eq!(all_of[1]["not"]["required"], json!(["timecode"]));
+        assert_eq!(
+            all_of[1]["not"]["anyOf"].as_array().unwrap().len(),
+            crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS.len()
+        );
     }
 }
