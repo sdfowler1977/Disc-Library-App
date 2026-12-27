@@ -912,6 +912,40 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_faster_than_realtime_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let requested = response["speed_multiplier"].as_f64().unwrap_or(1.0);
+    let achieved = response["achieved_multiplier"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Pace: {requested:.2}x real time  ·  Reached: {achieved:.2}x real time"),
+    );
+    if let Some(frames) = response["frames"].as_u64() {
+        push_wrapped(&mut lines, format!("Frames: {frames}"));
+    }
+    if let Some(duration) = response["recorded_duration_ms"].as_u64() {
+        push_wrapped(
+            &mut lines,
+            format!("Recorded: {} ms  ·  Source: {} ms",
+                duration,
+                response["source_duration_ms"].as_u64().unwrap_or(duration)),
+        );
+    }
+    if let Some(wall) = response["wall_time_ms"].as_u64() {
+        push_wrapped(&mut lines, format!("Wall time: {wall} ms"));
+    }
+    if let Some(tracks) = response["audio_tracks"].as_u64() {
+        push_wrapped(&mut lines, format!("Soundtracks: {tracks}"));
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -5012,6 +5046,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "faster_than_realtime" {
+            let lines = format_faster_than_realtime_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
             if !lines.is_empty() {
@@ -6896,6 +6936,17 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("preserve_alpha".into(), preserve_alpha);
+            }
+            if value == "faster_than_realtime" {
+                // The pace is a saved setting, so the panel opens on the
+                // rate the last run used and the operator can change it
+                // without leaving the page.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let pace = settings.get_float("capture.speed_multiplier").unwrap_or(1.0);
+                self.operation
+                    .fields
+                    .insert("speed_multiplier".into(), format!("{pace:.2}"));
+                self.operation.bool_defaults.insert("overwrite".into(), false);
             }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();

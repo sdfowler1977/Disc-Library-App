@@ -2618,6 +2618,16 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
         descriptor(
+            "capture.speed_multiplier",
+            "Capture speed multiplier",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(1.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
             "capture.region",
             "Capture region",
             ValueType::Text,
@@ -4199,6 +4209,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
+    (
+        "faster_than_realtime",
+        "Record a source faster than it plays (source, output, speed_multiplier, bitrate_kbps, overwrite)",
+        r#"{"bitrate_kbps":4000,"overwrite":false}"#,
+    ),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
         "multicam_sync",

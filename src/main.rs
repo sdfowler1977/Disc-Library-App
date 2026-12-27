@@ -109,6 +109,7 @@ mod vhs_restore;
 mod vhs_tbc;
 mod grain_dither;
 mod footage;
+mod faster_than_realtime;
 mod legacy_footage;
 mod captions_operation;
 mod edit;

@@ -1608,6 +1608,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "faster_than_realtime" => {
+            crate::faster_than_realtime::validate_request(&Value::Object(fields.clone()))?;
+        }
         "recording_pause" => {
             for key in fields.keys() {
                 if !matches!(key.as_str(), "action" | "connection") {
@@ -6034,6 +6037,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "faster_than_realtime"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6821,6 +6825,7 @@ pub(crate) fn run_operation(
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
         }
+        "faster_than_realtime" => crate::faster_than_realtime::operation(&x),
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
