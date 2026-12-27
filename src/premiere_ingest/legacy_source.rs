@@ -1075,9 +1075,8 @@ impl PsIndex {
         let mut fps = (25u32, 1u32);
         let mut saw_seq = false;
         let mut seq_buf = Vec::new();
-        let mut video_frames = 0usize;
         let mut video_first_pts: Option<u64> = None;
-        let mut pic_tail = Vec::new();
+        let mut mpeg2_scanner = Mpeg2FrameScanner::new();
 
         struct AudioScan {
             first_pts: Option<u64>,
@@ -1104,18 +1103,7 @@ impl PsIndex {
                                 seq_buf.drain(..seq_buf.len() - 4096);
                             }
                         }
-                        // Count MPEG picture start codes (00 00 01 00) streaming across chunk boundaries.
-                        let mut combined = Vec::with_capacity(pic_tail.len() + chunk.data.len());
-                        combined.extend_from_slice(&pic_tail);
-                        combined.extend_from_slice(&chunk.data);
-                        for w in combined.windows(4) {
-                            if w == [0x00, 0x00, 0x01, 0x00] {
-                                video_frames += 1;
-                            }
-                        }
-                        let keep = combined.len().min(3);
-                        pic_tail.clear();
-                        pic_tail.extend_from_slice(&combined[combined.len() - keep..]);
+                        mpeg2_scanner.push(&chunk.data, None);
                     }
                     EsKind::Audio => {
                         let entry = audio_scans
@@ -1135,6 +1123,8 @@ impl PsIndex {
                 }
             }
         }
+        mpeg2_scanner.finish();
+        let video_frames = mpeg2_scanner.frame_pts.len();
 
         if !saw_seq || video_frames == 0 || width == 0 || height == 0 {
             return Err("premiere_ingest: program stream holds no decodable MPEG video".to_owned());
@@ -1396,6 +1386,209 @@ fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
         i += 1;
     }
     None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMpeg2Picture {
+    temporal_ref: u16,
+    coding_type: u8,
+    pts: Option<u64>,
+    /// 0 = MPEG-1 / no coding extension (frame picture), 1 = top field, 2 = bottom field, 3 = frame picture.
+    structure: u8,
+}
+
+/// Streaming MPEG-2 elementary stream scanner that indexes displayed frames
+/// matching `Mpeg2Reader` (one entry per frame picture or complementary
+/// top/bottom field pair), retaining only a bounded start-code tail in memory.
+struct Mpeg2FrameScanner {
+    buf: Vec<u8>,
+    pts_marks: Vec<(usize, u64)>,
+    cur_pic: Option<PendingMpeg2Picture>,
+    pending_field: Option<PendingMpeg2Picture>,
+    saw_anchor: bool,
+    frame_pts: Vec<Option<u64>>,
+}
+
+impl Mpeg2FrameScanner {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pts_marks: Vec::new(),
+            cur_pic: None,
+            pending_field: None,
+            saw_anchor: false,
+            frame_pts: Vec::new(),
+        }
+    }
+
+    fn take_pts_up_to(&mut self, offset: usize) -> Option<u64> {
+        let mut pts = None;
+        let mut keep_from = 0usize;
+        for (idx, &(mark_off, p)) in self.pts_marks.iter().enumerate() {
+            if mark_off <= offset {
+                pts = Some(p);
+                keep_from = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if keep_from > 0 {
+            self.pts_marks.drain(..keep_from);
+        }
+        pts
+    }
+
+    fn commit_pic(&mut self) {
+        let Some(pic) = self.cur_pic.take() else {
+            return;
+        };
+        let is_field = matches!(pic.structure, 1 | 2);
+        // Mirror Mpeg2Reader: leading B-pictures before any I/P anchor are skipped.
+        if !self.saw_anchor && self.pending_field.is_none() && pic.coding_type == 3 {
+            return;
+        }
+        if is_field {
+            if let Some(first) = self.pending_field {
+                let valid_pair = first.structure != pic.structure
+                    && first.temporal_ref == pic.temporal_ref
+                    && (first.coding_type == 3) == (pic.coding_type == 3)
+                    && !(first.coding_type == 2 && pic.coding_type == 1);
+                if valid_pair {
+                    if first.coding_type != 3 {
+                        self.saw_anchor = true;
+                    }
+                    self.frame_pts.push(first.pts.or(pic.pts));
+                    self.pending_field = None;
+                } else {
+                    self.pending_field = Some(pic);
+                }
+            } else {
+                self.pending_field = Some(pic);
+            }
+        } else {
+            self.pending_field = None;
+            if pic.coding_type != 3 {
+                self.saw_anchor = true;
+            }
+            self.frame_pts.push(pic.pts);
+        }
+    }
+
+    fn drain_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.buf.drain(..count);
+        for (off, _) in &mut self.pts_marks {
+            *off = off.saturating_sub(count);
+        }
+    }
+
+    fn process(&mut self, eof: bool) {
+        let mut pos = 0usize;
+        while pos + 3 <= self.buf.len() {
+            let Some(rel) = self.buf[pos..].windows(3).position(|w| w == [0x00, 0x00, 0x01]) else {
+                let keep = if eof { 0 } else { self.buf.len().min(2) };
+                let drop_n = self.buf.len() - keep;
+                self.drain_prefix(drop_n);
+                return;
+            };
+            let sc_pos = pos + rel;
+            if sc_pos + 4 > self.buf.len() {
+                if !eof {
+                    self.drain_prefix(sc_pos);
+                } else {
+                    self.buf.clear();
+                    self.pts_marks.clear();
+                }
+                return;
+            }
+            let code = self.buf[sc_pos + 3];
+            match code {
+                0x00 => {
+                    if sc_pos + 6 > self.buf.len() {
+                        if !eof {
+                            self.drain_prefix(sc_pos);
+                            return;
+                        }
+                        self.commit_pic();
+                        let pts = self.take_pts_up_to(sc_pos + 3);
+                        self.cur_pic = Some(PendingMpeg2Picture {
+                            temporal_ref: 0,
+                            coding_type: 1,
+                            pts,
+                            structure: 0,
+                        });
+                        pos = self.buf.len();
+                        break;
+                    }
+                    self.commit_pic();
+                    let b0 = self.buf[sc_pos + 4];
+                    let b1 = self.buf[sc_pos + 5];
+                    let temporal_ref = (u16::from(b0) << 2) | u16::from(b1 >> 6);
+                    let coding_type = (b1 >> 3) & 0x07;
+                    let pts = self.take_pts_up_to(sc_pos + 3);
+                    self.cur_pic = Some(PendingMpeg2Picture {
+                        temporal_ref,
+                        coding_type,
+                        pts,
+                        structure: 0,
+                    });
+                    pos = sc_pos + 6;
+                }
+                0xB5 => {
+                    if sc_pos + 7 > self.buf.len() {
+                        if !eof {
+                            self.drain_prefix(sc_pos);
+                            return;
+                        }
+                        pos = sc_pos + 4;
+                        continue;
+                    }
+                    let ext_id = self.buf[sc_pos + 4] >> 4;
+                    if ext_id == 8 {
+                        let structure = self.buf[sc_pos + 6] & 0x03;
+                        if let Some(pic) = self.cur_pic.as_mut() {
+                            pic.structure = structure;
+                        }
+                    }
+                    pos = sc_pos + 4;
+                }
+                0xB3 | 0xB7 | 0xB8 => {
+                    self.commit_pic();
+                    if code == 0xB7 {
+                        self.pending_field = None;
+                        self.saw_anchor = false;
+                    }
+                    pos = sc_pos + 4;
+                }
+                _ => {
+                    pos = sc_pos + 4;
+                }
+            }
+        }
+        if eof {
+            self.buf.clear();
+            self.pts_marks.clear();
+        } else {
+            let keep = (self.buf.len().saturating_sub(pos)).min(2);
+            let drop_n = self.buf.len() - keep;
+            self.drain_prefix(drop_n);
+        }
+    }
+
+    fn push(&mut self, data: &[u8], pes_pts: Option<u64>) {
+        if let Some(p) = pes_pts {
+            self.pts_marks.push((self.buf.len(), p));
+        }
+        self.buf.extend_from_slice(data);
+        self.process(false);
+    }
+
+    fn finish(&mut self) {
+        self.process(true);
+        self.commit_pic();
+    }
 }
 
 struct H264TsScanner {
@@ -1873,9 +2066,7 @@ impl TsIndex {
         // Streaming MPEG-2 state
         let mut mpeg2_seq_buf: Vec<u8> = Vec::new();
         let mut mpeg2_seq: Option<mpeg2::SequenceInfo> = None;
-        let mut mpeg2_pic_tail: Vec<u8> = Vec::new();
-        let mut mpeg2_pending_pts: Option<u64> = None;
-        let mut mpeg2_frame_pts: Vec<Option<u64>> = Vec::new();
+        let mut mpeg2_scanner = Mpeg2FrameScanner::new();
 
         // Streaming H.264 state
         let mut h264_scanner = H264TsScanner::new();
@@ -1897,9 +2088,6 @@ impl TsIndex {
                     });
                     match vc {
                         TsVideoCodec::Mpeg2 => {
-                            if chunk.pes_start && chunk.pts.is_some() {
-                                mpeg2_pending_pts = chunk.pts;
-                            }
                             if mpeg2_seq.is_none() {
                                 mpeg2_seq_buf.extend_from_slice(&chunk.data);
                                 if let Some(seq) = mpeg2::find_sequence_header(&mpeg2_seq_buf) {
@@ -1910,18 +2098,8 @@ impl TsIndex {
                                     mpeg2_seq_buf.drain(..mpeg2_seq_buf.len() - 4096);
                                 }
                             }
-                            let mut combined =
-                                Vec::with_capacity(mpeg2_pic_tail.len() + chunk.data.len());
-                            combined.extend_from_slice(&mpeg2_pic_tail);
-                            combined.extend_from_slice(&chunk.data);
-                            for w in combined.windows(4) {
-                                if w == [0x00, 0x00, 0x01, 0x00] {
-                                    mpeg2_frame_pts.push(mpeg2_pending_pts.take());
-                                }
-                            }
-                            let keep = combined.len().min(3);
-                            mpeg2_pic_tail.clear();
-                            mpeg2_pic_tail.extend_from_slice(&combined[combined.len() - keep..]);
+                            let pes_pts = if chunk.pes_start { chunk.pts } else { None };
+                            mpeg2_scanner.push(&chunk.data, pes_pts);
                         }
                         TsVideoCodec::H264 => {
                             let pes_pts = if chunk.pes_start { chunk.pts } else { None };
@@ -1960,10 +2138,11 @@ impl TsIndex {
 
         let (width, height, header_rate, raw_frame_pts) = match vcodec {
             TsVideoCodec::Mpeg2 => {
+                mpeg2_scanner.finish();
                 let seq = mpeg2_seq.ok_or_else(|| {
                     "premiere_ingest: transport stream has no MPEG-2 sequence header".to_owned()
                 })?;
-                if mpeg2_frame_pts.is_empty() {
+                if mpeg2_scanner.frame_pts.is_empty() {
                     return Err(
                         "premiere_ingest: transport stream holds zero MPEG-2 pictures".to_owned(),
                     );
@@ -1972,7 +2151,7 @@ impl TsIndex {
                     seq.width as u32,
                     seq.height as u32,
                     Some(FrameRate::new(seq.frame_rate_num, seq.frame_rate_den)),
-                    mpeg2_frame_pts,
+                    mpeg2_scanner.frame_pts,
                 )
             }
             TsVideoCodec::H264 => {
@@ -2103,8 +2282,7 @@ impl Mpeg2EsIndex {
             .map_err(|e| format!("premiere_ingest: cannot open MPEG-2 ES {}: {e}", path.display()))?;
         let mut seq_buf = Vec::new();
         let mut saw_seq = None;
-        let mut pic_count = 0usize;
-        let mut tail = Vec::new();
+        let mut mpeg2_scanner = Mpeg2FrameScanner::new();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = file
@@ -2122,18 +2300,10 @@ impl Mpeg2EsIndex {
                     seq_buf.drain(..seq_buf.len() - 4096);
                 }
             }
-            let mut combined = Vec::with_capacity(tail.len() + n);
-            combined.extend_from_slice(&tail);
-            combined.extend_from_slice(chunk);
-            for w in combined.windows(4) {
-                if w == [0x00, 0x00, 0x01, 0x00] {
-                    pic_count += 1;
-                }
-            }
-            let keep = combined.len().min(3);
-            tail.clear();
-            tail.extend_from_slice(&combined[combined.len() - keep..]);
+            mpeg2_scanner.push(chunk, None);
         }
+        mpeg2_scanner.finish();
+        let pic_count = mpeg2_scanner.frame_pts.len();
         let seq = saw_seq.ok_or_else(|| {
             format!("premiere_ingest: {} has no MPEG-2 sequence header", path.display())
         })?;

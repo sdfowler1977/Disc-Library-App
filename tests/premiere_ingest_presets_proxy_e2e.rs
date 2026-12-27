@@ -3384,3 +3384,345 @@ fn avi_uncompressed_dib_decodes_top_down_bottom_up_and_16_24_32_bit() {
         );
     }
 }
+
+struct Mpeg2BitWriter {
+    out: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl Mpeg2BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            let bit = ((val >> i) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.bits += 1;
+            if self.bits == 8 {
+                self.out.push(self.cur);
+                self.cur = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    fn align_byte(&mut self) {
+        if self.bits > 0 {
+            self.cur <<= 8 - self.bits;
+            self.out.push(self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn write_start_code(&mut self, code: u8) {
+        self.align_byte();
+        self.out.extend_from_slice(&[0x00, 0x00, 0x01, code]);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align_byte();
+        self.out
+    }
+}
+
+fn write_mpeg2_dc(bw: &mut Mpeg2BitWriter, diff: i32, luma: bool) {
+    const LUMA: [(u32, u8); 12] = [
+        (0b100, 3),
+        (0b00, 2),
+        (0b01, 2),
+        (0b101, 3),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b11110, 5),
+        (0b111110, 6),
+        (0b1111110, 7),
+        (0b11111110, 8),
+        (0b111111110, 9),
+        (0b111111111, 9),
+    ];
+    const CHROMA: [(u32, u8); 12] = [
+        (0b00, 2),
+        (0b01, 2),
+        (0b10, 2),
+        (0b110, 3),
+        (0b1110, 4),
+        (0b11110, 5),
+        (0b111110, 6),
+        (0b1111110, 7),
+        (0b11111110, 8),
+        (0b111111110, 9),
+        (0b1111111110, 10),
+        (0b1111111111, 10),
+    ];
+    let a = diff.unsigned_abs();
+    let mut size = 0u8;
+    while (1u32 << size) <= a {
+        size += 1;
+    }
+    let (code, bits) = if luma {
+        LUMA[size as usize]
+    } else {
+        CHROMA[size as usize]
+    };
+    bw.write_bits(code, bits);
+    if size > 0 {
+        let value = if diff > 0 {
+            diff as u32
+        } else {
+            (diff + (1 << size) - 1) as u32
+        };
+        bw.write_bits(value, size);
+    }
+}
+
+fn build_field_coded_mpeg2_units(width: u16, height: u16) -> Vec<(Option<u64>, Vec<u8>)> {
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 32, 0);
+    let cols = u32::from(width / 16);
+    let field_rows = u32::from(height / 32);
+
+    let write_seq = |bw: &mut Mpeg2BitWriter| {
+        bw.write_start_code(0xB3);
+        bw.write_bits(u32::from(width) & 0xFFF, 12);
+        bw.write_bits(u32::from(height) & 0xFFF, 12);
+        bw.write_bits(2, 4); // 4:3
+        bw.write_bits(4, 4); // 29.97 fps (30000/1001)
+        bw.write_bits(15_000, 18);
+        bw.write_bits(1, 1);
+        bw.write_bits(112, 10);
+        bw.write_bits(0, 3);
+        bw.align_byte();
+
+        // Sequence extension: progressive_sequence = 0 (interlaced), 4:2:0
+        bw.write_start_code(0xB5);
+        bw.write_bits(1, 4);
+        bw.write_bits(0x48, 8);
+        bw.write_bits(0, 1); // progressive_sequence = 0
+        bw.write_bits(1, 2); // chroma_format = 4:2:0
+        bw.write_bits(u32::from(width) >> 12, 2);
+        bw.write_bits(u32::from(height) >> 12, 2);
+        bw.write_bits(0, 12);
+        bw.write_bits(1, 1);
+        bw.write_bits(0, 8);
+        bw.write_bits(0, 1);
+        bw.write_bits(0, 2);
+        bw.write_bits(0, 5);
+        bw.align_byte();
+    };
+
+    let write_field_pic = |bw: &mut Mpeg2BitWriter,
+                           coding_type: u32,
+                           temporal_ref: u32,
+                           structure: u32,
+                           y_val: i32,
+                           predict_from_field: Option<u32>| {
+        bw.write_start_code(0x00);
+        bw.write_bits(temporal_ref & 0x3FF, 10);
+        bw.write_bits(coding_type, 3);
+        bw.write_bits(0xFFFF, 16);
+        for _ in 1..coding_type {
+            bw.write_bits(0, 1);
+            bw.write_bits(7, 3);
+        }
+        bw.write_bits(0, 1);
+        bw.align_byte();
+
+        // Picture coding extension: structure = 1 (top field) or 2 (bottom field)
+        bw.write_start_code(0xB5);
+        bw.write_bits(8, 4);
+        bw.write_bits(0x1111, 16);
+        bw.write_bits(0, 2); // intra_dc_precision = 8-bit
+        bw.write_bits(structure, 2);
+        bw.write_bits(0, 10);
+        bw.align_byte();
+
+        for row in 0..field_rows {
+            bw.write_start_code((row + 1) as u8);
+            bw.write_bits(8, 5); // quantiser_scale_code
+            bw.write_bits(0, 1); // extra_bit_slice
+            if let Some(ref_field_structure) = predict_from_field {
+                for _col in 0..cols {
+                    // macroblock_address_increment=1 ('1'), P MB type MC not coded ('001'),
+                    // field_motion_type=field ('01') -> 0b100101 (6 bits)
+                    bw.write_bits(0b100101, 6);
+                    bw.write_bits(ref_field_structure - 1, 1); // motion_vertical_field_select
+                    bw.write_bits(0b11, 2); // zero horizontal & vertical motion_code
+                }
+            } else {
+                let mut pred = [128i32; 3];
+                for _col in 0..cols {
+                    bw.write_bits(1, 1); // address increment 1
+                    bw.write_bits(1, 1); // intra MB
+                    for _ in 0..4 {
+                        write_mpeg2_dc(bw, y_val - pred[0], true);
+                        pred[0] = y_val;
+                        bw.write_bits(0b10, 2); // EOB
+                    }
+                    write_mpeg2_dc(bw, 128 - pred[1], false);
+                    pred[1] = 128;
+                    bw.write_bits(0b10, 2);
+                    write_mpeg2_dc(bw, 128 - pred[2], false);
+                    pred[2] = 128;
+                    bw.write_bits(0b10, 2);
+                }
+            }
+            bw.align_byte();
+        }
+    };
+
+    // 4 displayed frames = 8 field pictures:
+    //   Frame 0 (TFF, I+I): top=48, bottom=180
+    //   Frame 1 (TFF, I+P): top=72, bottom predicted from top (=72)
+    //   Frame 2 (BFF, I+I): bottom=196, top=88
+    //   Frame 3 (TFF, I+I): top=104, bottom=212
+    let base_pts = 90_000u64;
+    let specs: [(u32, u32, u32, i32, u32, u32, i32, bool); 4] = [
+        (0, 1, 1, 48, 2, 1, 180, false),
+        (1, 1, 1, 72, 2, 2, 0, true),
+        (2, 2, 1, 196, 1, 1, 88, false),
+        (3, 1, 1, 104, 2, 1, 212, false),
+    ];
+
+    let mut units = Vec::with_capacity(8);
+    for (idx, &(tref, s1, k1, y1, s2, k2, y2, second_predicted)) in specs.iter().enumerate() {
+        let frame_pts = base_pts + (idx as u64) * 3_003;
+        let mut bw1 = Mpeg2BitWriter::new();
+        if idx == 0 {
+            write_seq(&mut bw1);
+        }
+        write_field_pic(&mut bw1, k1, tref, s1, y1, None);
+        units.push((Some(frame_pts), bw1.finish()));
+
+        let mut bw2 = Mpeg2BitWriter::new();
+        write_field_pic(
+            &mut bw2,
+            k2,
+            tref,
+            s2,
+            y2,
+            second_predicted.then_some(s1),
+        );
+        if idx + 1 == specs.len() {
+            bw2.write_start_code(0xB7);
+        }
+        units.push((Some(frame_pts + 1_501), bw2.finish()));
+    }
+    units
+}
+
+#[test]
+fn field_coded_mpeg2_ts_indexes_displayed_frames_and_renders_cleanly() {
+    use disc_library::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
+    use disc_library::media_pipeline::mpeg2::decode_mpeg2;
+
+    let dir = scratch("mpeg2-field-coded-ts");
+    let field_units = build_field_coded_mpeg2_units(64, 64);
+    assert_eq!(field_units.len(), 8, "4 displayed frames = 8 field pictures");
+
+    // Verify our real MPEG-2 field-coded elementary stream decodes to exactly 4 woven frames.
+    let mut full_es = Vec::new();
+    for (_, bytes) in &field_units {
+        full_es.extend_from_slice(bytes);
+    }
+    let decoded = decode_mpeg2(&full_es).expect("field-coded MPEG-2 must decode cleanly");
+    assert_eq!(decoded.len(), 4, "8 paired fields must decode to 4 displayed frames");
+    assert_eq!(decoded[0].y[0], 48);
+    assert_eq!(decoded[0].y[64], 180);
+    assert_eq!(decoded[1].y[0], 72);
+    assert_eq!(decoded[1].y[64], 72);
+    assert_eq!(decoded[2].y[0], 88);
+    assert_eq!(decoded[2].y[64], 196);
+
+    // 1. Field-coded MPEG-2 in MPEG-TS (with per-field PES packets + PTS and AC-3 audio).
+    let ts_path = dir.join("field_coded.ts");
+    let audio_ac3 = generate_ac3_stream(6, Ac3Role::Main);
+    let audio_units: Vec<(Option<u64>, Vec<u8>)> = audio_ac3
+        .chunks(2048)
+        .enumerate()
+        .map(|(i, c)| (if i == 0 { Some(90_000) } else { None }, c.to_vec()))
+        .collect();
+    build_mpeg_ts_file(&ts_path, false, 0x02, &field_units, 0x81, &audio_units);
+
+    let analysis = run(json!({"action": "analyze", "input": ts_path}));
+    assert_eq!(analysis["container"], json!("mpeg-ts"));
+    assert_eq!(
+        analysis["frames"],
+        json!(4),
+        "field-coded MPEG-2 TS must index 4 displayed frames, not 8 field pictures: {analysis}"
+    );
+    assert_eq!(analysis["nominal_frame_rate"], json!("30000/1001"), "{analysis}");
+    assert_eq!(analysis["average_frame_rate"], json!("30000/1001"), "{analysis}");
+    assert_eq!(analysis["variable_frame_rate"], json!(false), "{analysis}");
+    assert_eq!(analysis["duration_ms"], json!(133), "{analysis}");
+    assert_eq!(analysis["start_delay_ms"], json!(1000), "{analysis}");
+
+    let out_mov = dir.join("field_coded_out.mov");
+    let rendered = run(json!({
+        "action": "render",
+        "input": ts_path,
+        "output": out_mov,
+        "codec": "prores_422",
+        "workers": 2,
+    }));
+    assert_eq!(rendered["source_frames"], json!(4), "{rendered}");
+    assert_eq!(rendered["output_frames"], json!(4), "{rendered}");
+    assert_eq!(rendered["duration_ms"], json!(134), "{rendered}");
+    assert_eq!(video_track(&out_mov).sizes.len(), 4);
+    assert_eq!(audio_tracks(&out_mov).len(), 1);
+
+    // Confirm the woven top/bottom fields survived render into ProRes.
+    let first_prores = decode_prores_frame(&first_sample(&out_mov, &video_track(&out_mov)))
+        .expect("decode rendered ProRes frame");
+    let (py, _, _) = first_prores.to_yuv420p_8bit();
+    let even_avg: f64 = (0..64).step_by(2).map(|r| f64::from(py[r * 64 + 32])).sum::<f64>() / 32.0;
+    let odd_avg: f64 = (1..64).step_by(2).map(|r| f64::from(py[r * 64 + 32])).sum::<f64>() / 32.0;
+    assert!(
+        (even_avg - 48.0).abs() < 12.0 && (odd_avg - 180.0).abs() < 12.0,
+        "expected woven top (~48) and bottom (~180) fields, got even={even_avg:.1}, odd={odd_avg:.1}"
+    );
+
+    // 2. Field-coded MPEG-2 in M2TS with PTS only on the first PES packet and
+    //    arbitrary small chunks splitting picture headers and 0xB5 extensions.
+    let m2ts_path = dir.join("field_coded_chunked.m2ts");
+    let chunked_units: Vec<(Option<u64>, Vec<u8>)> = full_es
+        .chunks(13)
+        .enumerate()
+        .map(|(i, c)| (if i == 0 { Some(90_000) } else { None }, c.to_vec()))
+        .collect();
+    build_mpeg_ts_file(&m2ts_path, true, 0x02, &chunked_units, 0x81, &audio_units);
+    let m2ts_analysis = run(json!({"action": "analyze", "input": m2ts_path}));
+    assert_eq!(m2ts_analysis["container"], json!("m2ts"));
+    assert_eq!(m2ts_analysis["frames"], json!(4), "{m2ts_analysis}");
+    assert_eq!(m2ts_analysis["duration_ms"], json!(133), "{m2ts_analysis}");
+    let m2ts_mov = dir.join("field_coded_m2ts.mov");
+    let m2ts_rendered = run(json!({
+        "action": "render",
+        "input": m2ts_path,
+        "output": m2ts_mov,
+        "codec": "prores_422",
+    }));
+    assert_eq!(m2ts_rendered["output_frames"], json!(4), "{m2ts_rendered}");
+
+    // 3. Field-coded MPEG-2 in bare elementary stream (.m2v) also indexes displayed frames.
+    let m2v_path = dir.join("field_coded.m2v");
+    fs::write(&m2v_path, &full_es).expect("write field-coded .m2v");
+    let es_analysis = run(json!({"action": "analyze", "input": m2v_path}));
+    assert_eq!(es_analysis["frames"], json!(4), "{es_analysis}");
+    assert_eq!(es_analysis["duration_ms"], json!(133), "{es_analysis}");
+    let es_mov = dir.join("field_coded_es.mov");
+    let es_rendered = run(json!({
+        "action": "render",
+        "input": m2v_path,
+        "output": es_mov,
+        "codec": "prores_422",
+    }));
+    assert_eq!(es_rendered["output_frames"], json!(4), "{es_rendered}");
+}

@@ -6,9 +6,6 @@
 //! luma DC coefficients, dequantization-matched reconstruction, and boolean
 //! arithmetic coding with the standard probability tables.
 
-/// Default quantizer index when no rate control override is selected.
-const DEFAULT_Q_INDEX: u8 = 20;
-
 const DC_QLOOKUP: [i32; 128] = [
     4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
     18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
@@ -826,46 +823,211 @@ fn sad_block<const N: usize>(src: &[[u8; N]; N], pred: &[[u8; N]; N]) -> u32 {
 }
 
 /// Pure-Rust VP8 picture encoder with in-loop deblocking filter signaling and
-/// per-frame bitrate-guided quantizer control.
+/// full VBR/CBR/CQP/CRF/2-pass rate control.
 pub struct Vp8Encoder {
     width: usize,
     height: usize,
     q_index: u8,
-    target_frame_bytes: usize,
+    last_qp: u8,
+    rate_ctrl: crate::media_pipeline::h264::RateController,
     last_frame: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vp8ResidualMode {
+    Full,
+    DcOnly,
+    Zero,
+}
+
+#[inline]
+fn qp_to_vp8_q_index(qp: u8) -> u8 {
+    ((u16::from(qp.min(51)) * 127 + 25) / 51).clamp(0, 127) as u8
+}
+
+#[inline]
+fn vp8_q_index_to_qp(q_index: u8) -> u8 {
+    ((u16::from(q_index.min(127)) * 51 + 63) / 127).clamp(0, 51) as u8
 }
 
 impl Vp8Encoder {
     pub fn new(width: usize, height: usize, qp_crf: u8, bitrate_kbps: u32) -> Self {
-        let q_index = if qp_crf > 0 && qp_crf <= 51 {
-            ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8
-        } else if bitrate_kbps >= 6_000 {
-            12
-        } else if bitrate_kbps >= 2_000 {
-            DEFAULT_Q_INDEX
+        let mode = if bitrate_kbps == 0 && qp_crf <= 51 {
+            crate::media_pipeline::h264::RateControlMode::Cqp { qp: qp_crf }
         } else {
-            32
+            crate::media_pipeline::h264::RateControlMode::Vbr
         };
-        let target_frame_bytes = if bitrate_kbps > 0 {
-            ((u64::from(bitrate_kbps) * 1_000) / (8 * 25)).max(1024) as usize
-        } else {
-            0
-        };
+        let mut enc = Self::with_rate_control(
+            width,
+            height,
+            25,
+            bitrate_kbps.max(64),
+            None,
+            mode,
+        );
+        if qp_crf > 0 && qp_crf <= 51 {
+            enc.q_index = ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8;
+            enc.last_qp = qp_crf;
+        }
+        enc
+    }
+
+    /// Construct a VP8 encoder with explicit VBR/CBR/CQP/CRF rate control and
+    /// optional `max_bitrate_kbps` ceiling.
+    pub fn with_rate_control(
+        width: usize,
+        height: usize,
+        fps: u32,
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        mode: crate::media_pipeline::h264::RateControlMode,
+    ) -> Self {
+        let rate_ctrl = crate::media_pipeline::h264::RateController::with_mode(
+            target_bitrate_kbps.max(1),
+            max_bitrate_kbps,
+            fps.max(1),
+            mode,
+            0,
+            51,
+        );
+        let init_qp = rate_ctrl.select_qp(false);
         Self {
             width,
             height,
-            q_index,
-            target_frame_bytes,
+            q_index: qp_to_vp8_q_index(init_qp),
+            last_qp: init_qp,
+            rate_ctrl,
             last_frame: None,
         }
+    }
+
+    /// Configure exact rational frame rate (`fps_num / fps_den`) for strict
+    /// 1-second sliding peak-bitrate windows.
+    pub fn set_frame_rate(&mut self, fps_num: u32, fps_den: u32) {
+        self.rate_ctrl.set_frame_rate(fps_num, fps_den);
+    }
+
+    /// Supply a per-frame QP override (`0..=51`) for two-pass VBR allocation.
+    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
+        self.rate_ctrl.set_next_qp_override(qp);
+    }
+
+    /// Quantizer (`0..=51`) used on the most recently encoded picture.
+    pub fn last_qp(&self) -> u8 {
+        self.last_qp
     }
 
     pub fn last_frame(&self) -> Option<&[u8]> {
         self.last_frame.as_deref()
     }
 
-    /// Encode one YUV420p picture into a standalone VP8 keyframe packet.
+    /// Encode one YUV420p picture into a standalone VP8 keyframe packet,
+    /// honoring the configured rate-control mode and peak bitrate ceiling.
     pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        match self.encode_keyframe_inner(y, u, v, false) {
+            Ok(pkt) => pkt,
+            Err(_) => unreachable!("non-strict VP8 path returns smallest compliant frame"),
+        }
+    }
+
+    /// Encode one YUV420p picture into a VP8 keyframe while strictly enforcing
+    /// any configured `max_bitrate_kbps` 1-second sliding-window ceiling before
+    /// returning. Retries via `q_index` bisection up to 127, then DC-only /
+    /// zero-coefficient RFC 6386 tokens, and returns an explicit error if the
+    /// requested ceiling is physically impossible.
+    pub fn encode_keyframe_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.encode_keyframe_inner(y, u, v, true)
+    }
+
+    fn encode_keyframe_inner(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        refuse_impossible_ceiling: bool,
+    ) -> Result<Vec<u8>, String> {
+        let initial_qp = self.rate_ctrl.select_qp(false);
+        let mut q_idx = qp_to_vp8_q_index(initial_qp);
+        let mut frame = self.encode_keyframe_with_q_mode(y, u, v, q_idx, Vp8ResidualMode::Full);
+        if let Some(frame_cap) = self.rate_ctrl.strict_frame_bit_ceiling(true, true) {
+            let hard_rem = self
+                .rate_ctrl
+                .strict_remaining_window_bits()
+                .unwrap_or(frame_cap);
+            let max_kbps = self.rate_ctrl.strict_max_bitrate_kbps().unwrap_or(0);
+            let mut bits = (frame.len() as u64) * 8;
+            if bits > frame_cap {
+                let mut best: Option<(u8, Vec<u8>)> = None;
+                if q_idx < 127 {
+                    let mut lo = q_idx.saturating_add(1).min(127);
+                    let mut hi = 127u8;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let cand =
+                            self.encode_keyframe_with_q_mode(y, u, v, mid, Vp8ResidualMode::Full);
+                        let cbits = (cand.len() as u64) * 8;
+                        if cbits <= frame_cap {
+                            best = Some((mid, cand));
+                            if mid == lo {
+                                break;
+                            }
+                            hi = mid - 1;
+                        } else {
+                            if mid == 127 {
+                                break;
+                            }
+                            lo = mid + 1;
+                        }
+                    }
+                }
+                if let Some((bq, bframe)) = best {
+                    q_idx = bq;
+                    frame = bframe;
+                    bits = (frame.len() as u64) * 8;
+                } else {
+                    q_idx = 127;
+                    let dc =
+                        self.encode_keyframe_with_q_mode(y, u, v, 127, Vp8ResidualMode::DcOnly);
+                    let dc_bits = (dc.len() as u64) * 8;
+                    if dc_bits <= frame_cap {
+                        frame = dc;
+                        bits = dc_bits;
+                    } else {
+                        let zero =
+                            self.encode_keyframe_with_q_mode(y, u, v, 127, Vp8ResidualMode::Zero);
+                        let z_bits = (zero.len() as u64) * 8;
+                        frame = zero;
+                        bits = z_bits;
+                    }
+                }
+            }
+            if refuse_impossible_ceiling && bits > hard_rem {
+                return Err(format!(
+                    "Requested max_bitrate_kbps ({max_kbps} kbps) cannot be satisfied for {}x{} VP8: minimum spec-compliant frame size ({bits} bits) exceeds strict 1-second ceiling ({hard_rem} bits remaining)",
+                    self.width, self.height
+                ));
+            }
+        }
+        self.q_index = q_idx;
+        self.last_qp = vp8_q_index_to_qp(q_idx);
+        self.rate_ctrl.update_after_frame((frame.len() as u64) * 8);
+        self.last_frame = Some(frame.clone());
+        Ok(frame)
+    }
+
+    fn encode_keyframe_with_q_mode(
+        &self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        q_index: u8,
+        res_mode: Vp8ResidualMode,
+    ) -> Vec<u8> {
         let w = self.width;
         let h = self.height;
         let cw = w / 2;
@@ -902,7 +1064,7 @@ impl Vp8Encoder {
         let mut rec_u = vec![128u8; coded_cw * coded_ch];
         let mut rec_v = vec![128u8; coded_cw * coded_ch];
 
-        let q = usize::from(self.q_index.min(127));
+        let q = usize::from(q_index.min(127));
         let y1_ac_q = AC_QLOOKUP[q];
         let y2_dc_q = DC_QLOOKUP[q] * 2;
         let y2_ac_q = (AC_QLOOKUP[q] * 155 / 100).max(8);
@@ -910,8 +1072,8 @@ impl Vp8Encoder {
         let uv_ac_q = AC_QLOOKUP[q];
 
         // Partition 0: frame header + macroblock prediction modes.
-        let loop_filter_level = (u32::from(self.q_index) / 3).clamp(4, 48);
-        let sharpness_level = if self.q_index <= 24 { 1 } else { 0 };
+        let loop_filter_level = (u32::from(q_index) / 3).clamp(4, 48);
+        let sharpness_level = if q_index <= 24 { 1 } else { 0 };
         let mut p0 = BoolEncoder::new();
         p0.write_flag(false); // color_space = 0
         p0.write_flag(false); // clamping_type = 0
@@ -921,7 +1083,7 @@ impl Vp8Encoder {
         p0.write_literal(sharpness_level, 3); // sharpness_level
         p0.write_flag(false); // mode_ref_lf_delta_enabled = 0
         p0.write_literal(0, 2); // log2_nbr_of_dct_partitions = 0 (1 DCT partition)
-        p0.write_literal(u32::from(self.q_index.min(127)), 7); // y_ac_qi
+        p0.write_literal(u32::from(q_index.min(127)), 7); // y_ac_qi
         p0.write_flag(false); // y_dc_delta_q_present = 0
         p0.write_flag(false); // y2_dc_delta_q_present = 0
         p0.write_flag(false); // y2_ac_delta_q_present = 0
@@ -1116,11 +1278,15 @@ impl Vp8Encoder {
                 let y2_wht = fwht4x4(&y2_in);
                 let mut y2_q = [0i32; 16];
                 let mut y2_dq = [0i32; 16];
-                y2_q[0] = quantize_coeff(y2_wht[0], y2_dc_q);
-                y2_dq[0] = y2_q[0] * y2_dc_q;
-                for i in 1..16 {
-                    y2_q[i] = quantize_coeff(y2_wht[i], y2_ac_q);
-                    y2_dq[i] = y2_q[i] * y2_ac_q;
+                if res_mode != Vp8ResidualMode::Zero {
+                    y2_q[0] = quantize_coeff(y2_wht[0], y2_dc_q);
+                    y2_dq[0] = y2_q[0] * y2_dc_q;
+                    if res_mode == Vp8ResidualMode::Full {
+                        for i in 1..16 {
+                            y2_q[i] = quantize_coeff(y2_wht[i], y2_ac_q);
+                            y2_dq[i] = y2_q[i] * y2_ac_q;
+                        }
+                    }
                 }
                 let y2_ctx = usize::from(above_y2[mb_x] + left_y2);
                 let y2_nz = encode_coeff_block(&mut p1, &y2_q, 1, 0, y2_ctx);
@@ -1135,9 +1301,11 @@ impl Vp8Encoder {
                         let mut y1_q = [0i32; 16];
                         let mut y1_dq = [0i32; 16];
                         y1_dq[0] = y2_rec_dc[idx];
-                        for i in 1..16 {
-                            y1_q[i] = quantize_coeff(y_dct[idx][i], y1_ac_q);
-                            y1_dq[i] = y1_q[i] * y1_ac_q;
+                        if res_mode == Vp8ResidualMode::Full {
+                            for i in 1..16 {
+                                y1_q[i] = quantize_coeff(y_dct[idx][i], y1_ac_q);
+                                y1_dq[i] = y1_q[i] * y1_ac_q;
+                            }
                         }
                         let ctx = usize::from(above_y[mb_x * 4 + bx] + left_y[by]);
                         let nz = encode_coeff_block(&mut p1, &y1_q, 0, 1, ctx);
@@ -1173,11 +1341,15 @@ impl Vp8Encoder {
                             let coeffs = fdct4x4(&diff);
                             let mut cq = [0i32; 16];
                             let mut cdq = [0i32; 16];
-                            cq[0] = quantize_coeff(coeffs[0], uv_dc_q);
-                            cdq[0] = cq[0] * uv_dc_q;
-                            for i in 1..16 {
-                                cq[i] = quantize_coeff(coeffs[i], uv_ac_q);
-                                cdq[i] = cq[i] * uv_ac_q;
+                            if res_mode != Vp8ResidualMode::Zero {
+                                cq[0] = quantize_coeff(coeffs[0], uv_dc_q);
+                                cdq[0] = cq[0] * uv_dc_q;
+                                if res_mode == Vp8ResidualMode::Full {
+                                    for i in 1..16 {
+                                        cq[i] = quantize_coeff(coeffs[i], uv_ac_q);
+                                        cdq[i] = cq[i] * uv_ac_q;
+                                    }
+                                }
                             }
                             let ctx = usize::from(above_c[mb_x * 2 + bx] + left_c[by]);
                             let nz = encode_coeff_block(&mut p1, &cq, 2, 0, ctx);
@@ -1213,16 +1385,6 @@ impl Vp8Encoder {
         frame.extend_from_slice(&((h as u16) & 0x3FFF).to_le_bytes());
         frame.extend_from_slice(&part0);
         frame.extend_from_slice(&part1);
-        // Smooth per-frame bitrate-guided quantizer adaptation when target bitrate is set.
-        if self.target_frame_bytes > 0 {
-            let actual = frame.len();
-            if actual > self.target_frame_bytes.saturating_mul(3) / 2 {
-                self.q_index = self.q_index.saturating_add(4).min(110);
-            } else if actual < self.target_frame_bytes / 2 {
-                self.q_index = self.q_index.saturating_sub(2).max(8);
-            }
-        }
-        self.last_frame = Some(frame.clone());
         frame
     }
 }
@@ -1230,6 +1392,7 @@ impl Vp8Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::h264::RateControlMode;
 
     #[test]
     fn dct_and_wht_round_trip_accurately() {
@@ -1269,5 +1432,64 @@ mod tests {
         assert_eq!(&frame[3..6], &[0x9D, 0x01, 0x2A], "VP8 start code");
         assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) & 0x3FFF, 128);
         assert_eq!(u16::from_le_bytes([frame[8], frame[9]]) & 0x3FFF, 96);
+    }
+
+    #[test]
+    fn vp8_rate_control_modes_and_peak_ceiling_respond_monotonically() {
+        let (w, h) = (128usize, 96usize);
+        let y: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let r = i / w;
+                let c = i % w;
+                (((r * 17 + c * 29) ^ (r * 5)) % 220 + 16) as u8
+            })
+            .collect();
+        let u: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| ((i * 11) % 180 + 40) as u8)
+            .collect();
+        let v: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| ((220 - (i * 13) % 180)) as u8)
+            .collect();
+
+        let mut enc_hi = Vp8Encoder::with_rate_control(
+            w, h, 24, 1200, None, RateControlMode::Cqp { qp: 12 },
+        );
+        let mut enc_lo = Vp8Encoder::with_rate_control(
+            w, h, 24, 1200, None, RateControlMode::Cqp { qp: 44 },
+        );
+        let f_hi = enc_hi.encode_keyframe(&y, &u, &v);
+        let f_lo = enc_lo.encode_keyframe(&y, &u, &v);
+        assert!(
+            f_hi.len() > f_lo.len(),
+            "VP8 CQP 12 ({}) must exceed CQP 44 ({})",
+            f_hi.len(),
+            f_lo.len()
+        );
+
+        let mut enc_ovr = Vp8Encoder::with_rate_control(
+            w, h, 24, 1200, None, RateControlMode::Vbr,
+        );
+        enc_ovr.set_next_qp_override(Some(10));
+        let ovr_hi = enc_ovr.encode_keyframe(&y, &u, &v);
+        enc_ovr.set_next_qp_override(Some(48));
+        let ovr_lo = enc_ovr.encode_keyframe(&y, &u, &v);
+        assert!(
+            ovr_hi.len() > ovr_lo.len(),
+            "VP8 QP override 10 ({}) must exceed override 48 ({})",
+            ovr_hi.len(),
+            ovr_lo.len()
+        );
+
+        let mut enc_cap = Vp8Encoder::with_rate_control(
+            w, h, 24, 150, Some(240), RateControlMode::Vbr,
+        );
+        let mut cap_bytes = 0usize;
+        for _ in 0..24 {
+            cap_bytes += enc_cap.encode_keyframe(&y, &u, &v).len();
+        }
+        assert!(
+            cap_bytes < f_hi.len() * 24,
+            "VP8 VBR with max_bitrate_kbps ceiling must constrain output size"
+        );
     }
 }

@@ -1906,7 +1906,9 @@ pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, St
     decode_audio_with_rate(samples, channels, 48_000)
 }
 
-/// Stateful frame-by-frame AAC-LC stream decoder holding only O(channels) overlap-add state.
+/// Stateful streaming AAC-LC packet decoder that decodes one raw access unit at
+/// a time directly into a caller-supplied PCM buffer without holding the entire
+/// compressed track in memory simultaneously.
 pub struct AacLcStreamDecoder {
     channels: usize,
     layout: &'static [usize],
@@ -1945,13 +1947,19 @@ impl AacLcStreamDecoder {
         })
     }
 
+    pub fn state_bytes(&self) -> u64 {
+        (self.states.len() * std::mem::size_of::<ChannelState>()) as u64
+    }
+
     /// Decode one raw AAC-LC access unit and append `1024 * channels` interleaved PCM samples to `output`.
     pub fn decode_frame(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
-        let channels = self.channels;
-        let stride = 1024 * channels;
-        let mut reader = AudioBits { bytes, bit: 0 };
+        let stride = 1024 * self.channels;
         let offset = output.len();
+        output
+            .try_reserve(stride)
+            .map_err(|_| "Unable to allocate AAC samples")?;
         output.resize(offset + stride, 0.0);
+        let mut reader = AudioBits { bytes, bit: 0 };
         let mut ch_idx = 0usize;
         loop {
             let element = reader.take(3)?;
@@ -1982,7 +1990,7 @@ impl AacLcStreamDecoder {
                         &ch,
                         &mut self.states[dst],
                         &mut output[offset + dst..],
-                        channels,
+                        self.channels,
                     );
                     ch_idx += 1;
                 }
@@ -2094,21 +2102,21 @@ impl AacLcStreamDecoder {
                         &left,
                         &mut self.states[dst_l],
                         &mut output[offset + dst_l..],
-                        channels,
+                        self.channels,
                     );
                     filterbank(
                         &right,
                         &mut self.states[dst_r],
                         &mut output[offset + dst_r..],
-                        channels,
+                        self.channels,
                     );
                     ch_idx += 2;
                 }
                 other => return Err(format!("Unsupported AAC element {other}")),
             }
         }
-        if ch_idx != channels {
-            if ch_idx == 1 && channels == 2 {
+        if ch_idx != self.channels {
+            if ch_idx == 1 && self.channels == 2 {
                 for n in 0..1024 {
                     output[offset + n * 2 + 1] = output[offset + n * 2];
                 }

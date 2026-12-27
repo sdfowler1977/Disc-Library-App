@@ -160,6 +160,16 @@ impl PcmDepth {
     }
 }
 
+impl From<u16> for PcmDepth {
+    fn from(bits: u16) -> Self {
+        if bits >= 24 {
+            Self::Bits24
+        } else {
+            Self::Bits16
+        }
+    }
+}
+
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -169,7 +179,7 @@ pub enum AudioCodec {
     Ac3,
     /// Apple Lossless (ALAC) with the 24-byte `ALACSpecificConfig` magic cookie.
     Alac { magic_cookie: Vec<u8> },
-    /// Uncompressed integer PCM in a QuickTime sound sample entry.
+    /// Uncompressed integer PCM in a QuickTime sound sample entry (`sowt` 16-bit LE or `in24` 24-bit BE).
     ///
     /// The mezzanine formats carry uncompressed sound, so the samples are
     /// written exactly as they are decoded.
@@ -244,14 +254,16 @@ impl AudioTrackSpec {
         language_iso639_2: [u8; 3],
         sample_rate: u32,
         channels: u16,
-        depth: PcmDepth,
+        depth: impl Into<PcmDepth>,
     ) -> Self {
         Self {
             name: name.into(),
             language_iso639_2,
             sample_rate,
             channels,
-            codec: AudioCodec::Pcm { depth },
+            codec: AudioCodec::Pcm {
+                depth: depth.into(),
+            },
         }
     }
 
@@ -1168,7 +1180,7 @@ impl Mp4Writer {
                 body.extend_from_slice(&sample_delta.to_be_bytes());
                 (
                     full_box(b"stts", 0, 0, &body),
-                    sample_count.saturating_mul(sample_delta),
+                    u64::from(sample_count) * u64::from(sample_delta),
                 )
             }
             durations => {
@@ -1188,7 +1200,7 @@ impl Mp4Writer {
                 let total: u64 = durations.iter().map(|&time| u64::from(time)).sum();
                 (
                     full_box(b"stts", 0, 0, &body),
-                    total.min(u64::from(u32::MAX)) as u32,
+                    total,
                 )
             }
         };
@@ -1209,14 +1221,24 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
         let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
 
-        let mut mdhd_body = Vec::with_capacity(20);
-        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
-        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        let wide_duration = media_dur > u64::from(u32::MAX);
+        let mut mdhd_body = Vec::with_capacity(if wide_duration { 32 } else { 20 });
+        if wide_duration {
+            mdhd_body.extend_from_slice(&0u64.to_be_bytes());
+            mdhd_body.extend_from_slice(&0u64.to_be_bytes());
+        } else {
+            mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+            mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        }
         mdhd_body.extend_from_slice(&timescale.to_be_bytes());
-        mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        if wide_duration {
+            mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        } else {
+            mdhd_body.extend_from_slice(&(media_dur as u32).to_be_bytes());
+        }
         mdhd_body.extend_from_slice(&pack_iso639_2(b"und").to_be_bytes());
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
-        let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+        let mdhd = full_box(b"mdhd", u8::from(wide_duration), 0, &mdhd_body);
 
         let hdlr = write_hdlr(b"vide", "");
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
@@ -1224,12 +1246,18 @@ impl Mp4Writer {
 
         // ProRes frames carry their own headers. Other mezzanine codecs
         // also omit the configuration atom when no record was supplied.
-        let cfg_box = if self.video_has_config
+        let has_cfg = self.video_has_config && self.video_config_fourcc != [0; 4];
+        let cfg_box = if has_cfg
             && !matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco")
         {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
         } else {
             Vec::new()
+        };
+        let visual_depth: u16 = if self.video_fourcc == *b"b64a" {
+            0x0020
+        } else {
+            0x0018
         };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
@@ -1242,7 +1270,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0u32.to_be_bytes());
         vis_body.extend_from_slice(&1u16.to_be_bytes());
         vis_body.extend_from_slice(&[0u8; 32]);
-        vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
@@ -2052,6 +2080,7 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_nclx: Option<(u16, u16, u16, bool)>,
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
     pub color_description: Option<(u16, u16, u16, Option<bool>)>,
@@ -3004,6 +3033,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         field_order,
+        color_nclx,
         color_description,
         audio_specific_config,
         audio_specific_config_raw,
@@ -3169,6 +3199,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         field_order,
+        color_nclx,
         color_description,
         audio_specific_config,
         audio_specific_config_raw,
@@ -3230,6 +3261,7 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     Option<(u8, u8)>,
+    Option<(u16, u16, u16, bool)>,
     Option<(u16, u16, u16, Option<bool>)>,
     [u8; 2],
     Vec<u8>,
@@ -3252,6 +3284,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
+    let mut color_nclx = None;
     let mut color_description = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
@@ -3267,6 +3300,14 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"avc3"
             | b"hvc1"
             | b"hev1"
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+            | b"v210"
+            | b"b64a"
+            | b"P016"
+            | b"Y216"
+            | b"Y416"
             | b"av01"
             | b"apcn"
             | b"apch"
@@ -3277,9 +3318,6 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"mjpa"
             | b"mjpg"
             | b"png "
-            | b"mp4v"
-            | b"m2v1"
-            | b"mp2v"
     ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
@@ -3312,6 +3350,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
                     None
                 };
                 color_description = Some((primaries, transfer, matrix, full_range));
+                color_nclx = Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
             }
         }
     } else if matches!(
@@ -3431,6 +3470,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         height,
         avcc_record,
         field_order,
+        color_nclx,
         color_description,
         audio_specific_config,
         audio_specific_config_raw,
