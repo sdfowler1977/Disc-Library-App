@@ -44,6 +44,27 @@ impl App {
             if value.is_empty() { MUTED } else { WHITE },
             0,
         );
+        if editing
+            && !self.pb_open
+            && !self.hk_open
+            && (key != "capedit:" || (!self.is_professional() && self.capture.is_none()))
+        {
+            self.record_text_caret(
+                c,
+                x,
+                y,
+                w,
+                h,
+                x + 8,
+                y,
+                (w - 16).max(20),
+                h,
+                value,
+                font_size,
+                false,
+                false,
+            );
+        }
     }
 
     /// A compact button for the Capture monitor picker's 16–20px rows so
@@ -1861,6 +1882,23 @@ impl App {
             if value.is_empty() { MUTED } else { WHITE },
             0,
         );
+        if active {
+            self.record_text_caret(
+                c,
+                x,
+                y,
+                w,
+                h,
+                x + 10,
+                y,
+                (w - 20).max(20),
+                h,
+                value,
+                font_size,
+                false,
+                false,
+            );
+        }
     }
 
     fn draw_playbook_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {

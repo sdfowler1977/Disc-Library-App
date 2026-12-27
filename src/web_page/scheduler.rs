@@ -249,6 +249,18 @@ impl SharedWebPageScheduler {
         inner.queue.retain(|task| task.batch_id != Some(batch_id));
     }
 
+    /// Account for items completed directly by the calling thread participating
+    /// in a `run_batch` execution when fast work completes before helper threads
+    /// wake up.
+    fn record_caller_batch(&self, completed: u64) {
+        if completed == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.submitted_jobs = inner.submitted_jobs.saturating_add(completed);
+        inner.completed_jobs = inner.completed_jobs.saturating_add(completed);
+    }
+
     fn worker_loop(self: Arc<Self>) {
         IN_WEB_PAGE_WORKER.with(|flag| flag.set(true));
         loop {
@@ -461,6 +473,7 @@ where
 
     // Calling thread participates in draining the batch queue so nested batches
     // always make forward progress even when zero helpers were enlisted.
+    let mut caller_completed = 0u64;
     loop {
         let next = {
             let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,6 +487,7 @@ where
             break;
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| work(item)));
+        caller_completed = caller_completed.saturating_add(1);
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         match outcome {
             Ok(output) => {
@@ -492,6 +506,7 @@ where
             state.1.notify_all();
         }
     }
+    scheduler.record_caller_batch(caller_completed);
 
     // Wait for any helper still running an item it already popped.
     let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());

@@ -3,10 +3,11 @@
 //!
 //! The whole pipeline is product-owned Rust and runs inside this process. A
 //! document is read from a local path, a `file://` URL or an `http(s)://`
-//! URL, turned into a tree by the HTML builder below, styled by the CSS
+//! URL, turned into a tree by the HTML builder below, optionally mutated by
+//! the in-house JavaScript and live DOM engine (`script`), styled by the CSS
 //! cascade, laid out by the box model, and rasterised onto a
-//! [`motion_graphics`](crate::motion_graphics) surface. There is no browser
-//! engine, no subprocess and no scripting: every stage is measured here, and
+//! [`motion_graphics`](crate::motion_graphics) surface. There is no third-party
+//! browser engine and no subprocess: every stage is measured here, and
 //! [`SUPPORTED`] and [`UNSUPPORTED`] name exactly what a page may rely on, so
 //! a document that leans on something this renderer does not carry is reported
 //! rather than quietly drawn wrong.
@@ -22,6 +23,7 @@ pub mod layout;
 pub mod media;
 mod network;
 pub mod scheduler;
+pub mod script;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -75,6 +77,18 @@ pub const DEFAULT_MAX_REFRESHES: u64 = 16;
 /// The default render refresh-count bound in Performance mode when `max_refreshes` is zero.
 pub const PERFORMANCE_MAX_REFRESHES: u64 = 128;
 
+/// The default JavaScript operation bound in Standard mode when `max_js_ops` is zero.
+pub const DEFAULT_MAX_JS_OPS: u64 = 250_000;
+
+/// The default JavaScript operation bound in Performance mode when `max_js_ops` is zero.
+pub const PERFORMANCE_MAX_JS_OPS: u64 = 2_000_000;
+
+/// The default JavaScript execution timeout in Standard mode when `js_timeout_ms` is zero.
+pub const DEFAULT_JS_TIMEOUT_MS: u64 = 2_000;
+
+/// The default JavaScript execution timeout in Performance mode when `js_timeout_ms` is zero.
+pub const PERFORMANCE_JS_TIMEOUT_MS: u64 = 10_000;
+
 /// The default Standard-mode fetch timeout duration.
 pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS);
 
@@ -82,7 +96,8 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_
 /// same list the renderer enforces.
 pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
-    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta",
+    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
+    "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
     "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face declarations and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
     "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
@@ -96,9 +111,9 @@ pub const SUPPORTED: &[&str] = &[
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
-    "javascript: script elements are parsed, counted and never executed",
     "avif pictures",
     "external plugin elements: object and embed",
+    "browser-only web apis: webgl, webgpu, webrtc, service workers and indexeddb",
     "runtime web font binary loading from @font-face (declarations are parsed; built-in lettering is used)",
     "multi-frame css transition interpolation beyond keyframe and static state",
 ];
@@ -135,6 +150,14 @@ pub struct WebPageRequest {
     pub max_refreshes: u64,
     /// Shared scheduler worker concurrency limit (0 follows the active resource mode; YOLO is uncapped).
     pub max_workers: u64,
+    /// Whether inline and external JavaScript executes and mutates the DOM before layout.
+    pub javascript: bool,
+    /// Maximum JavaScript interpreter operations per render (0 follows the active resource mode; YOLO is uncapped).
+    pub max_js_ops: u64,
+    /// Maximum JavaScript execution wall-clock timeout in milliseconds (0 follows the active resource mode; YOLO is uncapped).
+    pub js_timeout_ms: u64,
+    /// Deterministic virtual clock advance in milliseconds for page timers and `requestAnimationFrame` (0 runs immediate timers only).
+    pub js_time_advance_ms: u64,
 }
 
 impl Default for WebPageRequest {
@@ -152,6 +175,10 @@ impl Default for WebPageRequest {
             max_input_bytes: 0,
             max_refreshes: 0,
             max_workers: 0,
+            javascript: true,
+            max_js_ops: 0,
+            js_timeout_ms: 0,
+            js_time_advance_ms: 0,
         }
     }
 }
@@ -167,13 +194,16 @@ pub struct EffectiveResourceLimits {
     pub max_input_bytes: Option<usize>,
     pub max_refreshes: Option<u64>,
     pub max_workers: Option<usize>,
+    pub max_js_ops: Option<u64>,
+    pub js_timeout: Option<Duration>,
 }
 
 /// Resolve the active HTTP body limit, fetch timeout, local/data input byte
-/// limit, render refresh-count bound, and shared scheduler worker limit against
-/// the active resource mode. Standard applies proportional defaults unless
-/// configured, Performance raises automatic limits to the usable host workspace
-/// and core count, and YOLO lifts all software caps (`None`).
+/// limit, render refresh-count bound, shared scheduler worker limit, and
+/// JavaScript operation/timeout budgets against the active resource mode.
+/// Standard applies proportional defaults unless configured, Performance raises
+/// automatic limits to the usable host workspace and core count, and YOLO lifts
+/// all software caps (`None`).
 pub fn effective_resource_limits(
     request: &WebPageRequest,
     policy: &crate::memory_budget::BudgetPolicy,
@@ -188,6 +218,8 @@ pub fn effective_resource_limits(
             max_input_bytes: None,
             max_refreshes: None,
             max_workers: None,
+            max_js_ops: None,
+            js_timeout: None,
         },
         ResourceMode::Standard => {
             let workspace = workspace_for_policy(policy);
@@ -211,6 +243,16 @@ pub fn effective_resource_limits(
             } else {
                 DEFAULT_MAX_REFRESHES
             };
+            let max_js_ops = if request.max_js_ops > 0 {
+                request.max_js_ops
+            } else {
+                DEFAULT_MAX_JS_OPS
+            };
+            let js_timeout_ms = if request.js_timeout_ms > 0 {
+                request.js_timeout_ms
+            } else {
+                DEFAULT_JS_TIMEOUT_MS
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Standard,
                 max_http_bytes: Some(max_http_bytes),
@@ -218,6 +260,8 @@ pub fn effective_resource_limits(
                 max_input_bytes: Some(max_input_bytes),
                 max_refreshes: Some(max_refreshes),
                 max_workers,
+                max_js_ops: Some(max_js_ops),
+                js_timeout: Some(Duration::from_millis(js_timeout_ms)),
             }
         }
         ResourceMode::Performance => {
@@ -242,6 +286,16 @@ pub fn effective_resource_limits(
             } else {
                 PERFORMANCE_MAX_REFRESHES
             };
+            let max_js_ops = if request.max_js_ops > 0 {
+                request.max_js_ops
+            } else {
+                PERFORMANCE_MAX_JS_OPS
+            };
+            let js_timeout_ms = if request.js_timeout_ms > 0 {
+                request.js_timeout_ms
+            } else {
+                PERFORMANCE_JS_TIMEOUT_MS
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Performance,
                 max_http_bytes: Some(max_http_bytes),
@@ -249,6 +303,8 @@ pub fn effective_resource_limits(
                 max_input_bytes: Some(max_input_bytes),
                 max_refreshes: Some(max_refreshes),
                 max_workers,
+                max_js_ops: Some(max_js_ops),
+                js_timeout: Some(Duration::from_millis(js_timeout_ms)),
             }
         }
     }
@@ -284,12 +340,24 @@ impl WebPageRequest {
         request.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
         request.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
         request.max_workers = optional_u64(object, "max_workers", 0)?;
+        request.max_js_ops = optional_u64(object, "max_js_ops", 0)?;
+        request.js_timeout_ms = optional_u64(object, "js_timeout_ms", 0)?;
+        request.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
             Some(other) => {
                 return Err(format!(
                     "A web page source transparency must be true or false, found {other}"
+                ))
+            }
+        };
+        request.javascript = match object.get("javascript") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "A web page source javascript flag must be true or false, found {other}"
                 ))
             }
         };
@@ -342,6 +410,10 @@ pub fn scene_source_request(
             ("web_page.max_input_bytes", "max_input_bytes"),
             ("web_page.max_refreshes", "max_refreshes"),
             ("web_page.max_workers", "max_workers"),
+            ("web_page.javascript", "javascript"),
+            ("web_page.max_js_ops", "max_js_ops"),
+            ("web_page.js_timeout_ms", "js_timeout_ms"),
+            ("web_page.js_time_advance_ms", "js_time_advance_ms"),
         ] {
             if object.contains_key(field) {
                 continue;
@@ -1113,25 +1185,33 @@ pub fn parse_html(input: &str) -> Document {
     while index < bytes.len() {
         if let Some(tag) = in_raw_text.as_mut() {
             let closing = format!("</{tag}");
-            if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
-                let end = index + offset;
-                let raw: String = input[index..end].chars().collect();
-                if tag == "style" {
-                    stylesheets.push(decode_entities(&raw));
-                } else if tag == "title" {
-                    title.push_str(&decode_entities(&raw));
-                }
-                index = end;
-                in_raw_text = None;
-                continue;
-            }
-            let raw: String = input[index..].chars().collect();
+            let (raw, next_index, closed) =
+                if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
+                    let end = index + offset;
+                    (input[index..end].chars().collect::<String>(), end, true)
+                } else {
+                    (input[index..].chars().collect::<String>(), bytes.len(), false)
+                };
+            let decoded = decode_entities(&raw);
             if tag == "style" {
-                stylesheets.push(decode_entities(&raw));
+                stylesheets.push(decoded.clone());
             } else if tag == "title" {
-                title.push_str(&decode_entities(&raw));
+                title.push_str(&decoded);
             }
-            index = bytes.len();
+            if !decoded.is_empty() {
+                if let Some(Node::Element(raw_el)) = stack
+                    .last_mut()
+                    .and_then(|parent| parent.children.last_mut())
+                {
+                    if raw_el.name == *tag {
+                        raw_el.children.push(Node::Text(decoded));
+                    }
+                }
+            }
+            index = next_index;
+            if closed {
+                in_raw_text = None;
+            }
             continue;
         }
         if bytes[index] != b'<' {
@@ -1245,7 +1325,9 @@ pub fn parse_html(input: &str) -> Document {
                 scripts += 1;
             }
             if name != "script" {
-                in_raw_text = Some(name.clone());
+                if !self_closing {
+                    in_raw_text = Some(name.clone());
+                }
                 stack
                     .last_mut()
                     .expect("the tree always holds a root")
@@ -1253,12 +1335,20 @@ pub fn parse_html(input: &str) -> Document {
                     .push(Node::Element(element));
                 continue;
             }
-            // Script text is skipped whole: this renderer never runs it.
-            let closing = format!("</{name}");
-            if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
-                index += offset;
-            } else {
-                index = bytes.len();
+            // Capture raw script source verbatim (no HTML entity decoding) so
+            // the in-house JavaScript engine can execute it in document order.
+            if !self_closing {
+                let closing = format!("</{name}");
+                let (raw, next_idx) =
+                    if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
+                        (&input[index..index + offset], index + offset)
+                    } else {
+                        (&input[index..], bytes.len())
+                    };
+                if !raw.is_empty() {
+                    element.children.push(Node::Text(raw.to_string()));
+                }
+                index = next_idx;
             }
             stack
                 .last_mut()
@@ -2351,6 +2441,9 @@ fn user_agent_style(name: &str) -> Vec<Declaration> {
         "s" | "strike" | "del" => push("text-decoration", "line-through"),
         "img" | "br" => push("display", "inline"),
         "svg" | "canvas" | "video" | "audio" | "iframe" => push("display", "block"),
+        "head" | "script" | "style" | "title" | "meta" | "link" | "base" | "template" => {
+            push("display", "none");
+        }
         _ => {}
     }
     declarations
@@ -5127,6 +5220,12 @@ pub struct DocumentReport {
     pub unknown_elements: Vec<String>,
     /// How many scripts the document held.
     pub scripts: usize,
+    /// How many scripts executed against the live DOM.
+    pub scripts_executed: usize,
+    /// Any script syntax or runtime errors captured during execution.
+    pub script_errors: Vec<String>,
+    /// Messages logged via `console.*` during script execution.
+    pub console_logs: Vec<String>,
 }
 
 /// One rendered page: its pixels, what it was built from, and what it could
@@ -5316,7 +5415,11 @@ fn draw_page_inner(
     let mut audio: Option<PageAudio> = None;
 
     let bare_picture = !looks_like_markup(bytes);
-    let document = if bare_picture {
+    let mut scripts_executed = 0usize;
+    let mut script_errors = Vec::new();
+    let mut console_logs = Vec::new();
+    let mut canvas_draws: Vec<(Vec<usize>, Picture)> = Vec::new();
+    let mut document = if bare_picture {
         let picture = picture_with_budget(bytes, available)?;
         available = available.saturating_sub(picture.pixels.len() * std::mem::size_of::<Rgba>());
         let report = PictureReport {
@@ -5339,6 +5442,33 @@ fn draw_page_inner(
     } else {
         parse_html(&String::from_utf8_lossy(bytes))
     };
+
+    if !bare_picture {
+        if request.javascript {
+            let script_cfg = script::ScriptConfig {
+                base_url: request.url.clone(),
+                viewport_width: width,
+                viewport_height: height,
+                fps: request.fps,
+                limits: *limits,
+                max_ops: limits.max_js_ops,
+                timeout: limits.js_timeout,
+                time_advance_ms: request.js_time_advance_ms,
+            };
+            let outcome = script::execute_document_scripts(&document, &script_cfg);
+            document = outcome.document;
+            scripts_executed = outcome.scripts_executed;
+            script_errors = outcome.script_errors;
+            console_logs = outcome.console_logs;
+            canvas_draws = outcome.canvas_draws;
+            warnings.extend(outcome.warnings);
+        } else if document.scripts > 0 {
+            warnings.push(format!(
+                "the document holds {} script elements and javascript execution is disabled",
+                document.scripts
+            ));
+        }
+    }
 
     // Collect stylesheets (inline <style>, external <link>, custom CSS) and resolve `@import`.
     let mut stylesheet_entries: Vec<(String, String)> = document
@@ -5439,19 +5569,22 @@ fn draw_page_inner(
         pending_sheets = loaded_next;
     }
 
-    if document.scripts > 0 {
-        warnings.push(format!(
-            "the document holds {} script elements and this renderer does not run them",
-            document.scripts
-        ));
-    }
     for element in &document.unknown_elements {
         warnings.push(format!(
             "the document holds a {element} element and this renderer does not carry it"
         ));
     }
 
-    let styles = compute_styles_with_keyframes(&document.root, &rules, &keyframes);
+    let mut styles = compute_styles_with_keyframes(&document.root, &rules, &keyframes);
+    if request.javascript {
+        for element in document.root.walk() {
+            if element.name == "noscript" {
+                if let Some(st) = styles.get_mut(&(element as *const Element as usize)) {
+                    st.display = "none".into();
+                }
+            }
+        }
+    }
 
     // Every picture, video/audio media, poster image, and CSS background-image
     // URL the document reaches for, fetched concurrently via the shared scheduler
@@ -5596,6 +5729,21 @@ fn draw_page_inner(
         }
     }
 
+    // Attach any Canvas 2D surfaces painted by JavaScript to their `<canvas>` elements.
+    for (path, pic) in canvas_draws {
+        let mut cursor: Option<&Element> = Some(&document.root);
+        for idx in path {
+            cursor = cursor.and_then(|el| match el.children.get(idx) {
+                Some(Node::Element(child)) => Some(child),
+                _ => None,
+            });
+        }
+        if let Some(target_el) = cursor {
+            available = available.saturating_sub(pic.pixels.len() * std::mem::size_of::<Rgba>());
+            element_pictures.insert(target_el as *const Element as usize, Rc::new(pic));
+        }
+    }
+
     // Rasterize inline `<svg>`, `<audio controls>` waveform frames, and
     // `<iframe>` subdocuments into element-keyed `Picture` entries.
     if !bare_picture {
@@ -5719,6 +5867,10 @@ fn draw_page_inner(
                             max_input_bytes: request.max_input_bytes,
                             max_refreshes: request.max_refreshes,
                             max_workers: request.max_workers,
+                            javascript: request.javascript,
+                            max_js_ops: request.max_js_ops,
+                            js_timeout_ms: request.js_timeout_ms,
+                            js_time_advance_ms: request.js_time_advance_ms,
                         };
                         let mut sub_warn = Vec::new();
                         if let Ok(sub_page) =
@@ -5845,6 +5997,9 @@ fn draw_page_inner(
             media: media_reports,
             unknown_elements: unknown,
             scripts: document.scripts,
+            scripts_executed,
+            script_errors,
+            console_logs,
         },
         audio,
         supported: SUPPORTED.iter().map(|entry| entry.to_string()).collect(),
@@ -5916,6 +6071,7 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
         || lowered.contains("<audio")
         || lowered.contains("<canvas")
         || lowered.contains("<iframe")
+        || lowered.contains("<script")
         || lowered.contains("<section")
         || lowered.contains("<main")
 }
@@ -5950,6 +6106,10 @@ fn status_for_request(request: &WebPageRequest) -> Value {
             "max_input_bytes": 0,
             "max_refreshes": 0,
             "max_workers": 0,
+            "javascript": true,
+            "max_js_ops": 0,
+            "js_timeout_ms": 0,
+            "js_time_advance_ms": 0,
         },
         "effective_limits": {
             "max_http_bytes": limits.max_http_bytes.map(|v| v as u64),
@@ -5957,6 +6117,8 @@ fn status_for_request(request: &WebPageRequest) -> Value {
             "max_input_bytes": limits.max_input_bytes.map(|v| v as u64),
             "max_refreshes": limits.max_refreshes,
             "max_workers": limits.max_workers.map(|v| v as u64),
+            "max_js_ops": limits.max_js_ops,
+            "js_timeout_ms": limits.js_timeout.map(|d| d.as_millis() as u64),
         },
         "scheduler": {
             "live_workers": sched.live_workers,
@@ -5995,6 +6157,12 @@ pub fn operation(value: &Value) -> R<Value> {
             req.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
             req.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
             req.max_workers = optional_u64(object, "max_workers", 0)?;
+            req.max_js_ops = optional_u64(object, "max_js_ops", 0)?;
+            req.js_timeout_ms = optional_u64(object, "js_timeout_ms", 0)?;
+            req.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
+            if let Some(Value::Bool(flag)) = object.get("javascript") {
+                req.javascript = *flag;
+            }
             Ok(status_for_request(&req))
         }
         "inspect" => {
@@ -6013,6 +6181,9 @@ pub fn operation(value: &Value) -> R<Value> {
                 "declarations": page.document.declarations,
                 "boxes": page.document.boxes,
                 "scripts": page.document.scripts,
+                "scripts_executed": page.document.scripts_executed,
+                "script_errors": page.document.script_errors,
+                "console_logs": page.document.console_logs,
                 "pictures": page.document.pictures.iter().map(|picture| json!({
                     "source": picture.source,
                     "width": picture.width,
@@ -6062,6 +6233,10 @@ pub fn operation(value: &Value) -> R<Value> {
                 "rules": page.document.rules,
                 "declarations": page.document.declarations,
                 "boxes": page.document.boxes,
+                "scripts": page.document.scripts,
+                "scripts_executed": page.document.scripts_executed,
+                "script_errors": page.document.script_errors,
+                "console_logs": page.document.console_logs,
                 "pictures": page.document.pictures.iter().map(|picture| json!({
                     "source": picture.source,
                     "width": picture.width,

@@ -152,14 +152,22 @@ fn the_status_action_reports_the_source_surface() {
     assert_eq!(status["defaults"]["height"], DEFAULT_HEIGHT);
     assert_eq!(status["defaults"]["fps"], DEFAULT_FPS);
     assert_eq!(status["defaults"]["transparent"], true);
+    assert_eq!(status["defaults"]["javascript"], true);
+    assert_eq!(status["defaults"]["max_js_ops"], 0);
+    assert_eq!(status["defaults"]["js_timeout_ms"], 0);
+    assert_eq!(status["defaults"]["js_time_advance_ms"], 0);
     let supported = status["supported"].as_array().expect("a supported list");
     assert!(supported.len() >= 8, "the source names what it carries");
-    let unsupported = status["unsupported"].as_array().expect("an unsupported list");
     assert!(
-        unsupported.iter().any(|entry| entry
+        supported.iter().any(|entry| entry
             .as_str()
             .is_some_and(|text| text.contains("javascript"))),
-        "the report names what the renderer does not carry"
+        "the report names in-house javascript execution as supported"
+    );
+    let unsupported = status["unsupported"].as_array().expect("an unsupported list");
+    assert!(
+        !unsupported.is_empty(),
+        "the report still names genuinely unsupported surfaces"
     );
 
     // A request that names no action reads the same report.
@@ -2077,6 +2085,423 @@ fn mcp_source_switch_web_page_requires_url_and_isolates_failure() {
     assert_eq!(layers_after[2]["name"], "DefaultOverlay");
     assert_eq!(layers_after[2]["kind"], "web_page");
     assert_eq!(layers_after[2]["source"], url);
+
+    drop(server);
+}
+
+#[test]
+fn javascript_updates_dom_styles_classes_and_renders_deterministically() {
+    let dir = scratch_dir("js-dom-updates");
+    let page = dir.join("script_driven.html");
+    std::fs::write(
+        &page,
+        r##"<!DOCTYPE html><html><head><title>Placeholder Title</title><style>
+            html, body { margin: 0; padding: 0; background: #ff0000; }
+            .box { width: 32px; height: 32px; background: #ff0000; }
+            .ready { background: #00ff00; }
+            .banner { width: 32px; height: 32px; }
+        </style></head>
+        <body>
+            <div id="status" class="box"></div>
+            <div id="mount"></div>
+            <noscript><div style="width:64px;height:64px;background:#ffffff"></div></noscript>
+            <script>
+                document.title = "Live Scoreboard";
+                const status = document.getElementById("status");
+                status.classList.add("ready");
+
+                // Dynamically create a styled element and inject a <style> rule
+                const styleTag = document.createElement("style");
+                styleTag.textContent = ".injected-blue { background: #0000ff; }";
+                document.head.appendChild(styleTag);
+
+                const mount = document.querySelector("#mount");
+                const card = document.createElement("div");
+                card.className = "banner injected-blue";
+                card.dataset.team = "home";
+                mount.appendChild(card);
+
+                // Deterministic Math.random + Date.now + JSON round-trip
+                const r1 = Math.random();
+                const payload = JSON.parse('{"accent":"#ffff00"}');
+                const badge = document.createElement("div");
+                badge.style.width = "32px";
+                badge.style.height = "32px";
+                badge.style.backgroundColor = payload.accent;
+                badge.setAttribute("data-rand", r1.toFixed(6));
+                document.body.appendChild(badge);
+                console.log("rendered", card.dataset.team, r1.toFixed(6));
+            </script>
+        </body></html>"##,
+    )
+    .unwrap();
+    let url = page.to_str().unwrap();
+
+    // 1. Default render executes JavaScript and draws the script-mutated DOM.
+    let req = WebPageRequest {
+        url: url.into(),
+        width: 64,
+        height: 96,
+        transparent: false,
+        ..Default::default()
+    };
+    let rendered = web_page::render(&req).expect("script-driven page renders");
+    assert_eq!(rendered.document.title, "Live Scoreboard");
+    assert_eq!(rendered.document.scripts, 1);
+    assert_eq!(rendered.document.scripts_executed, 1);
+    assert!(
+        rendered.document.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        rendered.document.script_errors
+    );
+    assert_eq!(rendered.document.console_logs.len(), 1);
+    // y=0..32: #status gained .ready -> green (BGRA: 0, 255, 0, 255)
+    assert_eq!(rendered.pixel(16, 16), [0, 255, 0, 255]);
+    // y=32..64: dynamically created card styled by dynamically injected <style> -> blue (255, 0, 0, 255)
+    assert_eq!(rendered.pixel(16, 48), [255, 0, 0, 255]);
+    // y=64..96: dynamically created badge styled via element.style.backgroundColor -> yellow (0, 255, 255, 255)
+    assert_eq!(rendered.pixel(16, 80), [0, 255, 255, 255]);
+    // x=48: untouched body canvas stays red (0, 0, 255, 255) (proving <noscript> did not render!)
+    assert_eq!(rendered.pixel(48, 16), [0, 0, 255, 255]);
+
+    // 2. Deterministic output: repeated render produces byte-for-byte identical pixels & logs.
+    let rendered_again = web_page::render(&req).expect("second render succeeds");
+    assert_eq!(rendered.bgra, rendered_again.bgra);
+    assert_eq!(rendered.document.console_logs, rendered_again.document.console_logs);
+
+    // 3. Disabling javascript preserves static rendering cleanly.
+    let static_req = WebPageRequest {
+        javascript: false,
+        ..req
+    };
+    let static_page = web_page::render(&static_req).expect("static-only render succeeds");
+    assert_eq!(static_page.document.title, "Placeholder Title");
+    assert_eq!(static_page.document.scripts, 1);
+    assert_eq!(static_page.document.scripts_executed, 0);
+    // #status stayed red without JS
+    assert_eq!(static_page.pixel(16, 16), [0, 0, 255, 255]);
+    assert!(
+        static_page
+            .warnings
+            .iter()
+            .any(|w| w.contains("javascript execution is disabled")),
+        "{:?}",
+        static_page.warnings
+    );
+}
+
+#[test]
+fn javascript_external_scripts_fetch_and_local_directory_isolation() {
+    let root = scratch_dir("js-external-isolation");
+    let site = root.join("site");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(
+        site.join("config.json"),
+        r##"{"bg":"#00cc88","label":"ON AIR"}"##,
+    )
+    .unwrap();
+    std::fs::write(
+        site.join("app.js"),
+        r##"
+        document.addEventListener("DOMContentLoaded", () => {
+            fetch("config.json")
+                .then(r => r.json())
+                .then(cfg => {
+                    const el = document.getElementById("panel");
+                    el.style.backgroundColor = cfg.bg;
+                    el.textContent = cfg.label;
+                });
+        });
+        "##,
+    )
+    .unwrap();
+    std::fs::write(
+        outside.join("escape.js"),
+        "document.body.style.backgroundColor = '#ff00ff';",
+    )
+    .unwrap();
+    std::fs::write(outside.join("secret.json"), r#"{"secret":true}"#).unwrap();
+
+    let page = site.join("overlay.html");
+    std::fs::write(
+        &page,
+        r##"<!DOCTYPE html><html><head>
+            <style>html, body { margin: 0; background: #101010; } #panel { width: 48px; height: 48px; background: #ff0000; }</style>
+            <script src="app.js" defer></script>
+            <script src="../outside/escape.js"></script>
+        </head><body>
+            <div id="panel"></div>
+            <script>
+                fetch("../outside/secret.json").catch(() => {});
+            </script>
+        </body></html>"##,
+    )
+    .unwrap();
+
+    let rendered = web_page::render(&WebPageRequest {
+        url: page.to_str().unwrap().into(),
+        width: 64,
+        height: 64,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("external script + fetch page renders");
+
+    // In-directory app.js + config.json ran and turned #panel to #00cc88 (BGRA: 0x88, 0xcc, 0x00, 0xff)
+    assert_eq!(rendered.pixel(24, 24), [0x88, 0xcc, 0x00, 0xff]);
+    // Outside escape.js was blocked so body stayed #101010 (not #ff00ff)
+    assert_eq!(rendered.pixel(58, 58), [0x10, 0x10, 0x10, 0xff]);
+    assert!(
+        rendered
+            .document
+            .script_errors
+            .iter()
+            .any(|e| e.contains("escape.js") && e.contains("Blocked")),
+        "outside script must be blocked: {:?}",
+        rendered.document.script_errors
+    );
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .any(|w| w.contains("secret.json") && w.contains("Blocked")),
+        "outside fetch must be blocked: {:?}",
+        rendered.warnings
+    );
+}
+
+#[test]
+fn javascript_canvas_2d_and_deterministic_timers_render_dynamic_graphics() {
+    let dir = scratch_dir("js-canvas-timers");
+    let page = dir.join("animated.html");
+    std::fs::write(
+        &page,
+        r##"<!DOCTYPE html><html><body style="margin:0;background:#000000">
+            <canvas id="c" width="64" height="64"></canvas>
+            <div id="phase" style="width:64px;height:32px;background:#ff0000"></div>
+            <script>
+                const canvas = document.getElementById("c");
+                const ctx = canvas.getContext("2d");
+                ctx.fillStyle = "#0000ff";
+                ctx.fillRect(0, 0, 64, 64);
+                ctx.fillStyle = "#00ff00";
+                ctx.fillRect(16, 16, 32, 32);
+
+                const phase = document.getElementById("phase");
+                setTimeout(() => {
+                    phase.style.backgroundColor = "#ffff00";
+                }, 0);
+                setTimeout(() => {
+                    phase.style.backgroundColor = "#00ffff";
+                    ctx.fillStyle = "#ff00ff";
+                    ctx.fillRect(0, 0, 16, 16);
+                }, 250);
+            </script>
+        </body></html>"##,
+    )
+    .unwrap();
+    let url = page.to_str().unwrap();
+
+    // At js_time_advance_ms = 0: canvas has blue background + green inner square; 0ms timeout turned #phase yellow.
+    let t0 = web_page::render(&WebPageRequest {
+        url: url.into(),
+        width: 64,
+        height: 96,
+        transparent: false,
+        js_time_advance_ms: 0,
+        ..Default::default()
+    })
+    .expect("t=0 render succeeds");
+    assert_eq!(t0.pixel(4, 4), [255, 0, 0, 255]); // blue canvas corner
+    assert_eq!(t0.pixel(32, 32), [0, 255, 0, 255]); // green canvas center
+    assert_eq!(t0.pixel(32, 80), [0, 255, 255, 255]); // yellow #phase from 0ms timer
+
+    // At js_time_advance_ms = 300: 250ms timeout fires, turning corner magenta and #phase cyan.
+    let t300 = web_page::render(&WebPageRequest {
+        url: url.into(),
+        width: 64,
+        height: 96,
+        transparent: false,
+        js_time_advance_ms: 300,
+        ..Default::default()
+    })
+    .expect("t=300 render succeeds");
+    assert_eq!(t300.pixel(4, 4), [255, 0, 255, 255]); // magenta top-left rect painted at 250ms
+    assert_eq!(t300.pixel(32, 80), [255, 255, 0, 255]); // cyan #phase at 250ms
+}
+
+#[test]
+fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
+    let dir = scratch_dir("js-e2e-wiring");
+    let page = dir.join("dynamic.html");
+    std::fs::write(
+        &page,
+        r##"<!DOCTYPE html><html><body style="margin:0;background:#ff0000">
+            <div id="tile" style="width:32px;height:32px;background:#ff0000"></div>
+            <script>
+                document.getElementById("tile").style.backgroundColor = "#00ff00";
+            </script>
+        </body></html>"##,
+    )
+    .unwrap();
+    let loop_page = dir.join("runaway.html");
+    std::fs::write(
+        &loop_page,
+        r##"<!DOCTYPE html><html><body style="margin:0;background:#0000ff">
+            <script>let n = 0; while (true) { n++; }</script>
+        </body></html>"##,
+    )
+    .unwrap();
+    let url = page.to_str().unwrap();
+    let loop_url = loop_page.to_str().unwrap();
+
+    // 1. Settings registry registers all JavaScript controls without artificial caps.
+    let mut registry = SettingsRegistry::new();
+    let js_desc = registry
+        .descriptor("web_page.javascript")
+        .expect("web_page.javascript registered");
+    assert!(js_desc.reader_count > 0);
+    for key in [
+        "web_page.max_js_ops",
+        "web_page.js_timeout_ms",
+        "web_page.js_time_advance_ms",
+    ] {
+        let desc = registry
+            .descriptor(key)
+            .unwrap_or_else(|| panic!("missing setting {key}"));
+        assert!(desc.reader_count > 0);
+        assert!(!matches!(
+            desc.upper_bound,
+            disc_library::settings_registry::UpperBound::Artificial { .. }
+        ));
+        registry
+            .set_user(key, SettingValue::Int(5_000_000))
+            .unwrap();
+    }
+    assert!(registry.audit().is_empty(), "{:?}", registry.audit());
+
+    // 2. operations.dzv3 exposes all JavaScript fields.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let fields: Vec<&str> = ops_doc["controls"]["web_page"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for field in [
+        "javascript:bool",
+        "max_js_ops:uint",
+        "js_timeout_ms:uint",
+        "js_time_advance_ms:uint",
+    ] {
+        assert!(fields.contains(&field), "operations.dzv3 missing {field}");
+    }
+
+    // 3. CLI and --serve RPC/MCP draw identical PPM pixmaps for the script-driven page,
+    //    respect max_js_ops on runaway scripts without crashing, and lift caps in YOLO mode.
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+
+    let cli_ppm = dir.join("cli-js.ppm");
+    let cli_run = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 32,
+                "height": 32,
+                "transparent": false,
+                "output": cli_ppm.to_str().unwrap()
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        cli_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_run.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_run.stdout).unwrap();
+    assert_eq!(cli_json["scripts"], 1);
+    assert_eq!(cli_json["scripts_executed"], 1);
+    let cli_bytes = std::fs::read(&cli_ppm).unwrap();
+    // Pixel (16, 16) in P6 RGB must be green [0, 255, 0]
+    let p6_body = &cli_bytes[13..];
+    let off = (16 * 32 + 16) * 3;
+    assert_eq!(&p6_body[off..off + 3], &[0, 255, 0]);
+
+    // Runaway script terminates cleanly under small max_js_ops and keeps static blue background.
+    let loop_run = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "inspect",
+                "url": loop_url,
+                "width": 16,
+                "height": 16,
+                "max_js_ops": 500
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        loop_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loop_run.stderr)
+    );
+    let loop_json: Value = serde_json::from_slice(&loop_run.stdout).unwrap();
+    assert!(
+        loop_json["script_errors"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e.as_str().is_some_and(|s| s.contains("operation limit")))),
+        "expected operation limit error: {loop_json}"
+    );
+
+    // Served RPC/MCP agrees byte-for-byte with CLI and lifts JS limits in YOLO mode.
+    let port = pick_port();
+    let server = Server::start(&home, port);
+    let rpc_ppm = dir.join("rpc-js.ppm");
+    let rpc_res = server.tool_call(
+        "web_page",
+        json!({
+            "action": "render",
+            "url": url,
+            "width": 32,
+            "height": 32,
+            "transparent": false,
+            "output": rpc_ppm.to_str().unwrap()
+        }),
+    );
+    assert_eq!(rpc_res["isError"], false, "{rpc_res}");
+    assert_eq!(rpc_res["structuredContent"]["scripts_executed"], 1);
+    assert_eq!(std::fs::read(&rpc_ppm).unwrap(), cli_bytes);
+
+    let set_ops = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_js_ops", "value": "12345"}}),
+    );
+    assert_eq!(set_ops["result"]["isError"], false, "{set_ops}");
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_js_ops"], 12345);
+
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_ops"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["js_timeout_ms"].is_null());
 
     drop(server);
 }
