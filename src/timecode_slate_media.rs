@@ -1330,7 +1330,7 @@ fn burn_video_attempt(
                         &decoded.y10,
                         &decoded.cb10,
                         &decoded.cr10,
-                        decoded.alpha10.as_deref(),
+                        decoded.alpha16.as_deref(),
                         decoded.width,
                         decoded.height,
                         output_depth,
@@ -1740,13 +1740,13 @@ fn yuv422_10_to_picture(
 /// Converts 10-bit YUV 4:4:4 planes into a 16-bit RGB picture using the
 /// active H.273 matrix and range with multicore row striping.
 ///
-/// A coded alpha plane, when the frame carries one, is scaled into the
-/// picture's own alpha buffer so the memory lease covers it.
+/// A coded lossless 16-bit alpha plane, when the frame carries one, is copied
+/// directly into the picture's own alpha buffer so the memory lease covers it.
 fn yuv444_10_to_picture(
     y: &[u16],
     cb: &[u16],
     cr: &[u16],
-    alpha10: Option<&[u16]>,
+    alpha16: Option<&[u16]>,
     width: usize,
     height: usize,
     output_depth: u8,
@@ -1763,7 +1763,7 @@ fn yuv444_10_to_picture(
     if y.len() < pixels || cb.len() < pixels || cr.len() < pixels {
         return Err("ProRes 4:4:4 picture planes are shorter than declared dimensions".into());
     }
-    if let Some(alpha) = alpha10 {
+    if let Some(alpha) = alpha16 {
         if alpha.len() < pixels {
             return Err("ProRes 4:4:4 alpha plane is shorter than declared dimensions".into());
         }
@@ -1784,7 +1784,7 @@ fn yuv444_10_to_picture(
 
     let w = u32::try_from(width).map_err(|_| "ProRes width exceeds 32 bits")?;
     let h = u32::try_from(height).map_err(|_| "ProRes height exceeds 32 bits")?;
-    let mut picture = Picture::allocate(w, h, output_depth, alpha10.is_some(), yolo)?;
+    let mut picture = Picture::allocate(w, h, output_depth, alpha16.is_some(), yolo)?;
     let convert_rows = |start_row: usize, rgb_band: &mut [u16]| {
         let encode = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
         let row_stride = width * 3;
@@ -1819,8 +1819,8 @@ fn yuv444_10_to_picture(
     } else {
         convert_rows(0, &mut picture.rgb);
     }
-    if let (Some(dst), Some(src)) = (picture.alpha.as_mut(), alpha10) {
-        prores::alpha10_to_16bit_into(dst, src);
+    if let (Some(dst), Some(src)) = (picture.alpha.as_mut(), alpha16) {
+        dst.copy_from_slice(&src[..pixels]);
     }
     picture.primaries = primaries;
     picture.transfer = transfer;
@@ -2202,8 +2202,7 @@ fn write_video_frame(
                 )?;
                 let sample = match picture.alpha.as_deref() {
                     Some(alpha16) => {
-                        let alpha10 = prores::alpha16_to_10bit(alpha16);
-                        enc.encode_yuv4444p10(&y10, &cb10, &cr10, &alpha10)?
+                        enc.encode_yuv4444_alpha16(&y10, &cb10, &cr10, alpha16)?
                     }
                     None => enc.encode_yuv444p10(&y10, &cb10, &cr10)?,
                 };

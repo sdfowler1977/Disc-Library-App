@@ -10,7 +10,8 @@
 
 use disc_library::{
     media_pipeline::prores::{
-        decode_prores_frame, decoded_to_rgba16, ProResProfile as UnifiedProfile,
+        decode_prores_frame, decoded_to_rgba16, first_slice_header_size,
+        ProResProfile as UnifiedProfile,
     },
     mezzanine_codecs::{
         decode_prores_frame_within_budget, encode_prores_rgba16, ProResProfile,
@@ -111,9 +112,15 @@ fn frame_chroma_format(frame: &[u8]) -> u8 {
     (frame[20] >> 6) & 0x03
 }
 
+/// The alpha channel type the frame header carries: `0` is none, `1` is
+/// lossless 8-bit, `2` is lossless 16-bit.
+fn frame_alpha_type(frame: &[u8]) -> u8 {
+    frame[25] & 0x0F
+}
+
 /// True when the frame header carries a coded alpha plane.
 fn frame_has_alpha(frame: &[u8]) -> bool {
-    matches!(frame[25] & 0x0F, 1 | 2)
+    matches!(frame_alpha_type(frame), 1 | 2)
 }
 
 /// The first coded ProRes frame in a container, ready for the decoder.
@@ -205,9 +212,15 @@ fn prores_4444_codes_full_width_chroma_and_a_coded_alpha_plane() {
         3,
         "a ProRes 4444 frame header must carry the 4:4:4 chroma format code"
     );
-    assert!(
-        frame_has_alpha(&frame),
-        "a ProRes 4444:4 frame header must flag its coded alpha plane"
+    assert_eq!(
+        frame_alpha_type(&frame),
+        2,
+        "a ProRes 4444:4 frame header must signal 16-bit lossless alpha (alpha_channel_type = 2)"
+    );
+    assert_eq!(
+        first_slice_header_size(&frame),
+        Some(8),
+        "a ProRes 4444:4 slice header with alpha must be 8 bytes per SMPTE RDD 36"
     );
 
     let decoded = decode_prores_frame_within_budget(&frame, 64 << 20)
@@ -223,9 +236,9 @@ fn prores_4444_codes_full_width_chroma_and_a_coded_alpha_plane() {
         "the 4:4:4:4 round trip must hold every colour sample within 1024 of 65535 (got {rgb_error})"
     );
     let alpha_error = alpha_max_error(&rgba, &decoded.rgba16);
-    assert!(
-        alpha_error <= 512,
-        "the 4:4:4:4 round trip must hold every alpha sample within 512 of 65535 (got {alpha_error})"
+    assert_eq!(
+        alpha_error, 0,
+        "the 4:4:4:4 round trip must preserve 16-bit alpha losslessly (got max error {alpha_error})"
     );
     let fidelity = rgb_psnr(&rgba, &decoded.rgba16);
     assert!(
@@ -278,6 +291,11 @@ fn prores_4444_keeps_the_chroma_detail_that_422_averages_away() {
         1,
     )
     .expect("ProRes 4444 encode");
+    assert_eq!(
+        first_slice_header_size(&four44),
+        Some(6),
+        "a ProRes 4444 frame without alpha must use a 6-byte slice header per SMPTE RDD 36"
+    );
     let decoded44 = decode_prores_frame_within_budget(&four44, 64 << 20).expect("4444 decode");
     let (red44, blue44) = saturated(&decoded44.rgba16);
     assert_eq!(
@@ -334,7 +352,8 @@ fn prores_4444_xq_codes_finer_than_4444_and_round_trips_the_same_picture() {
     .expect("ProRes 4444 XQ encode");
 
     assert_eq!(frame_chroma_format(&xq), 3);
-    assert!(frame_has_alpha(&xq));
+    assert_eq!(frame_alpha_type(&xq), 2);
+    assert_eq!(first_slice_header_size(&xq), Some(8));
     assert!(
         xq.len() >= plain.len(),
         "the finer 4444 XQ quantization scale must not code a smaller frame than 4444 ({} vs {})",
@@ -344,13 +363,20 @@ fn prores_4444_xq_codes_finer_than_4444_and_round_trips_the_same_picture() {
 
     let decoded = decode_prores_frame_within_budget(&xq, 64 << 20).expect("ProRes 4444 XQ decode");
     assert!(decoded.has_alpha);
-    let xq_fidelity = rgb_psnr(&rgba, &decoded.rgba16);
-    let plain_fidelity = rgb_psnr(
-        &rgba,
-        &decode_prores_frame_within_budget(&plain, 64 << 20)
-            .expect("ProRes 4444 decode")
-            .rgba16,
+    assert_eq!(
+        alpha_max_error(&rgba, &decoded.rgba16),
+        0,
+        "ProRes 4444 XQ must preserve 16-bit alpha losslessly"
     );
+    let decoded_plain = decode_prores_frame_within_budget(&plain, 64 << 20)
+        .expect("ProRes 4444 decode");
+    assert_eq!(
+        alpha_max_error(&rgba, &decoded_plain.rgba16),
+        0,
+        "ProRes 4444 must preserve 16-bit alpha losslessly"
+    );
+    let xq_fidelity = rgb_psnr(&rgba, &decoded.rgba16);
+    let plain_fidelity = rgb_psnr(&rgba, &decoded_plain.rgba16);
     assert!(
         xq_fidelity >= plain_fidelity,
         "the 4444 XQ profile must not decode less faithfully than 4444 ({xq_fidelity} dB vs {plain_fidelity} dB)"
@@ -547,6 +573,59 @@ fn the_burn_in_operation_writes_a_4444_mov_that_decodes_back_against_the_source(
         assert!(
             worst <= 1024,
             "{codec}: the decoded .mov must hold the source picture (got {worst} of 65535)"
+        );
+    }
+}
+
+#[test]
+fn prores_4444_and_4444_xq_preserve_full_16_bit_alpha_precision_without_10_bit_truncation() {
+    // Include adjacent 16-bit alpha values (differing by 1 LSB) and every
+    // SMPTE RDD 36 Table 14 differential boundary (-65, -64, -1, 0, +1, +64, +65).
+    // Any encoder that narrows alpha to 10 bits or applies lossy DCT fails immediately.
+    let (width, height) = (80usize, 34usize);
+    let critical_levels: [u16; 16] = [
+        0, 1, 2, 3, 63, 64, 65, 66, 32_767, 32_768, 32_769, 65_470, 65_471, 65_472, 65_534, 65_535,
+    ];
+    let mut rgba = vec![0u16; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            rgba[at] = ((x * 700) & 0xFFFF) as u16;
+            rgba[at + 1] = ((y * 1500) & 0xFFFF) as u16;
+            rgba[at + 2] = (((x + y) * 500) & 0xFFFF) as u16;
+            rgba[at + 3] = if y == 0 {
+                critical_levels[x % critical_levels.len()]
+            } else if y == 1 {
+                // Single-LSB monotonic ramp: 0, 1, 2, ..., 79.
+                x as u16
+            } else if y < 16 {
+                // Constant runs testing RLE.
+                if x < 40 { 65_535 } else { 0 }
+            } else {
+                ((x as u32 * 733 + y as u32 * 1997) & 0xFFFF) as u16
+            };
+        }
+    }
+
+    for profile in [ProResProfile::Yuv4444, ProResProfile::Yuv4444Xq] {
+        let frame = encode_prores_rgba16(&rgba, width, height, true, profile, 1, 1, 1)
+            .unwrap_or_else(|e| panic!("{profile:?} encode failed: {e}"));
+        assert_eq!(frame[11], 1, "{profile:?}: bitstream_version must be 1");
+        assert_eq!(frame_chroma_format(&frame), 3, "{profile:?}: chroma_format must be 3");
+        assert_eq!(frame_alpha_type(&frame), 2, "{profile:?}: alpha_channel_type must be 2");
+        assert_eq!(
+            first_slice_header_size(&frame),
+            Some(8),
+            "{profile:?}: slice header with alpha must be 8 bytes"
+        );
+
+        let decoded = decode_prores_frame_within_budget(&frame, 64 << 20)
+            .unwrap_or_else(|e| panic!("{profile:?} decode failed: {e}"));
+        assert!(decoded.has_alpha);
+        assert_eq!(
+            alpha_max_error(&rgba, &decoded.rgba16),
+            0,
+            "{profile:?}: every 16-bit alpha sample must survive bit-for-bit"
         );
     }
 }

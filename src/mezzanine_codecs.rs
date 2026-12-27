@@ -534,19 +534,22 @@ fn encode_prores_plane_blocks(blocks: &[[i32; 64]], scan: &[usize; 64]) -> Vec<u
         return Vec::new();
     }
 
-    // 1. DC coefficients across all blocks in the slice (differential coding).
+    // 1. DC coefficients across all blocks in the slice (SMPTE RDD 36 §7.1.1.3 / Table 9).
     let first_dc = blocks[0][0];
     prores_put_codeword(&mut bw, 0xB8, signed_to_unsigned_prores(first_dc));
     let mut prev_dc = first_dc;
-    let mut prev_diff: i32 = 3;
+    let mut prev_code: u32 = 5;
+    let mut sign: i32 = 0;
     for blk in &blocks[1..] {
         let dc = blk[0];
         let diff = dc - prev_dc;
-        let cb = PRORES_DC_CODEBOOK[prev_diff.unsigned_abs().min(6) as usize];
-        // SMPTE RDD 36 §7.1.1.3 sign-predicted differential DC coding.
-        let mapped = if prev_diff < 0 { -diff } else { diff };
-        prores_put_codeword(&mut bw, cb, signed_to_unsigned_prores(mapped));
-        prev_diff = diff;
+        let new_sign = if diff < 0 { -1 } else { 0 };
+        let mapped = if sign < 0 { -diff } else { diff };
+        let code = signed_to_unsigned_prores(mapped);
+        let cb = PRORES_DC_CODEBOOK[(prev_code as usize).min(PRORES_DC_CODEBOOK.len() - 1)];
+        prores_put_codeword(&mut bw, cb, code);
+        prev_code = code;
+        sign = new_sign;
         prev_dc = dc;
     }
 
@@ -588,21 +591,26 @@ fn decode_prores_plane_blocks(
     }
     let mut br = BitReader::new(data);
 
-    // 1. Decode DC coefficients.
+    // 1. Decode DC coefficients (SMPTE RDD 36 §7.1.1.3 / Table 9).
     let first_u = prores_get_codeword(&mut br, 0xB8)?;
     let mut prev_dc = unsigned_to_signed_prores(first_u);
     blocks[0][0] = prev_dc;
-    let mut prev_diff: i32 = 3;
+    let mut code: u32 = 5;
+    let mut sign: i32 = 0;
     for blk in &mut blocks[1..] {
-        let cb = PRORES_DC_CODEBOOK[prev_diff.unsigned_abs().min(6) as usize];
-        let u = prores_get_codeword(&mut br, cb)?;
-        let mut diff = unsigned_to_signed_prores(u);
-        if prev_diff < 0 {
-            diff = -diff;
+        let cb = PRORES_DC_CODEBOOK[(code as usize).min(PRORES_DC_CODEBOOK.len() - 1)];
+        code = prores_get_codeword(&mut br, cb)?;
+        if code != 0 {
+            if (code & 1) != 0 {
+                sign ^= -1;
+            }
+        } else {
+            sign = 0;
         }
+        let mag = ((code + 1) >> 1) as i32;
+        let diff = (mag ^ sign) - sign;
         prev_dc += diff;
         blk[0] = prev_dc;
-        prev_diff = diff;
     }
 
     // 2. Decode AC coefficients interleaved across blocks.
@@ -900,7 +908,8 @@ fn encode_prores_planes_10bit(
                     y_blocks.push(quant_block(&blk));
                 }
                 if is_444 {
-                    for (bx, by) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
+                    // SMPTE RDD 36 Figure 8 column-major 4:4:4 chroma order (TL, BL, TR, BR).
+                    for (bx, by) in [(0usize, 0usize), (0, 8), (8, 0), (8, 8)] {
                         let mut ublk = [0.0f64; 64];
                         let mut vblk = [0.0f64; 64];
                         for r in 0..8 {
@@ -937,15 +946,17 @@ fn encode_prores_planes_10bit(
             let u_bytes = encode_prores_plane_blocks(&u_blocks, &PRORES_PROGRESSIVE_SCAN);
             let v_bytes = encode_prores_plane_blocks(&v_blocks, &PRORES_PROGRESSIVE_SCAN);
             let alpha_bytes = if let Some(a16) = alpha16 {
-                let mut raw = Vec::with_capacity(sw * 16 * 16 * 2);
+                let slice_w = sw * 16;
+                let mut slice_alpha = vec![0u16; slice_w * 16];
                 for r in 0..16 {
                     let ry = (py0 + r).min(height - 1);
-                    for c in 0..(sw * 16) {
+                    let row_off = r * slice_w;
+                    for c in 0..slice_w {
                         let rx = (mx0 * 16 + c).min(width - 1);
-                        raw.extend_from_slice(&a16[ry * width + rx].to_be_bytes());
+                        slice_alpha[row_off + c] = a16[ry * width + rx];
                     }
                 }
-                raw
+                crate::media_pipeline::prores::encode_alpha_plane(&slice_alpha, 16)?
             } else {
                 Vec::new()
             };
@@ -984,7 +995,7 @@ fn encode_prores_planes_10bit(
     out.extend_from_slice(b"icpf");
     out.extend_from_slice(&frame_hdr_size.to_be_bytes());
     out.extend_from_slice(&(if is_444 { 1u16 } else { 0u16 }).to_be_bytes());
-    out.extend_from_slice(b"disc");
+    out.extend_from_slice(b"    ");
     out.extend_from_slice(&(width as u16).to_be_bytes());
     out.extend_from_slice(&(height as u16).to_be_bytes());
     let chroma_code: u8 = if is_444 { 3 } else { 2 };
@@ -1148,7 +1159,7 @@ fn decode_prores_4444_unified(
         height: height as u32,
         rgba16,
         bit_depth: 12,
-        has_alpha: decoded.alpha10.is_some(),
+        has_alpha: decoded.alpha16.is_some(),
         codec: "prores_4444".to_owned(),
         primaries: if primaries == 0 { 1 } else { primaries },
         transfer: if transfer == 0 { 1 } else { transfer },
@@ -1193,25 +1204,20 @@ pub fn decode_prores_frame_within_budget(
     let alpha_type = hdr[17] & 0x0F;
     let flags = hdr[19];
 
-    // Two layouts code a 4:4:4 frame. The unified SMPTE RDD 36 codec writes an
-    // 8-byte slice header for 4:4:4 and a 10-byte header for 4:4:4:4, while the
-    // earlier mezzanine writer wrote a 6-byte header and an 8-byte header
-    // carrying a raw 16-bit alpha payload. The slice header size names the
-    // layout, so a frame is only ever opened by the reader that wrote it.
-    if is_444 {
-        let unified_header = if alpha_type == 1 || alpha_type == 2 { 10 } else { 8 };
-        let layout = crate::media_pipeline::prores::first_slice_header_size(bytes);
-        if layout.is_none() || layout == Some(unified_header) {
-            return decode_prores_4444_unified(
-                bytes,
-                width,
-                height,
-                primaries,
-                transfer,
-                matrix,
-                resident_bytes,
-            );
-        }
+    // Progressive 4:4:4 and 4:4:4:4 frames with even dimensions are decoded by
+    // the unified SMPTE RDD 36 codec, which enforces the R16 memory budget
+    // before allocating planes and decodes standard 6/8-byte slice headers and
+    // SMPTE RDD 36 Section 7.2 lossless 8-bit/16-bit alpha.
+    if is_444 && !interlaced && width >= 2 && height >= 2 && width % 2 == 0 && height % 2 == 0 {
+        return decode_prores_4444_unified(
+            bytes,
+            width,
+            height,
+            primaries,
+            transfer,
+            matrix,
+            resident_bytes,
+        );
     }
 
     let mut qmat_luma = [4u8; 64];
@@ -1401,7 +1407,8 @@ pub fn decode_prores_frame_within_budget(
                     }
                 }
                 if is_444 {
-                    for (bi, (bx, by)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
+                    // SMPTE RDD 36 Figure 8 column-major 4:4:4 chroma order (TL, BL, TR, BR).
+                    for (bi, (bx, by)) in [(0usize, 0usize), (0, 8), (8, 0), (8, 8)]
                         .iter()
                         .enumerate()
                     {
@@ -1446,19 +1453,30 @@ pub fn decode_prores_frame_within_budget(
             if let Some(ref mut a_plane) = alpha16 {
                 if a_off < slice.len() {
                     let a_data = &slice[a_off..];
-                    let expected_16 = sw * 16 * 16 * 2;
-                    if alpha_type == 2 && a_data.len() == expected_16 {
-                        let mut idx = 0usize;
-                        for r in 0..16 {
-                            let ry = py0 + r;
-                            for c in 0..(sw * 16) {
-                                let rx = mx0 * 16 + c;
-                                let val = u16::from_be_bytes([a_data[idx], a_data[idx + 1]]);
-                                idx += 2;
-                                if ry < height && rx < width {
-                                    a_plane[ry * width + rx] = val;
-                                }
+                    let abits = if alpha_type == 1 { 8 } else { 16 };
+                    let slice_w = sw * 16;
+                    let decoded_alpha = crate::media_pipeline::prores::decode_alpha_plane(
+                        a_data,
+                        slice_w * 16,
+                        abits,
+                    )?;
+                    for r in 0..16 {
+                        let ry = py0 + r;
+                        if ry >= height {
+                            break;
+                        }
+                        let src_row = r * slice_w;
+                        for c in 0..slice_w {
+                            let rx = mx0 * 16 + c;
+                            if rx >= width {
+                                break;
                             }
+                            let raw = decoded_alpha[src_row + c];
+                            a_plane[ry * width + rx] = if abits == 8 {
+                                (raw << 8) | raw
+                            } else {
+                                raw
+                            };
                         }
                     }
                 }
@@ -2274,24 +2292,18 @@ mod tests {
             encode_prores_rgba16(&rgba16, w, h, true, ProResProfile::Yuv4444, 1, 1, 1).unwrap();
         let dec_4444 = decode_prores_frame(&encoded_4444).unwrap();
         assert!(dec_4444.has_alpha);
-        // The alpha plane is a coded 10-bit plane, so every sample comes
-        // back within a few alpha codes of the source.
-        let alpha_at = |x: usize| i32::from(dec_4444.rgba16[x * 4 + 3]);
-        assert!(
-            (alpha_at(0) - 0).abs() <= 512,
-            "the uncovered column must stay near zero (got {})",
-            alpha_at(0)
-        );
-        assert!(
-            (alpha_at(10) - 32_768).abs() <= 512,
-            "the half-covered column must stay near half scale (got {})",
-            alpha_at(10)
-        );
-        assert!(
-            (alpha_at(20) - 65_535).abs() <= 512,
-            "the covered column must stay near full scale (got {})",
-            alpha_at(20)
-        );
+        // The alpha plane is SMPTE RDD 36 lossless 16-bit alpha, so every
+        // pixel must survive bit-for-bit.
+        assert_eq!(dec_4444.rgba16[0 * 4 + 3], 0);
+        assert_eq!(dec_4444.rgba16[10 * 4 + 3], 32_768);
+        assert_eq!(dec_4444.rgba16[20 * 4 + 3], 65_535);
+        for i in 0..(w * h) {
+            assert_eq!(
+                dec_4444.rgba16[i * 4 + 3],
+                rgba16[i * 4 + 3],
+                "pixel {i} alpha must round-trip losslessly at 16 bits"
+            );
+        }
     }
 
     #[test]
