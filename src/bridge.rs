@@ -6422,6 +6422,13 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 // declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "timecode_slate" {
+                // The timecode tool is strict on the wire the same way: the
+                // shipped DZV3 widget injects its typed field properties into
+                // this schema and the engine refuses fields and actions it
+                // does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
