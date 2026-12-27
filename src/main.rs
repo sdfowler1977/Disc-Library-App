@@ -66,6 +66,7 @@ mod delivery_profiles;
 #[allow(dead_code)] mod codec_widgets;
 mod detail;
 mod detail_reconstruct;
+mod dlna;
 mod engine_cli;
 mod streaming_backend;
 mod disc;

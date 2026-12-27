@@ -4497,6 +4497,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "dlna"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -5067,6 +5068,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "network_delivery"
+                | "dlna"
                 | "memory_budget"
                 | "library_catalog"
                 | "output_projector"
@@ -5889,6 +5891,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "dlna"
             {
                 "status"
             } else if value == "dvd_remote" {

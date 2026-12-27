@@ -1222,6 +1222,15 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "dlna" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The media server action must be text")?,
+            };
+            crate::dlna::validate_request(action, fields)?;
+        }
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
@@ -4971,6 +4980,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
@@ -5692,6 +5702,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if matches!(
         name,
         "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "library_catalog"
             | "output_projector"
@@ -6456,6 +6467,15 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
                 }
             }
             crate::live_chapter_markers::operation(&x, live)
+        }
+        "dlna" => {
+            let action = x
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let fields = x.as_object().cloned().unwrap_or_default();
+            crate::dlna::validate_request(action, &fields)?;
+            crate::dlna::operation(&x)
         }
         _ => Err("Unknown operation".into()),
     };

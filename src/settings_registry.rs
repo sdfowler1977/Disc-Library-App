@@ -4187,6 +4187,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "dlna",
+        "Network media server for TVs and players (status, start, stop, discover, renderers, browse, search, send, control; renderer, source, object_id, filter, command, position, volume, timeout_ms, title)",
+        r#"{}"#,
+    ),
+    (
         "output_projector",
         "Fullscreen and windowed output projectors (targets, open, render_frame, configure, close, close_all, status; source, monitor, mode, style, x, y, width, height, output, source_path, badge, safe_guides)",
         r#"{}"#,
@@ -5807,6 +5812,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -5914,6 +5920,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("recording.")
         || key.starts_with("radio.")
         || key.starts_with("podcast.")
+        || key.starts_with("dlna.")
         || key == MODE_KEY
     {
         "broadcast_output"
@@ -5981,6 +5988,103 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// The name a media server answers to when nothing overrides it.
+pub const DLNA_DEFAULT_SERVER_NAME: &str = "Disc Library Media Server";
+/// The port the media HTTP listener binds.
+pub const DLNA_DEFAULT_HTTP_PORT: u16 = 8200;
+/// The port the discovery responder binds.
+pub const DLNA_DEFAULT_SSDP_PORT: u16 = 1900;
+/// The interval between discovery announcements, in seconds.
+pub const DLNA_DEFAULT_ADVERTISE_SECONDS: u64 = 60;
+/// The picture bitrate a conversion targets, in kilobits per second.
+pub const DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS: u32 = 8000;
+
+/// Shared defaults, units and ranges for the network media server.
+pub fn dlna_settings() -> Vec<SettingDescriptor> {
+    vec![
+        descriptor(
+            "dlna.server_name",
+            "Name the media server answers to",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(DLNA_DEFAULT_SERVER_NAME.into()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.http_port",
+            "Port the media is served from",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(DLNA_DEFAULT_HTTP_PORT as i64),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_port",
+            "Port discovery answers on",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(DLNA_DEFAULT_SSDP_PORT as i64),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.advertise_interval_seconds",
+            "Seconds between discovery announcements",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(DLNA_DEFAULT_ADVERTISE_SECONDS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.library_root",
+            "Folder the library is served from",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_enabled",
+            "Convert an item a player cannot carry",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_height",
+            "Converted picture height (zero keeps the source)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::PictureSizeOrKeep,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_bitrate_kbps",
+            "Converted picture bitrate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 
