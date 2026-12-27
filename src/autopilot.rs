@@ -4143,6 +4143,23 @@ struct VideoQualitySampleStats {
     source_frames_decoded: usize,
     output_frames_decoded: usize,
     max_retained_frames: usize,
+    source_bytes_read: u64,
+    output_bytes_read: u64,
+    source_file_bytes: u64,
+    output_file_bytes: u64,
+}
+
+/// Telemetry proving bounded incremental I/O and residency during audio quality sampling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AudioQualitySampleStats {
+    source_streaming: bool,
+    output_streaming: bool,
+    source_bytes_read: u64,
+    output_bytes_read: u64,
+    source_file_bytes: u64,
+    output_file_bytes: u64,
+    source_samples_retained: usize,
+    output_samples_retained: usize,
 }
 
 fn luma_from_precision_frame(frame: &crate::footage::PrecisionFrame) -> SampledLumaFrame {
@@ -4419,12 +4436,457 @@ fn open_streaming_video_reader(path: &Path) -> Option<crate::footage::PrecisionV
     reader.is_streaming().then_some(reader)
 }
 
-/// Extract at most `QUALITY_AUDIO_SAMPLES` mono samples from one audio file and
-/// immediately drop the decoded clip so source and output audio clips are never
-/// retained in memory simultaneously.
-fn read_bounded_mono_audio(path: &Path, max_samples: usize) -> Option<Vec<f32>> {
-    let clip = crate::footage::read(path).ok()?;
-    let audio = clip.audio.first()?;
+/// Stream a bounded MPEG-TS file in 64 KiB packet-aligned chunks to discover the
+/// MPEG-2 video PID and picture count without buffering the whole file.
+fn probe_ts_mpeg2_stream(path: &Path) -> Option<(usize, usize, u16, usize, u64)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut probe = [0u8; 192 * 6];
+    let n = file.read(&mut probe).ok()?;
+    let (packet_size, packet_prefix) = crate::media_pipeline::transport::packet_layout(&probe[..n])?;
+    let mut pmt_pid: Option<u16> = None;
+    let mut video_pid: Option<u16> = None;
+    let mut tables: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut pes_buf: Vec<u8> = Vec::new();
+    let mut tail = [0u8; 3];
+    let mut tail_len = 0usize;
+    let mut pictures = 0usize;
+    let mut bytes_read = 0u64;
+
+    let mut scan_video = |chunk: &[u8]| {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut win = Vec::with_capacity(tail_len + chunk.len());
+        win.extend_from_slice(&tail[..tail_len]);
+        win.extend_from_slice(chunk);
+        let mut i = 0usize;
+        while i + 4 <= win.len() {
+            if win[i] == 0x00 && win[i + 1] == 0x00 && win[i + 2] == 0x01 && win[i + 3] == 0x00 {
+                pictures += 1;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        tail_len = win.len().min(3);
+        tail[..tail_len].copy_from_slice(&win[win.len() - tail_len..]);
+    };
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut raw = vec![0u8; packet_size * 340];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let got = file.read(&mut raw).ok()?;
+        if got == 0 {
+            break;
+        }
+        bytes_read += got as u64;
+        carry.extend_from_slice(&raw[..got]);
+        let full = (carry.len() / packet_size) * packet_size;
+        for pkt in carry[..full].chunks_exact(packet_size) {
+            let p = &pkt[packet_prefix..packet_prefix + 188];
+            if p[0] != 0x47 || (p[1] & 0x80) != 0 {
+                continue;
+            }
+            let pid = (u16::from(p[1] & 0x1f) << 8) | u16::from(p[2]);
+            let start = (p[1] & 0x40) != 0;
+            let control = (p[3] >> 4) & 3;
+            if (control & 1) == 0 {
+                continue;
+            }
+            let off = if (control & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let Some(payload) = p.get(off..) else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            if pid == 0 && pmt_pid.is_none() {
+                let sec_buf = tables.entry(pid).or_default();
+                if start {
+                    let ptr = usize::from(payload[0]);
+                    if let Some(body) = payload.get(1 + ptr..) {
+                        sec_buf.clear();
+                        sec_buf.extend_from_slice(body);
+                    }
+                } else if !sec_buf.is_empty() {
+                    sec_buf.extend_from_slice(payload);
+                }
+                if sec_buf.len() >= 12 && sec_buf[0] == 0 {
+                    let len = (usize::from(sec_buf[1] & 15) << 8) | usize::from(sec_buf[2]);
+                    if sec_buf.len() >= 3 + len && len >= 9 {
+                        for entry in sec_buf[8..3 + len - 4].chunks_exact(4) {
+                            let prog = u16::from_be_bytes([entry[0], entry[1]]);
+                            if prog != 0 {
+                                pmt_pid = Some(
+                                    (u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if Some(pid) == pmt_pid && video_pid.is_none() {
+                let sec_buf = tables.entry(pid).or_default();
+                if start {
+                    let ptr = usize::from(payload[0]);
+                    if let Some(body) = payload.get(1 + ptr..) {
+                        sec_buf.clear();
+                        sec_buf.extend_from_slice(body);
+                    }
+                } else if !sec_buf.is_empty() {
+                    sec_buf.extend_from_slice(payload);
+                }
+                if sec_buf.len() >= 16 && sec_buf[0] == 2 {
+                    let len = (usize::from(sec_buf[1] & 15) << 8) | usize::from(sec_buf[2]);
+                    if sec_buf.len() >= 3 + len && len >= 13 {
+                        let end = 3 + len - 4;
+                        let info_len =
+                            (usize::from(sec_buf[10] & 15) << 8) | usize::from(sec_buf[11]);
+                        let mut pos = 12 + info_len;
+                        while pos + 5 <= end {
+                            let stype = sec_buf[pos];
+                            let spid = (u16::from(sec_buf[pos + 1] & 0x1f) << 8)
+                                | u16::from(sec_buf[pos + 2]);
+                            let dlen = (usize::from(sec_buf[pos + 3] & 0x0f) << 8)
+                                | usize::from(sec_buf[pos + 4]);
+                            if matches!(stype, 1 | 2) {
+                                video_pid = Some(spid);
+                                break;
+                            }
+                            pos = pos.saturating_add(5 + dlen);
+                        }
+                    }
+                }
+            } else if Some(pid) == video_pid {
+                if start {
+                    if !pes_buf.is_empty() {
+                        if pes_buf.len() >= 9 && pes_buf[..3] == [0, 0, 1] {
+                            let hdr_end = 9 + usize::from(pes_buf[8]);
+                            if let Some(es) = pes_buf.get(hdr_end..) {
+                                scan_video(es);
+                            }
+                        }
+                        pes_buf.clear();
+                    }
+                    pes_buf.extend_from_slice(payload);
+                } else if !pes_buf.is_empty() {
+                    pes_buf.extend_from_slice(payload);
+                }
+            }
+        }
+        carry.drain(..full);
+    }
+    if !pes_buf.is_empty() && pes_buf.len() >= 9 && pes_buf[..3] == [0, 0, 1] {
+        let hdr_end = 9 + usize::from(pes_buf[8]);
+        if let Some(es) = pes_buf.get(hdr_end..) {
+            scan_video(es);
+        }
+    }
+    let vpid = video_pid?;
+    (pictures > 0).then_some((packet_size, packet_prefix, vpid, pictures, bytes_read))
+}
+
+/// Stream an MPEG-TS MPEG-2 video PID in bounded chunks, decoding pictures on
+/// the fly and retaining ONLY the luma planes for `target_indices`.
+fn sample_ts_mpeg2_luma_streaming(
+    path: &Path,
+    packet_size: usize,
+    packet_prefix: usize,
+    video_pid: u16,
+    target_indices: &[usize],
+) -> R<(BTreeMap<usize, SampledLumaFrame>, usize, u64)> {
+    let wanted: BTreeSet<usize> = target_indices.iter().copied().collect();
+    let Some(&max_target) = wanted.iter().next_back() else {
+        return Ok((BTreeMap::new(), 0, 0));
+    };
+    let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+    let mut collected: BTreeMap<usize, SampledLumaFrame> = BTreeMap::new();
+    let mut frame_idx = 0usize;
+    let mut done = false;
+    let mut bytes_read = 0u64;
+
+    let mut drain_decoder = |dec: &mut crate::media_pipeline::mpeg2::Mpeg2Reader| -> R<bool> {
+        loop {
+            let pictures = dec.next_pictures()?;
+            if pictures.is_empty() {
+                break;
+            }
+            for pic in pictures {
+                if wanted.contains(&frame_idx) {
+                    let luma = pic.y.into_iter().map(f32::from).collect();
+                    collected.insert(
+                        frame_idx,
+                        SampledLumaFrame {
+                            width: pic.width,
+                            height: pic.height,
+                            luma,
+                        },
+                    );
+                }
+                frame_idx += 1;
+                if frame_idx > max_target {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = vec![0u8; packet_size * 340];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut pes_buf: Vec<u8> = Vec::new();
+    while !done {
+        let got = file.read(&mut raw).map_err(|e| e.to_string())?;
+        if got == 0 {
+            break;
+        }
+        bytes_read += got as u64;
+        carry.extend_from_slice(&raw[..got]);
+        let full = (carry.len() / packet_size) * packet_size;
+        for pkt in carry[..full].chunks_exact(packet_size) {
+            if done {
+                break;
+            }
+            let p = &pkt[packet_prefix..packet_prefix + 188];
+            if p[0] != 0x47 || (p[1] & 0x80) != 0 {
+                continue;
+            }
+            let pid = (u16::from(p[1] & 0x1f) << 8) | u16::from(p[2]);
+            if pid != video_pid {
+                continue;
+            }
+            let start = (p[1] & 0x40) != 0;
+            let control = (p[3] >> 4) & 3;
+            if (control & 1) == 0 {
+                continue;
+            }
+            let off = if (control & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let Some(payload) = p.get(off..) else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            if start {
+                if !pes_buf.is_empty() {
+                    if pes_buf.len() >= 9 && pes_buf[..3] == [0, 0, 1] {
+                        let hdr_end = 9 + usize::from(pes_buf[8]);
+                        if let Some(es) = pes_buf.get(hdr_end..) {
+                            decoder.push(es);
+                            done = drain_decoder(&mut decoder)?;
+                        }
+                    }
+                    pes_buf.clear();
+                }
+                pes_buf.extend_from_slice(payload);
+            } else if !pes_buf.is_empty() {
+                pes_buf.extend_from_slice(payload);
+            }
+        }
+        carry.drain(..full);
+    }
+    if !done && !pes_buf.is_empty() && pes_buf.len() >= 9 && pes_buf[..3] == [0, 0, 1] {
+        let hdr_end = 9 + usize::from(pes_buf[8]);
+        if let Some(es) = pes_buf.get(hdr_end..) {
+            decoder.push(es);
+            done = drain_decoder(&mut decoder)?;
+        }
+    }
+    if !done {
+        decoder.finish();
+        let _ = drain_decoder(&mut decoder)?;
+    }
+    Ok((collected, frame_idx, bytes_read))
+}
+
+/// Strictly bounded streaming video sampler. Never materializes a full clip:
+/// formats without a true indexed/chunk-streaming decoder return `None` so
+/// quality is reported truthfully as unmeasured.
+enum BoundedVideoSampler {
+    Indexed {
+        reader: crate::footage::PrecisionVideoReader,
+        total_frames: usize,
+    },
+    Dv {
+        file: fs::File,
+        frame_size: usize,
+        total_frames: usize,
+        frames_decoded: usize,
+        bytes_read: u64,
+    },
+    Mpeg2Stream {
+        path: PathBuf,
+        is_program_stream: bool,
+        total_frames: usize,
+    },
+    TransportMpeg2Stream {
+        path: PathBuf,
+        packet_size: usize,
+        packet_prefix: usize,
+        video_pid: u16,
+        total_frames: usize,
+    },
+}
+
+impl BoundedVideoSampler {
+    fn open(path: &Path) -> Option<Self> {
+        if let Some(reader) = open_streaming_video_reader(path) {
+            let total_frames = reader.header().frame_count;
+            return Some(Self::Indexed {
+                reader,
+                total_frames,
+            });
+        }
+        let kind = crate::media_pipeline::source::detect(path).ok()?;
+        match kind {
+            crate::media_pipeline::source::SourceKind::Legacy(
+                crate::media_pipeline::legacy::Legacy::Dv,
+            ) => {
+                let (_, _, frame_size, total_frames) =
+                    crate::legacy_footage::dv::probe_dv_stream(path).ok()?;
+                if total_frames == 0 {
+                    return None;
+                }
+                let file = fs::File::open(path).ok()?;
+                Some(Self::Dv {
+                    file,
+                    frame_size,
+                    total_frames,
+                    frames_decoded: 0,
+                    bytes_read: 80,
+                })
+            }
+            crate::media_pipeline::source::SourceKind::Mpeg2Elementary
+            | crate::media_pipeline::source::SourceKind::ProgramStream => {
+                let is_program_stream = matches!(
+                    kind,
+                    crate::media_pipeline::source::SourceKind::ProgramStream
+                );
+                let total_frames = count_mpeg2_pictures_streaming(path, is_program_stream).ok()?;
+                (total_frames > 0).then_some(Self::Mpeg2Stream {
+                    path: path.to_path_buf(),
+                    is_program_stream,
+                    total_frames,
+                })
+            }
+            crate::media_pipeline::source::SourceKind::TransportStream => {
+                let (packet_size, packet_prefix, video_pid, total_frames, _) =
+                    probe_ts_mpeg2_stream(path)?;
+                Some(Self::TransportMpeg2Stream {
+                    path: path.to_path_buf(),
+                    packet_size,
+                    packet_prefix,
+                    video_pid,
+                    total_frames,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn total_frames(&self) -> usize {
+        match self {
+            Self::Indexed { total_frames, .. }
+            | Self::Dv { total_frames, .. }
+            | Self::Mpeg2Stream { total_frames, .. }
+            | Self::TransportMpeg2Stream { total_frames, .. } => *total_frames,
+        }
+    }
+
+    fn is_random_access(&self) -> bool {
+        matches!(self, Self::Indexed { .. } | Self::Dv { .. })
+    }
+
+    fn load_single_luma(&mut self, index: usize) -> Option<SampledLumaFrame> {
+        match self {
+            Self::Indexed { reader, .. } => {
+                let pf = reader.load_frame(index).ok()?;
+                let luma = luma_from_precision_frame(&pf);
+                drop(pf);
+                reader.clear_cache();
+                Some(luma)
+            }
+            Self::Dv {
+                file,
+                frame_size,
+                frames_decoded,
+                bytes_read,
+                ..
+            } => {
+                let (w, h, rgb) =
+                    crate::legacy_footage::dv::decode_dv_frame_at(file, *frame_size, index).ok()?;
+                *frames_decoded += 1;
+                *bytes_read = bytes_read.saturating_add(*frame_size as u64);
+                Some(luma_from_rgb24(&rgb, w, h))
+            }
+            Self::Mpeg2Stream { .. } | Self::TransportMpeg2Stream { .. } => None,
+        }
+    }
+
+    fn sample_sequential_luma(
+        &self,
+        target_indices: &[usize],
+    ) -> Option<(BTreeMap<usize, SampledLumaFrame>, usize, u64)> {
+        match self {
+            Self::Mpeg2Stream {
+                path,
+                is_program_stream,
+                ..
+            } => {
+                let (map, decoded) =
+                    sample_mpeg2_luma_streaming(path, *is_program_stream, target_indices).ok()?;
+                let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                Some((map, decoded, file_len))
+            }
+            Self::TransportMpeg2Stream {
+                path,
+                packet_size,
+                packet_prefix,
+                video_pid,
+                ..
+            } => sample_ts_mpeg2_luma_streaming(
+                path,
+                *packet_size,
+                *packet_prefix,
+                *video_pid,
+                target_indices,
+            )
+            .ok(),
+            Self::Indexed { .. } | Self::Dv { .. } => None,
+        }
+    }
+
+    fn random_access_metrics(&self) -> (usize, u64) {
+        match self {
+            Self::Indexed { reader, .. } => (reader.frames_decoded(), reader.bytes_read()),
+            Self::Dv {
+                frames_decoded,
+                bytes_read,
+                ..
+            } => (*frames_decoded, *bytes_read),
+            Self::Mpeg2Stream { .. } | Self::TransportMpeg2Stream { .. } => (0, 0),
+        }
+    }
+}
+
+/// Extract at most `max_samples` mono samples from an audio file using ONLY
+/// bounded incremental decoders (WAV, FLAC, AIFF, Ogg Vorbis/Opus/FLAC, M4A/MP4,
+/// AC-3, ADTS). Never materializes a full clip; returns `None` when no bounded
+/// decoder is available.
+fn read_bounded_mono_audio(path: &Path, max_samples: usize) -> Option<(Vec<f32>, u64)> {
+    let (audio, bytes_read) = crate::footage::read_bounded_audio_prefix(path, max_samples)
+        .ok()
+        .flatten()?;
     let ch = audio.channels.max(1);
     let frame_count = (audio.samples.len() / ch).min(max_samples);
     if frame_count == 0 {
@@ -4438,7 +4900,105 @@ fn read_bounded_mono_audio(path: &Path, max_samples: usize) -> Option<Vec<f32>> 
     } else {
         mono.extend_from_slice(&audio.samples[..frame_count]);
     }
-    Some(mono)
+    Some((mono, bytes_read))
+}
+
+fn measure_audio_quality_with_stats(
+    source: &Path,
+    output: &Path,
+) -> (QualityMeasurement, AudioQualitySampleStats) {
+    let mut stats = AudioQualitySampleStats {
+        source_file_bytes: fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+        output_file_bytes: fs::metadata(output).map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
+
+    let Some((src_mono, src_bytes)) = read_bounded_mono_audio(source, QUALITY_AUDIO_SAMPLES) else {
+        return (
+            QualityMeasurement {
+                measured: false,
+                method: "audio_decode_unavailable",
+                reason: Some("bounded incremental audio decoding unavailable for fidelity comparison"),
+                psnr_db: None,
+                luma_mae: None,
+                audio_snr_db: None,
+                frames_compared: 0,
+                samples_compared: 0,
+                quality_delta: None,
+            },
+            stats,
+        );
+    };
+    stats.source_streaming = true;
+    stats.source_bytes_read = src_bytes;
+    stats.source_samples_retained = src_mono.len();
+
+    let Some((out_mono, out_bytes)) = read_bounded_mono_audio(output, QUALITY_AUDIO_SAMPLES) else {
+        return (
+            QualityMeasurement {
+                measured: false,
+                method: "audio_decode_unavailable",
+                reason: Some("bounded incremental audio decoding unavailable for fidelity comparison"),
+                psnr_db: None,
+                luma_mae: None,
+                audio_snr_db: None,
+                frames_compared: 0,
+                samples_compared: 0,
+                quality_delta: None,
+            },
+            stats,
+        );
+    };
+    stats.output_streaming = true;
+    stats.output_bytes_read = out_bytes;
+    stats.output_samples_retained = out_mono.len();
+
+    let n = src_mono.len().min(out_mono.len());
+    if n == 0 {
+        return (
+            QualityMeasurement {
+                measured: false,
+                method: "audio_decode_unavailable",
+                reason: Some("bounded incremental audio decoding unavailable for fidelity comparison"),
+                psnr_db: None,
+                luma_mae: None,
+                audio_snr_db: None,
+                frames_compared: 0,
+                samples_compared: 0,
+                quality_delta: None,
+            },
+            stats,
+        );
+    }
+    let mut sig_energy = 0.0f64;
+    let mut err_energy = 0.0f64;
+    for i in 0..n {
+        let s = f64::from(src_mono[i]);
+        let o = f64::from(out_mono[i]);
+        sig_energy += s * s;
+        let d = s - o;
+        err_energy += d * d;
+    }
+    let snr_db = if err_energy <= 1e-12 {
+        96.0
+    } else {
+        (10.0 * (sig_energy.max(1e-12) / err_energy).log10()).clamp(0.0, 96.0)
+    };
+    let delta = ((snr_db - 30.0) / 40.0).clamp(-1.0, 2.0);
+    (
+        QualityMeasurement {
+            measured: true,
+            method: "decoded_audio_snr",
+            reason: None,
+            psnr_db: None,
+            luma_mae: None,
+            audio_snr_db: Some((snr_db * 100.0).round() / 100.0),
+            frames_compared: 0,
+            samples_compared: n,
+            quality_delta: Some((delta * 1000.0).round() / 1000.0),
+        },
+        stats,
+    )
 }
 
 fn finalize_video_quality(
@@ -4452,7 +5012,7 @@ fn finalize_video_quality(
         return QualityMeasurement {
             measured: false,
             method: "video_decode_unavailable",
-            reason: Some("video decoding unavailable for fidelity comparison"),
+            reason: Some("bounded streaming video decoding unavailable for fidelity comparison"),
             psnr_db: None,
             luma_mae: None,
             audio_snr_db: None,
@@ -4486,47 +5046,61 @@ fn finalize_video_quality(
 }
 
 /// Sample and compare at most `QUALITY_SAMPLE_FRAMES` luma frames between
-/// `source` and `output` without retaining both full decoded videos in memory.
+/// `source` and `output` using strictly bounded streaming decoders only.
+/// Never materializes a full clip via `read_picture_only` or `footage::read`;
+/// when either side lacks a bounded streaming decoder, reports `measured: false`
+/// truthfully with zero retained frames.
 fn measure_video_quality_with_stats(
     source: &Path,
     output: &Path,
     verified: &VerifiedArtifact,
 ) -> (QualityMeasurement, VideoQualitySampleStats) {
-    let mut stats = VideoQualitySampleStats::default();
+    let mut stats = VideoQualitySampleStats {
+        source_file_bytes: fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+        output_file_bytes: fs::metadata(output).map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
     let mut mse_sum = 0.0f64;
     let mut mae_sum = 0.0f64;
     let mut pixel_count = 0usize;
     let mut compared = 0usize;
 
-    // 1. Streaming indexed output reader (covers 100% of Autopilot MP4/MOV/MKV outputs).
-    if let Some(mut out_reader) = open_streaming_video_reader(output) {
-        stats.output_streaming = true;
-        let out_total = out_reader.header().frame_count;
-        stats.output_total_frames = out_total;
-        let out_indices = sample_frame_indices(out_total, QUALITY_SAMPLE_FRAMES);
+    let Some(mut out_sampler) = BoundedVideoSampler::open(output) else {
+        return (
+            finalize_video_quality(0.0, 0.0, 0, 0, verified),
+            stats,
+        );
+    };
+    stats.output_streaming = true;
+    let out_total = out_sampler.total_frames();
+    stats.output_total_frames = out_total;
 
-        // 1a. Both source and output support indexed streaming (MP4/MOV/MKV/AVI -> MP4/MOV/MKV):
-        //     decode and compare strictly ONE frame pair at a time.
-        if let Some(mut src_reader) = open_streaming_video_reader(source) {
-            stats.source_streaming = true;
-            let src_total = src_reader.header().frame_count;
-            stats.source_total_frames = src_total;
-            for o_idx in out_indices {
-                let s_idx = map_frame_index(o_idx, out_total, src_total);
-                let Ok(s_pf) = src_reader.load_frame(s_idx) else {
+    let Some(mut src_sampler) = BoundedVideoSampler::open(source) else {
+        return (
+            finalize_video_quality(0.0, 0.0, 0, 0, verified),
+            stats,
+        );
+    };
+    stats.source_streaming = true;
+    let src_total = src_sampler.total_frames();
+    stats.source_total_frames = src_total;
+
+    let out_indices = sample_frame_indices(out_total, QUALITY_SAMPLE_FRAMES);
+    let pairs: Vec<(usize, usize)> = out_indices
+        .iter()
+        .map(|&o_idx| (o_idx, map_frame_index(o_idx, out_total, src_total)))
+        .collect();
+
+    match (src_sampler.is_random_access(), out_sampler.is_random_access()) {
+        // 1. Both random-access (MP4/MOV/MKV/AVI/DV): decode strictly ONE pair at a time.
+        (true, true) => {
+            for (o_idx, s_idx) in pairs {
+                let Some(s_luma) = src_sampler.load_single_luma(s_idx) else {
                     continue;
                 };
-                let s_luma = luma_from_precision_frame(&s_pf);
-                drop(s_pf);
-                src_reader.clear_cache();
-
-                let Ok(o_pf) = out_reader.load_frame(o_idx) else {
+                let Some(o_luma) = out_sampler.load_single_luma(o_idx) else {
                     continue;
                 };
-                let o_luma = luma_from_precision_frame(&o_pf);
-                drop(o_pf);
-                out_reader.clear_cache();
-
                 stats.max_retained_frames = stats.max_retained_frames.max(2);
                 accumulate_luma_frame_error(
                     &s_luma,
@@ -4537,107 +5111,30 @@ fn measure_video_quality_with_stats(
                 );
                 compared += 1;
             }
-            stats.source_frames_decoded = src_reader.frames_decoded();
-            stats.output_frames_decoded = out_reader.frames_decoded();
-            return (
-                finalize_video_quality(mse_sum, mae_sum, pixel_count, compared, verified),
-                stats,
-            );
+            let (s_dec, s_bytes) = src_sampler.random_access_metrics();
+            let (o_dec, o_bytes) = out_sampler.random_access_metrics();
+            stats.source_frames_decoded = s_dec;
+            stats.source_bytes_read = s_bytes;
+            stats.output_frames_decoded = o_dec;
+            stats.output_bytes_read = o_bytes;
         }
-
-        // 1b. Streaming MPEG-2 elementary stream or program stream source -> streaming output:
-        //     stream source chunks and retain ONLY the <= 6 sampled luma frames.
-        if let Ok(kind) = crate::media_pipeline::source::detect(source) {
-            if matches!(
-                kind,
-                crate::media_pipeline::source::SourceKind::Mpeg2Elementary
-                    | crate::media_pipeline::source::SourceKind::ProgramStream
-            ) {
-                let is_ps = matches!(kind, crate::media_pipeline::source::SourceKind::ProgramStream);
-                if let Ok(src_total) = count_mpeg2_pictures_streaming(source, is_ps) {
-                    if src_total > 0 {
-                        stats.source_streaming = true;
-                        stats.source_total_frames = src_total;
-                        let pairs: Vec<(usize, usize)> = out_indices
-                            .iter()
-                            .map(|&o_idx| (o_idx, map_frame_index(o_idx, out_total, src_total)))
-                            .collect();
-                        let src_targets: Vec<usize> = pairs.iter().map(|&(_, s)| s).collect();
-                        if let Ok((src_samples, src_decoded)) =
-                            sample_mpeg2_luma_streaming(source, is_ps, &src_targets)
-                        {
-                            stats.source_frames_decoded = src_decoded;
-                            let retained_src = src_samples.len();
-                            for (o_idx, s_idx) in pairs {
-                                let Some(s_luma) = src_samples.get(&s_idx) else {
-                                    continue;
-                                };
-                                let Ok(o_pf) = out_reader.load_frame(o_idx) else {
-                                    continue;
-                                };
-                                let o_luma = luma_from_precision_frame(&o_pf);
-                                drop(o_pf);
-                                out_reader.clear_cache();
-
-                                stats.max_retained_frames =
-                                    stats.max_retained_frames.max(retained_src + 1);
-                                accumulate_luma_frame_error(
-                                    s_luma,
-                                    &o_luma,
-                                    &mut mse_sum,
-                                    &mut mae_sum,
-                                    &mut pixel_count,
-                                );
-                                compared += 1;
-                            }
-                            stats.output_frames_decoded = out_reader.frames_decoded();
-                            return (
-                                finalize_video_quality(
-                                    mse_sum,
-                                    mae_sum,
-                                    pixel_count,
-                                    compared,
-                                    verified,
-                                ),
-                                stats,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1c. Legacy non-streaming source -> streaming output: extract only the
-        //     <= 6 sampled luma frames from source and drop the full source clip
-        //     before streaming output frames one at a time.
-        if let Ok(src_clip) = crate::footage::read_picture_only(source) {
-            if !src_clip.frames.is_empty() && src_clip.width > 0 && src_clip.height > 0 {
-                let src_total = src_clip.frames.len();
-                stats.source_total_frames = src_total;
-                stats.source_frames_decoded = src_total;
-                let pairs: Vec<(usize, usize)> = out_indices
-                    .iter()
-                    .map(|&o_idx| (o_idx, map_frame_index(o_idx, out_total, src_total)))
-                    .collect();
-                let mut src_samples: BTreeMap<usize, SampledLumaFrame> = BTreeMap::new();
-                for &(_, s_idx) in &pairs {
-                    src_samples.entry(s_idx).or_insert_with(|| {
-                        luma_from_rgb24(&src_clip.frames[s_idx], src_clip.width, src_clip.height)
-                    });
-                }
-                drop(src_clip);
+        // 2. Sequential streaming source (MPEG-2 ES/PS/TS) -> random-access output:
+        //    retain ONLY <= QUALITY_SAMPLE_FRAMES source luma planes + 1 output frame.
+        (false, true) => {
+            let src_targets: Vec<usize> = pairs.iter().map(|&(_, s)| s).collect();
+            if let Some((src_samples, src_decoded, src_bytes)) =
+                src_sampler.sample_sequential_luma(&src_targets)
+            {
+                stats.source_frames_decoded = src_decoded;
+                stats.source_bytes_read = src_bytes;
                 let retained_src = src_samples.len();
                 for (o_idx, s_idx) in pairs {
                     let Some(s_luma) = src_samples.get(&s_idx) else {
                         continue;
                     };
-                    let Ok(o_pf) = out_reader.load_frame(o_idx) else {
+                    let Some(o_luma) = out_sampler.load_single_luma(o_idx) else {
                         continue;
                     };
-                    let o_luma = luma_from_precision_frame(&o_pf);
-                    drop(o_pf);
-                    out_reader.clear_cache();
-
                     stats.max_retained_frames = stats.max_retained_frames.max(retained_src + 1);
                     accumulate_luma_frame_error(
                         s_luma,
@@ -4648,77 +5145,66 @@ fn measure_video_quality_with_stats(
                     );
                     compared += 1;
                 }
-                stats.output_frames_decoded = out_reader.frames_decoded();
-                return (
-                    finalize_video_quality(mse_sum, mae_sum, pixel_count, compared, verified),
-                    stats,
-                );
+                let (o_dec, o_bytes) = out_sampler.random_access_metrics();
+                stats.output_frames_decoded = o_dec;
+                stats.output_bytes_read = o_bytes;
             }
         }
-    }
-
-    // 2. Fallback when output itself is a non-streaming legacy format: sample
-    //    output first and drop its full clip before reading source so both full
-    //    videos are never retained simultaneously.
-    let sampled_output: Option<(usize, Vec<(usize, SampledLumaFrame)>)> =
-        crate::footage::read_picture_only(output).ok().and_then(|out_clip| {
-            if out_clip.frames.is_empty() || out_clip.width == 0 || out_clip.height == 0 {
-                return None;
-            }
-            let out_total = out_clip.frames.len();
-            stats.output_total_frames = out_total;
-            stats.output_frames_decoded = out_total;
-            let indices = sample_frame_indices(out_total, QUALITY_SAMPLE_FRAMES);
-            let samples = indices
-                .into_iter()
-                .map(|o_idx| {
-                    (
-                        o_idx,
-                        luma_from_rgb24(&out_clip.frames[o_idx], out_clip.width, out_clip.height),
-                    )
-                })
-                .collect();
-            Some((out_total, samples))
-        });
-
-    if let Some((out_total, out_samples)) = sampled_output {
-        if let Some(mut src_reader) = open_streaming_video_reader(source) {
-            stats.source_streaming = true;
-            let src_total = src_reader.header().frame_count;
-            stats.source_total_frames = src_total;
-            for (o_idx, o_luma) in &out_samples {
-                let s_idx = map_frame_index(*o_idx, out_total, src_total);
-                let Ok(s_pf) = src_reader.load_frame(s_idx) else {
-                    continue;
-                };
-                let s_luma = luma_from_precision_frame(&s_pf);
-                drop(s_pf);
-                src_reader.clear_cache();
-
-                stats.max_retained_frames = stats.max_retained_frames.max(out_samples.len() + 1);
-                accumulate_luma_frame_error(
-                    &s_luma,
-                    o_luma,
-                    &mut mse_sum,
-                    &mut mae_sum,
-                    &mut pixel_count,
-                );
-                compared += 1;
-            }
-            stats.source_frames_decoded = src_reader.frames_decoded();
-        } else if let Ok(src_clip) = crate::footage::read_picture_only(source) {
-            if !src_clip.frames.is_empty() && src_clip.width > 0 && src_clip.height > 0 {
-                let src_total = src_clip.frames.len();
-                stats.source_total_frames = src_total;
-                stats.source_frames_decoded = src_total;
-                for (o_idx, o_luma) in &out_samples {
-                    let s_idx = map_frame_index(*o_idx, out_total, src_total);
-                    let s_luma =
-                        luma_from_rgb24(&src_clip.frames[s_idx], src_clip.width, src_clip.height);
-                    stats.max_retained_frames =
-                        stats.max_retained_frames.max(out_samples.len() + 1);
+        // 3. Random-access source -> sequential streaming output:
+        //    retain ONLY <= QUALITY_SAMPLE_FRAMES output luma planes + 1 source frame.
+        (true, false) => {
+            if let Some((out_samples, out_decoded, out_bytes)) =
+                out_sampler.sample_sequential_luma(&out_indices)
+            {
+                stats.output_frames_decoded = out_decoded;
+                stats.output_bytes_read = out_bytes;
+                let retained_out = out_samples.len();
+                for (o_idx, s_idx) in pairs {
+                    let Some(o_luma) = out_samples.get(&o_idx) else {
+                        continue;
+                    };
+                    let Some(s_luma) = src_sampler.load_single_luma(s_idx) else {
+                        continue;
+                    };
+                    stats.max_retained_frames = stats.max_retained_frames.max(retained_out + 1);
                     accumulate_luma_frame_error(
                         &s_luma,
+                        o_luma,
+                        &mut mse_sum,
+                        &mut mae_sum,
+                        &mut pixel_count,
+                    );
+                    compared += 1;
+                }
+                let (s_dec, s_bytes) = src_sampler.random_access_metrics();
+                stats.source_frames_decoded = s_dec;
+                stats.source_bytes_read = s_bytes;
+            }
+        }
+        // 4. Both sequential streaming (e.g. MPEG-2 -> MPEG-2):
+        //    stream each side separately retaining <= QUALITY_SAMPLE_FRAMES luma planes each.
+        (false, false) => {
+            let src_targets: Vec<usize> = pairs.iter().map(|&(_, s)| s).collect();
+            if let (
+                Some((src_samples, src_decoded, src_bytes)),
+                Some((out_samples, out_decoded, out_bytes)),
+            ) = (
+                src_sampler.sample_sequential_luma(&src_targets),
+                out_sampler.sample_sequential_luma(&out_indices),
+            ) {
+                stats.source_frames_decoded = src_decoded;
+                stats.source_bytes_read = src_bytes;
+                stats.output_frames_decoded = out_decoded;
+                stats.output_bytes_read = out_bytes;
+                stats.max_retained_frames = src_samples.len() + out_samples.len();
+                for (o_idx, s_idx) in pairs {
+                    let (Some(s_luma), Some(o_luma)) =
+                        (src_samples.get(&s_idx), out_samples.get(&o_idx))
+                    else {
+                        continue;
+                    };
+                    accumulate_luma_frame_error(
+                        s_luma,
                         o_luma,
                         &mut mse_sum,
                         &mut mae_sum,
@@ -4737,7 +5223,7 @@ fn measure_video_quality_with_stats(
 }
 
 /// Measure real post-encode visual (PSNR/MAE) or audio (SNR) fidelity from the
-/// written artifact against the source file.
+/// written artifact against the source file using bounded streaming decoders only.
 fn measure_artifact_quality(
     source: &Path,
     output: &Path,
@@ -4745,56 +5231,11 @@ fn measure_artifact_quality(
     verified: &VerifiedArtifact,
 ) -> QualityMeasurement {
     if plan.output_format.is_audio_only() {
-        // Read bounded mono windows sequentially so source and output audio
-        // streams are never retained in full simultaneously.
-        if let Some(src_mono) = read_bounded_mono_audio(source, QUALITY_AUDIO_SAMPLES) {
-            if let Some(out_mono) = read_bounded_mono_audio(output, QUALITY_AUDIO_SAMPLES) {
-                let n = src_mono.len().min(out_mono.len());
-                if n > 0 {
-                    let mut sig_energy = 0.0f64;
-                    let mut err_energy = 0.0f64;
-                    for i in 0..n {
-                        let s = f64::from(src_mono[i]);
-                        let o = f64::from(out_mono[i]);
-                        sig_energy += s * s;
-                        let d = s - o;
-                        err_energy += d * d;
-                    }
-                    let snr_db = if err_energy <= 1e-12 {
-                        96.0
-                    } else {
-                        (10.0 * (sig_energy.max(1e-12) / err_energy).log10()).clamp(0.0, 96.0)
-                    };
-                    let delta = ((snr_db - 30.0) / 40.0).clamp(-1.0, 2.0);
-                    return QualityMeasurement {
-                        measured: true,
-                        method: "decoded_audio_snr",
-                        reason: None,
-                        psnr_db: None,
-                        luma_mae: None,
-                        audio_snr_db: Some((snr_db * 100.0).round() / 100.0),
-                        frames_compared: 0,
-                        samples_compared: n,
-                        quality_delta: Some((delta * 1000.0).round() / 1000.0),
-                    };
-                }
-            }
-        }
-        return QualityMeasurement {
-            measured: false,
-            method: "audio_decode_unavailable",
-            reason: Some("audio decoding unavailable for fidelity comparison"),
-            psnr_db: None,
-            luma_mae: None,
-            audio_snr_db: None,
-            frames_compared: 0,
-            samples_compared: 0,
-            quality_delta: None,
-        };
+        return measure_audio_quality_with_stats(source, output).0;
     }
 
     // Video artifact quality measurement: stream/sample at most 6 luma frames
-    // without decoding or retaining both entire videos in memory.
+    // without decoding or retaining full videos in memory.
     measure_video_quality_with_stats(source, output, verified).0
 }
 
@@ -6767,6 +7208,323 @@ mod tests {
             !label_collides_for_case_mode("Café", &unique_b, true),
             "disambiguated label {unique_b:?} must not collide with 'Café' on Windows"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bounded_audio_quality_sampling_streams_long_wav_flac_ogg_aiff_m4a_and_refuses_unbounded() {
+        let dir = scratch("bounded-audio-quality");
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        // 10 seconds at 48 kHz stereo = 480,000 frames (10x QUALITY_AUDIO_SAMPLES).
+        let total_frames = QUALITY_AUDIO_SAMPLES * 10;
+        let mut samples = Vec::with_capacity(total_frames * channels);
+        for i in 0..total_frames {
+            let t = i as f32 / sample_rate as f32;
+            let l = (t * 440.0 * std::f32::consts::TAU).sin() * 0.4;
+            let r = (t * 660.0 * std::f32::consts::TAU).sin() * 0.3;
+            samples.push(l);
+            samples.push(r);
+        }
+
+        // 1. Real 10-second 16-bit stereo WAV (~1.92 MB).
+        let wav_path = dir.join("long_10s.wav");
+        let sound = crate::audio_mastering::Soundtrack::new(sample_rate, channels, samples.clone());
+        crate::audio_mastering::write_wave(
+            &wav_path,
+            &sound,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let pcm_track =
+            disc_library::audio_codecs::PcmTrack::new(sample_rate, channels, samples.clone());
+
+        // 2. Real 10-second RFC 9639 FLAC.
+        let flac_path = dir.join("long_10s.flac");
+        let flac_bytes = disc_library::audio_codecs::flac::encode_flac(&pcm_track).unwrap();
+        fs::write(&flac_path, &flac_bytes).unwrap();
+
+        let (q_flac, s_flac) = measure_audio_quality_with_stats(&wav_path, &flac_path);
+        assert!(q_flac.measured, "WAV->FLAC quality must be measured: {q_flac:?}");
+        assert_eq!(q_flac.method, "decoded_audio_snr");
+        assert_eq!(q_flac.samples_compared, QUALITY_AUDIO_SAMPLES);
+        assert!(
+            q_flac.audio_snr_db.unwrap() > 60.0,
+            "lossless FLAC SNR too low: {:?}",
+            q_flac.audio_snr_db
+        );
+        assert!(s_flac.source_streaming && s_flac.output_streaming, "{s_flac:?}");
+        assert_eq!(s_flac.source_samples_retained, QUALITY_AUDIO_SAMPLES);
+        assert_eq!(s_flac.output_samples_retained, QUALITY_AUDIO_SAMPLES);
+        assert!(s_flac.source_file_bytes >= 1_920_000, "{s_flac:?}");
+        assert!(
+            s_flac.source_bytes_read < s_flac.source_file_bytes / 5,
+            "WAV bounded sampling read too much of 10s file: {s_flac:?}"
+        );
+        assert!(
+            s_flac.output_bytes_read < s_flac.output_file_bytes / 3,
+            "FLAC bounded sampling read too much of 10s file: {s_flac:?}"
+        );
+
+        // 3. Real 10-second Ogg Vorbis.
+        let ogg_path = dir.join("long_10s.ogg");
+        let ogg_bytes =
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(&[pcm_track.clone()], 128).unwrap();
+        fs::write(&ogg_path, &ogg_bytes).unwrap();
+
+        let (q_ogg, s_ogg) = measure_audio_quality_with_stats(&wav_path, &ogg_path);
+        assert!(q_ogg.measured, "WAV->Ogg quality must be measured: {q_ogg:?}");
+        assert_eq!(q_ogg.samples_compared, QUALITY_AUDIO_SAMPLES);
+        assert!(s_ogg.source_streaming && s_ogg.output_streaming, "{s_ogg:?}");
+        assert!(
+            s_ogg.output_bytes_read < s_ogg.output_file_bytes / 3,
+            "Ogg bounded sampling read too much of 10s file: {s_ogg:?}"
+        );
+
+        // 4. Real 10-second AIFF (~2.88 MB).
+        let aiff_path = dir.join("long_10s.aiff");
+        let aiff_bytes = disc_library::audio_codecs::aiff::encode_aiff(&pcm_track, false).unwrap();
+        fs::write(&aiff_path, &aiff_bytes).unwrap();
+
+        let (q_aiff, s_aiff) = measure_audio_quality_with_stats(&wav_path, &aiff_path);
+        assert!(q_aiff.measured, "WAV->AIFF quality must be measured: {q_aiff:?}");
+        assert_eq!(q_aiff.samples_compared, QUALITY_AUDIO_SAMPLES);
+        assert!(q_aiff.audio_snr_db.unwrap() > 60.0);
+        assert!(
+            s_aiff.output_bytes_read < s_aiff.output_file_bytes / 5,
+            "AIFF bounded sampling read too much of 10s file: {s_aiff:?}"
+        );
+
+        // 5. Real 10-second AAC-LC M4A via file_convert.
+        let m4a_path = dir.join("long_10s.m4a");
+        let mut req_m4a = file_convert::ConvertRequest::new(wav_path.clone(), m4a_path.clone());
+        req_m4a.height = 0;
+        file_convert::convert_file_with_receipt(&req_m4a, |_| Ok(())).unwrap();
+
+        let (q_m4a, s_m4a) = measure_audio_quality_with_stats(&wav_path, &m4a_path);
+        assert!(q_m4a.measured, "WAV->M4A quality must be measured: {q_m4a:?}");
+        assert_eq!(q_m4a.samples_compared, QUALITY_AUDIO_SAMPLES);
+        assert!(
+            s_m4a.output_bytes_read < s_m4a.output_file_bytes / 3,
+            "M4A bounded sampling read too much of 10s file: {s_m4a:?}"
+        );
+
+        // 6. Audio format without a bounded incremental decoder (MP3) must NOT fall
+        //    back to full-clip `footage::read`; it must report unmeasured truthfully.
+        let short_track = disc_library::audio_codecs::PcmTrack::new(
+            sample_rate,
+            channels,
+            samples[..(sample_rate as usize * channels)].to_vec(),
+        );
+        let mp3_path = dir.join("clip.mp3");
+        let mp3_bytes =
+            disc_library::audio_codecs::mpeg_audio::encode_mp3(&short_track, 128).unwrap();
+        fs::write(&mp3_path, &mp3_bytes).unwrap();
+        // Prove the MP3 is genuinely decodable by the full-clip reader.
+        assert!(!crate::footage::read(&mp3_path).unwrap().audio.is_empty());
+
+        let (q_mp3_src, s_mp3_src) = measure_audio_quality_with_stats(&mp3_path, &wav_path);
+        assert!(!q_mp3_src.measured, "unbounded MP3 source must report unmeasured");
+        assert_eq!(q_mp3_src.method, "audio_decode_unavailable");
+        assert!(q_mp3_src.reason.unwrap().contains("bounded"));
+        assert!(q_mp3_src.quality_delta.is_none());
+        assert!(!s_mp3_src.source_streaming);
+        assert_eq!(s_mp3_src.source_bytes_read, 0);
+        assert_eq!(s_mp3_src.source_samples_retained, 0);
+
+        let (q_mp3_out, s_mp3_out) = measure_audio_quality_with_stats(&wav_path, &mp3_path);
+        assert!(!q_mp3_out.measured, "unbounded MP3 output must report unmeasured");
+        assert_eq!(q_mp3_out.method, "audio_decode_unavailable");
+        assert!(q_mp3_out.reason.unwrap().contains("bounded"));
+        assert!(q_mp3_out.quality_delta.is_none());
+        assert!(!s_mp3_out.output_streaming);
+        assert_eq!(s_mp3_out.output_bytes_read, 0);
+        assert_eq!(s_mp3_out.output_samples_retained, 0);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Build one valid IEC 61834 NTSC DV DIF frame (120,000 bytes, 720x480) with
+    /// uniform DC luma value so real DV streaming decode produces known pixels.
+    fn build_ntsc_dv_frame(luma_dc: i32) -> Vec<u8> {
+        const BLOCK: usize = 80;
+        const SEQUENCE: usize = 150;
+        const SEQUENCES: usize = 10;
+        let write_bits = |bytes: &mut [u8], at: usize, value: u32, count: usize| {
+            for bit in 0..count {
+                let src = (value >> (count - bit - 1)) & 1;
+                let target = at + bit;
+                bytes[target >> 3] |= (src as u8) << (7 - (target & 7));
+            }
+        };
+        let mut video_block = [0u8; BLOCK];
+        video_block[0] = 4 << 5;
+        for (start, dc) in [(4usize, luma_dc), (18, luma_dc), (32, luma_dc), (46, luma_dc), (60, 0), (70, 0)] {
+            let region_start = start * 8;
+            write_bits(&mut video_block, region_start, (dc as u32) & 0x1ff, 9);
+            write_bits(&mut video_block, region_start + 12, 0b0110, 4);
+        }
+        let mut bytes = vec![0u8; SEQUENCES * SEQUENCE * BLOCK];
+        for seq in 0..SEQUENCES {
+            let base = seq * SEQUENCE * BLOCK;
+            let header = &mut bytes[base..base + BLOCK];
+            header[0] = 0x1f;
+            header[1] = ((seq as u8) << 4) | 0x07;
+            header[2] = 0;
+            header[3] = 0; // NTSC
+            for group in 0..27 {
+                let group_at = 7 + group * 5 + group / 3;
+                for macroblock in 0..5 {
+                    let at = base + (group_at + macroblock) * BLOCK;
+                    bytes[at..at + BLOCK].copy_from_slice(&video_block);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn bounded_video_quality_sampling_handles_long_legacy_dv_and_refuses_unbounded_legacy_flv() {
+        let dir = scratch("bounded-legacy-video");
+
+        // 1. Long real legacy DV clip: 30 NTSC frames = 3,600,000 bytes (5x QUALITY_SAMPLE_FRAMES).
+        let dv_path = dir.join("tape_30f.dv");
+        let dv_frame_a = build_ntsc_dv_frame(16);
+        let dv_frame_b = build_ntsc_dv_frame(32);
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&dv_path).unwrap();
+            for i in 0..30 {
+                f.write_all(if i % 2 == 0 { &dv_frame_a } else { &dv_frame_b })
+                    .unwrap();
+            }
+        }
+        let verified_dv = VerifiedArtifact {
+            bytes: fs::metadata(&dv_path).unwrap().len(),
+            sha256: "0".repeat(64),
+            container: "dv".to_owned(),
+            video_width: Some(720),
+            video_height: Some(480),
+            video_codec: Some("dv".to_owned()),
+            video_frames: Some(30),
+            video_keyframes: Some(30),
+            all_intra_verified: Some(true),
+            measured_video_bitrate_kbps: None,
+            measured_fps: Some(29.97),
+            constant_frame_rate_verified: Some(true),
+            audio_codec: None,
+            audio_sample_rate: None,
+            audio_channels: None,
+            max_av_drift_ms: None,
+        };
+
+        let (q_dv, s_dv) = measure_video_quality_with_stats(&dv_path, &dv_path, &verified_dv);
+        assert!(q_dv.measured, "DV streaming quality must be measured: {q_dv:?}");
+        assert_eq!(q_dv.method, "decoded_luma_psnr");
+        assert_eq!(q_dv.frames_compared, QUALITY_SAMPLE_FRAMES);
+        assert!(q_dv.psnr_db.unwrap() >= 90.0);
+        assert!(s_dv.source_streaming && s_dv.output_streaming, "{s_dv:?}");
+        assert_eq!(s_dv.source_total_frames, 30);
+        assert_eq!(s_dv.source_frames_decoded, QUALITY_SAMPLE_FRAMES);
+        assert_eq!(s_dv.output_frames_decoded, QUALITY_SAMPLE_FRAMES);
+        assert!(
+            s_dv.max_retained_frames <= 2,
+            "DV random-access sampling must retain at most 2 frames: {s_dv:?}"
+        );
+        assert_eq!(s_dv.source_file_bytes, 30 * 120_000);
+        assert!(
+            s_dv.source_bytes_read <= (QUALITY_SAMPLE_FRAMES as u64) * 120_000 + 256,
+            "DV bounded sampling read too many frames from disk: {s_dv:?}"
+        );
+
+        // 2. Real decodable legacy FLV clip (30 H.264 frames) without an indexed
+        //    streaming video reader. Prove `read_picture_only` WOULD decode it in
+        //    full, then prove `measure_video_quality_with_stats` refuses full-clip
+        //    materialization for both legacy-source and legacy-output directions.
+        let flv_path = dir.join("legacy_30f.flv");
+        {
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(64, 32, 25, 400);
+            let topo = crate::media_pipeline::active_topology(false);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00");
+            let push_video_tag = |buf: &mut Vec<u8>, ts_ms: u32, payload: &[u8]| {
+                let size = payload.len() as u32;
+                buf.push(9);
+                buf.push(((size >> 16) & 0xff) as u8);
+                buf.push(((size >> 8) & 0xff) as u8);
+                buf.push((size & 0xff) as u8);
+                buf.push(((ts_ms >> 16) & 0xff) as u8);
+                buf.push(((ts_ms >> 8) & 0xff) as u8);
+                buf.push((ts_ms & 0xff) as u8);
+                buf.push(((ts_ms >> 24) & 0xff) as u8);
+                buf.extend_from_slice(&[0, 0, 0]);
+                buf.extend_from_slice(payload);
+                buf.extend_from_slice(&(size + 11).to_be_bytes());
+            };
+            let mut cfg = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+            cfg.extend_from_slice(&enc.avcc_record());
+            push_video_tag(&mut out, 0, &cfg);
+            for i in 0..30usize {
+                let luma = 48u8.saturating_add((i as u8).saturating_mul(4));
+                let y = vec![luma; 64 * 32];
+                let u = vec![128u8; 32 * 16];
+                let v = vec![128u8; 32 * 16];
+                let (sample, _) =
+                    enc.encode_yuv420p(&topo, &y, &u, &v, (i as u64) * 40_000, i == 0);
+                let mut body = vec![
+                    if sample.keyframe { 0x17 } else { 0x27 },
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                ];
+                body.extend_from_slice(&sample.avcc_sample);
+                push_video_tag(&mut out, (i as u32) * 40, &body);
+            }
+            fs::write(&flv_path, out).unwrap();
+        }
+        // Confirm the FLV is a real, decodable 30-frame legacy clip.
+        let full_flv = crate::footage::read_picture_only(&flv_path).unwrap();
+        assert_eq!(full_flv.frames.len(), 30);
+        drop(full_flv);
+
+        // Convert FLV -> streaming MP4 so one side supports indexed streaming.
+        let mp4_path = dir.join("legacy_out.mp4");
+        let mut req_mp4 = file_convert::ConvertRequest::new(flv_path.clone(), mp4_path.clone());
+        req_mp4.height = 0;
+        req_mp4.export.video_codec = Some("h264_intra".to_owned());
+        req_mp4.export.hardware_encoder = Some(false);
+        req_mp4.export.keyframe_interval = Some(1);
+        file_convert::convert_file_with_receipt(&req_mp4, |_| Ok(())).unwrap();
+
+        let (q_flv_src, s_flv_src) =
+            measure_video_quality_with_stats(&flv_path, &mp4_path, &verified_dv);
+        assert!(
+            !q_flv_src.measured,
+            "non-streaming FLV source must report unmeasured rather than materializing full clip"
+        );
+        assert_eq!(q_flv_src.method, "video_decode_unavailable");
+        assert!(q_flv_src.reason.unwrap().contains("bounded"));
+        assert!(q_flv_src.quality_delta.is_none());
+        assert!(!s_flv_src.source_streaming);
+        assert!(s_flv_src.output_streaming);
+        assert_eq!(s_flv_src.source_frames_decoded, 0);
+        assert_eq!(s_flv_src.max_retained_frames, 0);
+
+        let (q_flv_out, s_flv_out) =
+            measure_video_quality_with_stats(&mp4_path, &flv_path, &verified_dv);
+        assert!(
+            !q_flv_out.measured,
+            "non-streaming FLV output must report unmeasured rather than materializing full clip"
+        );
+        assert_eq!(q_flv_out.method, "video_decode_unavailable");
+        assert!(q_flv_out.reason.unwrap().contains("bounded"));
+        assert!(q_flv_out.quality_delta.is_none());
+        assert!(!s_flv_out.output_streaming);
+        assert_eq!(s_flv_out.output_frames_decoded, 0);
+        assert_eq!(s_flv_out.max_retained_frames, 0);
+
         fs::remove_dir_all(&dir).ok();
     }
 }

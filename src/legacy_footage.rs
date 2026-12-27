@@ -8,7 +8,7 @@ use std::path::Path;
 
 mod asf;
 mod bink;
-mod dv;
+pub(crate) mod dv;
 mod smacker;
 pub(crate) mod hevc;
 

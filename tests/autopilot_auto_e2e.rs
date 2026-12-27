@@ -1506,3 +1506,67 @@ fn multi_frame_video_execute_measures_sampled_quality_end_to_end() {
             > 20.0
     );
 }
+
+#[test]
+fn long_audio_source_propose_accept_execute_measures_bounded_snr_e2e() {
+    let scratch = Scratch::new("long-audio-bounded-e2e");
+    let wav = scratch.path("Long Recital.wav");
+    let sample_rate = 48_000u32;
+    // 6 seconds at 48 kHz stereo = 288,000 frames (6x the 48,000-sample quality window, ~1.15 MB).
+    let frames = 288_000usize;
+    let data_bytes = (frames * 4) as u32;
+    let mut raw = Vec::with_capacity(44 + data_bytes as usize);
+    raw.extend_from_slice(b"RIFF");
+    raw.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    raw.extend_from_slice(b"WAVE");
+    raw.extend_from_slice(b"fmt ");
+    raw.extend_from_slice(&16u32.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes());
+    raw.extend_from_slice(&2u16.to_le_bytes());
+    raw.extend_from_slice(&sample_rate.to_le_bytes());
+    raw.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    raw.extend_from_slice(&4u16.to_le_bytes());
+    raw.extend_from_slice(&16u16.to_le_bytes());
+    raw.extend_from_slice(b"data");
+    raw.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let l = ((t * 330.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+        let r = ((t * 550.0 * std::f32::consts::TAU).sin() * 10_000.0) as i16;
+        raw.extend_from_slice(&l.to_le_bytes());
+        raw.extend_from_slice(&r.to_le_bytes());
+    }
+    fs::write(&wav, raw).unwrap();
+
+    let proposed = scratch.autopilot(json!({
+        "action": "propose",
+        "source": wav,
+        "peer_access": false
+    }));
+    assert_eq!(proposed["status"], "pending_acceptance");
+    assert_eq!(proposed["plan"]["output_format"], "flac");
+
+    let accepted = scratch.autopilot(json!({
+        "action": "accept",
+        "proposal_id": proposed["proposal_id"],
+    }));
+    assert_eq!(accepted["accepted_by_user"], true);
+
+    let executed = scratch.autopilot(json!({
+        "action": "execute",
+        "subject": "Long Recital",
+    }));
+    assert_eq!(executed["status"], "executed");
+    assert_eq!(executed["quality_measured"], true);
+    let exec = &executed["execution"];
+    assert_eq!(exec["verified"], true);
+    assert_eq!(exec["verified_container"], "flac");
+    assert_eq!(exec["quality_metrics"]["measured"], true);
+    assert_eq!(exec["quality_metrics"]["method"], "decoded_audio_snr");
+    assert_eq!(exec["quality_metrics"]["samples_compared"], 48_000);
+    assert!(
+        exec["quality_metrics"]["audio_snr_db"].as_f64().unwrap() > 60.0,
+        "lossless FLAC SNR must exceed 60 dB: {}",
+        exec["quality_metrics"]
+    );
+}
