@@ -891,12 +891,13 @@ fn the_recording_rolls_to_a_new_file_before_the_disk_is_full() {
 fn every_name_the_surface_carries_is_stable() {
     // The transports are stored under their own names and shown under their
     // own labels.
-    assert_eq!(StreamProtocol::ALL.len(), 4);
+    assert_eq!(StreamProtocol::ALL.len(), 5);
     let transports = [
         (StreamProtocol::Rtmp, "rtmp", "RTMP", 1935),
         (StreamProtocol::Rtmps, "rtmps", "RTMPS", 1935),
         (StreamProtocol::Srt, "srt", "SRT", 9000),
         (StreamProtocol::Whip, "whip", "WHIP", 443),
+        (StreamProtocol::Rist, "rist", "RIST", 1968),
     ];
     for (protocol, id, label, port) in transports {
         assert_eq!(protocol.id(), id);

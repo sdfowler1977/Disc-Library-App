@@ -5410,6 +5410,9 @@ pub fn help() -> String {
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--transport-rist listen '{"profile":"main","bind":"127.0.0.1:1968","output":"received.ts","buffer_ms":200}'
+--transport-rist send   '{"profile":"main","peer":"127.0.0.1:1968","source":"source.ts","encryption":"aes256","passphrase":"secret"}'
+--transport-rist inspect '{"url":"rist://127.0.0.1:1968?profile=main&buffer=200&encryption=aes256"}'
 --time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
 --time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
 Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_sync_max_offset_ms, time_remap.audio_resync_horizon_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
@@ -5492,6 +5495,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "transport_rist"
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
@@ -6192,6 +6196,43 @@ pub(crate) fn stream_passphrase() -> R<Option<String>> {
     Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// Resolve only the local RIST passphrase source (`DISC_LIBRARY_RIST_PASSPHRASE`
+/// or `rist.passphrase_file`).
+pub(crate) fn rist_passphrase() -> R<Option<String>> {
+    if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+        return Ok(Some(value));
+    }
+    let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+        Some((_, value)) => value,
+        None => runtime_settings()?
+            .get_text("rist.passphrase_file")
+            .unwrap_or_default(),
+    };
+    if file.is_empty() {
+        return Ok(None);
+    }
+    let mut input =
+        File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+    let meta = input
+        .metadata()
+        .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+    if !meta.is_file() {
+        return Err("Expected a regular RIST passphrase file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("RIST passphrase file must be private to its owner".into());
+        }
+    }
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|_| "Unable to read the RIST passphrase")?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
 /// Pause, resume, toggle or inspect a live recording.
 ///
 /// Without `connection` the command drives the recording running in this
@@ -6687,6 +6728,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
+        "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
@@ -6836,6 +6878,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                             ))
                         || saved.to_json() == ""
                         || name == "output_projector"
+                        || name == "transport_rist"
                         || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (name == "timecode_slate" && field == "quality")
@@ -6941,6 +6984,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {
+            fields.insert("passphrase".into(), Value::String(secret));
+        }
+    }
+    if name == "transport_rist" && !fields.contains_key("passphrase") {
+        if let Some(secret) = rist_passphrase()? {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
@@ -7289,6 +7337,7 @@ pub(crate) fn run_operation(
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

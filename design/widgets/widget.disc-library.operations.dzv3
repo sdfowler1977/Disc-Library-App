@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:907104ec47ce5531206d1106a5d75213c76fc2285088aceabc27092aba2b3866",
+  "content_digest": "sha256:cf2deb8cac4b0d057d0b7c34d415da49fc769fdae2eba4ec10e84b0f03779ff8",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -442,7 +442,7 @@
         "id:text",
         "name:text",
         "url:text",
-        "protocol:choice:rtmp|rtmps|srt|whip",
+        "protocol:choice:rtmp|rtmps|srt|whip|rist",
         "stream_key:secret",
         "enabled:bool",
         "bitrate_kbps:uint",
@@ -782,7 +782,7 @@
     },
     "source_switch": {
       "fields": [
-        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|network_stream|whep_stream",
+        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|rist|network_stream|whep_stream",
         "source_id:text",
         "layer:text",
         "scene:text"
@@ -833,6 +833,60 @@
         "latency_ms:uint",
         "mtu:uint",
         "window_packets:uint",
+        "count:uint",
+        "packets:list:kind.uint|pts_ms.uint|payload_base64.text"
+      ]
+    },
+    "transport_rist": {
+      "label": "RIST transport",
+      "actions": [
+        "send",
+        "receive",
+        "listen",
+        "live-send",
+        "live-receive",
+        "inspect",
+        "probe",
+        "stats"
+      ],
+      "roles": [
+        "caller",
+        "listener",
+        "rendezvous"
+      ],
+      "fields": [
+        "url:text",
+        "source:path",
+        "output:path",
+        "peer:text",
+        "bind:text",
+        "profile:choice:main|simple",
+        "encryption:choice:none|aes128|aes256",
+        "passphrase:secret",
+        "pbkdf2_iterations:uint",
+        "key_rotation_packets:uint",
+        "tunnel_mode:choice:reduced_overhead|ipv4_udp",
+        "tunnel_src_ip:text",
+        "tunnel_dst_ip:text",
+        "nack_mode:choice:range|bitmask|both",
+        "buffer_ms:uint",
+        "mtu:uint",
+        "reorder_window_packets:uint",
+        "nack_interval_ms:uint",
+        "max_retransmits:uint",
+        "rtcp_interval_ms:uint",
+        "keepalive_ms:uint",
+        "keepalive_startup_burst:uint",
+        "keepalive_startup_interval_ms:uint",
+        "peer_idle_timeout_ms:uint",
+        "reassembly_max_bytes:uint",
+        "reassembly_timeout_ms:uint",
+        "drain_ms:uint",
+        "timeout_ms:uint",
+        "virt_src_port:uint",
+        "virt_dst_port:uint",
+        "bandwidth_kbps:uint",
+        "cname:text",
         "count:uint",
         "packets:list:kind.uint|pts_ms.uint|payload_base64.text"
       ]

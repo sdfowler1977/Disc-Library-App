@@ -4031,6 +4031,102 @@ fn streaming_target_line(target: &OperationValue) -> String {
     format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
 }
 
+fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("inspect");
+    let profile = response["profile"]
+        .as_str()
+        .or_else(|| response["config"]["profile"].as_str())
+        .unwrap_or("main");
+    let enc = response["encryption"]
+        .as_str()
+        .or_else(|| response["config"]["encryption"].as_str())
+        .unwrap_or("none");
+    push_wrapped(
+        &mut lines,
+        format!("RIST {action}  ·  profile: {profile}  ·  encryption: {enc}"),
+    );
+    if let Some(cfg) = response["config"].as_object() {
+        let buf = cfg.get("buffer_ms").and_then(OperationValue::as_u64).unwrap_or(200);
+        let mtu = cfg.get("mtu").and_then(OperationValue::as_u64).unwrap_or(1316);
+        let tunnel = cfg
+            .get("tunnel_mode")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("reduced_overhead");
+        let nack = cfg
+            .get("nack_mode")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("range");
+        push_wrapped(
+            &mut lines,
+            format!("Buffer: {buf} ms  ·  MTU: {mtu} B  ·  Tunnel: {tunnel}  ·  NACK: {nack}"),
+        );
+    }
+    if let Some(reachable) = response["reachable"].as_bool() {
+        let status = if reachable { "reachable" } else { "unreachable" };
+        let responses = response["responses_received"].as_u64().unwrap_or(0);
+        let rtt_str = match response["rtt_ms"].as_f64() {
+            Some(ms) => format!("{ms:.2} ms"),
+            None => "unknown".to_string(),
+        };
+        let elapsed = response["elapsed_ms"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Probe: {status} ({responses} responses)  ·  RTT: {rtt_str}  ·  Elapsed: {elapsed:.1} ms"),
+        );
+    } else if let Some(obs) = response["observations"].as_str() {
+        let active = response["active_sessions"].as_u64().unwrap_or(0);
+        let completed = response["completed_sessions"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Sessions: {active} active, {completed} completed  ·  Observations: {obs}"),
+        );
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        let pkts = response["packet_count"].as_u64().unwrap_or(0);
+        push_wrapped(&mut lines, format!("Transferred: {bytes} bytes ({pkts} RTP packets)"));
+    } else if let Some(count) = response["count"].as_u64() {
+        push_wrapped(&mut lines, format!("Live media packets: {count}"));
+    }
+    if let Some(stats) = response["stats"].as_object() {
+        let rtx = stats
+            .get("retransmitted_packets")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let rec = stats
+            .get("recovered_packets")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let nacks_s = stats
+            .get("nacks_sent")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let nacks_r = stats
+            .get("nacks_received")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let rtt = stats
+            .get("rtt_ms")
+            .and_then(OperationValue::as_f64)
+            .unwrap_or(0.0);
+        let jitter = stats
+            .get("jitter_ms")
+            .and_then(OperationValue::as_f64)
+            .unwrap_or(0.0);
+        let qual_display = match stats.get("quality_percent").and_then(OperationValue::as_f64) {
+            Some(q) => format!("{q:.1}%"),
+            None => "unknown".to_string(),
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "ARQ: rtx={rtx} recovered={rec} nacks={nacks_s}/{nacks_r}  ·  RTT: {rtt:.1} ms  ·  Jitter: {jitter:.1} ms  ·  Quality: {qual_display}"
+            ),
+        );
+    }
+    lines
+}
+
 fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let targets = response["targets"]
@@ -6001,6 +6097,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "transport_rist" {
+            let lines = format_transport_rist_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Transport"));
+            }
+        }
         if kind == "stream_health" {
             let lines = format_stream_health_lines(resp);
             if !lines.is_empty() {
@@ -6119,6 +6221,7 @@ fn operation_result_lines(
                 | "color_scopes"
                 | "timecode_slate"
                 | "streaming_outputs"
+                | "transport_rist"
                 | "stream_health"
                 | "jpeg2000"
                 | "recording_pause"
@@ -6989,6 +7092,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt"
+                | "transport_rist"
                 | "render_queue"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -7022,7 +7126,7 @@ impl OperationPanel {
         {
             values.insert("action".into(), self.action.into());
         }
-        if self.kind == "transport_srt" {
+        if self.kind == "transport_srt" || self.kind == "transport_rist" {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
@@ -7996,6 +8100,9 @@ impl App {
             self.operation.action = if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
+            } else if value == "transport_rist" {
+                self.operation.role = "caller";
+                "inspect"
             } else if value == "dvd_nav" {
                 "play"
             } else if value == "network_delivery" {
@@ -9233,6 +9340,8 @@ impl App {
                             format_captions_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
+                        } else if self.operation.kind == "transport_rist" {
+                            format_transport_rist_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
                         } else if self.operation.kind == "jpeg2000" {
@@ -9774,7 +9883,10 @@ impl App {
                 let gap = 6;
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 30, bw + gap, 36)
-            } else if self.operation.kind == "dvd_remote" && actions.len() > 5 {
+            } else if (self.operation.kind == "dvd_remote"
+                || self.operation.kind == "transport_rist")
+                && actions.len() > 5
+            {
                 let usable = (width - 48).max(560);
                 let cols = actions.len().min(8);
                 let gap = 6;
@@ -9927,8 +10039,8 @@ impl App {
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
-        if self.operation.kind == "transport_srt" {
-            for (i, role) in widget_list("transport_srt", "roles").iter().enumerate() {
+        if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
+            for (i, role) in widget_list(self.operation.kind, "roles").iter().enumerate() {
                 self.btn(
                     c,
                     x + 24 + i as i32 * 145,
@@ -9947,7 +10059,7 @@ impl App {
                 "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
                 14, false, SOFT);
         }
-        let top = if self.operation.kind == "transport_srt" {
+        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
             316
         } else if action_rows > 1 {
             216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
@@ -10761,6 +10873,7 @@ impl App {
                                     | "color_scopes"
                                     | "timecode_slate"
                                     | "streaming_outputs"
+                                    | "transport_rist"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
                                     | "audio_loudness"
@@ -16642,6 +16755,10 @@ mod operation_tests {
         app.action("op:action:add").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:choice:protocol:whip"));
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:protocol:rist"),
+            "streaming_outputs Operations tab must offer segmented RIST protocol button"
+        );
         app.action("op:choice:protocol:whip").unwrap();
         app.action("op:field:id").unwrap();
         app.input("stage");
@@ -18626,6 +18743,90 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn transport_rist_operations_tab_exposes_controls_executes_inspect_and_hides_passphrase() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("transport-rist-ops-tab");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        let index = operation_names()
+            .iter()
+            .position(|name| *name == "transport_rist")
+            .expect("transport_rist listed in Operations");
+        let target_page = index / 4;
+        for step in 1..=target_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:transport_rist").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "transport_rist");
+        assert_eq!(app.operation.action, "inspect");
+        assert_eq!(app.operation.role, "caller");
+
+        for expected in [
+            "op:action:send",
+            "op:action:receive",
+            "op:action:listen",
+            "op:action:live-send",
+            "op:action:live-receive",
+            "op:action:inspect",
+            "op:role:caller",
+            "op:role:listener",
+            "op:role:rendezvous",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing transport_rist button {expected}"
+            );
+        }
+
+        let secret = "gui_rist_secret_token_9988";
+        app.action("op:choice:profile:main").unwrap();
+        app.action("op:choice:encryption:aes256").unwrap();
+        app.action("op:field:passphrase").unwrap();
+        app.input(secret);
+        app.action("op:field:url").unwrap();
+        app.input("rist://127.0.0.1:1968?buffer=180");
+        execute(&mut app, &mut canvas);
+
+        assert!(
+            !app.operation.result.contains(secret),
+            "GUI result must never expose RIST passphrase"
+        );
+        let (lines, heading) = operation_result_lines(
+            "transport_rist",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("transport_rist renders formatted lines");
+        assert_eq!(heading, "Transport");
+        assert!(lines[0].contains("RIST inspect"), "lines={lines:?}");
+        assert!(lines[0].contains("aes256"), "lines={lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("180 ms")),
+            "lines should show configured buffer_ms: {lines:?}"
+        );
+
+        // Verify stats action renders truthful 'unknown' link quality when zero packets observed.
+        app.action("op:action:stats").unwrap();
+        execute(&mut app, &mut canvas);
+        let (stats_lines, _) = operation_result_lines(
+            "transport_rist",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("transport_rist stats renders formatted lines");
+        assert!(
+            stats_lines.iter().any(|l| l.contains("Quality: unknown")),
+            "empty RIST stats in UI must display Quality: unknown, got: {stats_lines:?}"
+        );
     }
 
     #[test]
