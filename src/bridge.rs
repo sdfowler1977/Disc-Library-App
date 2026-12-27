@@ -6275,6 +6275,9 @@ impl Desktop {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == crate::iso_archive::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -7986,6 +7989,35 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_iso_archive_tool_carries_a_closed_schema() {
+        let desktop = Desktop::default();
+        let tools = desktop.build_tools(false);
+        let entry = tools
+            .iter()
+            .find(|entry| entry["name"] == crate::iso_archive::OPERATION)
+            .expect("the archive is offered as a tool");
+        assert_eq!(
+            entry["inputSchema"]["additionalProperties"],
+            json!(false),
+            "the archive schema admits no field it does not name"
+        );
+        let properties = entry["inputSchema"]["properties"]
+            .as_object()
+            .expect("the archive schema carries properties");
+        assert_eq!(
+            properties.len(),
+            crate::iso_archive::REQUEST_FIELDS.len(),
+            "the schema names every field the archive accepts and nothing else"
+        );
+        for field in crate::iso_archive::REQUEST_FIELDS {
+            assert!(
+                properties.contains_key(*field),
+                "the archive schema carries the field {field}"
+            );
+        }
+    }
 
     #[test]
     fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {

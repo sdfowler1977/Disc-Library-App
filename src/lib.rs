@@ -38,6 +38,7 @@ pub mod audio_track_splitter;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+pub mod iso_archive;
 pub mod hevc_av1;
 pub mod overrides;
 pub mod pgs_subtitles;

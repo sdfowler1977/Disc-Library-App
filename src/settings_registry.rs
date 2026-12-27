@@ -3842,6 +3842,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "iso_archive",
+        "Bit-exact optical disc archive and verification (dump, manifest, verify, browse, extract; source, output, output_dir, destination, manifest, layout, sector_stride, retry_count, retry_backoff_ms, fill_policy, fill_pattern, workers, chunk_sectors, overwrite, write_bin, write_iso, write_cue, write_manifest, paths, all, track, include, exclude)",
+        r#"{"sector_stride":1,"retry_count":3,"retry_backoff_ms":0,"fill_policy":"fail","workers":0,"chunk_sectors":32,"overwrite":"refuse","write_bin":true,"write_iso":false,"write_cue":true,"write_manifest":true}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3906,6 +3911,94 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The archive: how a disc is read, what a sector that stays unreadable
+    // receives, and where the outputs of a run are written.
+    for (key, label, value, unit, rule) in [
+        (
+            "iso_archive.sector_stride",
+            "Sectors in one manifest group",
+            1,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+        (
+            "iso_archive.retry_count",
+            "Read attempts before a sector is filled",
+            3,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.retry_backoff_ms",
+            "Wait between read attempts in milliseconds",
+            0,
+            Unit::Milliseconds,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.fill_pattern",
+            "Byte the pattern fill policy writes",
+            0,
+            Unit::Count,
+            Rule::BoundedInt { min: 0, max: 255 },
+        ),
+        (
+            "iso_archive.workers",
+            "Reader workers (zero for every core)",
+            0,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.chunk_sectors",
+            "Sectors in one read chunk",
+            32,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "iso_archive.layout",
+            "Disc image framing",
+            "auto",
+            Rule::Choice(&["auto", "logical2048", "raw2352", "mode2_2336"]),
+        ),
+        (
+            "iso_archive.fill_policy",
+            "What an unreadable sector receives",
+            "fail",
+            Rule::Choice(&["fail", "zero", "repeat", "pattern"]),
+        ),
+        (
+            "iso_archive.overwrite",
+            "What an output that already exists receives",
+            "refuse",
+            Rule::Choice(&["refuse", "replace", "unique"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(value.to_owned()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
