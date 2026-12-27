@@ -146,6 +146,10 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    a = match engine_cli::configure_and_strip_window_backend_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),

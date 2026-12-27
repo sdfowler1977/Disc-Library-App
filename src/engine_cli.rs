@@ -953,6 +953,58 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     Ok(clean)
 }
 
+/// Strip the window-surface backend CLI flag (`--window-backend MODE`,
+/// `--window-backend=MODE`) from `args`, validate it strictly, and record the
+/// chosen backend as a CLI override. `auto` defers to desktop detection and
+/// takes precedence over the persisted `ui.window_backend` setting.
+pub fn configure_and_strip_window_backend_cli(args: &[String]) -> R<Vec<String>> {
+    let mut clean = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        clean.push(first.clone());
+    }
+    let mut chosen: Option<String> = None;
+    let mut record = |flag: &str, value: &str| -> R<()> {
+        let normalized = value.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "auto" | "x11" | "wayland") {
+            return Err(format!(
+                "Unknown window backend {value} (expected auto, x11, or wayland)"
+            ));
+        }
+        if chosen.is_some() {
+            return Err(format!("Duplicate window backend flag: {flag}"));
+        }
+        chosen = Some(normalized);
+        Ok(())
+    };
+    let mut i = 1usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--window-backend" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --window-backend value (expected auto, x11, or wayland)")?;
+            record("--window-backend", value)?;
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--window-backend=") {
+            if value.trim().is_empty() {
+                return Err(
+                    "Missing --window-backend value (expected auto, x11, or wayland)".into()
+                );
+            }
+            record("--window-backend", value)?;
+            i += 1;
+        } else {
+            clean.push(token.clone());
+            i += 1;
+        }
+    }
+    if let Some(value) = chosen {
+        crate::overrides::set_cli_override("window_backend", "--window-backend", &value);
+    }
+    Ok(clean)
+}
+
 /// Report the memory budget in force and the residency under it.
 ///
 /// `--memory-budget-status` answers with the resource mode, the resident
@@ -6336,7 +6388,7 @@ pub(crate) fn gui_layout_target_for(
 
     let dpi = explicit_dpi
         .or_else(|| {
-            disc_os_ffi::capture_devices::desktop_dpi_x1000()
+            crate::native::surface_dpi_x1000()
                 .filter(|&d| d > 0)
                 .map(|d| (d as f32 / 1000.0).clamp(MIN_DISPLAY_DPI, MAX_DISPLAY_DPI))
         })
@@ -6466,9 +6518,7 @@ fn live_layout_context(
 
     if monitors.is_empty() {
         let mut input = request.clone();
-        if let Some(dpi_x1000) =
-            disc_os_ffi::capture_devices::desktop_dpi_x1000().filter(|&d| d > 0)
-        {
+        if let Some(dpi_x1000) = crate::native::surface_dpi_x1000().filter(|&d| d > 0) {
             let os_dpi = (dpi_x1000 as f64 / 1000.0)
                 .clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI));
             input["display_dpi"] = json!(os_dpi);
@@ -8791,6 +8841,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
+            }
+            if row.key == "ui.window_backend" {
+                crate::overrides::remove_cli_override("window_backend");
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args

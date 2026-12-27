@@ -4905,6 +4905,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    entries.push(descriptor(
+        "ui.window_backend",
+        "Window surface backend (auto follows the desktop session)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Choice(&["auto", "x11", "wayland"]),
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value_type, unit, default, rule) in [
         (
             "scene_collections.directory",
