@@ -262,13 +262,16 @@ impl PixelFormat {
 }
 
 /// A picture buffer: the pixels of one image, in one layout.
+///
+/// Pixel storage is backed by a `SharedBuffer<u8>`, so cloning a leased frame
+/// shares its immutable backing bytes and live `WorkingSet` reservation
+/// without duplicating heap memory.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    pub data: Vec<u8>,
-    memory: Option<crate::memory_budget::WorkingSetLease>,
+    pub data: crate::memory_budget::SharedBuffer<u8>,
 }
 
 impl PartialEq for Frame {
@@ -289,25 +292,27 @@ impl Frame {
             width,
             height,
             format,
-            data: vec![0u8; format.byte_len(width, height)],
-            memory: None,
+            data: crate::memory_budget::SharedBuffer::from_vec(vec![
+                0u8;
+                format.byte_len(width, height)
+            ]),
         }
     }
 
     /// A frame of the given size and layout, every pixel the given colour.
     pub fn solid(width: u32, height: u32, format: PixelFormat, colour: Rgb) -> Frame {
-        let mut frame = Frame::new(width, height, format);
+        let mut data = vec![0u8; format.byte_len(width, height)];
         match format {
             PixelFormat::Rgba8 => {
                 let pixel = [colour.to_rgb8()[0], colour.to_rgb8()[1], colour.to_rgb8()[2], 255];
-                for chunk in frame.data.chunks_exact_mut(4) {
+                for chunk in data.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&pixel);
                 }
             }
             PixelFormat::Bgra8 => {
                 let rgb = colour.to_rgb8();
                 let pixel = [rgb[2], rgb[1], rgb[0], 255];
-                for chunk in frame.data.chunks_exact_mut(4) {
+                for chunk in data.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&pixel);
                 }
             }
@@ -315,9 +320,9 @@ impl Frame {
                 let (y, u, v) = rgb_to_yuv(colour);
                 let plane = width as usize * height as usize;
                 for i in 0..plane {
-                    frame.data[i] = y;
-                    frame.data[plane + i] = u;
-                    frame.data[plane * 2 + i] = v;
+                    data[i] = y;
+                    data[plane + i] = u;
+                    data[plane * 2 + i] = v;
                 }
             }
             PixelFormat::Yuv420p => {
@@ -326,15 +331,20 @@ impl Frame {
                 let chroma_w = width as usize / 2 + (width as usize) % 2;
                 let chroma_h = height as usize / 2 + (height as usize) % 2;
                 for i in 0..luma {
-                    frame.data[i] = y;
+                    data[i] = y;
                 }
                 for i in 0..chroma_w * chroma_h {
-                    frame.data[luma + i] = u;
-                    frame.data[luma + chroma_w * chroma_h + i] = v;
+                    data[luma + i] = u;
+                    data[luma + chroma_w * chroma_h + i] = v;
                 }
             }
         }
-        frame
+        Frame {
+            width,
+            height,
+            format,
+            data: crate::memory_budget::SharedBuffer::from_vec(data),
+        }
     }
 
     /// A frame carrying the given red, green, blue and alpha bytes, four per
@@ -351,8 +361,7 @@ impl Frame {
             width,
             height,
             format: PixelFormat::Rgba8,
-            data: pixels,
-            memory: None,
+            data: crate::memory_budget::SharedBuffer::from_vec(pixels),
         })
     }
 
@@ -375,14 +384,30 @@ impl Frame {
             width,
             height,
             format: PixelFormat::Rgba8,
-            data,
-            memory: Some(crate::memory_budget::WorkingSetLease::new(memory)),
+            data: crate::memory_budget::SharedBuffer::try_from_reserved(data, memory)?,
         })
     }
 
     /// Bytes currently held in the shared working-set ledger by this frame.
     pub fn reserved_bytes(&self) -> u64 {
-        self.memory.as_ref().map_or(0, |lease| lease.bytes())
+        self.data.reserved_bytes()
+    }
+
+    /// Obtain mutable access to the frame bytes, reserving a budgeted copy
+    /// before duplicating if the underlying buffer is shared and leased.
+    pub fn try_data_mut(&mut self) -> R<&mut [u8]> {
+        self.data.try_make_mut()
+    }
+
+    /// Produce an independent copy of this frame, reserving `WorkingSet`
+    /// memory before duplicating whenever the frame is leased.
+    pub fn try_clone_unique(&self) -> R<Frame> {
+        Ok(Frame {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            data: self.data.try_clone_unique()?,
+        })
     }
 
     /// A frame carrying the given bytes in the given layout.
@@ -398,8 +423,7 @@ impl Frame {
             width,
             height,
             format,
-            data: bytes,
-            memory: None,
+            data: crate::memory_budget::SharedBuffer::from_vec(bytes),
         })
     }
 
@@ -457,7 +481,7 @@ impl Frame {
     /// pixel, row by row. A frame with no alpha channel reads as opaque.
     pub fn to_rgba(&self) -> Vec<u8> {
         match self.format {
-            PixelFormat::Rgba8 => self.data.clone(),
+            PixelFormat::Rgba8 => self.data.to_vec(),
             PixelFormat::Bgra8 => {
                 let mut out = vec![0u8; self.data.len()];
                 for (src, dst) in self.data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
@@ -509,34 +533,30 @@ impl Frame {
         if bytes.len() != width as usize * height as usize * 4 {
             return Err("the pixel bytes do not match the frame size".into());
         }
+        let mut data = vec![0u8; format.byte_len(width, height)];
         match format {
             PixelFormat::Rgba8 => {
-                let mut frame = Frame::new(width, height, format);
-                frame.data.copy_from_slice(bytes);
-                Ok(frame)
+                data.copy_from_slice(bytes);
             }
             PixelFormat::Bgra8 => {
-                let mut frame = Frame::new(width, height, format);
-                for (src, dst) in bytes.chunks_exact(4).zip(frame.data.chunks_exact_mut(4)) {
+                for (src, dst) in bytes.chunks_exact(4).zip(data.chunks_exact_mut(4)) {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
                     dst[3] = src[3];
                 }
-                Ok(frame)
             }
             PixelFormat::Yuv444p | PixelFormat::Yuv420p => {
-                let mut frame = Frame::new(width, height, format);
                 let plane = width as usize * height as usize;
                 for i in 0..plane {
                     let r = bytes[i * 4] as f32 / 255.0;
                     let g = bytes[i * 4 + 1] as f32 / 255.0;
                     let b = bytes[i * 4 + 2] as f32 / 255.0;
                     let (y, u, v) = rgb_to_yuv(Rgb { r, g, b });
-                    frame.data[i] = y;
+                    data[i] = y;
                     if format == PixelFormat::Yuv444p {
-                        frame.data[plane + i] = u;
-                        frame.data[plane * 2 + i] = v;
+                        data[plane + i] = u;
+                        data[plane * 2 + i] = v;
                     }
                 }
                 if format == PixelFormat::Yuv420p {
@@ -551,14 +571,19 @@ impl Frame {
                             let g = bytes[at * 4 + 1] as f32 / 255.0;
                             let b = bytes[at * 4 + 2] as f32 / 255.0;
                             let (_, u, v) = rgb_to_yuv(Rgb { r, g, b });
-                            frame.data[plane + y * chroma_w + x] = u;
-                            frame.data[plane + chroma_w * chroma_h + y * chroma_w + x] = v;
+                            data[plane + y * chroma_w + x] = u;
+                            data[plane + chroma_w * chroma_h + y * chroma_w + x] = v;
                         }
                     }
                 }
-                Ok(frame)
             }
         }
+        Ok(Frame {
+            width,
+            height,
+            format,
+            data: crate::memory_budget::SharedBuffer::from_vec(data),
+        })
     }
 }
 
@@ -881,7 +906,7 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
             }
             let pixels = frame.to_rgba();
             let keyed = chroma_key_pixels(&pixels, *key, *similarity, *smoothness, *spill);
-            frame.data = keyed;
+            frame.data = crate::memory_budget::SharedBuffer::from_vec(keyed);
             Ok(())
         }
         Filter::LumaKey { low, high } => {
@@ -893,7 +918,7 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
             }
             let pixels = frame.to_rgba();
             let keyed = luma_key_pixels(&pixels, *low, *high);
-            frame.data = keyed;
+            frame.data = crate::memory_budget::SharedBuffer::from_vec(keyed);
             Ok(())
         }
         Filter::ColorCorrection {
@@ -2379,16 +2404,21 @@ impl TransitionEngine {
         let clip = &stinger.frames[index];
         let mut canvas = scene;
         let clip_pixels = clip.to_rgba();
-        let offset_x = (canvas.width as i32 - clip.width as i32) / 2;
-        let offset_y = (canvas.height as i32 - clip.height as i32) / 2;
+        let canvas_w = canvas.width;
+        let canvas_h = canvas.height;
+        let Ok(canvas_data) = canvas.try_data_mut() else {
+            return canvas;
+        };
+        let offset_x = (canvas_w as i32 - clip.width as i32) / 2;
+        let offset_y = (canvas_h as i32 - clip.height as i32) / 2;
         for y in 0..clip.height as i32 {
             let canvas_y = offset_y + y;
-            if canvas_y < 0 || canvas_y >= canvas.height as i32 {
+            if canvas_y < 0 || canvas_y >= canvas_h as i32 {
                 continue;
             }
             for x in 0..clip.width as i32 {
                 let canvas_x = offset_x + x;
-                if canvas_x < 0 || canvas_x >= canvas.width as i32 {
+                if canvas_x < 0 || canvas_x >= canvas_w as i32 {
                     continue;
                 }
                 let clip_at = (y as usize * clip.width as usize + x as usize) * 4;
@@ -2399,15 +2429,15 @@ impl TransitionEngine {
                     clip_pixels[clip_at + 3],
                 ];
                 let canvas_at =
-                    (canvas_y as usize * canvas.width as usize + canvas_x as usize) * 4;
+                    (canvas_y as usize * canvas_w as usize + canvas_x as usize) * 4;
                 let below = [
-                    canvas.data[canvas_at],
-                    canvas.data[canvas_at + 1],
-                    canvas.data[canvas_at + 2],
-                    canvas.data[canvas_at + 3],
+                    canvas_data[canvas_at],
+                    canvas_data[canvas_at + 1],
+                    canvas_data[canvas_at + 2],
+                    canvas_data[canvas_at + 3],
                 ];
                 let mixed = blend_pixel(below, above, BlendMode::Normal, 1.0);
-                canvas.data[canvas_at..canvas_at + 4].copy_from_slice(&mixed);
+                canvas_data[canvas_at..canvas_at + 4].copy_from_slice(&mixed);
             }
         }
         canvas

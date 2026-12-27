@@ -1530,14 +1530,22 @@ mod tests {
 
     #[test]
     fn secondary_scene_gaps_are_reported_for_both_layouts() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut preview = Scene::new("Preview", 2, 2);
         preview.layers.push(Layer::full_canvas("Camera", camera_source(), 2, 2));
         let set = SceneSet { scenes: vec![Scene::new("Program", 2, 2), preview], active: 0 };
+        let thread_tag: String = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
         for layout in ["studio_mode", "multiview"] {
             let output = std::env::temp_dir().join(format!(
-                "compositor-missing-{layout}-{}-{}.ppm",
+                "compositor-missing-{layout}-{}-{thread_tag}.ppm",
                 std::process::id(),
-                std::thread::current().name().unwrap_or("test")
             ));
             let request = json!({"action":"render", "show":set.to_json(), "layout":layout,
                 "output":output, "width":2, "height":2});
@@ -1550,6 +1558,9 @@ mod tests {
 
     #[test]
     fn extreme_render_and_tone_counts_refuse_without_allocating() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let set = SceneSet { scenes: vec![Scene::new("Program", 2, 2)], active: 0 };
         let request = json!({"action":"render", "show":set.to_json(), "frames":u32::MAX,
             "output":"unwritten.mp4", "width":1920, "height":1080, "transition_to_scene":"Program"});
@@ -1603,6 +1614,9 @@ mod tests {
 
     #[test]
     fn layers_draw_bottom_to_top() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scene = scene();
         let backdrop = SourceSpec {
             kind: SourceKind::Color,
@@ -1644,6 +1658,9 @@ mod tests {
 
     #[test]
     fn hidden_and_dry_layers_are_skipped_not_fatal() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scene = scene();
         let mut hidden = Layer::full_canvas(
             "Hidden",
@@ -1712,6 +1729,9 @@ mod tests {
 
     #[test]
     fn chroma_key_shows_the_layers_below() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scene = scene();
         let backdrop = SourceSpec {
             kind: SourceKind::Color,
@@ -1748,6 +1768,9 @@ mod tests {
 
     #[test]
     fn colour_correction_reaches_the_canvas() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scene = scene();
         let mut layer = Layer::full_canvas(
             "Camera",
@@ -1769,6 +1792,9 @@ mod tests {
 
     #[test]
     fn layers_outside_the_canvas_clip_cleanly() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut scene = scene();
         let mut layer = Layer::full_canvas(
             "Off",
@@ -1800,6 +1826,9 @@ mod tests {
 
     #[test]
     fn live_16bit_composition_preserves_10bit_p010_shades_without_8bit_collapse() {
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use super::super::encoder::EncoderProfile;
         use crate::hw_encoder_tuning::{PixelFormat, RateControlMode, RateProfile, VideoCodec};
 
@@ -1866,10 +1895,15 @@ mod tests {
         assert_eq!(y_right, y_left + 1);
     }
 
+    static STUDIO_BUDGET_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn render_scene_frame_retains_working_set_reservation_until_dropped() {
         use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
 
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {
@@ -1914,6 +1948,9 @@ mod tests {
     fn load_source_image_budgets_and_cancels_png_and_bmp_files() {
         use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
 
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {
@@ -2004,5 +2041,152 @@ mod tests {
             drop(yolo_surface);
             assert_eq!(memory_budget::shared_status().resident_system, baseline);
         }
+    }
+
+    #[test]
+    fn cloning_leased_capture_frame_shares_8bit_and_16bit_planes_and_reserves_before_duplicating() {
+        use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+        let _lock = STUDIO_BUDGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        let baseline = memory_budget::shared_status().resident_system;
+        // 32x32 render_scene holds 8-bit BGRA (4096 B) + 16-bit RGBA (8192 B) = 12288 B.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 64 * 1024),
+            reserve: Some(0),
+        });
+        let scene = Scene::new("CloneBudget", 32, 32);
+        let mut resolver = FixedResolver::new();
+        let frame = render_scene(&scene, 7, &mut resolve_fixed(&mut resolver)).unwrap();
+        assert_eq!(frame.reserved_bytes(), 4_096 + 8_192);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+
+        // Tighten ceiling so neither a second 8-bit plane (4096 B) nor a second
+        // 16-bit plane (8192 B) can be reserved.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 14_000),
+            reserve: Some(0),
+        });
+
+        // Cloning shares both immutable planes without duplicating pixels.
+        let mut shared = frame.clone();
+        assert_eq!(shared.bgra.as_ptr(), frame.bgra.as_ptr());
+        assert_eq!(
+            shared.rgba16.as_ref().unwrap().as_ptr(),
+            frame.rgba16.as_ref().unwrap().as_ptr()
+        );
+        assert!(shared.bgra.is_shared());
+        assert!(shared.rgba16.as_ref().unwrap().is_shared());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+
+        // Neither plane may duplicate without reservation.
+        assert!(frame.try_clone_unique().is_err());
+        assert!(shared.try_bgra_mut().is_err());
+        assert!(shared.try_rgba16_mut().is_err());
+        assert!(shared.bgra.clone().try_into_vec().is_err());
+        assert_eq!(shared.bgra.as_ptr(), frame.bgra.as_ptr());
+        assert_eq!(
+            shared.rgba16.as_ref().unwrap().as_ptr(),
+            frame.rgba16.as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+
+        // Allow room for a second 8-bit plane (4096 B) but NOT a second 16-bit plane (8192 B).
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 12_288 + 6_000),
+            reserve: Some(0),
+        });
+        // Full unique clone must fail atomically when 16-bit reservation fails,
+        // rolling back the 8-bit reservation cleanly.
+        assert!(frame.try_clone_unique().is_err());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+        assert!(shared.try_rgba16_mut().is_err());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+
+        // 8-bit CoW fits and reserves 4096 B while keeping the 16-bit plane shared.
+        let dst8 = shared.try_bgra_mut().unwrap();
+        dst8[0] = dst8[0].wrapping_add(11);
+        assert_ne!(shared.bgra.as_ptr(), frame.bgra.as_ptr());
+        assert_eq!(
+            shared.rgba16.as_ref().unwrap().as_ptr(),
+            frame.rgba16.as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288 + 4_096
+        );
+
+        // Raise ceiling so the 16-bit plane can also duplicate via budgeted CoW.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 40_000),
+            reserve: Some(0),
+        });
+        let before16 = frame.rgba16.as_ref().unwrap()[0];
+        let dst16 = shared.try_rgba16_mut().unwrap().unwrap();
+        dst16[0][0] = before16[0].wrapping_add(123);
+        assert_ne!(
+            shared.rgba16.as_ref().unwrap().as_ptr(),
+            frame.rgba16.as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(frame.rgba16.as_ref().unwrap()[0], before16);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 24_576
+        );
+
+        // YOLO stays uncapped even with a 1-byte configured ceiling.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: Some(0),
+        });
+        let yolo_copy = frame.try_clone_unique().unwrap();
+        assert_ne!(yolo_copy.bgra.as_ptr(), frame.bgra.as_ptr());
+        assert_ne!(
+            yolo_copy.rgba16.as_ref().unwrap().as_ptr(),
+            frame.rgba16.as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 36_864
+        );
+
+        drop(yolo_copy);
+        drop(frame);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+        drop(shared);
+        assert_eq!(memory_budget::shared_status().resident_system, baseline);
     }
 }

@@ -660,7 +660,7 @@ fn the_stinger_is_played_over_the_change_of_scene() {
     let from = flat(2, 2, Rgb::new(1.0, 0.0, 0.0));
     let to = flat(2, 2, Rgb::new(0.0, 0.0, 1.0));
     let mut first = flat(2, 2, Rgb::WHITE);
-    for pixel in first.data.chunks_exact_mut(4) {
+    for pixel in first.try_data_mut().unwrap().chunks_exact_mut(4) {
         pixel[3] = 128;
     }
     let second = flat(2, 2, Rgb::new(0.0, 1.0, 0.0));

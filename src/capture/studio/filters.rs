@@ -82,7 +82,10 @@ pub fn colour_distance(a: [u8; 4], b: [u8; 4]) -> u32 {
 pub fn apply_chroma_key(frame: &mut Frame, key: &ChromaKey) {
     let sim = (key.similarity.clamp(0.0, 1.0) * 255.0) as u32;
     let smooth = (key.smoothing.clamp(0.0, 1.0) * 255.0) as u32;
-    for pixel in frame.bgra.chunks_exact_mut(4) {
+    let Ok(bgra) = frame.try_bgra_mut() else {
+        return;
+    };
+    for pixel in bgra.chunks_exact_mut(4) {
         let colour = [pixel[0], pixel[1], pixel[2], pixel[3]];
         let distance = colour_distance(colour, key.color);
         pixel[3] = if distance <= sim {
@@ -155,7 +158,10 @@ pub fn apply_color_correction(frame: &mut Frame, cc: &ColorCorrection) {
     let contrast = cc.contrast.clamp(0.0, 2.0);
     let gamma = cc.gamma.clamp(0.1, 10.0);
     let saturation = cc.saturation.clamp(0.0, 2.0);
-    for pixel in frame.bgra.chunks_exact_mut(4) {
+    let Ok(bgra) = frame.try_bgra_mut() else {
+        return;
+    };
+    for pixel in bgra.chunks_exact_mut(4) {
         let mut channels = [pixel[0] as f32, pixel[1] as f32, pixel[2] as f32];
         for value in channels.iter_mut() {
             // Brightness, then contrast about mid-grey, then gamma.

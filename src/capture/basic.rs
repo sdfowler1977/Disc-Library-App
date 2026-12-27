@@ -896,7 +896,9 @@ impl FrameLease {
     /// The lease keeps the picture's size so that the buffer can come back
     /// into the ring in the same shape it left it.
     pub fn take_bytes(&mut self) -> Option<Vec<u8>> {
-        self.frame.as_mut().map(|frame| std::mem::take(&mut frame.bgra))
+        self.frame
+            .as_mut()
+            .and_then(|frame| frame.bgra.take_vec().ok())
     }
 
     /// Put bytes back into the lease as a picture of the given size.
@@ -918,7 +920,12 @@ impl FrameLease {
         if frame.bgra.len() != bytes.len() {
             frame = Frame::new(width, height, pts_ms);
         }
-        frame.bgra.copy_from_slice(bytes);
+        if let Ok(dst) = frame.try_bgra_mut() {
+            dst.copy_from_slice(bytes);
+        } else {
+            frame = Frame::from_bgra(width, height, pts_ms, bytes.to_vec())
+                .unwrap_or_else(|_| Frame::new(width, height, pts_ms));
+        }
         frame.pts_ms = pts_ms;
         self.frame = Some(frame);
     }
@@ -2341,7 +2348,7 @@ pub fn start_basic_capture_with_pause(
                             elapsed.as_micros() as u64
                         };
                         if let Some((prev_bgra, prev_pts_us)) =
-                            active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                            active.vfr_pending.replace((fitted.bgra.try_into_vec()?, capture_pts_us))
                         {
                             let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
                             active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;

@@ -1125,10 +1125,10 @@ pub fn start_capture_with_container(
                 )?;
                 let up = vsr.upscale_frame(&frame, upscale_target)?;
                 if up.width as usize == w && up.height as usize == h {
-                    return Ok(up.bgra);
+                    return up.bgra.try_into_vec();
                 }
                 let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                return Ok(fitted.bgra);
+                return fitted.bgra.try_into_vec();
             }
             if gw == w && gh == h {
                 Ok(bgra)
@@ -1140,7 +1140,7 @@ pub fn start_capture_with_container(
                     bgra,
                 )?;
                 let fitted = crate::screen_capture::basic::fit_to_encoder(&frame, w as u32, h as u32)?;
-                Ok(fitted.bgra)
+                fitted.bgra.try_into_vec()
             }
         };
 
@@ -1366,10 +1366,10 @@ pub fn start_capture_with_framing_and_container(
                     )?;
                     let up = vsr.upscale_frame(&frame, upscale_target)?;
                     if up.width as usize == w && up.height as usize == h {
-                        *bgra_dst = up.bgra;
+                        *bgra_dst = up.bgra.try_into_vec()?;
                     } else {
                         let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                        *bgra_dst = fitted.bgra;
+                        *bgra_dst = fitted.bgra.try_into_vec()?;
                     }
                 }
                 Ok(())
@@ -1717,10 +1717,10 @@ pub fn start_capture_with_framing_and_container(
                         )?;
                         let up = vsr.upscale_frame(&frame, upscale_target)?;
                         if up.width as usize == w && up.height as usize == h {
-                            bgra = up.bgra;
+                            bgra = up.bgra.try_into_vec()?;
                         } else {
                             let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                            bgra = fitted.bgra;
+                            bgra = fitted.bgra.try_into_vec()?;
                         }
                     }
 

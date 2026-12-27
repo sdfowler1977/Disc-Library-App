@@ -5,7 +5,7 @@
 //! FFI and no unsafe live in this module: the OS side is isolated in
 //! crates/disc-os-ffi and the orchestration in src/screen_capture.rs.
 
-use disc_library::memory_budget::{WorkingSet, WorkingSetLease};
+use disc_library::memory_budget::{SharedBuffer, WorkingSet};
 use disc_library::studio_compositor::surface::ReservedBuffer;
 
 pub type R<T> = Result<T, String>;
@@ -75,15 +75,17 @@ impl Rect {
 /// Carries 8-bit BGRA for display/preview consumers and optional 16-bit
 /// straight RGBA (`0..=65535`) so live compositing and 10-bit/HDR encoders
 /// preserve full precision end-to-end without 8-bit truncation.
+///
+/// Pixel planes are stored in `SharedBuffer` handles so cloning a leased frame
+/// shares its immutable backing pixels and live `WorkingSet` reservations
+/// without duplicating heap memory.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
-    pub bgra: Vec<u8>,
-    pub rgba16: Option<Vec<[u16; 4]>>,
-    bgra_memory: Option<WorkingSetLease>,
-    rgba16_memory: Option<WorkingSetLease>,
+    pub bgra: SharedBuffer<u8>,
+    pub rgba16: Option<SharedBuffer<[u16; 4]>>,
 }
 
 impl PartialEq for Frame {
@@ -105,20 +107,24 @@ impl Frame {
             width,
             height,
             pts_ms,
-            bgra: vec![0u8; width as usize * height as usize * 4],
+            bgra: SharedBuffer::from_vec(vec![0u8; width as usize * height as usize * 4]),
             rgba16: None,
-            bgra_memory: None,
-            rgba16_memory: None,
         }
     }
 
     /// A frame filled with one solid BGRA colour.
     pub fn solid(color: [u8; 4], width: u32, height: u32, pts_ms: u64) -> Self {
-        let mut frame = Self::new(width, height, pts_ms);
-        for pixel in frame.bgra.chunks_exact_mut(4) {
+        let mut bgra = vec![0u8; width as usize * height as usize * 4];
+        for pixel in bgra.chunks_exact_mut(4) {
             pixel.copy_from_slice(&color);
         }
-        frame
+        Self {
+            width,
+            height,
+            pts_ms,
+            bgra: SharedBuffer::from_vec(bgra),
+            rgba16: None,
+        }
     }
 
     /// Wrap an existing buffer, refusing a length that does not match the size.
@@ -134,15 +140,13 @@ impl Frame {
             width,
             height,
             pts_ms,
-            bgra,
+            bgra: SharedBuffer::from_vec(bgra),
             rgba16: None,
-            bgra_memory: None,
-            rgba16_memory: None,
         })
     }
 
     /// Wrap a working-set-budgeted BGRA buffer, retaining its `WorkingSet`
-    /// reservation for the lifetime of this frame.
+    /// reservation for the lifetime of this frame and any shared clones.
     pub fn from_reserved_bgra(
         width: u32,
         height: u32,
@@ -161,10 +165,8 @@ impl Frame {
             width,
             height,
             pts_ms,
-            bgra: data,
+            bgra: SharedBuffer::try_from_reserved(data, memory)?,
             rgba16: None,
-            bgra_memory: Some(WorkingSetLease::new(memory)),
-            rgba16_memory: None,
         })
     }
 
@@ -193,10 +195,8 @@ impl Frame {
             width,
             height,
             pts_ms,
-            bgra,
-            rgba16: Some(rgba16),
-            bgra_memory: None,
-            rgba16_memory: None,
+            bgra: SharedBuffer::from_vec(bgra),
+            rgba16: Some(SharedBuffer::from_vec(rgba16)),
         })
     }
 
@@ -211,13 +211,13 @@ impl Frame {
                 self.height
             ));
         }
-        self.rgba16 = Some(rgba16);
-        self.rgba16_memory = None;
+        self.rgba16 = Some(SharedBuffer::from_vec(rgba16));
         Ok(self)
     }
 
     /// Attach a working-set-budgeted 16-bit straight RGBA plane to this frame,
-    /// retaining its `WorkingSet` reservation for the lifetime of this frame.
+    /// retaining its `WorkingSet` reservation for the lifetime of this frame
+    /// and any shared clones.
     pub fn with_reserved_rgba16(mut self, rgba16: ReservedBuffer<[u16; 4]>) -> R<Self> {
         let expected = self.width as usize * self.height as usize;
         if rgba16.len() != expected {
@@ -229,15 +229,49 @@ impl Frame {
             ));
         }
         let (data, memory) = rgba16.into_parts();
-        self.rgba16 = Some(data);
-        self.rgba16_memory = Some(WorkingSetLease::new(memory));
+        self.rgba16 = Some(SharedBuffer::try_from_reserved(data, memory)?);
         Ok(self)
     }
 
     /// Total bytes currently held in the shared working-set ledger by this frame.
     pub fn reserved_bytes(&self) -> u64 {
-        self.bgra_memory.as_ref().map_or(0, |lease| lease.bytes())
-            .saturating_add(self.rgba16_memory.as_ref().map_or(0, |lease| lease.bytes()))
+        self.bgra
+            .reserved_bytes()
+            .saturating_add(self.rgba16.as_ref().map_or(0, SharedBuffer::reserved_bytes))
+    }
+
+    /// Produce an independent copy of this frame (both 8-bit BGRA and optional
+    /// 16-bit RGBA planes), reserving `WorkingSet` memory before allocating
+    /// whenever a plane is leased.
+    pub fn try_clone_unique(&self) -> R<Self> {
+        let bgra = self.bgra.try_clone_unique()?;
+        let rgba16 = self
+            .rgba16
+            .as_ref()
+            .map(SharedBuffer::try_clone_unique)
+            .transpose()?;
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            pts_ms: self.pts_ms,
+            bgra,
+            rgba16,
+        })
+    }
+
+    /// Obtain mutable access to the 8-bit BGRA plane, reserving a budgeted copy
+    /// before duplicating if shared and leased.
+    pub fn try_bgra_mut(&mut self) -> R<&mut [u8]> {
+        self.bgra.try_make_mut()
+    }
+
+    /// Obtain mutable access to the optional 16-bit RGBA plane, reserving a
+    /// budgeted copy before duplicating if shared and leased.
+    pub fn try_rgba16_mut(&mut self) -> R<Option<&mut [[u16; 4]]>> {
+        self.rgba16
+            .as_mut()
+            .map(SharedBuffer::try_make_mut)
+            .transpose()
     }
 
     /// The 16-bit straight RGBA pixel at `(x, y)` (lossless when `rgba16` is
@@ -266,9 +300,18 @@ impl Frame {
         ]
     }
 
-    pub fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
+    /// Fallible pixel update that reserves a budgeted duplicate before
+    /// mutating a shared leased frame.
+    pub fn try_set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) -> R<()> {
         let offset = (y as usize * self.width as usize + x as usize) * 4;
-        self.bgra[offset..offset + 4].copy_from_slice(&color);
+        let bgra = self.bgra.try_make_mut()?;
+        bgra[offset..offset + 4].copy_from_slice(&color);
+        Ok(())
+    }
+
+    pub fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
+        self.try_set_pixel(x, y, color)
+            .expect("cannot duplicate shared leased frame buffer without available memory budget");
     }
 
     pub fn crop(&self, rect: Rect) -> R<Frame> {
@@ -286,8 +329,8 @@ impl Frame {
             ));
         }
         let bgra_bytes = rect.area() as usize * 4;
-        let bgra_memory = if self.bgra_memory.is_some() {
-            Some(WorkingSetLease::new(WorkingSet::reserve(bgra_bytes)?))
+        let bgra_memory = if self.bgra.is_leased() {
+            Some(WorkingSet::reserve(bgra_bytes)?)
         } else {
             None
         };
@@ -298,13 +341,17 @@ impl Frame {
             let start = ((rect.y + row as i32) as usize * self.width as usize + rect.x as usize) * 4;
             out.extend_from_slice(&self.bgra[start..start + rect.width as usize * 4]);
         }
-        let (rgba16, rgba16_memory) = match self.rgba16.as_ref() {
+        let bgra = match bgra_memory {
+            Some(memory) => SharedBuffer::try_from_reserved(out, memory)?,
+            None => SharedBuffer::from_vec(out),
+        };
+        let rgba16 = match self.rgba16.as_ref() {
             Some(high) => {
                 let px_count = rect.area() as usize;
-                let mem = if self.rgba16_memory.is_some() {
-                    Some(WorkingSetLease::new(WorkingSet::reserve(
+                let mem = if high.is_leased() {
+                    Some(WorkingSet::reserve(
                         px_count * std::mem::size_of::<[u16; 4]>(),
-                    )?))
+                    )?)
                 } else {
                     None
                 };
@@ -316,18 +363,19 @@ impl Frame {
                     let start = (rect.y + row as i32) as usize * self.width as usize + rect.x as usize;
                     out16.extend_from_slice(&high[start..start + rect.width as usize]);
                 }
-                (Some(out16), mem)
+                Some(match mem {
+                    Some(memory) => SharedBuffer::try_from_reserved(out16, memory)?,
+                    None => SharedBuffer::from_vec(out16),
+                })
             }
-            None => (None, None),
+            None => None,
         };
         Ok(Frame {
             width: rect.width,
             height: rect.height,
             pts_ms: self.pts_ms,
-            bgra: out,
+            bgra,
             rgba16,
-            bgra_memory,
-            rgba16_memory,
         })
     }
 

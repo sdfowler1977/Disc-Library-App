@@ -944,12 +944,13 @@ impl ProjectorFeed {
             let top = (row * cell_h) as usize;
             let cell_row_bytes = cell_w as usize * 4;
             let canvas_row_bytes = canvas_w as usize * 4;
+            let dst_bgra = canvas.try_bgra_mut()?;
             for line in 0..cell_h as usize {
                 let dst_start = (top + line) * canvas_row_bytes + left * 4;
                 let dst_end = dst_start + cell_row_bytes;
-                if dst_end <= canvas.bgra.len() {
+                if dst_end <= dst_bgra.len() {
                     let src_start = line * cell_row_bytes;
-                    canvas.bgra[dst_start..dst_end]
+                    dst_bgra[dst_start..dst_end]
                         .copy_from_slice(&cell_bgra[src_start..src_start + cell_row_bytes]);
                 }
             }

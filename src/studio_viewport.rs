@@ -67,7 +67,7 @@ pub enum Pixels {
     RedFirst(Vec<u32>),
     /// Four bytes per picture pixel, with the blue channel in the first byte
     /// and the alpha channel in the fourth.
-    BlueFirst(Vec<u8>),
+    BlueFirst(disc_library::memory_budget::SharedBuffer<u8>),
 }
 
 impl Pixels {
@@ -1143,7 +1143,7 @@ mod tests {
         let address = bytes.as_ptr() as usize;
         let mut ring = FrameRing::new(2);
         let frame = DecodedFrame::new(
-            Pixels::BlueFirst(bytes),
+            Pixels::BlueFirst(disc_library::memory_budget::SharedBuffer::from_vec(bytes)),
             Size::new(32, 18),
             5,
         )

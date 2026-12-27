@@ -179,11 +179,110 @@ impl DecodeBudget {
         Ok(())
     }
 
+    fn shrink_to(&mut self, memory: &mut WorkingSet, target: usize) {
+        let before = usize::try_from(memory.bytes()).unwrap_or(self.live_bytes);
+        memory.shrink_to(target);
+        let after = usize::try_from(memory.bytes()).unwrap_or(0);
+        self.live_bytes = self.live_bytes.saturating_sub(before.saturating_sub(after));
+    }
+
     fn release(&mut self, memory: WorkingSet) {
         let bytes = usize::try_from(memory.bytes()).unwrap_or(self.live_bytes);
         self.live_bytes = self.live_bytes.saturating_sub(bytes);
         drop(memory);
     }
+}
+
+/// Reserve `WorkingSet` and per-decode budget for `out` before growing it,
+/// always accounting for the vector's actual allocated `capacity()`.
+fn ensure_vec_capacity(
+    out: &mut Vec<u8>,
+    memory: &mut WorkingSet,
+    budget: &mut DecodeBudget,
+    needed_total: usize,
+    allow_geometric: bool,
+    label: &str,
+) -> R<()> {
+    let current_cap = out.capacity();
+    let reserved = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
+    debug_assert!(reserved >= current_cap);
+    if needed_total <= current_cap {
+        return Ok(());
+    }
+    let min_additional = needed_total.saturating_sub(reserved);
+    let remaining_budget = budget.budget().saturating_sub(budget.live_bytes);
+    if min_additional > remaining_budget {
+        return Err(format!(
+            "{label} requires {} bytes, exceeding budget {}",
+            budget.live_bytes.saturating_add(min_additional),
+            budget.budget()
+        ));
+    }
+    let target_cap = if allow_geometric && current_cap > 0 {
+        let geometric = current_cap
+            .saturating_mul(2)
+            .max(current_cap.saturating_add(4096));
+        let max_budget_cap = reserved.saturating_add(remaining_budget);
+        needed_total.max(geometric.min(max_budget_cap))
+    } else {
+        needed_total
+    };
+    let desired_additional = target_cap.saturating_sub(reserved);
+    if desired_additional > 0 {
+        if let Err(err) = budget.grow(memory, desired_additional, label) {
+            if desired_additional > min_additional {
+                budget.grow(memory, min_additional, label)?;
+            } else {
+                return Err(err);
+            }
+        }
+    }
+    let reserved_after = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
+    let reserve_from_len = reserved_after.saturating_sub(out.len());
+    if let Err(e) = out.try_reserve_exact(reserve_from_len) {
+        budget.shrink_to(memory, out.capacity());
+        return Err(format!("Cannot allocate {label}: {e}"));
+    }
+    let actual_cap = out.capacity();
+    if actual_cap > reserved_after {
+        if let Err(err) = budget.grow(memory, actual_cap - reserved_after, label) {
+            out.shrink_to_fit();
+            budget.shrink_to(memory, out.capacity());
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Reserve budget and allocate an exact-capacity vector, reconciling actual
+/// allocated capacity if the allocator rounds up.
+fn reserve_exact_vec<T>(
+    len: usize,
+    budget: &mut DecodeBudget,
+    label: &str,
+) -> R<(Vec<T>, WorkingSet)> {
+    let bytes = len
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| format!("{label} size overflows"))?;
+    let mut memory = budget.reserve(bytes, label)?;
+    let mut vec = Vec::new();
+    if let Err(e) = vec.try_reserve_exact(len) {
+        budget.release(memory);
+        return Err(format!("Cannot allocate {label}: {e}"));
+    }
+    let actual_bytes = vec
+        .capacity()
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| format!("{label} size overflows"))?;
+    let reserved = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
+    if actual_bytes > reserved {
+        if let Err(err) = budget.grow(&mut memory, actual_bytes - reserved, label) {
+            drop(vec);
+            budget.release(memory);
+            return Err(err);
+        }
+    }
+    Ok((vec, memory))
 }
 
 /// Stack-buffered reader that performs zero heap allocation while tracking
@@ -534,40 +633,24 @@ fn fixed_distance_code() -> HuffmanCode {
     huffman_build(&[5u8; 30]).expect("fixed distance Huffman table is valid")
 }
 
+#[inline]
 fn ensure_inflate_capacity(
     out: &mut Vec<u8>,
     memory: &mut WorkingSet,
     budget: &mut DecodeBudget,
     needed_total: usize,
 ) -> R<()> {
-    let reserved = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
-    if needed_total <= reserved {
-        if needed_total > out.capacity() {
-            out.try_reserve(needed_total - out.len())
-                .map_err(|e| format!("Cannot allocate PNG inflated buffer: {e}"))?;
-        }
+    if needed_total <= out.capacity() {
         return Ok(());
     }
-    let deficit = needed_total - reserved;
-    let remaining_budget = budget.budget().saturating_sub(budget.live_bytes);
-    if deficit > remaining_budget {
-        return Err(format!(
-            "Source PNG inflated data requires {} bytes, exceeding budget {}",
-            budget.live_bytes.saturating_add(deficit),
-            budget.budget()
-        ));
-    }
-    let grow_by = deficit.max(4096.min(remaining_budget));
-    if let Err(err) = budget.grow(memory, grow_by, "Source PNG inflated data") {
-        if grow_by > deficit {
-            budget.grow(memory, deficit, "Source PNG inflated data")?;
-        } else {
-            return Err(err);
-        }
-    }
-    out.try_reserve(needed_total - out.len())
-        .map_err(|e| format!("Cannot allocate PNG inflated buffer: {e}"))?;
-    Ok(())
+    ensure_vec_capacity(
+        out,
+        memory,
+        budget,
+        needed_total,
+        true,
+        "Source PNG inflated data",
+    )
 }
 
 fn inflate(
@@ -594,10 +677,20 @@ fn inflate(
     if (flg & 0x20) != 0 {
         return Err("Source PNG zlib preset dictionary is unsupported".to_owned());
     }
-    let mut raw_memory = budget.reserve(expected_raw, "Source PNG inflated data")?;
+    let mut raw_memory = WorkingSet::empty();
     let mut out = Vec::new();
-    out.try_reserve_exact(expected_raw)
-        .map_err(|e| format!("Cannot allocate PNG inflated buffer: {e}"))?;
+    if let Err(err) = ensure_vec_capacity(
+        &mut out,
+        &mut raw_memory,
+        budget,
+        expected_raw,
+        false,
+        "Source PNG inflated data",
+    ) {
+        drop(out);
+        budget.release(raw_memory);
+        return Err(err);
+    }
 
     let deflate = &data[2..];
     let mut reader = BitReader::new(deflate);
@@ -877,9 +970,11 @@ fn read_chunk_into_vec<Rdr: Read + ?Sized>(
         return Ok(());
     }
     if known_remaining {
-        budget.grow(memory, length, label)?;
-        out.try_reserve(length)
-            .map_err(|e| format!("Cannot allocate {label}: {e}"))?;
+        let target_len = out
+            .len()
+            .checked_add(length)
+            .ok_or_else(|| format!("{label} size overflows"))?;
+        ensure_vec_capacity(out, memory, budget, target_len, out.capacity() > 0, label)?;
         let mut tmp = [0u8; STREAM_CHUNK_BYTES];
         let mut left = length;
         while left > 0 {
@@ -901,9 +996,11 @@ fn read_chunk_into_vec<Rdr: Read + ?Sized>(
             stream
                 .read_exact(&mut tmp[..step], check_cancel)
                 .map_err(|e| map_png_stream_err(e, "Source PNG chunk is truncated"))?;
-            budget.grow(memory, step, label)?;
-            out.try_reserve(step)
-                .map_err(|e| format!("Cannot allocate {label}: {e}"))?;
+            let target_len = out
+                .len()
+                .checked_add(step)
+                .ok_or_else(|| format!("{label} size overflows"))?;
+            ensure_vec_capacity(out, memory, budget, target_len, true, label)?;
             crc.update(&tmp[..step]);
             out.extend_from_slice(&tmp[..step]);
             left -= step;
@@ -973,7 +1070,6 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
     let mut expected_raw = 0usize;
     let mut max_stride = 0usize;
     let mut pixel_bytes = 0usize;
-    let mut scanline_bytes = 0usize;
 
     let mut palette: Vec<u8> = Vec::new();
     let mut palette_memory = WorkingSet::empty();
@@ -1076,7 +1172,7 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
                     png_expected_layout(width, height, channels, depth, interlace)?;
                 expected_raw = exp_raw;
                 max_stride = stride;
-                scanline_bytes = max_stride
+                let scanline_bytes = max_stride
                     .checked_mul(2)
                     .ok_or_else(|| "Source PNG scanline size overflows".to_owned())?;
 
@@ -1093,8 +1189,7 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
                 if length % 3 != 0 || length > 768 {
                     return Err("Source PNG palette is malformed".to_owned());
                 }
-                palette.clear();
-                palette.shrink_to_fit();
+                palette = Vec::new();
                 let old = std::mem::replace(&mut palette_memory, WorkingSet::empty());
                 budget.release(old);
                 read_chunk_into_vec(
@@ -1191,7 +1286,11 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
         return Err("Source PNG indexed image is missing PLTE".to_owned());
     }
 
-    let (raw, raw_memory) = inflate(&compressed, expected_raw, &mut budget, check_cancel)?;
+    if compressed.capacity() > compressed.len() {
+        compressed.shrink_to_fit();
+        budget.shrink_to(&mut compressed_memory, compressed.capacity());
+    }
+    let (mut raw, mut raw_memory) = inflate(&compressed, expected_raw, &mut budget, check_cancel)?;
     // Release compressed IDAT data before reserving the decoded pixel surface.
     drop(compressed);
     budget.release(compressed_memory);
@@ -1201,6 +1300,10 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
         budget.release(raw_memory);
         return Err("Source PNG pixel data is truncated".to_owned());
     }
+    if raw.capacity() > raw.len() {
+        raw.shrink_to_fit();
+        budget.shrink_to(&mut raw_memory, raw.capacity());
+    }
 
     let bpp = (usize::from(channels) * usize::from(depth))
         .div_ceil(8)
@@ -1208,25 +1311,17 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
     let total = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| "Source PNG pixel count overflow".to_owned())?;
-    let pixel_memory = budget.reserve(pixel_bytes, &format!("Source PNG {width}x{height}"))?;
-    let scanline_memory = budget.reserve(scanline_bytes, "Source PNG scanlines")?;
-
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(total)
-        .map_err(|e| format!("Cannot allocate PNG pixel buffer: {e}"))?;
+    let (mut pixels, pixel_memory) =
+        reserve_exact_vec::<[f32; 4]>(total, &mut budget, &format!("Source PNG {width}x{height}"))?;
+    let (mut previous, previous_memory) =
+        reserve_exact_vec::<u8>(max_stride, &mut budget, "Source PNG scanlines")?;
+    let (mut current, current_memory) =
+        reserve_exact_vec::<u8>(max_stride, &mut budget, "Source PNG scanlines")?;
+    let _ = pixel_bytes;
     while pixels.len() < total {
         check_cancel()?;
         pixels.resize((pixels.len() + 65_536).min(total), [0.0f32; 4]);
     }
-    let mut previous = Vec::new();
-    previous
-        .try_reserve_exact(max_stride)
-        .map_err(|e| format!("Cannot allocate PNG scanline buffer: {e}"))?;
-    let mut current = Vec::new();
-    current
-        .try_reserve_exact(max_stride)
-        .map_err(|e| format!("Cannot allocate PNG scanline buffer: {e}"))?;
 
     let sample_f32 = |row: &[u8], x: u32| -> R<[f32; 4]> {
         let d = usize::from(depth);
@@ -1379,8 +1474,9 @@ pub fn decode_png_reader_reserved<Rdr: Read + ?Sized>(
     drop(raw);
     budget.release(raw_memory);
     drop(previous);
+    budget.release(previous_memory);
     drop(current);
-    budget.release(scanline_memory);
+    budget.release(current_memory);
     drop(palette);
     budget.release(palette_memory);
     drop(transparency);
@@ -1532,27 +1628,20 @@ pub fn decode_bmp_reader_reserved<Rdr: Read + Seek + ?Sized>(
         .ok_or_else(|| format!("{}: BMP working set overflows", path.display()))?;
     budget.preflight(total_needed, &format!("{}: BMP {width}x{height}", path.display()))?;
 
-    let pixel_memory = budget.reserve(
-        pixel_bytes,
-        &format!("{}: BMP {width}x{height}", path.display()),
-    )?;
-    let row_memory = budget.reserve(stride, "Source BMP scanline")?;
-
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| format!("{}: BMP pixel count overflows", path.display()))?;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(pixel_count)
-        .map_err(|e| format!("{}: Cannot allocate BMP pixel buffer: {e}", path.display()))?;
+    let (mut pixels, pixel_memory) = reserve_exact_vec::<[f32; 4]>(
+        pixel_count,
+        &mut budget,
+        &format!("{}: BMP {width}x{height}", path.display()),
+    )?;
     while pixels.len() < pixel_count {
         check_cancel()?;
         pixels.resize((pixels.len() + 65_536).min(pixel_count), [0.0f32; 4]);
     }
-    let mut row_buf = Vec::new();
-    row_buf
-        .try_reserve_exact(stride)
-        .map_err(|e| format!("{}: Cannot allocate BMP row buffer: {e}", path.display()))?;
+    let (mut row_buf, row_memory) =
+        reserve_exact_vec::<u8>(stride, &mut budget, "Source BMP scanline")?;
     while row_buf.len() < stride {
         check_cancel()?;
         row_buf.resize((row_buf.len() + 65_536).min(stride), 0u8);
@@ -2051,5 +2140,146 @@ mod tests {
             bmp.len()
         );
         assert_eq!(memory_budget::shared_status().resident_system, baseline);
+    }
+
+    #[test]
+    fn png_idat_accumulation_and_inflate_account_for_actual_allocated_capacity() {
+        let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = memory_budget::shared_status().resident_system;
+
+        // 1. Multi-chunk IDAT accumulation (both known and unknown stream length):
+        //    WorkingSet and DecodeBudget must always match out.capacity() and never
+        //    let Vec capacity double past the configured ceiling.
+        {
+            let _restore = RestoreBudget::set(
+                ResourceMode::Standard,
+                Ceiling::Bytes(baseline + 30_000),
+            );
+            let mut budget = DecodeBudget::new(Some(24_000));
+            let mut out = Vec::new();
+            let mut mem = WorkingSet::empty();
+
+            for chunk_idx in 0..5usize {
+                let piece = vec![chunk_idx as u8; 4_096];
+                let mut cursor = Cursor::new(piece.as_slice());
+                let mut stream = StackReader::new(&mut cursor);
+                let mut crc = Crc32::new();
+                read_chunk_into_vec(
+                    &mut stream,
+                    piece.len(),
+                    chunk_idx % 2 == 0,
+                    &mut out,
+                    &mut mem,
+                    &mut budget,
+                    &mut crc,
+                    "Source PNG compressed data",
+                    &mut || Ok(()),
+                )
+                .unwrap();
+                assert_eq!(
+                    mem.bytes() as usize,
+                    out.capacity(),
+                    "IDAT WorkingSet reservation must match actual Vec capacity at chunk {chunk_idx}"
+                );
+                assert_eq!(
+                    budget.live_bytes,
+                    out.capacity(),
+                    "IDAT DecodeBudget live_bytes must match actual Vec capacity at chunk {chunk_idx}"
+                );
+                assert!(
+                    out.capacity() <= 24_000,
+                    "IDAT capacity {} must never overshoot budget 24000",
+                    out.capacity()
+                );
+                assert_eq!(
+                    memory_budget::shared_status().resident_system,
+                    baseline + out.capacity() as u64
+                );
+            }
+
+            // Adding another 4096 bytes pushes total to 24576 > 24000 and must be refused
+            // without allocating or leaking any capacity.
+            let cap_before = out.capacity();
+            let extra = vec![9u8; 4_096];
+            let mut cursor = Cursor::new(extra.as_slice());
+            let mut stream = StackReader::new(&mut cursor);
+            let mut crc = Crc32::new();
+            let err = read_chunk_into_vec(
+                &mut stream,
+                extra.len(),
+                true,
+                &mut out,
+                &mut mem,
+                &mut budget,
+                &mut crc,
+                "Source PNG compressed data",
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeding budget"), "{err}");
+            assert_eq!(out.capacity(), cap_before);
+            assert_eq!(mem.bytes() as usize, out.capacity());
+
+            drop(out);
+            budget.release(mem);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+        }
+
+        // 2. Inflate growth past expected_raw: WorkingSet and DecodeBudget must
+        //    match actual allocated capacity and clamp growth to stay within budget
+        //    (never silently doubling past the ceiling).
+        {
+            let payload: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
+            let zlib = build_stored_zlib(&payload);
+
+            // Budget allows 12_000 bytes (fits payload) but NOT 16_384/24_000 doubling.
+            let _restore = RestoreBudget::set(
+                ResourceMode::Standard,
+                Ceiling::Bytes(baseline + 12_500),
+            );
+            let mut budget = DecodeBudget::new(Some(12_500));
+            let (raw, raw_mem) = inflate(&zlib, 4_096, &mut budget, &mut || Ok(())).unwrap();
+            assert_eq!(raw, payload);
+            assert_eq!(
+                raw_mem.bytes() as usize,
+                raw.capacity(),
+                "Inflate WorkingSet must match actual Vec capacity"
+            );
+            assert_eq!(budget.live_bytes, raw.capacity());
+            assert!(
+                raw.capacity() <= 12_500,
+                "Inflate capacity {} must not exceed budget 12500",
+                raw.capacity()
+            );
+            assert_eq!(
+                memory_budget::shared_status().resident_system,
+                baseline + raw.capacity() as u64
+            );
+            drop(raw);
+            budget.release(raw_mem);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+            // Budget smaller than inflated payload must refuse and release everything.
+            let mut tight = DecodeBudget::new(Some(8_000));
+            let err = inflate(&zlib, 4_096, &mut tight, &mut || Ok(())).unwrap_err();
+            assert!(
+                err.contains("exceeding budget") || err.contains("Memory budget"),
+                "{err}"
+            );
+            assert_eq!(tight.live_bytes, 0);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+
+            // YOLO mode keeps both multi-chunk IDAT and growing inflate uncapped
+            // while still accounting for actual allocated capacity.
+            let _yolo = RestoreBudget::set(ResourceMode::Yolo, Ceiling::Bytes(1));
+            let mut yolo_budget = DecodeBudget::new(Some(64));
+            let (yolo_raw, yolo_mem) =
+                inflate(&zlib, 512, &mut yolo_budget, &mut || Ok(())).unwrap();
+            assert_eq!(yolo_raw, payload);
+            assert_eq!(yolo_mem.bytes() as usize, yolo_raw.capacity());
+            drop(yolo_raw);
+            yolo_budget.release(yolo_mem);
+            assert_eq!(memory_budget::shared_status().resident_system, baseline);
+        }
     }
 }

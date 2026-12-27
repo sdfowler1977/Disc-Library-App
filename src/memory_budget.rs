@@ -965,29 +965,241 @@ impl Drop for WorkingSet {
     }
 }
 
-/// A shareable handle to a live `WorkingSet` reservation for value types such
-/// as frames that support `Clone` while keeping resident pixel buffers
-/// accounted for until the last owning value is dropped.
 #[derive(Debug)]
-pub struct WorkingSetLease(std::sync::Arc<WorkingSet>);
+struct SharedBufferInner<T> {
+    data: Vec<T>,
+    memory: Option<WorkingSet>,
+}
 
-impl WorkingSetLease {
-    pub fn new(working_set: WorkingSet) -> Self {
-        Self(std::sync::Arc::new(working_set))
+/// Shareable pixel or sample buffer bound to an optional live `WorkingSet`
+/// reservation.
+///
+/// Cloning shares the immutable backing storage and its single reservation
+/// without duplicating heap memory. Copy-on-write mutation (`try_make_mut`)
+/// and independent duplication (`try_clone_unique`) reserve the new buffer
+/// before allocating whenever the buffer is leased, so unaccounted copies
+/// cannot be created.
+#[derive(Debug)]
+pub struct SharedBuffer<T> {
+    inner: std::sync::Arc<SharedBufferInner<T>>,
+}
+
+impl<T> SharedBuffer<T> {
+    /// An empty unleased buffer.
+    pub fn empty() -> Self {
+        Self::from_vec(Vec::new())
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.0.bytes()
+    /// Wrap an unleased owned vector without attaching a `WorkingSet` lease.
+    pub fn from_vec(data: Vec<T>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(SharedBufferInner { data, memory: None }),
+        }
+    }
+
+    /// Wrap an owned vector together with its live `WorkingSet` reservation,
+    /// ensuring the reservation covers the vector's actual allocated capacity.
+    pub fn try_from_reserved(data: Vec<T>, mut memory: WorkingSet) -> Result<Self, String> {
+        let actual_bytes = data
+            .capacity()
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| "Working set size overflow".to_owned())?;
+        let reserved = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
+        if actual_bytes > reserved {
+            memory.grow(actual_bytes - reserved)?;
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(SharedBufferInner {
+                data,
+                memory: Some(memory),
+            }),
+        })
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.inner.data
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.data.is_empty()
+    }
+
+    /// True when this buffer holds a live `WorkingSet` reservation.
+    pub fn is_leased(&self) -> bool {
+        self.inner.memory.is_some()
+    }
+
+    /// True when another handle shares the same backing allocation.
+    pub fn is_shared(&self) -> bool {
+        std::sync::Arc::strong_count(&self.inner) > 1
+    }
+
+    /// Bytes currently held in the shared working-set ledger by this backing
+    /// buffer (0 when unleased).
+    pub fn reserved_bytes(&self) -> u64 {
+        self.inner.memory.as_ref().map_or(0, WorkingSet::bytes)
+    }
+
+    /// Allocate an independent copy of this buffer, reserving `WorkingSet`
+    /// memory before allocating whenever this buffer is leased.
+    pub fn try_clone_unique(&self) -> Result<Self, String>
+    where
+        T: Clone,
+    {
+        let len = self.inner.data.len();
+        if self.inner.memory.is_some() {
+            let bytes = len
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| "Working set size overflow".to_owned())?;
+            let mut memory = WorkingSet::reserve(bytes)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|e| format!("Cannot allocate buffer copy: {e}"))?;
+            let actual_bytes = data
+                .capacity()
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| "Working set size overflow".to_owned())?;
+            let reserved = usize::try_from(memory.bytes()).unwrap_or(usize::MAX);
+            if actual_bytes > reserved {
+                memory.grow(actual_bytes - reserved)?;
+            }
+            data.extend_from_slice(&self.inner.data);
+            Ok(Self {
+                inner: std::sync::Arc::new(SharedBufferInner {
+                    data,
+                    memory: Some(memory),
+                }),
+            })
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|e| format!("Cannot allocate buffer copy: {e}"))?;
+            data.extend_from_slice(&self.inner.data);
+            Ok(Self {
+                inner: std::sync::Arc::new(SharedBufferInner { data, memory: None }),
+            })
+        }
+    }
+
+    /// Obtain mutable slice access in place when uniquely owned, or perform a
+    /// budgeted copy-on-write duplication when shared. Fails without creating
+    /// an unaccounted copy if a leased buffer cannot reserve its duplicate.
+    pub fn try_make_mut(&mut self) -> Result<&mut [T], String>
+    where
+        T: Clone,
+    {
+        if std::sync::Arc::strong_count(&self.inner) > 1 {
+            let unique = self.try_clone_unique()?;
+            self.inner = unique.inner;
+        }
+        Ok(std::sync::Arc::get_mut(&mut self.inner)
+            .expect("buffer is uniquely owned after copy-on-write")
+            .data
+            .as_mut_slice())
+    }
+
+    /// Unwrap the underlying `Vec<T>` without copying when uniquely owned.
+    /// Shared unleased buffers duplicate on demand; shared leased buffers
+    /// refuse rather than creating an unaccounted detached copy.
+    pub fn try_into_vec(self) -> Result<Vec<T>, String>
+    where
+        T: Clone,
+    {
+        match std::sync::Arc::try_unwrap(self.inner) {
+            Ok(inner) => Ok(inner.data),
+            Err(arc) => {
+                if arc.memory.is_some() {
+                    return Err(
+                        "Cannot detach shared leased buffer into an unbudgeted Vec".to_owned()
+                    );
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(arc.data.len())
+                    .map_err(|e| format!("Cannot allocate buffer copy: {e}"))?;
+                data.extend_from_slice(&arc.data);
+                Ok(data)
+            }
+        }
+    }
+
+    /// Move the underlying `Vec<T>` out of `self`, leaving an empty buffer.
+    /// Refuses without mutating `self` when the buffer is shared and leased.
+    pub fn take_vec(&mut self) -> Result<Vec<T>, String>
+    where
+        T: Clone,
+    {
+        if self.is_shared() && self.is_leased() {
+            return Err("Cannot detach shared leased buffer into an unbudgeted Vec".to_owned());
+        }
+        let prev = std::mem::replace(self, Self::empty());
+        prev.try_into_vec()
     }
 }
 
-impl Clone for WorkingSetLease {
+impl<T> Clone for SharedBuffer<T> {
     fn clone(&self) -> Self {
-        let bytes = usize::try_from(self.0.bytes()).unwrap_or(usize::MAX);
-        match WorkingSet::reserve(bytes) {
-            Ok(fresh) => Self(std::sync::Arc::new(fresh)),
-            Err(_) => Self(std::sync::Arc::clone(&self.0)),
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
         }
+    }
+}
+
+impl<T> Default for SharedBuffer<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> From<Vec<T>> for SharedBuffer<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self::from_vec(data)
+    }
+}
+
+impl<T> std::ops::Deref for SharedBuffer<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.data
+    }
+}
+
+impl<T> AsRef<[T]> for SharedBuffer<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.inner.data
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedBuffer<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.data == other.inner.data
+    }
+}
+
+impl<T: Eq> Eq for SharedBuffer<T> {}
+
+impl<T: PartialEq> PartialEq<[T]> for SharedBuffer<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        self.inner.data.as_slice() == other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for SharedBuffer<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        &self.inner.data == other
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedBuffer<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.data.iter()
     }
 }
 

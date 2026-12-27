@@ -161,7 +161,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
             .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
+        let bgra_bytes: disc_library::memory_budget::SharedBuffer<u8> = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
             }
@@ -174,11 +174,19 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                     config.width as usize,
                     config.height as usize,
                 );
-                i420_to_bgra(&scaled, config.width, config.height)
+                disc_library::memory_budget::SharedBuffer::from_vec(i420_to_bgra(
+                    &scaled,
+                    config.width,
+                    config.height,
+                ))
             }
             None => {
                 let i420 = generate_structured_i420_frame(seq, config.width, config.height);
-                i420_to_bgra(i420.as_slice(), config.width, config.height)
+                disc_library::memory_budget::SharedBuffer::from_vec(i420_to_bgra(
+                    i420.as_slice(),
+                    config.width,
+                    config.height,
+                ))
             }
         };
         let frame_pixels = match format {

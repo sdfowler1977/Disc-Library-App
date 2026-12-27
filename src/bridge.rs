@@ -8115,16 +8115,18 @@ fn finalize_recording_deliverables(
                             ) {
                                 if overlay_tc && pw >= 32 && ph >= 16 {
                                     // Burn visible timecode bar on top-left of proxy frame.
-                                    let bar_w = (pw / 3).clamp(16, pw);
-                                    let bar_h = 8.min(ph);
-                                    for by in 0..bar_h {
-                                        for bx in 0..bar_w {
-                                            let p = (by * pw + bx) * 4;
-                                            let on = ((bx / 4 + idx) % 2) == 0;
-                                            let v = if on { 235 } else { 24 };
-                                            scaled.bgra[p] = v;
-                                            scaled.bgra[p + 1] = v;
-                                            scaled.bgra[p + 2] = v;
+                                    if let Ok(bgra) = scaled.try_bgra_mut() {
+                                        let bar_w = (pw / 3).clamp(16, pw);
+                                        let bar_h = 8.min(ph);
+                                        for by in 0..bar_h {
+                                            for bx in 0..bar_w {
+                                                let p = (by * pw + bx) * 4;
+                                                let on = ((bx / 4 + idx) % 2) == 0;
+                                                let v = if on { 235 } else { 24 };
+                                                bgra[p] = v;
+                                                bgra[p + 1] = v;
+                                                bgra[p + 2] = v;
+                                            }
                                         }
                                     }
                                 }

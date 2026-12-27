@@ -91,7 +91,10 @@ pub fn apply_camera_effects(frame: &mut Frame, fx: &CameraEffects) {
     let exposure = fx.exposure.clamp(0.25, 4.0);
     let red_gain = fx.white_balance[0].clamp(0.5, 2.0);
     let blue_gain = fx.white_balance[1].clamp(0.5, 2.0);
-    for pixel in frame.bgra.chunks_exact_mut(4) {
+    let Ok(bgra) = frame.try_bgra_mut() else {
+        return;
+    };
+    for pixel in bgra.chunks_exact_mut(4) {
         // BGRA order: blue, green, red.
         pixel[0] = (pixel[0] as f32 * blue_gain * exposure).round().clamp(0.0, 255.0) as u8;
         pixel[1] = (pixel[1] as f32 * exposure).round().clamp(0.0, 255.0) as u8;
@@ -108,7 +111,10 @@ pub fn apply_camera_effects(frame: &mut Frame, fx: &CameraEffects) {
 fn remove_background(frame: &mut Frame) {
     let border = border_colour(frame);
     let border_bgra = [border[0], border[1], border[2], 255];
-    for pixel in frame.bgra.chunks_exact_mut(4) {
+    let Ok(bgra) = frame.try_bgra_mut() else {
+        return;
+    };
+    for pixel in bgra.chunks_exact_mut(4) {
         let colour = [pixel[0], pixel[1], pixel[2], pixel[3]];
         if colour_distance(colour, border_bgra) <= BACKGROUND_DISTANCE {
             pixel.copy_from_slice(&STUDIO_BACKDROP);

@@ -1120,11 +1120,18 @@ impl Surface {
         let bytes = len
             .checked_mul(size_of::<Pixel>())
             .ok_or("Surface byte count overflow")?;
-        let memory = WorkingSet::reserve(bytes)?;
+        let mut memory = WorkingSet::reserve(bytes)?;
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(len)
             .map_err(|e| format!("Cannot allocate {bytes} compositor bytes: {e}"))?;
+        let actual_bytes = pixels
+            .capacity()
+            .checked_mul(size_of::<Pixel>())
+            .ok_or("Surface byte count overflow")?;
+        if actual_bytes > usize::try_from(memory.bytes()).unwrap_or(usize::MAX) {
+            memory.grow(actual_bytes - memory.bytes() as usize)?;
+        }
         while pixels.len() < len {
             work.check()?;
             pixels.resize((pixels.len() + 65536).min(len), color);
@@ -1150,10 +1157,11 @@ impl Surface {
         if pixels.len() != len {
             return Err("Surface pixel count mismatch".into());
         }
-        let bytes = len
+        let actual_bytes = pixels
+            .capacity()
             .checked_mul(size_of::<Pixel>())
             .ok_or("Surface byte count overflow")?;
-        let memory = WorkingSet::reserve(bytes)?;
+        let memory = WorkingSet::reserve(actual_bytes)?;
         Ok(Self {
             width,
             height,
@@ -1185,10 +1193,15 @@ impl Surface {
             .checked_mul(size_of::<Pixel>())
             .ok_or("Surface byte count overflow")?;
         let (data, mut memory) = pixels.into_parts();
-        if (memory.bytes() as usize) < bytes {
-            memory.grow(bytes - memory.bytes() as usize)?;
+        let actual_bytes = data
+            .capacity()
+            .checked_mul(size_of::<Pixel>())
+            .ok_or("Surface byte count overflow")?;
+        let target_bytes = bytes.max(actual_bytes);
+        if (memory.bytes() as usize) < target_bytes {
+            memory.grow(target_bytes - memory.bytes() as usize)?;
         } else {
-            memory.shrink_to(bytes);
+            memory.shrink_to(target_bytes);
         }
         Ok(Self {
             width,
@@ -1266,10 +1279,17 @@ impl Surface {
         let bytes = len
             .checked_mul(size_of::<[u16; 4]>())
             .ok_or("16-bit frame byte count overflow")?;
-        let memory = WorkingSet::reserve(bytes)?;
+        let mut memory = WorkingSet::reserve(bytes)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|e| format!("Cannot allocate 16-bit output frame: {e}"))?;
+        let actual_bytes = out
+            .capacity()
+            .checked_mul(size_of::<[u16; 4]>())
+            .ok_or("16-bit frame byte count overflow")?;
+        if actual_bytes > usize::try_from(memory.bytes()).unwrap_or(usize::MAX) {
+            memory.grow(actual_bytes - memory.bytes() as usize)?;
+        }
         out.resize(len, [0u16; 4]);
         let isa = quantize_rgba_f32_to_u16_span(&self.pixels[..0], &mut out[..0]);
         work.record_simd(isa);
@@ -1287,32 +1307,26 @@ impl Surface {
             .len()
             .checked_mul(4)
             .ok_or("Image byte count overflow")?;
-        let memory = WorkingSet::reserve(len)?;
+        let mut memory = WorkingSet::reserve(len)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|e| format!("Cannot allocate output frame: {e}"))?;
+        let actual_bytes = out.capacity();
+        if actual_bytes > usize::try_from(memory.bytes()).unwrap_or(usize::MAX) {
+            memory.grow(actual_bytes - memory.bytes() as usize)?;
+        }
         out.resize(len, 0);
         let isa = detected_cpu_isa();
         work.record_simd(isa);
         let src = &self.pixels;
-        work.tiles_slices(&mut out, 256 * 4, |byte_start, dst_bytes| {
-            let px_start = byte_start / 4;
-            let px_count = dst_bytes.len() / 4;
-            let mut tmp = [[0u8; 4]; 256];
-            let mut offset = 0usize;
-            while offset < px_count {
-                let take = (px_count - offset).min(256);
-                quantize_rgba_f32_to_u8_span(
-                    &src[px_start + offset..px_start + offset + take],
-                    &mut tmp[..take],
-                    bgra,
-                );
-                for (k, px) in tmp[..take].iter().enumerate() {
-                    let at = (offset + k) * 4;
-                    dst_bytes[at..at + 4].copy_from_slice(px);
-                }
-                offset += take;
-            }
+        let (dst_pixels, remainder) = out.as_chunks_mut::<4>();
+        debug_assert!(remainder.is_empty());
+        work.tiles_slices(dst_pixels, 256, |px_start, dst_slice| {
+            quantize_rgba_f32_to_u8_span(
+                &src[px_start..px_start + dst_slice.len()],
+                dst_slice,
+                bgra,
+            );
         })?;
         Ok(ReservedBuffer::new(out, memory))
     }
@@ -2075,6 +2089,9 @@ mod tests {
 
     #[test]
     fn single_and_multicore_renders_are_bit_identical() {
+        let _shared_lock = crate::memory_budget::TEST_SHARED_BUDGET_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r1 = Render::with_options(None, Some("cpu"), Some(1), false, false);
         let r4 = Render::with_options(None, Some("cpu"), Some(4), false, false);
@@ -2091,6 +2108,9 @@ mod tests {
 
     #[test]
     fn compute_report_records_discovery_residency_and_truthful_fallback() {
+        let _shared_lock = crate::memory_budget::TEST_SHARED_BUDGET_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let render = Render::with_options(None, Some("cpu"), Some(2), false, false);
         let mut surface = Surface::new(&render, 32, 32, [0.3, 0.5, 0.7, 1.0]).unwrap();
@@ -2177,7 +2197,13 @@ mod tests {
             "dropping returned pixel buffers must restore full headroom"
         );
 
-        // Compositor::render_scene must transfer the WorkingSet lease into studio_compositor::Frame.
+        // Compositor::render_scene needs canvas (16384) + color layer (16384) = 32768 B peak,
+        // and transfers the 4096 B WorkingSet lease into studio_compositor::Frame.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 40_000),
+            reserve: Some(0),
+        });
         let mut compositor = crate::studio_compositor::Compositor::new(32, 32);
         let mut sc = crate::studio_compositor::Scene::new("main", "Main");
         sc.add_source(crate::studio_compositor::Source::new(
@@ -2208,5 +2234,124 @@ mod tests {
         let yolo_8 = yolo_surface.bytes(&render, true).unwrap();
         assert_eq!(yolo_16.len(), 1024);
         assert_eq!(yolo_8.len(), 4096);
+    }
+
+    #[test]
+    fn cloning_leased_compositor_frame_shares_storage_and_reserves_before_duplicating() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode, TEST_SHARED_BUDGET_LOCK};
+
+        let _shared_lock = TEST_SHARED_BUDGET_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        let baseline = memory_budget::shared_status().resident_system;
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 64 * 1024),
+            reserve: Some(0),
+        });
+
+        let mut compositor = crate::studio_compositor::Compositor::new(32, 32);
+        let mut sc = crate::studio_compositor::Scene::new("main", "Main");
+        sc.add_source(crate::studio_compositor::Source::new(
+            "bg",
+            "Backdrop",
+            crate::studio_compositor::SourceKind::Color,
+            crate::studio_compositor::SourceContent::Color(Rgb::new(0.2, 0.4, 0.6)),
+        ));
+        compositor.add_scene(sc);
+        let mut provider = crate::studio_compositor::StaticFrames::new();
+        let frame = compositor.render_scene("main", &mut provider).unwrap();
+        assert_eq!(frame.reserved_bytes(), 4_096);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+
+        // Tighten budget so a second 4096-byte pixel buffer cannot be reserved.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 5_000),
+            reserve: Some(0),
+        });
+
+        // Cloning shares immutable backing storage without duplicating pixels.
+        let mut shared = frame.clone();
+        assert_eq!(shared.data.as_ptr(), frame.data.as_ptr());
+        assert!(shared.data.is_shared());
+        assert_eq!(shared.reserved_bytes(), 4_096);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+
+        // Explicit duplication and copy-on-write mutation must refuse without
+        // creating an unaccounted copy when the second buffer cannot reserve.
+        assert!(frame.try_clone_unique().is_err());
+        assert!(shared.try_data_mut().is_err());
+        assert_eq!(shared.data.as_ptr(), frame.data.as_ptr());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+
+        // Raise budget so independent copies and copy-on-write reserve cleanly.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline + 24 * 1024),
+            reserve: Some(0),
+        });
+        let independent = frame.try_clone_unique().unwrap();
+        assert_ne!(independent.data.as_ptr(), frame.data.as_ptr());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 8_192
+        );
+
+        let before0 = frame.data[0];
+        let dst = shared.try_data_mut().unwrap();
+        dst[0] = before0.wrapping_add(1);
+        assert_ne!(shared.data.as_ptr(), frame.data.as_ptr());
+        assert_eq!(frame.data[0], before0);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 12_288
+        );
+
+        // YOLO mode keeps independent duplication uncapped even with a 1-byte ceiling.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: Some(0),
+        });
+        let yolo_copy = frame.try_clone_unique().unwrap();
+        assert_ne!(yolo_copy.data.as_ptr(), frame.data.as_ptr());
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 16_384
+        );
+
+        drop(yolo_copy);
+        drop(frame);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 8_192
+        );
+        drop(independent);
+        assert_eq!(
+            memory_budget::shared_status().resident_system,
+            baseline + 4_096
+        );
+        drop(shared);
+        assert_eq!(memory_budget::shared_status().resident_system, baseline);
     }
 }

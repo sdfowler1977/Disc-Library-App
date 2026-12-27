@@ -497,7 +497,7 @@ impl StudioSession {
             canvas = canvas.crop(rect)?;
         }
         // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
-        apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
+        apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref())?;
 
         // Apply live 16-bit broadcast video filter grade (`disc_library::video_filters::FilterChain`).
         apply_broadcast_filter_preset(&mut canvas, &self.video_processing.filter_preset);
@@ -781,13 +781,44 @@ pub fn apply_broadcast_filter_preset(frame: &mut Frame, preset: &str) {
     };
     if let Some(mut f16) = f16_opt {
         if chain.apply(&mut f16).is_ok() {
-            frame.bgra = rgba_to_bgra_bytes(&f16.to_rgba8());
-            frame.rgba16 = Some(
-                f16.pixels()
+            let graded_bgra = rgba_to_bgra_bytes(&f16.to_rgba8());
+            if let Ok(dst) = frame.try_bgra_mut() {
+                if dst.len() == graded_bgra.len() {
+                    dst.copy_from_slice(&graded_bgra);
+                }
+            } else {
+                return;
+            }
+            if let Ok(Some(dst16)) = frame.try_rgba16_mut() {
+                if dst16.len() == f16.pixels().len() {
+                    for (dst, p) in dst16.iter_mut().zip(f16.pixels().iter()) {
+                        *dst = [p.r, p.g, p.b, p.a];
+                    }
+                }
+            } else if frame.rgba16.is_none() {
+                let pixels16: Vec<[u16; 4]> = f16
+                    .pixels()
                     .iter()
                     .map(|p| [p.r, p.g, p.b, p.a])
-                    .collect(),
-            );
+                    .collect();
+                if frame.bgra.is_leased() {
+                    if let Ok(mem) = disc_library::memory_budget::WorkingSet::reserve(
+                        pixels16.capacity() * std::mem::size_of::<[u16; 4]>(),
+                    ) {
+                        if let Ok(buf) =
+                            disc_library::memory_budget::SharedBuffer::try_from_reserved(
+                                pixels16, mem,
+                            )
+                        {
+                            frame.rgba16 = Some(buf);
+                        }
+                    }
+                } else {
+                    frame.rgba16 = Some(disc_library::memory_budget::SharedBuffer::from_vec(
+                        pixels16,
+                    ));
+                }
+            }
         }
     }
 }
@@ -909,7 +940,10 @@ pub fn composite_motion_surface_bgra(
     if surface.width() != frame.width || surface.height() != frame.height {
         return;
     }
-    for (dst, src) in frame.bgra.chunks_exact_mut(4).zip(surface.pixels()) {
+    let Ok(bgra) = frame.try_bgra_mut() else {
+        return;
+    };
+    for (dst, src) in bgra.chunks_exact_mut(4).zip(surface.pixels()) {
         let a = u32::from(src.a);
         if a == 0 {
             continue;
@@ -928,16 +962,17 @@ fn apply_studio_video_filters(
     frame: &mut Frame,
     proc: &StudioVideoProcessing,
     prev: Option<&Frame>,
-) {
+) -> R<()> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w < 4 || h < 4 {
-        return;
+        return Ok(());
     }
 
     // 1. Analog Time Base Corrector (line phase alignment + dropout spike concealment).
     if proc.tbc_enabled && proc.tbc_line_lock != "off" {
         let src = frame.bgra.clone();
+        let dst = frame.try_bgra_mut()?;
         let max_shift: isize = if proc.tbc_line_lock == "aggressive" { 6 } else { 3 };
         // Compute reference vertical centroid column from median row luminance center.
         let mut ref_sum = 0.0f64;
@@ -969,12 +1004,14 @@ fn apply_studio_video_filters(
                     let sx = (x as isize + shift).clamp(0, (w - 1) as isize) as usize;
                     let dst_p = (y * w + x) * 4;
                     let src_p = (y * w + sx) * 4;
-                    frame.bgra[dst_p..dst_p + 4].copy_from_slice(&src[src_p..src_p + 4]);
+                    dst[dst_p..dst_p + 4].copy_from_slice(&src[src_p..src_p + 4]);
                 }
             }
         }
+        drop(src);
         if proc.dropout_concealment && h >= 3 {
             let cur = frame.bgra.clone();
+            let dst = frame.try_bgra_mut()?;
             for y in 1..(h - 1) {
                 for x in 0..w {
                     let p = (y * w + x) * 4;
@@ -986,7 +1023,7 @@ fn apply_studio_video_filters(
                     // White/black RF tape dropout spike isolated to a single scanline: conceal from vertical neighbors.
                     if (l_cur - l_up).abs() > 360 && (l_cur - l_dn).abs() > 360 && (l_up - l_dn).abs() < 120 {
                         for c in 0..3 {
-                            frame.bgra[p + c] = ((u16::from(cur[pu + c]) + u16::from(cur[pd + c])) / 2) as u8;
+                            dst[p + c] = ((u16::from(cur[pu + c]) + u16::from(cur[pd + c])) / 2) as u8;
                         }
                     }
                 }
@@ -998,6 +1035,7 @@ fn apply_studio_video_filters(
     match proc.deinterlace_mode.as_str() {
         "bob" => {
             let src = frame.bgra.clone();
+            let dst = frame.try_bgra_mut()?;
             for y in (1..h).step_by(2) {
                 let y0 = y - 1;
                 let y1 = (y + 1).min(h - 1);
@@ -1006,7 +1044,7 @@ fn apply_studio_video_filters(
                     let p0 = (y0 * w + x) * 4;
                     let p1 = (y1 * w + x) * 4;
                     for c in 0..3 {
-                        frame.bgra[p + c] = ((u16::from(src[p0 + c]) + u16::from(src[p1 + c])) / 2) as u8;
+                        dst[p + c] = ((u16::from(src[p0 + c]) + u16::from(src[p1 + c])) / 2) as u8;
                     }
                 }
             }
@@ -1016,6 +1054,7 @@ fn apply_studio_video_filters(
             let prev_bgra = prev
                 .filter(|pf| pf.width == frame.width && pf.height == frame.height)
                 .map(|pf| pf.bgra.as_slice());
+            let dst = frame.try_bgra_mut()?;
             for y in (1..h - 1).step_by(2) {
                 for x in 1..(w - 1) {
                     let p = (y * w + x) * 4;
@@ -1026,12 +1065,12 @@ fn apply_studio_video_filters(
                         if let Some(pb) = prev_bgra {
                             let diff = (i32::from(pb[p + c]) - i32::from(src[p + c])).abs();
                             if diff < 16 {
-                                frame.bgra[p + c] = ((u16::from(src[p + c]) + spatial) / 2) as u8;
+                                dst[p + c] = ((u16::from(src[p + c]) + spatial) / 2) as u8;
                             } else {
-                                frame.bgra[p + c] = spatial as u8;
+                                dst[p + c] = spatial as u8;
                             }
                         } else {
-                            frame.bgra[p + c] = spatial as u8;
+                            dst[p + c] = spatial as u8;
                         }
                     }
                 }
@@ -1040,6 +1079,7 @@ fn apply_studio_video_filters(
         "ivtc" => {
             // Adaptive comb detection: de-comb only pixels showing interline combing > threshold.
             let src = frame.bgra.clone();
+            let dst = frame.try_bgra_mut()?;
             for y in 1..(h - 1) {
                 for x in 0..w {
                     let p = (y * w + x) * 4;
@@ -1049,7 +1089,7 @@ fn apply_studio_video_filters(
                         * (i32::from(src[pd + 1]) - i32::from(src[p + 1]));
                     if comb > 900 {
                         for c in 0..3 {
-                            frame.bgra[p + c] =
+                            dst[p + c] =
                                 ((u16::from(src[pu + c]) + u16::from(src[pd + c])) / 2) as u8;
                         }
                     }
@@ -1062,6 +1102,7 @@ fn apply_studio_video_filters(
     // 3. Analog chroma delay / shift (`vhs.chroma_shift_x`, `vhs.chroma_shift_y`).
     if proc.chroma_shift_x != 0 || proc.chroma_shift_y != 0 {
         let src = frame.bgra.clone();
+        let dst = frame.try_bgra_mut()?;
         for y in 0..h {
             let sy = (y as i32 - proc.chroma_shift_y).clamp(0, (h - 1) as i32) as usize;
             for x in 0..w {
@@ -1082,9 +1123,9 @@ fn apply_studio_video_filters(
                 let dg = gs - y_shifted;
                 let db = bs - y_shifted;
 
-                frame.bgra[p] = (y_here + db).round().clamp(0.0, 255.0) as u8;
-                frame.bgra[p + 1] = (y_here + dg).round().clamp(0.0, 255.0) as u8;
-                frame.bgra[p + 2] = (y_here + dr).round().clamp(0.0, 255.0) as u8;
+                dst[p] = (y_here + db).round().clamp(0.0, 255.0) as u8;
+                dst[p + 1] = (y_here + dg).round().clamp(0.0, 255.0) as u8;
+                dst[p + 2] = (y_here + dr).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -1101,6 +1142,7 @@ fn apply_studio_video_filters(
     };
     if denoise_mix > 0.0 || sharpen_gain > 0.0 {
         let src = frame.bgra.clone();
+        let dst = frame.try_bgra_mut()?;
         for y in 1..(h - 1) {
             for x in 1..(w - 1) {
                 let p = (y * w + x) * 4;
@@ -1123,11 +1165,12 @@ fn apply_studio_video_filters(
                     } else {
                         smoothed
                     };
-                    frame.bgra[p + c] = out.round().clamp(0.0, 255.0) as u8;
+                    dst[p + c] = out.round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn lanczos3(x: f64) -> f64 {
