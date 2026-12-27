@@ -3727,7 +3727,6 @@ mod tests {
             frames: Vec::new(),
             fail_after: None,
         };
-        let mut writer: Option<&mut dyn FeedbackOut> = Some(&mut out);
         let t0 = Instant::now();
 
         // Press pad (ch 1, note 36), pad (ch 1, note 37), and (ch 2, note 36) at t0 with 100ms hold.
@@ -3753,7 +3752,7 @@ mod tests {
                         hold_ms: 100,
                     },
                 ],
-                &mut writer,
+                &mut Some(&mut out as &mut dyn FeedbackOut),
                 t0,
             )
             .expect("initial emits succeed");
@@ -3767,7 +3766,7 @@ mod tests {
                     velocity: 110,
                     hold_ms: 100,
                 }],
-                &mut writer,
+                &mut Some(&mut out as &mut dyn FeedbackOut),
                 t0 + Duration::from_millis(60),
             )
             .expect("repeat emit succeeds");
@@ -3775,7 +3774,10 @@ mod tests {
         // At t0 + 110ms (past first press's 100ms deadline, before second press's 160ms deadline):
         // (1, 37) and (2, 36) must turn off, while (1, 36) must stay lit.
         queue
-            .flush_due(&mut writer, t0 + Duration::from_millis(110))
+            .flush_due(
+                &mut Some(&mut out as &mut dyn FeedbackOut),
+                t0 + Duration::from_millis(110),
+            )
             .expect("flush at 110ms");
         let sent_at_110: Vec<&[u8]> = out.frames.iter().map(|(_, b)| b.as_slice()).collect();
         assert!(sent_at_110.contains(&[0x80, 37, 0].as_slice()));
@@ -3788,7 +3790,10 @@ mod tests {
 
         // At t0 + 160ms: (1, 36) turns off exactly once.
         queue
-            .flush_due(&mut writer, t0 + Duration::from_millis(160))
+            .flush_due(
+                &mut Some(&mut out as &mut dyn FeedbackOut),
+                t0 + Duration::from_millis(160),
+            )
             .expect("flush at 160ms");
         let ch1_n36_offs = out
             .frames
