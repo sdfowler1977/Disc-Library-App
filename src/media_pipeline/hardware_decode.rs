@@ -1073,4 +1073,38 @@ mod tests {
         assert_eq!(recovered[0].v, expected_f1[0].v);
         assert_eq!(dec.last_engine(), Some(DecodeEngine::SoftwareAv1));
     }
+
+    #[test]
+    fn av1_video_decoder_cpu_fallback_decodes_real_libaom_and_svtav1_bitstreams() {
+        use super::super::av1::av1_test_vectors::EXACT_INTRA_VECTORS;
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        for vec in EXACT_INTRA_VECTORS {
+            let sz = u32::from_le_bytes([vec.ivf[32], vec.ivf[33], vec.ivf[34], vec.ivf[35]])
+                as usize;
+            let tu = &vec.ivf[44..44 + sz];
+            let mut dec = Av1VideoDecoder::from_sequence_obu(tu)
+                .unwrap_or_else(|e| panic!("{}: Av1VideoDecoder open failed: {e}", vec.name));
+            // Explicitly force the CPU software fallback path audited in Bar Audit #88.
+            #[cfg(target_os = "linux")]
+            {
+                dec.hardware = None;
+            }
+            let out = dec
+                .decode_temporal_unit(tu)
+                .unwrap_or_else(|e| panic!("{}: CPU fallback decode failed: {e}", vec.name));
+            assert_eq!(out.len(), 1, "{}: frame count", vec.name);
+            assert_eq!(dec.last_engine(), Some(DecodeEngine::SoftwareAv1));
+            assert_eq!((out[0].width, out[0].height), (vec.width, vec.height));
+            assert_eq!(fnv1a64(&out[0].y), vec.ref_fnv_y, "{}: Y exact", vec.name);
+            assert_eq!(fnv1a64(&out[0].u), vec.ref_fnv_u, "{}: U exact", vec.name);
+            assert_eq!(fnv1a64(&out[0].v), vec.ref_fnv_v, "{}: V exact", vec.name);
+        }
+    }
 }

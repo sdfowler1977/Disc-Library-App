@@ -60,6 +60,8 @@ pub mod media_pipeline {
     pub mod av1;
     #[path = "av1_cdf.rs"]
     pub mod av1_cdf;
+    #[path = "av1_dsp.rs"]
+    pub mod av1_dsp;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]

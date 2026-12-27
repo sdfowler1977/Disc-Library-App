@@ -52,6 +52,9 @@ mod h264;
 #[path = "../src/media_pipeline/av1_cdf.rs"]
 mod av1_cdf;
 #[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_dsp.rs"]
+mod av1_dsp;
+#[allow(dead_code)]
 #[path = "../src/media_pipeline/av1.rs"]
 mod av1;
 // The hardware decoder travels with the analysis module it serves; this

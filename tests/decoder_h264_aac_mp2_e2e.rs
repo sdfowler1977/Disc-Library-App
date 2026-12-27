@@ -19,6 +19,9 @@ pub mod h264;
 #[path = "../src/media_pipeline/av1_cdf.rs"]
 pub mod av1_cdf;
 #[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_dsp.rs"]
+pub mod av1_dsp;
+#[allow(dead_code)]
 #[path = "../src/media_pipeline/av1.rs"]
 pub mod av1;
 #[path = "../src/media_pipeline/hardware_decode.rs"]
