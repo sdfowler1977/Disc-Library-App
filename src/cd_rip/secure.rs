@@ -109,6 +109,7 @@ pub struct SecureTrackReport {
 
 impl SecureTrackReport {
     fn new(config: &SecureConfig) -> Self {
+        let verifies_reads = config.mode == ExtractionMode::Secure && config.verify_reads >= 2;
         Self {
             mode: config.mode.as_str().to_owned(),
             verify_reads: config.verify_reads,
@@ -124,7 +125,7 @@ impl SecureTrackReport {
             jitter_corrections: 0,
             max_jitter_samples: 0,
             unverified_blocks: 0,
-            verified: true,
+            verified: verifies_reads,
         }
     }
 }
@@ -348,6 +349,8 @@ fn read_block_with_policy<M: CddaMedia + ?Sized>(
             report.jitter_corrections += 1;
             report.max_jitter_samples = report.max_jitter_samples.max(shift.unsigned_abs());
         }
+        report.unverified_blocks += 1;
+        report.verified = false;
         return Ok(aligned);
     }
 
@@ -408,6 +411,8 @@ fn read_block_with_policy<M: CddaMedia + ?Sized>(
                             report.max_jitter_samples =
                                 report.max_jitter_samples.max(chosen_shift.unsigned_abs());
                         }
+                        report.unverified_blocks += 1;
+                        report.verified = false;
                         return Ok(chosen);
                     }
                 }
@@ -900,7 +905,7 @@ mod tests {
             block_frames: 10,
         };
         let mut out = Vec::new();
-        extract_track(&mut media, 0, 5, 0, Some(10), &config, |c| {
+        let report = extract_track(&mut media, 0, 5, 0, Some(10), &config, |c| {
             out.extend_from_slice(c);
             Ok(())
         })
@@ -908,5 +913,58 @@ mod tests {
         let want_bytes = 5 * FRAME_BYTES as usize;
         assert_eq!(out.len(), want_bytes);
         assert_eq!(&out[..], &original[12 * 4..12 * 4 + want_bytes]);
+        assert!(!report.verified);
+        assert_eq!(report.blocks_read, 1);
+        assert_eq!(report.unverified_blocks, 1);
+    }
+
+    #[test]
+    fn burst_and_single_pass_extraction_report_unverified_truthfully() {
+        let mut media = FaultyMedia::sine_frames(20, 440.0);
+        let burst = SecureConfig {
+            mode: ExtractionMode::Burst,
+            verify_reads: 2,
+            max_rereads: 8,
+            jitter_correction: false,
+            overlap_frames: 0,
+            read_offset_samples: 0,
+            abort_on_unrecoverable: false,
+            block_frames: 10,
+        };
+        let mut out = Vec::new();
+        let report = extract_track(&mut media, 0, 20, 0, Some(20), &burst, |c| {
+            out.extend_from_slice(c);
+            Ok(())
+        })
+        .expect("burst extraction succeeds");
+        assert_eq!(out, media.pcm);
+        assert_eq!(report.mode, "burst");
+        assert!(!report.verified);
+        assert_eq!(report.blocks_read, 2);
+        assert_eq!(report.unverified_blocks, 2);
+        assert_eq!(report.total_read_passes, 2);
+        assert_eq!(report.rereads, 0);
+
+        // Zero-frame burst track also never claims verification.
+        let empty_report = extract_track(&mut media, 0, 0, 0, Some(20), &burst, |_| Ok(()))
+            .expect("empty burst extraction succeeds");
+        assert!(!empty_report.verified);
+
+        // Secure mode with verify_reads=1 also never verifies reads.
+        let single_secure = SecureConfig {
+            mode: ExtractionMode::Secure,
+            verify_reads: 1,
+            max_rereads: 4,
+            jitter_correction: false,
+            overlap_frames: 0,
+            read_offset_samples: 0,
+            abort_on_unrecoverable: false,
+            block_frames: 10,
+        };
+        let single_report = extract_track(&mut media, 0, 20, 0, Some(20), &single_secure, |_| Ok(()))
+            .expect("single-pass secure extraction succeeds");
+        assert!(!single_report.verified);
+        assert_eq!(single_report.blocks_read, 2);
+        assert_eq!(single_report.unverified_blocks, 2);
     }
 }

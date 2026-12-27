@@ -1336,3 +1336,275 @@ fn drive_toc_skips_data_tracks_and_windows_cdda_is_implemented() {
     assert_eq!(st["abort_on_unrecoverable"], false);
     assert_eq!(st["block_frames"], 75);
 }
+
+#[test]
+fn incremental_track_rips_preserve_existing_track_sheet_entries_and_honor_overwrite() {
+    let scratch = Scratch::new("track-sheet-merge");
+    let disc = author_disc(&scratch);
+    let lib = library_dir(&scratch);
+    let album = album_dir(&scratch);
+    let sheet_path = album.join("track-sheet.json");
+
+    // 1. Rip Track 1 with overwrite=false: creates track-sheet.json with Track 1.
+    let first = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "overwrite": false,
+    }))
+    .expect("track 1 rip succeeds");
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["written"], 1);
+    assert_eq!(first["track_sheet"], sheet_path.display().to_string());
+    assert_eq!(first["track_sheet_status"], "written");
+    assert!(first["track_sheet_error"].is_null());
+
+    let sheet_after_one: Value =
+        serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
+    assert_eq!(sheet_after_one["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(sheet_after_one["tracks"][0]["number"], 1);
+    let original_t1_sha = sheet_after_one["tracks"][0]["sha256"]
+        .as_str()
+        .expect("track 1 sha256 recorded")
+        .to_owned();
+
+    // 2. Rip Track 2 from the same album with overwrite=false:
+    //    must preserve Track 1's entry and add Track 2.
+    let second = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [2],
+        "overwrite": false,
+    }))
+    .expect("track 2 rip succeeds");
+    assert_eq!(second["status"], "completed");
+    assert_eq!(second["written"], 1);
+    assert_eq!(second["track_sheet"], sheet_path.display().to_string());
+    assert_eq!(second["track_sheet_status"], "updated");
+    assert!(second["track_sheet_error"].is_null());
+    assert_eq!(wav_samples(&album.join("02 - Closing.wav")), disc.second);
+
+    let sheet_after_two: Value =
+        serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
+    let merged_tracks = sheet_after_two["tracks"].as_array().unwrap();
+    assert_eq!(
+        merged_tracks.len(),
+        2,
+        "earlier track 1 entry must be preserved when track 2 is added: {sheet_after_two}"
+    );
+    assert_eq!(merged_tracks[0]["number"], 1);
+    assert_eq!(merged_tracks[0]["title"], "Opening");
+    assert_eq!(merged_tracks[0]["sha256"], original_t1_sha);
+    assert_eq!(merged_tracks[1]["number"], 2);
+    assert_eq!(merged_tracks[1]["title"], "Closing");
+
+    // 3. Remove Track 1 WAV while keeping track-sheet.json intact, then re-rip Track 1
+    //    with overwrite=false: Track 1 audio completes, while the conflicting track-sheet
+    //    entry is NOT overwritten and the sidecar refusal is reported without hiding Track 1.
+    let sheet_bytes_before_conflict = fs::read(&sheet_path).unwrap();
+    fs::remove_file(album.join("01 - Opening.wav")).unwrap();
+    let conflict = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "overwrite": false,
+    }))
+    .expect("completed track must not be hidden by track-sheet overwrite refusal");
+    assert_eq!(conflict["status"], "completed");
+    assert_eq!(conflict["written"], 1);
+    assert_eq!(conflict["failed"], 0);
+    assert_eq!(conflict["tracks"][0]["status"], "completed");
+    assert_eq!(wav_samples(&album.join("01 - Opening.wav")), disc.first);
+    assert!(conflict["track_sheet"].is_null());
+    assert_eq!(conflict["track_sheet_status"], "refused");
+    assert!(conflict["track_sheet_error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("refusing to overwrite"));
+    assert_eq!(
+        fs::read(&sheet_path).unwrap(),
+        sheet_bytes_before_conflict,
+        "conflicting track-sheet.json must remain untouched when overwrite=false"
+    );
+
+    // 4. Re-rip Track 1 with overwrite=true: replaces Track 1 entry while still preserving Track 2.
+    let replaced = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "overwrite": true,
+    }))
+    .expect("overwrite=true updates track 1 entry cleanly");
+    assert_eq!(replaced["track_sheet"], sheet_path.display().to_string());
+    assert_eq!(replaced["track_sheet_status"], "updated");
+    assert!(replaced["track_sheet_error"].is_null());
+    let sheet_after_replace: Value =
+        serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
+    let replaced_tracks = sheet_after_replace["tracks"].as_array().unwrap();
+    assert_eq!(replaced_tracks.len(), 2);
+    assert_eq!(replaced_tracks[0]["number"], 1);
+    assert_eq!(replaced_tracks[1]["number"], 2);
+
+    // 5. Custom/non-sheet track-sheet.json is never clobbered when overwrite=false,
+    //    and its refusal never hides completed tracks; overwrite=true replaces it.
+    let custom_lib = scratch.join("custom_sheet_lib");
+    let custom_album = custom_lib
+        .join("Music")
+        .join("The Lantern")
+        .join("Night Sessions");
+    fs::create_dir_all(&custom_album).unwrap();
+    let custom_sheet = custom_album.join("track-sheet.json");
+    let sentinel = br#"{"custom":"keep-me"}"#;
+    fs::write(&custom_sheet, sentinel).unwrap();
+
+    let preserved = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": custom_lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "overwrite": false,
+    }))
+    .expect("completed track is returned even when custom track-sheet cannot be overwritten");
+    assert_eq!(preserved["status"], "completed");
+    assert_eq!(preserved["written"], 1);
+    assert_eq!(preserved["tracks"][0]["status"], "completed");
+    assert_eq!(wav_samples(&custom_album.join("01 - Opening.wav")), disc.first);
+    assert!(preserved["track_sheet"].is_null());
+    assert_eq!(preserved["track_sheet_status"], "refused");
+    assert!(preserved["track_sheet_error"].as_str().is_some());
+    assert_eq!(fs::read(&custom_sheet).unwrap(), sentinel);
+
+    let overwritten = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": custom_lib.to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [2],
+        "overwrite": true,
+    }))
+    .expect("overwrite=true replaces non-sheet track-sheet.json");
+    assert_eq!(overwritten["track_sheet"], custom_sheet.display().to_string());
+    assert_eq!(overwritten["track_sheet_status"], "written");
+    assert!(overwritten["track_sheet_error"].is_null());
+    let fresh_sheet: Value = serde_json::from_slice(&fs::read(&custom_sheet).unwrap()).unwrap();
+    assert_eq!(fresh_sheet["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(fresh_sheet["tracks"][0]["number"], 2);
+
+    // 6. On Unix, a symlink track-sheet.json is refused without hiding completed tracks.
+    #[cfg(unix)]
+    {
+        let sym_lib = scratch.join("symlink_sheet_lib");
+        let sym_album = sym_lib
+            .join("Music")
+            .join("The Lantern")
+            .join("Night Sessions");
+        fs::create_dir_all(&sym_album).unwrap();
+        let outside = scratch.join("outside-target.json");
+        fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_album.join("track-sheet.json")).unwrap();
+
+        let sym_resp = cd_rip::operation(&json!({
+            "action": "rip",
+            "source": disc.cue.to_string_lossy(),
+            "output_dir": sym_lib.to_string_lossy(),
+            "output_format": "wav",
+            "tracks": [1],
+            "overwrite": true,
+        }))
+        .expect("symlink sidecar refusal must not hide completed track");
+        assert_eq!(sym_resp["status"], "completed");
+        assert_eq!(sym_resp["written"], 1);
+        assert_eq!(sym_resp["tracks"][0]["status"], "completed");
+        assert_eq!(wav_samples(&sym_album.join("01 - Opening.wav")), disc.first);
+        assert!(sym_resp["track_sheet"].is_null());
+        assert_eq!(sym_resp["track_sheet_status"], "refused");
+        assert!(sym_resp["track_sheet_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("symlink"));
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+    }
+}
+
+#[test]
+fn burst_extraction_reports_truthfully_unverified_while_secure_verifies() {
+    let scratch = Scratch::new("burst-truth");
+    let disc = author_disc(&scratch);
+
+    // Burst mode: single-pass reads, never verified.
+    let burst = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": scratch.join("burst_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "block_frames": 25,
+    }))
+    .expect("burst rip succeeds");
+    assert_eq!(burst["status"], "completed");
+    assert_eq!(burst["written"], 2);
+    for (idx, expected) in [(&disc.first), (&disc.second)].into_iter().enumerate() {
+        let track = &burst["tracks"][idx];
+        assert_eq!(wav_samples(Path::new(track["output"].as_str().unwrap())), *expected);
+        let sec = &track["secure"];
+        assert_eq!(sec["mode"], "burst");
+        assert_eq!(
+            sec["verified"], false,
+            "burst extraction must report verified=false: {sec}"
+        );
+        let blocks = sec["blocks_read"].as_u64().unwrap();
+        assert!(blocks > 0);
+        assert_eq!(
+            sec["unverified_blocks"].as_u64().unwrap(),
+            blocks,
+            "all burst blocks are unverified: {sec}"
+        );
+        assert_eq!(sec["total_read_passes"].as_u64().unwrap(), blocks);
+        assert_eq!(sec["rereads"].as_u64().unwrap(), 0);
+    }
+
+    // Secure mode with verify_reads=1 also performs no multi-pass verification.
+    let single_pass = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": scratch.join("single_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "secure",
+        "verify_reads": 1,
+        "block_frames": 25,
+    }))
+    .expect("single-pass secure rip succeeds");
+    let sec_one = &single_pass["tracks"][0]["secure"];
+    assert_eq!(sec_one["verified"], false, "verify_reads=1 does not verify: {sec_one}");
+    assert_eq!(
+        sec_one["unverified_blocks"].as_u64().unwrap(),
+        sec_one["blocks_read"].as_u64().unwrap()
+    );
+
+    // Secure mode with verify_reads=2 verifies every block with at least 2 matching passes.
+    let secure = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": disc.cue.to_string_lossy(),
+        "output_dir": scratch.join("secure_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "secure",
+        "verify_reads": 2,
+        "block_frames": 25,
+    }))
+    .expect("secure rip succeeds");
+    let sec_two = &secure["tracks"][0]["secure"];
+    assert_eq!(sec_two["mode"], "secure");
+    assert_eq!(sec_two["verified"], true);
+    assert_eq!(sec_two["unverified_blocks"], 0);
+    let blocks = sec_two["blocks_read"].as_u64().unwrap();
+    assert!(sec_two["total_read_passes"].as_u64().unwrap() >= blocks * 2);
+}

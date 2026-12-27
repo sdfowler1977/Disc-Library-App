@@ -1111,8 +1111,16 @@ where
         }
     }
 
-    let track_sheet = if settings.write_track_sheet && written_count > 0 {
-        Some(write_track_sheet(
+    let track_sheet_outcome = if !settings.write_track_sheet {
+        if written_count == 0 {
+            cleanup_empty_dirs(&created_dirs);
+        }
+        TrackSheetOutcome::skipped("disabled")
+    } else if written_count == 0 {
+        cleanup_empty_dirs(&created_dirs);
+        TrackSheetOutcome::skipped("skipped")
+    } else {
+        write_track_sheet(
             &canon_root,
             &canon_album_dir,
             &album_dir,
@@ -1120,12 +1128,8 @@ where
             &artist,
             &meta,
             &results,
-        )?)
-    } else {
-        if written_count == 0 {
-            cleanup_empty_dirs(&created_dirs);
-        }
-        None
+            settings.overwrite,
+        )
     };
 
     let overall_status = if failed_count == 0 {
@@ -1165,7 +1169,9 @@ where
         "failed": failed_count,
         "bytes": total_bytes,
         "tracks": results,
-        "track_sheet": track_sheet,
+        "track_sheet": track_sheet_outcome.path,
+        "track_sheet_status": track_sheet_outcome.status,
+        "track_sheet_error": track_sheet_outcome.error,
     }))
 }
 
@@ -1548,8 +1554,214 @@ fn refuse_existing(path: &Path, overwrite: bool) -> R<()> {
     }
 }
 
-/// Write the track sheet that sits beside the tracks of an album, using a
-/// staged file and atomic publication.
+/// Outcome of writing or updating the album `track-sheet.json` sidecar.
+struct TrackSheetOutcome {
+    path: Option<String>,
+    status: &'static str,
+    error: Option<String>,
+}
+
+impl TrackSheetOutcome {
+    fn written(path: String) -> Self {
+        Self {
+            path: Some(path),
+            status: "written",
+            error: None,
+        }
+    }
+
+    fn updated(path: String) -> Self {
+        Self {
+            path: Some(path),
+            status: "updated",
+            error: None,
+        }
+    }
+
+    fn refused(reason: String) -> Self {
+        Self {
+            path: None,
+            status: "refused",
+            error: Some(reason),
+        }
+    }
+
+    fn failed(reason: String) -> Self {
+        Self {
+            path: None,
+            status: "failed",
+            error: Some(reason),
+        }
+    }
+
+    fn skipped(status: &'static str) -> Self {
+        Self {
+            path: None,
+            status,
+            error: None,
+        }
+    }
+}
+
+/// Check whether an existing track-sheet entry refers to the same track output
+/// as an incoming ripped track entry.
+fn track_sheet_entries_match(existing: &Value, incoming: &Value) -> bool {
+    let ex_out = existing.get("output").and_then(Value::as_str);
+    let in_out = incoming.get("output").and_then(Value::as_str);
+    match (ex_out, in_out) {
+        (Some(a), Some(b)) => a == b,
+        _ => {
+            let ex_num = existing.get("number").and_then(Value::as_u64);
+            let in_num = incoming.get("number").and_then(Value::as_u64);
+            ex_num.is_some() && ex_num == in_num
+        }
+    }
+}
+
+/// Merge `ripped` into an existing `track-sheet.json` while preserving earlier
+/// entries and honoring `overwrite`.
+///
+/// Returns:
+/// - `Ok(Some(doc))` when the existing file was a valid track sheet for this
+///   album and merged without an unpermitted overwrite.
+/// - `Ok(None)` when the existing file was not a valid/matching track sheet
+///   and `overwrite` is true so a fresh sheet should replace it.
+/// - `Err(reason)` when `overwrite` is false and writing would clobber an
+///   incompatible file or a conflicting existing entry.
+fn merge_existing_track_sheet(
+    path: &Path,
+    existing_bytes: &[u8],
+    album: &str,
+    artist: &str,
+    meta: &DiscMeta,
+    ripped: &[RippedTrack],
+    overwrite: bool,
+) -> R<Option<Value>> {
+    let parsed: Value = match serde_json::from_slice(existing_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            if overwrite {
+                return Ok(None);
+            }
+            return Err(format!(
+                "cd_rip: refusing to overwrite the existing track sheet {} because it is not valid JSON ({e})",
+                path.display()
+            ));
+        }
+    };
+    let Some(existing_obj) = parsed.as_object() else {
+        if overwrite {
+            return Ok(None);
+        }
+        return Err(format!(
+            "cd_rip: refusing to overwrite the existing track sheet {} because it is not a track-sheet object",
+            path.display()
+        ));
+    };
+    let Some(existing_tracks) = existing_obj.get("tracks").and_then(Value::as_array) else {
+        if overwrite {
+            return Ok(None);
+        }
+        return Err(format!(
+            "cd_rip: refusing to overwrite the existing track sheet {} because it has no tracks array",
+            path.display()
+        ));
+    };
+    if !existing_tracks.iter().all(Value::is_object) {
+        if overwrite {
+            return Ok(None);
+        }
+        return Err(format!(
+            "cd_rip: refusing to overwrite the existing track sheet {} because its tracks array contains non-object entries",
+            path.display()
+        ));
+    }
+    if let Some(existing_album) = existing_obj.get("album").and_then(Value::as_str) {
+        if existing_album != album {
+            if overwrite {
+                return Ok(None);
+            }
+            return Err(format!(
+                "cd_rip: refusing to overwrite the existing track sheet {} belonging to album {:?}",
+                path.display(),
+                existing_album
+            ));
+        }
+    }
+
+    let mut merged_tracks = existing_tracks.clone();
+    let incoming_entries: Vec<Value> = ripped
+        .iter()
+        .map(|track| {
+            serde_json::to_value(track)
+                .map_err(|e| format!("Cannot serialize track sheet entry: {e}"))
+        })
+        .collect::<R<Vec<Value>>>()?;
+
+    for incoming in incoming_entries {
+        let incoming_failed = incoming.get("status").and_then(Value::as_str) == Some("failed");
+        if let Some(idx) = merged_tracks
+            .iter()
+            .position(|existing| track_sheet_entries_match(existing, &incoming))
+        {
+            let existing_failed =
+                merged_tracks[idx].get("status").and_then(Value::as_str) == Some("failed");
+            if existing_failed {
+                merged_tracks[idx] = incoming;
+            } else if incoming_failed {
+                // Failed staged writes never replaced the existing track file on disk;
+                // keep the completed entry in the sheet intact.
+            } else if overwrite {
+                merged_tracks[idx] = incoming;
+            } else {
+                let track_label = incoming
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .map(|n| format!("track {n}"))
+                    .unwrap_or_else(|| "track".to_owned());
+                return Err(format!(
+                    "cd_rip: refusing to overwrite existing entry for {track_label} in {}",
+                    path.display()
+                ));
+            }
+        } else {
+            merged_tracks.push(incoming);
+        }
+    }
+
+    merged_tracks.sort_by_key(|entry| {
+        entry
+            .get("number")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX)
+    });
+
+    let mut merged_obj = existing_obj.clone();
+    if overwrite || !merged_obj.contains_key("album") || merged_obj["album"].is_null() {
+        merged_obj.insert("album".to_owned(), json!(album));
+    }
+    if overwrite || !merged_obj.contains_key("artist") || merged_obj["artist"].is_null() {
+        merged_obj.insert("artist".to_owned(), json!(artist));
+    }
+    if (overwrite && meta.genre.is_some())
+        || !merged_obj.contains_key("genre")
+        || merged_obj["genre"].is_null()
+    {
+        merged_obj.insert("genre".to_owned(), json!(meta.genre));
+    }
+    if (overwrite && meta.year.is_some())
+        || !merged_obj.contains_key("year")
+        || merged_obj["year"].is_null()
+    {
+        merged_obj.insert("year".to_owned(), json!(meta.year));
+    }
+    merged_obj.insert("tracks".to_owned(), Value::Array(merged_tracks));
+    Ok(Some(Value::Object(merged_obj)))
+}
+
+/// Write or update the track sheet that sits beside the tracks of an album,
+/// honoring `overwrite`, preserving earlier entries when adding tracks, and
+/// reporting sidecar refusals or I/O errors without hiding completed tracks.
 fn write_track_sheet(
     canon_root: &Path,
     canon_album_dir: &Path,
@@ -1558,29 +1770,127 @@ fn write_track_sheet(
     artist: &str,
     meta: &DiscMeta,
     ripped: &[RippedTrack],
-) -> R<String> {
-    let path =
-        resolve_contained_output_file(canon_root, canon_album_dir, album_dir, "track-sheet.json")?;
-    let staged = StagedOutput::new(path.clone())?;
-    let document = json!({
-        "album": album,
-        "artist": artist,
-        "genre": meta.genre,
-        "year": meta.year,
-        "tracks": ripped,
-    });
-    let bytes = serde_json::to_vec_pretty(&document)
-        .map_err(|e| format!("Cannot render the track sheet: {e}"))?;
-    {
+    overwrite: bool,
+) -> TrackSheetOutcome {
+    let path = match resolve_contained_output_file(
+        canon_root,
+        canon_album_dir,
+        album_dir,
+        "track-sheet.json",
+    ) {
+        Ok(p) => p,
+        Err(err) => return TrackSheetOutcome::refused(err),
+    };
+
+    let existing_meta = match fs::symlink_metadata(&path) {
+        Ok(md) => Some(md),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return TrackSheetOutcome::failed(format!(
+                "Cannot inspect the track sheet {}: {e}",
+                path.display()
+            ));
+        }
+    };
+
+    let (document, publish_overwrite, status_is_update) = match existing_meta {
+        None => (
+            json!({
+                "album": album,
+                "artist": artist,
+                "genre": meta.genre,
+                "year": meta.year,
+                "tracks": ripped,
+            }),
+            false,
+            false,
+        ),
+        Some(md) => {
+            if md.file_type().is_symlink() {
+                return TrackSheetOutcome::refused(format!(
+                    "cd_rip: refusing to write through the symlink {}",
+                    path.display()
+                ));
+            }
+            if !md.is_file() {
+                return TrackSheetOutcome::failed(format!(
+                    "cd_rip: track sheet path {} exists and is not a regular file",
+                    path.display()
+                ));
+            }
+            let existing_bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    if overwrite {
+                        Vec::new()
+                    } else {
+                        return TrackSheetOutcome::failed(format!(
+                            "Cannot read the existing track sheet {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            };
+            match merge_existing_track_sheet(
+                &path,
+                &existing_bytes,
+                album,
+                artist,
+                meta,
+                ripped,
+                overwrite,
+            ) {
+                Ok(Some(merged)) => (merged, true, true),
+                Ok(None) => (
+                    json!({
+                        "album": album,
+                        "artist": artist,
+                        "genre": meta.genre,
+                        "year": meta.year,
+                        "tracks": ripped,
+                    }),
+                    true,
+                    false,
+                ),
+                Err(reason) => return TrackSheetOutcome::refused(reason),
+            }
+        }
+    };
+
+    let staged = match StagedOutput::new(path.clone()) {
+        Ok(s) => s,
+        Err(err) => return TrackSheetOutcome::failed(err),
+    };
+    let bytes = match serde_json::to_vec_pretty(&document) {
+        Ok(b) => b,
+        Err(e) => {
+            return TrackSheetOutcome::failed(format!("Cannot render the track sheet: {e}"));
+        }
+    };
+    let write_res = (|| -> R<()> {
         let mut file = File::create(staged.staging_path())
             .map_err(|e| format!("Cannot create the track sheet {}: {e}", path.display()))?;
         file.write_all(&bytes)
             .map_err(|e| format!("Cannot write the track sheet {}: {e}", path.display()))?;
         file.flush()
             .map_err(|e| format!("Cannot flush the track sheet {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        return TrackSheetOutcome::failed(err);
     }
-    staged.publish(true)?;
-    Ok(path.display().to_string())
+    if let Err(err) = staged.publish(publish_overwrite) {
+        return if err.contains("refusing to overwrite") || err.contains("symlink") {
+            TrackSheetOutcome::refused(err)
+        } else {
+            TrackSheetOutcome::failed(err)
+        };
+    }
+    if status_is_update {
+        TrackSheetOutcome::updated(path.display().to_string())
+    } else {
+        TrackSheetOutcome::written(path.display().to_string())
+    }
 }
 
 /// The SHA-256 of a file.

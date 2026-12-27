@@ -2221,9 +2221,12 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                     } else {
                         let output = track["output"].as_str().unwrap_or("");
                         let secure_note = track.get("secure").and_then(|s| s.as_object()).map(|s| {
+                            let mode = s.get("mode").and_then(OperationValue::as_str).unwrap_or("secure");
+                            let verified = s.get("verified").and_then(OperationValue::as_bool).unwrap_or(false);
+                            let verification = if verified { "verified" } else { "unverified" };
                             let rereads = s.get("rereads").and_then(OperationValue::as_u64).unwrap_or(0);
                             let jitter = s.get("jitter_corrections").and_then(OperationValue::as_u64).unwrap_or(0);
-                            format!("  ·  rereads {rereads}, jitter {jitter}")
+                            format!("  ·  {mode} ({verification}), rereads {rereads}, jitter {jitter}")
                         }).unwrap_or_default();
                         push_wrapped(
                             &mut lines,
@@ -2237,7 +2240,11 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 }
             }
             if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
-                push_wrapped(&mut lines, format!("Track sheet: {sheet}"));
+                let status = response["track_sheet_status"].as_str().unwrap_or("written");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {sheet}"));
+            } else if let Some(err) = response["track_sheet_error"].as_str().filter(|s| !s.is_empty()) {
+                let status = response["track_sheet_status"].as_str().unwrap_or("failed");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {err}"));
             }
         }
         _ => {}
