@@ -2786,22 +2786,9 @@ fn extract_mkv_video_filtered(
         return Ok(None);
     }
 
-    let fps = if default_dur_ns > 0 {
-        let rate = (1_000_000_000.0 / default_dur_ns as f64)
-            .round()
-            .clamp(1.0, 240.0) as u32;
-        (rate, 1)
-    } else if packets.len() > 1 {
-        let min_ts = packets.iter().map(|p| p.timestamp_ms).min().unwrap_or(0);
-        let max_ts = packets.iter().map(|p| p.timestamp_ms).max().unwrap_or(0);
-        let span = max_ts.saturating_sub(min_ts).max(1);
-        let rate = (((packets.len() - 1) as f64 * 1000.0) / span as f64)
-            .round()
-            .clamp(1.0, 240.0) as u32;
-        (rate, 1)
-    } else {
-        (25, 1)
-    };
+    let min_ts = packets.iter().map(|p| p.timestamp_ms).min().unwrap_or(0);
+    let max_ts = packets.iter().map(|p| p.timestamp_ms).max().unwrap_or(0);
+    let fps = mkv_fps_from_timing(default_dur_ns, packets.len(), min_ts, max_ts);
 
     Ok(Some(MkvVideoTrack {
         codec_id,
@@ -2811,6 +2798,42 @@ fn extract_mkv_video_filtered(
         fps,
         packets,
     }))
+}
+
+fn mkv_fps_from_timing(
+    default_dur_ns: u64,
+    packet_count: usize,
+    min_ts_ms: u64,
+    max_ts_ms: u64,
+) -> (u32, u32) {
+    if default_dur_ns > 0 {
+        let raw_fps = 1_000_000_000.0 / default_dur_ns as f64;
+        if raw_fps.is_finite() && raw_fps > 0.0 {
+            let rounded = raw_fps.round();
+            if rounded >= 1.0 && (raw_fps - rounded).abs() < 0.005 {
+                return (rounded.min(u32::MAX as f64) as u32, 1);
+            }
+            let ntsc = (raw_fps * 1001.0 / 1000.0).round();
+            if ntsc >= 1.0 && (raw_fps - (ntsc * 1000.0 / 1001.0)).abs() < 0.005 {
+                if let Some(num) = (ntsc as u64)
+                    .checked_mul(1000)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    return (num, 1001);
+                }
+            }
+            let rate = rounded.clamp(1.0, u32::MAX as f64) as u32;
+            return (rate, 1);
+        }
+    }
+    if packet_count > 1 {
+        let span = max_ts_ms.saturating_sub(min_ts_ms).max(1);
+        let rate = (((packet_count - 1) as f64 * 1000.0) / span as f64)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+        return (rate, 1);
+    }
+    (25, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -3403,22 +3426,9 @@ pub fn index_mkv_video_streaming(
         4
     };
 
-    let fps = if default_dur_ns > 0 {
-        let rate = (1_000_000_000.0 / default_dur_ns as f64)
-            .round()
-            .clamp(1.0, 240.0) as u32;
-        (rate, 1)
-    } else if packets.len() > 1 {
-        let min_ts = packets.iter().map(|p| p.timestamp_ms).min().unwrap_or(0);
-        let max_ts = packets.iter().map(|p| p.timestamp_ms).max().unwrap_or(0);
-        let span = max_ts.saturating_sub(min_ts).max(1);
-        let rate = (((packets.len() - 1) as f64 * 1000.0) / span as f64)
-            .round()
-            .clamp(1.0, 240.0) as u32;
-        (rate, 1)
-    } else {
-        (25, 1)
-    };
+    let min_ts = packets.iter().map(|p| p.timestamp_ms).min().unwrap_or(0);
+    let max_ts = packets.iter().map(|p| p.timestamp_ms).max().unwrap_or(0);
+    let fps = mkv_fps_from_timing(default_dur_ns, packets.len(), min_ts, max_ts);
 
     Ok(Some(MkvVideoStreamIndex {
         codec_id,
@@ -3773,6 +3783,95 @@ mod playback_tests {
             err.contains("memory budget"),
             "unexpected packet budget refusal: {err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkv_frame_rate_reports_high_rates_without_240_fps_clamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-lib-mkv-high-fps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Declared DefaultDuration above 240 fps (300, 480, 1000 fps) must not clamp to 240.
+        for (label, default_duration_ns, expected_fps) in [
+            ("300fps", 3_333_333u64, (300u32, 1u32)),
+            ("480fps", 2_083_333u64, (480u32, 1u32)),
+            ("1000fps", 1_000_000u64, (1000u32, 1u32)),
+        ] {
+            let path = dir.join(format!("declared_{label}.mkv"));
+            let track = MkvTrackSpec {
+                track_number: 1,
+                codec_id: "V_PRORES".to_owned(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "HighFPS".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Video {
+                    width: 64,
+                    height: 32,
+                    default_duration_ns,
+                    colour: Colour::default(),
+                    bits_per_channel: 10,
+                },
+            };
+            let mut writer =
+                MkvWriter::create(&path, "High FPS Declared", &[track]).expect("create mkv");
+            for i in 0..4u64 {
+                writer
+                    .write_block(1, i * 2, true, &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'])
+                    .expect("write frame");
+            }
+            writer.finish(Some(10)).expect("finish mkv");
+
+            let streamed = index_mkv_video_streaming(&path, None)
+                .expect("stream index")
+                .expect("video track");
+            assert_eq!(streamed.fps, expected_fps, "streaming {label}");
+
+            let extracted = extract_mkv_video_any_within_budget(&path, 0)
+                .expect("extract track")
+                .expect("video track");
+            assert_eq!(extracted.fps, expected_fps, "buffered {label}");
+        }
+
+        // 2. Timestamp-derived rate (default_duration_ns == 0) above 240 fps (500 fps = 2 ms/frame).
+        let ts_path = dir.join("derived_500fps.mkv");
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_PRORES".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "HighFPSDerived".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: 64,
+                height: 32,
+                default_duration_ns: 0,
+                colour: Colour::default(),
+                bits_per_channel: 10,
+            },
+        };
+        let mut writer =
+            MkvWriter::create(&ts_path, "High FPS Timestamp Derived", &[track]).expect("create mkv");
+        for i in 0..6u64 {
+            writer
+                .write_block(1, i * 2, true, &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'])
+                .expect("write frame");
+        }
+        writer.finish(Some(12)).expect("finish mkv");
+
+        let streamed = index_mkv_video_streaming(&ts_path, None)
+            .expect("stream index")
+            .expect("video track");
+        assert_eq!(streamed.fps, (500, 1), "streaming timestamp-derived 500 fps");
+
+        let extracted = extract_mkv_video_any_within_budget(&ts_path, 0)
+            .expect("extract track")
+            .expect("video track");
+        assert_eq!(extracted.fps, (500, 1), "buffered timestamp-derived 500 fps");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

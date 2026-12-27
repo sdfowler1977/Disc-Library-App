@@ -556,12 +556,6 @@ pub fn validate_smpte_timecode_syntax(text: &str) -> Result<(u64, u64, u64, u64,
             "Timecode {text:?} has out-of-range minutes or seconds"
         ));
     }
-    if ff >= u64::from(Cadence::MAX_HERTZ) {
-        return Err(format!(
-            "Timecode {text:?} frame number {ff} exceeds maximum cadence {} fps",
-            Cadence::MAX_HERTZ
-        ));
-    }
     Ok((hh, mm, ss, ff, drop))
 }
 
@@ -1845,6 +1839,130 @@ fn read_mkv_frame(
                 fps,
                 time_ms,
                 duration_ms,
+            );
+        }
+        "V_QUICKTIME" => {
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
+            let res_with_pkt = resident_bytes.saturating_add(pkt.len());
+            // Standard Matroska `V_QUICKTIME` CodecPrivate carries a QuickTime
+            // ImageDescription (bytes 4..8 = fourcc; or bare 4-byte fourcc).
+            let qt_fourcc: Option<[u8; 4]> = if track.codec_private.len() >= 8 {
+                track.codec_private[4..8].try_into().ok()
+            } else if track.codec_private.len() == 4 {
+                track.codec_private[0..4].try_into().ok()
+            } else {
+                None
+            };
+            let is_prores_fourcc = matches!(
+                qt_fourcc.as_ref(),
+                Some(b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x")
+            );
+            let is_prores_pkt = pkt.len() >= 8 && &pkt[4..8] == b"icpf";
+            if is_prores_fourcc || is_prores_pkt {
+                let dec =
+                    crate::mezzanine_codecs::decode_prores_frame_within_budget(&pkt, res_with_pkt)?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    display_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            if qt_fourcc.as_ref() == Some(b"AVdn")
+                || (pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01])
+            {
+                let dec =
+                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    display_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            if matches!(qt_fourcc.as_ref(), Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")) {
+                let mut f = crate::preview_stills::decode_jpeg_bytes(&pkt, res_with_pkt)?;
+                f.media.kind = "video".to_owned();
+                f.media.container = "mkv".to_owned();
+                f.media.codec = "mjpeg".to_owned();
+                f.media.frame_index = display_idx as u64;
+                f.media.frame_count = track.packets.len() as u64;
+                f.media.duration_ms = duration_ms;
+                f.media.fps = fps;
+                f.media.pixel_aspect = par;
+                f.media.time_ms = time_ms;
+                f.media.timecode = format_smpte_timecode(display_idx as u64, fps);
+                return Ok(f);
+            }
+            if qt_fourcc.as_ref() == Some(b"v210") {
+                let dec = crate::mezzanine_codecs::decode_v210_within_budget(
+                    &pkt,
+                    track.width as usize,
+                    track.height as usize,
+                    1,
+                    res_with_pkt,
+                )?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    display_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            if matches!(qt_fourcc.as_ref(), Some(b"2vuy" | b"yuvs")) {
+                let dec = crate::mezzanine_codecs::decode_packed_422_8bit_within_budget(
+                    &pkt,
+                    track.width as usize,
+                    track.height as usize,
+                    qt_fourcc.as_ref() == Some(b"2vuy"),
+                    1,
+                    res_with_pkt,
+                )?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    display_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            if let Some(fourcc) = qt_fourcc.filter(|f| matches!(f, b"r210" | b"b64a" | b"raw ")) {
+                let tag = std::str::from_utf8(&fourcc).unwrap_or("raw ");
+                let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
+                    &pkt,
+                    track.width as usize,
+                    track.height as usize,
+                    tag,
+                    res_with_pkt,
+                )?;
+                return mezzanine_to_frame(
+                    dec,
+                    "mkv",
+                    display_idx as u64,
+                    track.packets.len() as u64,
+                    fps,
+                    time_ms,
+                    duration_ms,
+                );
+            }
+            return crate::preview_av_codecs::decode_via_os_media_reader(
+                path,
+                selector,
+                Some(color),
+                "mkv",
+                "V_QUICKTIME",
+                resident_bytes,
             );
         }
         "V_FFV1" => {

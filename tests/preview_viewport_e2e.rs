@@ -441,6 +441,8 @@ fn the_five_settings_are_registered_and_read_at_run_time() {
         ("preview_viewport.resampler", "text"),
         ("preview_viewport.tone_map", "text"),
         ("preview_viewport.accelerator", "text"),
+        ("preview_viewport.cache_max_frames", "whole number"),
+        ("preview_viewport.cache_max_bytes", "whole number"),
     ] {
         let described = cli_json(&data, &["--settings-get", key]);
         assert_eq!(described["key"], key);
@@ -1922,4 +1924,138 @@ fn preview_output_rejects_parent_directory_traversal_over_cli() {
     );
     let rr_json: Value = serde_json::from_slice(&rr_out.stdout).expect("radio_recorder JSON");
     assert_eq!(rr_json["action"], "status");
+}
+
+#[test]
+fn prores_quicktime_mkv_high_fps_and_radio_concurrency_cli_e2e() {
+    use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+    use disc_library::media_pipeline::profile::Colour;
+    use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
+
+    let root = workspace("prores-qt-highfps-radio");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 1. Build a real ProRes HQ Matroska file using standard `V_QUICKTIME` + 86-byte
+    //    QuickTime ImageDescription (`apch`) at 300 fps (above the old 240 fps clamp).
+    let (w, h) = (64usize, 48usize);
+    let mut rgba16 = vec![0u16; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            rgba16[i] = ((x * 65_535) / (w - 1)) as u16;
+            rgba16[i + 1] = ((y * 65_535) / (h - 1)) as u16;
+            rgba16[i + 2] = 40_000;
+            rgba16[i + 3] = 65_535;
+        }
+    }
+    let prores_pkt = encode_prores_rgba16(&rgba16, w, h, false, ProResProfile::Hq, 1, 1, 1)
+        .expect("encode ProRes HQ frame");
+    let mut img_desc = vec![0u8; 86];
+    img_desc[0..4].copy_from_slice(&86u32.to_be_bytes());
+    img_desc[4..8].copy_from_slice(b"apch");
+    img_desc[32..34].copy_from_slice(&(w as u16).to_be_bytes());
+    img_desc[34..36].copy_from_slice(&(h as u16).to_be_bytes());
+    let qt_mkv = root.join("prores_hq_300fps.mkv");
+    {
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_QUICKTIME".to_owned(),
+            codec_private: img_desc,
+            language: *b"und",
+            name: "ProRes HQ 300fps".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 3_333_333,
+                colour: Colour::default(),
+                bits_per_channel: 10,
+            },
+        };
+        let mut writer =
+            MkvWriter::create(&qt_mkv, "ProRes V_QUICKTIME 300fps", &[track]).expect("create mkv");
+        for idx in 0..4u64 {
+            writer
+                .write_block(1, idx * 3, true, &prores_pkt)
+                .expect("write prores frame");
+        }
+        writer.finish(Some(13)).expect("finish mkv");
+    }
+
+    // Inspect & transform via the shipped CLI binary on Linux (in-house decoder, zero OS fallback error).
+    let inspected = operation(
+        &data,
+        json!({
+            "action": "inspect",
+            "source": qt_mkv,
+            "frame": 2,
+        }),
+    );
+    assert_eq!(inspected["media"]["container"], "mkv");
+    assert!(
+        inspected["media"]["codec"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("prores")),
+        "expected prores codec, got {}",
+        inspected["media"]["codec"]
+    );
+    assert_eq!(inspected["media"]["frame_index"], 2);
+    assert_eq!(inspected["media"]["frame_count"], 4);
+    assert_eq!(
+        inspected["media"]["fps"],
+        json!([300, 1]),
+        "Matroska preview metadata must report actual 300 fps without clamping to 240"
+    );
+
+    let transformed_out = root.join("prores_qt_out.png");
+    let transformed = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": qt_mkv,
+            "output": transformed_out,
+            "frame": 1,
+            "width": 32,
+            "height": 24,
+        }),
+    );
+    assert!(
+        transformed["media"]["codec"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("prores")),
+        "expected prores codec, got {}",
+        transformed["media"]["codec"]
+    );
+    assert_eq!(transformed["viewport"]["width"], 32);
+    assert_eq!(transformed["viewport"]["height"], 24);
+    assert!(transformed_out.exists(), "transformed PNG must be written");
+
+    // 2. Radio station concurrency: runtime-configurable in Standard/Performance without
+    //    clamping > 100, and uncapped in YOLO via CLI.
+    let store_path = root.join("radio_cli_store.json");
+    let rr_body = json!({"store_path": store_path}).to_string();
+
+    cli_json(&data, &["--settings-set", "radio.max_parallel_stations=175"]);
+    let rr_std = cli_json(&data, &["--radio-recorder", "status", &rr_body]);
+    assert_eq!(rr_std["max_concurrent_stations"], 175);
+    assert_eq!(rr_std["configured_max_concurrent_stations"], 175);
+    assert_eq!(rr_std["concurrency_uncapped"], false);
+
+    let rr_yolo = cli_json(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "yolo",
+            "--radio-recorder",
+            "status",
+            &rr_body,
+        ],
+    );
+    assert!(
+        rr_yolo["max_concurrent_stations"].is_null(),
+        "YOLO radio status must report uncapped concurrency (null), got {rr_yolo}"
+    );
+    assert_eq!(rr_yolo["concurrency_uncapped"], true);
+    assert_eq!(rr_yolo["yolo_mode"], true);
 }

@@ -54,23 +54,48 @@ pub fn is_yolo_mode() -> bool {
     crate::memory_budget::shared_policy().mode == crate::memory_budget::ResourceMode::Yolo
 }
 
-/// Resolve effective station concurrency cap respecting R16 resource budgets.
-///
-/// Standard and Performance modes support up to `DEFAULT_MAX_CONCURRENT_STATIONS`
-/// (100) concurrent stations; R16 YOLO mode lifts the software concurrency cap.
-pub fn effective_max_concurrent_stations(requested: Option<usize>) -> usize {
-    let yolo = is_yolo_mode();
-    match requested {
-        Some(n) => {
-            let n = n.max(1);
-            if yolo {
-                n
-            } else {
-                n.min(DEFAULT_MAX_CONCURRENT_STATIONS)
+/// Read the runtime-configured Standard/Performance radio concurrency setting
+/// (`radio.max_parallel_stations` from `DISC_LIBRARY_RADIO_MAX_PARALLEL_STATIONS`
+/// or persisted `studio.json`), defaulting to [`DEFAULT_MAX_CONCURRENT_STATIONS`].
+pub fn configured_max_concurrent_stations() -> usize {
+    if let Ok(Some((_, raw))) =
+        crate::overrides::studio_environment("radio.max_parallel_stations")
+    {
+        if let Ok(v) = raw.trim().parse::<usize>() {
+            if v > 0 {
+                return v;
             }
         }
-        None => DEFAULT_MAX_CONCURRENT_STATIONS,
     }
+    let reg = crate::stream_ingest::load_radio_podcast_settings();
+    if let Ok(v) = reg.get_int("radio.max_parallel_stations") {
+        if v > 0 {
+            return v as usize;
+        }
+    }
+    DEFAULT_MAX_CONCURRENT_STATIONS
+}
+
+/// Resolve effective station concurrency limit respecting R16 resource modes
+/// and runtime settings (`radio.max_parallel_stations`).
+///
+/// - When `requested` is `Some(n)`, honors `n.max(1)` directly without silently
+///   clamping user choices.
+/// - When `requested` is `None` in R16 YOLO mode, returns `None` (uncapped).
+/// - When `requested` is `None` in Standard or Performance mode, returns
+///   `Some(configured_max_concurrent_stations())`.
+pub fn effective_max_concurrent_stations_opt(requested: Option<usize>) -> Option<usize> {
+    match requested {
+        Some(n) => Some(n.max(1)),
+        None if is_yolo_mode() => None,
+        None => Some(configured_max_concurrent_stations().max(1)),
+    }
+}
+
+/// Resolve effective station concurrency cap as a `usize` (`usize::MAX` when
+/// uncapped in R16 YOLO mode).
+pub fn effective_max_concurrent_stations(requested: Option<usize>) -> usize {
+    effective_max_concurrent_stations_opt(requested).unwrap_or(usize::MAX)
 }
 
 /// Metadata extracted from the station HTTP/ICY response headers.
@@ -1255,7 +1280,9 @@ pub struct StationRecordResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultiStationRecordSummary {
     pub requested: usize,
-    pub max_concurrent: usize,
+    pub max_concurrent: Option<usize>,
+    #[serde(default)]
+    pub concurrency_uncapped: bool,
     pub peak_concurrent: usize,
     pub succeeded: usize,
     pub failed: usize,
@@ -1263,7 +1290,8 @@ pub struct MultiStationRecordSummary {
     pub results: Vec<StationRecordResult>,
 }
 
-/// Record multiple internet radio stations concurrently using a bounded worker pool.
+/// Record multiple internet radio stations concurrently using a worker pool
+/// governed by [`effective_max_concurrent_stations_opt`] (uncapped in YOLO).
 ///
 /// Failures on individual stations are isolated in their [`StationRecordResult`]
 /// without aborting sibling recordings. Output results are returned in the exact
@@ -1274,11 +1302,12 @@ pub fn record_stations_parallel(
     cancel: Option<Arc<AtomicBool>>,
 ) -> MultiStationRecordSummary {
     let requested = requests.len();
-    let limit = effective_max_concurrent_stations(max_concurrent);
+    let limit = effective_max_concurrent_stations_opt(max_concurrent);
     if requested == 0 {
         return MultiStationRecordSummary {
             requested: 0,
             max_concurrent: limit,
+            concurrency_uncapped: limit.is_none(),
             peak_concurrent: 0,
             succeeded: 0,
             failed: 0,
@@ -1287,7 +1316,10 @@ pub fn record_stations_parallel(
         };
     }
 
-    let worker_count = requested.min(limit).max(1);
+    let worker_count = match limit {
+        Some(cap) => requested.min(cap).max(1),
+        None => requested.max(1),
+    };
     let queue: Arc<Mutex<VecDeque<(usize, RadioRecordOptions)>>> = Arc::new(Mutex::new(
         requests.into_iter().enumerate().collect::<VecDeque<_>>(),
     ));
@@ -1383,6 +1415,7 @@ pub fn record_stations_parallel(
     MultiStationRecordSummary {
         requested,
         max_concurrent: limit,
+        concurrency_uncapped: limit.is_none(),
         peak_concurrent: peak.load(Ordering::Acquire),
         succeeded,
         failed,
@@ -1517,7 +1550,9 @@ pub struct RadioSchedulerStatus {
     pub environment_scope: String,
     pub store_path: String,
     pub poll_interval_ms: u64,
-    pub max_concurrent_stations: usize,
+    pub max_concurrent_stations: Option<usize>,
+    #[serde(default)]
+    pub concurrency_uncapped: bool,
     pub ticks_completed: u64,
     pub active_recordings: usize,
     pub completed_runs: u64,
@@ -1530,6 +1565,7 @@ pub struct RadioSchedulerStatus {
 
 impl RadioSchedulerStatus {
     pub fn inactive(store_path: &Path) -> Self {
+        let limit = effective_max_concurrent_stations_opt(None);
         Self {
             active: false,
             continuation_mechanism: "none_in_oneshot_cli".to_owned(),
@@ -1537,7 +1573,8 @@ impl RadioSchedulerStatus {
                 .to_owned(),
             store_path: store_path.display().to_string(),
             poll_interval_ms: 0,
-            max_concurrent_stations: effective_max_concurrent_stations(None),
+            max_concurrent_stations: limit,
+            concurrency_uncapped: limit.is_none(),
             ticks_completed: 0,
             active_recordings: 0,
             completed_runs: 0,
@@ -1571,7 +1608,7 @@ impl RadioScheduleRunner {
     ) -> R<Self> {
         reject_parent_dir(&store_path)?;
         let poll = poll_interval.max(Duration::from_millis(20));
-        let limit = effective_max_concurrent_stations(max_concurrent);
+        let limit = effective_max_concurrent_stations_opt(max_concurrent);
         let stop = Arc::new(AtomicBool::new(false));
         let wakeup = Arc::new((Mutex::new(false), Condvar::new()));
         let active_recordings = Arc::new(AtomicUsize::new(0));
@@ -1582,6 +1619,7 @@ impl RadioScheduleRunner {
             store_path: store_path.display().to_string(),
             poll_interval_ms: poll.as_millis() as u64,
             max_concurrent_stations: limit,
+            concurrency_uncapped: limit.is_none(),
             ticks_completed: 0,
             active_recordings: 0,
             completed_runs: 0,
@@ -1619,7 +1657,7 @@ impl RadioScheduleRunner {
                     in_flight = still_running;
 
                     let now = now_epoch_secs();
-                    let cur_limit = effective_max_concurrent_stations(max_concurrent);
+                    let cur_limit = effective_max_concurrent_stations_opt(max_concurrent);
                     match RadioStore::load(&store_bg) {
                         Ok(store) => {
                             let next_due = store
@@ -1668,23 +1706,25 @@ impl RadioScheduleRunner {
                                             let worker_res = thread::Builder::new()
                                                 .name(format!("radio-sched-{sched_id}"))
                                                 .spawn(move || {
-                                                    // Acquire bounded concurrency slot.
+                                                    // Acquire concurrency slot (uncapped when `slot_cap` is `None` in YOLO).
                                                     let acquired = {
                                                         let (lock, cvar) = &*gate;
                                                         let mut busy = lock
                                                             .lock()
                                                             .unwrap_or_else(|e| e.into_inner());
-                                                        while *busy >= slot_cap
-                                                            && !stop_w.load(Ordering::Acquire)
-                                                            && !disc_os_ffi::fs::shutdown_requested()
-                                                        {
-                                                            let (g, _) = cvar
-                                                                .wait_timeout(
-                                                                    busy,
-                                                                    Duration::from_millis(50),
-                                                                )
-                                                                .unwrap_or_else(|e| e.into_inner());
-                                                            busy = g;
+                                                        if let Some(cap) = slot_cap {
+                                                            while *busy >= cap
+                                                                && !stop_w.load(Ordering::Acquire)
+                                                                && !disc_os_ffi::fs::shutdown_requested()
+                                                            {
+                                                                let (g, _) = cvar
+                                                                    .wait_timeout(
+                                                                        busy,
+                                                                        Duration::from_millis(50),
+                                                                    )
+                                                                    .unwrap_or_else(|e| e.into_inner());
+                                                                busy = g;
+                                                            }
                                                         }
                                                         if stop_w.load(Ordering::Acquire)
                                                             || disc_os_ffi::fs::shutdown_requested()
@@ -1785,6 +1825,7 @@ impl RadioScheduleRunner {
                                 st.last_tick_epoch_secs = Some(now);
                                 st.next_due_epoch_secs = next_due;
                                 st.max_concurrent_stations = cur_limit;
+                                st.concurrency_uncapped = cur_limit.is_none();
                                 st.active_recordings = active_bg.load(Ordering::Acquire);
                             }
                         }
@@ -2025,7 +2066,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 "schedules_due": due,
                 "wishlist_rules": store.wishlist.len(),
                 "https_supported": disc_os_ffi::tls_http::available(),
-                "max_concurrent_stations": effective_max_concurrent_stations(None),
+                "max_concurrent_stations": effective_max_concurrent_stations_opt(None),
+                "configured_max_concurrent_stations": configured_max_concurrent_stations(),
+                "concurrency_uncapped": is_yolo_mode(),
                 "yolo_mode": is_yolo_mode(),
                 "scheduler": scheduler,
                 "output_formats": ["flac", "mp3", "m4a", "alac", "ogg", "opus", "wav", "aiff", "source"],
@@ -2269,6 +2312,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 "failed": summary.failed,
                 "peak_concurrent": summary.peak_concurrent,
                 "max_concurrent": summary.max_concurrent,
+                "concurrency_uncapped": summary.concurrency_uncapped,
                 "runs": runs,
             }))
         }
@@ -2763,7 +2807,7 @@ mod tests {
         let summary: MultiStationRecordSummary =
             serde_json::from_value(resp["summary"].clone()).unwrap();
         assert_eq!(summary.requested, 13);
-        assert_eq!(summary.max_concurrent, 16);
+        assert_eq!(summary.max_concurrent, Some(16));
         assert_eq!(summary.succeeded, 12);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.total_tracks_saved, 24);
@@ -3093,5 +3137,80 @@ mod tests {
         assert_eq!(resp["wishlist_rules"], 2);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn radio_concurrency_honors_yolo_uncapped_and_runtime_setting_without_clamping() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-concurrency-policy");
+        let prev_budget = crate::memory_budget::shared_config();
+        let store_path = data.path.join("radio_store.json");
+
+        // 1. Standard mode: default is 100, explicit user choice > 100 is NOT clamped.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        assert_eq!(effective_max_concurrent_stations_opt(None), Some(100));
+        assert_eq!(effective_max_concurrent_stations(None), 100);
+        assert_eq!(effective_max_concurrent_stations_opt(Some(250)), Some(250));
+        assert_eq!(effective_max_concurrent_stations(Some(250)), 250);
+
+        // 2. Runtime-configured `radio.max_parallel_stations` in studio.json governs Standard & Performance.
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::to_string_pretty(&json!({
+                "overrides": {
+                    "radio.max_parallel_stations": 180
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(configured_max_concurrent_stations(), 180);
+        assert_eq!(effective_max_concurrent_stations_opt(None), Some(180));
+        let st_std = operation(&json!({
+            "action": "status",
+            "store_path": store_path.display().to_string(),
+        }))
+        .unwrap();
+        assert_eq!(st_std["max_concurrent_stations"], 180);
+        assert_eq!(st_std["configured_max_concurrent_stations"], 180);
+        assert_eq!(st_std["concurrency_uncapped"], false);
+
+        // Performance mode also honors runtime setting without clamping to 100.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Performance,
+        ));
+        assert_eq!(effective_max_concurrent_stations_opt(None), Some(180));
+        assert_eq!(effective_max_concurrent_stations_opt(Some(320)), Some(320));
+
+        // 3. YOLO mode lifts the software concurrency cap when `max_concurrent` is omitted,
+        //    including default status and default scheduler paths.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        assert_eq!(effective_max_concurrent_stations_opt(None), None);
+        assert_eq!(effective_max_concurrent_stations(None), usize::MAX);
+        assert_eq!(effective_max_concurrent_stations_opt(Some(40)), Some(40));
+
+        let st_yolo = operation(&json!({
+            "action": "status",
+            "store_path": store_path.display().to_string(),
+        }))
+        .unwrap();
+        assert!(st_yolo["max_concurrent_stations"].is_null());
+        assert_eq!(st_yolo["concurrency_uncapped"], true);
+        assert_eq!(st_yolo["yolo_mode"], true);
+
+        let mut runner =
+            RadioScheduleRunner::start(store_path.clone(), Duration::from_millis(30), None)
+                .expect("start YOLO scheduler");
+        let sched_st = runner.status();
+        assert_eq!(sched_st.max_concurrent_stations, None);
+        assert!(sched_st.concurrency_uncapped);
+        runner.stop();
+
+        // Restore shared budget config cleanly.
+        crate::memory_budget::apply_shared_config(prev_budget);
     }
 }

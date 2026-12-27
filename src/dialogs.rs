@@ -282,17 +282,22 @@ impl App {
             } else {
                 self.prev_error.clone()
             };
+            let target_frame = self.preview_view.transport.position.frame;
             let target_ms = self.preview_view.transport.position.ms as i64;
-            let chosen_idx = self
+            let checkerboard = self.preview_checkerboard_alpha();
+            let chosen = self
                 .preview_frames
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (ms, _, _))| (ms - target_ms).abs())
-                .map(|(i, _)| i);
-            let (before_slice, after_slice) = match chosen_idx {
-                Some(i) => {
-                    let (_, ref before, ref after) = self.preview_frames[i];
-                    (Some(before.as_slice()), after.as_deref().or(Some(before.as_slice())))
+                .select_for_display(target_frame, target_ms, Some(checkerboard))
+                .or(self.preview_current.as_ref());
+            let (before_slice, after_slice) = match chosen {
+                Some(entry) => {
+                    if !entry.size.is_empty() {
+                        self.preview_view.viewport.size = entry.size;
+                    }
+                    (
+                        Some(entry.before.as_slice()),
+                        entry.after.as_deref().or(Some(entry.before.as_slice())),
+                    )
                 }
                 None => (None, None),
             };

@@ -68,8 +68,10 @@ struct App {
     viewport: crate::studio_viewport::ViewportBridge,
     /// Interactive preview transport, scrub bar, frame stepping and before/after split view.
     preview_view: crate::preview_viewport::PreviewView,
-    /// Bounded timeline frame cache `(ms, before_xrgb, after_xrgb)` feeding `preview_view`.
-    preview_frames: Vec<(i64, Vec<u32>, Option<Vec<u32>>)>,
+    /// Byte-budgeted, runtime-configurable timeline frame cache feeding `preview_view`.
+    preview_frames: crate::preview_viewport::PreviewFrameCache,
+    /// Transient active frame when a single decoded frame exceeds a small custom cache byte cap.
+    preview_current: Option<crate::preview_viewport::CachedPreviewFrame>,
     /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
     preview_source: Option<PathBuf>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
@@ -328,7 +330,8 @@ impl App {
             preview_view: crate::preview_viewport::PreviewView::new(
                 crate::preview_viewport::Rect::new(0, 0, 640, 360),
             ),
-            preview_frames: Vec::new(),
+            preview_frames: crate::preview_viewport::PreviewFrameCache::new(),
+            preview_current: None,
             preview_source: None,
             preview_dragging: None,
             crop: None,
@@ -962,18 +965,22 @@ impl App {
                             crate::preview_viewport::Size::new(size.0, size.1),
                             ms,
                         );
+                        let frame_size = crate::preview_viewport::Size::new(size.0, size.1);
                         if self.preview_view.viewport.size.is_empty() {
-                            self.preview_view.viewport.size =
-                                crate::preview_viewport::Size::new(size.0, size.1);
+                            self.preview_view.viewport.size = frame_size;
                         }
                         let ms_u64 = ms.max(0) as u64;
                         if ms_u64 > self.preview_view.transport.duration_ms {
                             self.preview_view.transport.duration_ms = ms_u64;
                         }
-                        if self.preview_frames.len() >= 240 {
-                            self.preview_frames.remove(0);
-                        }
-                        self.preview_frames.push((ms, xrgb, None));
+                        self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                            None,
+                            ms,
+                            frame_size,
+                            false,
+                            xrgb,
+                            None,
+                        ));
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
@@ -1035,6 +1042,7 @@ impl App {
         self.prev_error.clear();
         self.viewport.clear();
         self.preview_frames.clear();
+        self.preview_current = None;
         self.preview_source = Some(path.clone());
         self.preview_dragging = None;
         self.paused = false;
@@ -1125,44 +1133,227 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// Look up the nearest decoded `(before, after)` XRGB frames for the active
-    /// `PreviewView` playhead timestamp, decoding on demand from `preview_source`
-    /// when a user scrubs or steps to a frame outside the cached ring.
+    fn preview_cache_max_frames(&self) -> usize {
+        if let Ok(Some((_, raw))) =
+            crate::overrides::studio_environment("preview_viewport.cache_max_frames")
+        {
+            if let Ok(v) = raw.trim().parse::<i64>() {
+                if v >= 0 {
+                    return v as usize;
+                }
+            }
+        }
+        self.studio_settings
+            .get_int("preview_viewport.cache_max_frames")
+            .unwrap_or(crate::preview_viewport::DEFAULT_PREVIEW_CACHE_MAX_FRAMES as i64)
+            .max(0) as usize
+    }
+
+    fn preview_cache_max_bytes(&self) -> u64 {
+        if let Ok(Some((_, raw))) =
+            crate::overrides::studio_environment("preview_viewport.cache_max_bytes")
+        {
+            if let Ok(v) = raw.trim().parse::<i64>() {
+                if v >= 0 {
+                    return v as u64;
+                }
+            }
+        }
+        self.studio_settings
+            .get_int("preview_viewport.cache_max_bytes")
+            .unwrap_or(0)
+            .max(0) as u64
+    }
+
+    fn enforce_preview_cache_budget(&mut self) {
+        let policy = crate::memory_budget::shared_system_policy();
+        let headroom = crate::memory_budget::shared_status().headroom_system;
+        let max_frames = self.preview_cache_max_frames();
+        let max_bytes = self.preview_cache_max_bytes();
+        self.preview_frames
+            .enforce_policy(&policy, headroom, max_frames, max_bytes);
+        if let Some(ref cur) = self.preview_current {
+            if !policy.mode.is_yolo()
+                && policy.system_ceiling() != crate::memory_budget::UNBOUNDED_CEILING
+                && cur.retained_bytes() as u64 > headroom
+            {
+                self.preview_current = None;
+            }
+        }
+    }
+
+    fn push_preview_frame(&mut self, entry: crate::preview_viewport::CachedPreviewFrame) {
+        let policy = crate::memory_budget::shared_system_policy();
+        let headroom = crate::memory_budget::shared_status().headroom_system;
+        let max_frames = self.preview_cache_max_frames();
+        let max_bytes = self.preview_cache_max_bytes();
+        let entry_bytes = entry.retained_bytes() as u64;
+        let retained = self.preview_frames.push(
+            entry.clone(),
+            &policy,
+            headroom,
+            max_frames,
+            max_bytes,
+        );
+        if retained {
+            self.preview_current = None;
+        } else if policy.mode.is_yolo()
+            || policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING
+            || entry_bytes <= headroom
+        {
+            self.preview_current = Some(entry);
+        } else {
+            self.preview_current = None;
+        }
+    }
+
+    /// Look up the exact cached frame for the active `PreviewView` playhead,
+    /// decoding on demand from `preview_source` whenever the exact requested
+    /// frame is not already cached. Accounts for all bytes retained in the
+    /// preview cache against the active R16 memory budget, evicting older
+    /// frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
         let target_frame = self.preview_view.transport.position.frame;
         let checkerboard = self.preview_checkerboard_alpha();
+        if let Some(cached) = self.preview_frames.find_exact(target_frame, checkerboard) {
+            self.ms = cached.ms;
+            if !cached.size.is_empty() {
+                self.preview_view.viewport.size = cached.size;
+            }
+            return;
+        }
         if let Some(path) = self.preview_source.clone() {
-            let have_close = self
-                .preview_frames
-                .iter()
-                .any(|(ms, _, _)| (ms - target_ms).abs() <= 20);
-            if !have_close {
-                let sel = crate::preview_viewport::FrameSelector {
-                    frame: Some(target_frame),
-                    time_ms: None,
-                    timecode: None,
-                };
-                if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
-                    let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
-                    if self.preview_view.viewport.size.is_empty() {
-                        self.preview_view.viewport.size =
-                            crate::preview_viewport::Size::new(decoded.width, decoded.height);
+            let sel = crate::preview_viewport::FrameSelector {
+                frame: Some(target_frame),
+                time_ms: None,
+                timecode: None,
+            };
+            let decoded_res = loop {
+                let resident = self.preview_frames.retained_bytes();
+                match crate::preview_viewport::read_source_frame(&path, &sel, resident) {
+                    Ok(decoded) => break Ok(decoded),
+                    Err(e) if e.contains("memory budget") && !self.preview_frames.is_empty() => {
+                        self.preview_frames.pop_oldest();
                     }
-                    let ms = decoded.media.time_ms as i64;
-                    self.ms = ms;
-                    if self.preview_frames.len() >= 240 {
-                        self.preview_frames.remove(0);
-                    }
-                    self.preview_frames.push((ms, xrgb, None));
+                    Err(e) => break Err(e),
                 }
+            };
+            if let Ok(decoded) = decoded_res {
+                let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
+                let frame_size =
+                    crate::preview_viewport::Size::new(decoded.width, decoded.height);
+                self.preview_view.viewport.size = frame_size;
+                let ms = decoded.media.time_ms as i64;
+                self.ms = ms;
+                self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                    Some(target_frame),
+                    ms,
+                    frame_size,
+                    checkerboard,
+                    xrgb,
+                    None,
+                ));
             }
         }
     }
 
-    /// Reload the active Operations `PreviewView` frame when stepping/scrubbing a video source.
+    /// Reload the active Operations `PreviewView` frame when stepping/scrubbing
+    /// a video source, reapplying the saved transform, color, guide, and compare
+    /// settings and advancing both compare sources together.
     fn sync_operation_preview_frame(&mut self) {
+        if let Some(mut req) = self.operation.preview_request.clone() {
+            let target_frame = self.operation.preview_view.transport.position.frame;
+            let action = req
+                .get("action")
+                .and_then(OperationValue::as_str)
+                .unwrap_or("transform")
+                .to_owned();
+            let checkerboard = req
+                .get("checkerboard_alpha")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or_else(|| self.preview_checkerboard_alpha());
+            if let Some(obj) = req.as_object_mut() {
+                obj.remove("output");
+                if action == "compare" {
+                    obj.remove("time_a_ms");
+                    obj.remove("timecode_a");
+                    obj.remove("time_b_ms");
+                    obj.remove("timecode_b");
+                    let (base_a, base_b) = self.operation.preview_base_frames;
+                    let (count_a, count_b) = self.operation.preview_frame_counts;
+                    let next_a = if count_a > 0 {
+                        target_frame.min(count_a.saturating_sub(1))
+                    } else {
+                        target_frame
+                    };
+                    let delta = target_frame as i64 - base_a as i64;
+                    let raw_b = (base_b as i64 + delta).max(0) as u64;
+                    let next_b = if count_b > 0 {
+                        raw_b.min(count_b.saturating_sub(1))
+                    } else {
+                        raw_b
+                    };
+                    obj.insert("frame_a".into(), serde_json::json!(next_a));
+                    obj.insert("frame_b".into(), serde_json::json!(next_b));
+                } else {
+                    obj.remove("time_ms");
+                    obj.remove("timecode");
+                    let (count_a, _) = self.operation.preview_frame_counts;
+                    let next_frame = if count_a > 0 {
+                        target_frame.min(count_a.saturating_sub(1))
+                    } else {
+                        target_frame
+                    };
+                    obj.insert("frame".into(), serde_json::json!(next_frame));
+                }
+            }
+            let _ = crate::engine_cli::sync_memory_budget_settings();
+            if let Ok(out) = crate::preview_viewport::operation_with_views(&req) {
+                if let Some(frame) = out.rendered {
+                    let rendered_xrgb = frame.to_xrgb_with_checkerboard(checkerboard);
+                    let before_xrgb = out
+                        .before
+                        .as_ref()
+                        .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
+                    let after_xrgb = out
+                        .after
+                        .as_ref()
+                        .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
+                    self.operation.preview_meta = format!(
+                        "{} ({}, {}-bit) · {} × {} · frame {}/{} · {}",
+                        frame.media.container.to_uppercase(),
+                        frame.media.codec,
+                        frame.bit_depth,
+                        frame.width,
+                        frame.height,
+                        frame.media.frame_index + 1,
+                        frame.media.frame_count.max(1),
+                        frame.media.timecode
+                    );
+                    let mut rgb_composited = Vec::with_capacity(rendered_xrgb.len() * 3);
+                    for &px in &rendered_xrgb {
+                        rgb_composited.push(((px >> 16) & 0xff) as u8);
+                        rgb_composited.push(((px >> 8) & 0xff) as u8);
+                        rgb_composited.push((px & 0xff) as u8);
+                    }
+                    self.operation.picture_frame = Some(OperationFrame {
+                        width: frame.width as usize,
+                        height: frame.height as usize,
+                        channels: 3,
+                        pixels: rgb_composited,
+                    });
+                    self.operation.preview_view.viewport.size =
+                        crate::preview_viewport::Size::new(frame.width, frame.height);
+                    self.operation.preview_before = before_xrgb;
+                    self.operation.preview_after = after_xrgb;
+                    self.operation.preview_rendered = Some(rendered_xrgb);
+                    self.operation.last_response = Some(out.receipt);
+                }
+            }
+            return;
+        }
         let Some(path) = self.operation.preview_source.clone() else {
             return;
         };
@@ -5613,7 +5804,7 @@ audio_mute track=3 mute=true
         });
         app.sync_preview_frame_to_transport();
         assert_eq!(app.preview_frames.len(), 1);
-        let xrgb = &app.preview_frames[0].1;
+        let xrgb = &app.preview_frames.entries()[0].before;
         assert_eq!(xrgb[0], 0x0040_4040, "transparent (0,0) must composite onto dark checkerboard");
         assert_eq!(xrgb[8], 0x0080_8080, "transparent (8,0) must composite onto light checkerboard");
         assert_eq!(xrgb[16], 0x0000_FF00, "opaque right half must preserve green");

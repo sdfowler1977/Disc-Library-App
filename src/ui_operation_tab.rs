@@ -67,6 +67,12 @@ struct OperationPreviewBundle {
     after_xrgb: Option<Vec<u32>>,
     rendered_xrgb: Vec<u32>,
     source_path: Option<PathBuf>,
+    request: OperationValue,
+    base_frame_a: u64,
+    base_frame_b: u64,
+    frame_count_a: u64,
+    frame_count_b: u64,
+    initial_frame: u64,
     split_ratio: f64,
     meta_line: String,
 }
@@ -4748,6 +4754,9 @@ struct OperationPanel {
     preview_after: Option<Vec<u32>>,
     preview_rendered: Option<Vec<u32>>,
     preview_source: Option<PathBuf>,
+    preview_request: Option<OperationValue>,
+    preview_base_frames: (u64, u64),
+    preview_frame_counts: (u64, u64),
     preview_meta: String,
     color_frames: Option<(MenuFrame, MenuFrame)>,
     color_view: bool,
@@ -4814,6 +4823,9 @@ impl Default for OperationPanel {
             preview_after: None,
             preview_rendered: None,
             preview_source: None,
+            preview_request: None,
+            preview_base_frames: (0, 0),
+            preview_frame_counts: (0, 0),
             preview_meta: String::new(),
             color_frames: None,
             color_view: false,
@@ -6001,6 +6013,9 @@ impl App {
             self.operation.preview_rendered = None;
             self.operation.preview_before = None;
             self.operation.preview_after = None;
+            self.operation.preview_request = None;
+            self.operation.preview_base_frames = (0, 0);
+            self.operation.preview_frame_counts = (0, 0);
             self.operation.preview_bundle_rx = None;
             let operations = operation_names();
             let (index, selected) = operations
@@ -6599,6 +6614,9 @@ impl App {
             self.operation.preview_rendered = None;
             self.operation.preview_before = None;
             self.operation.preview_after = None;
+            self.operation.preview_request = None;
+            self.operation.preview_base_frames = (0, 0);
+            self.operation.preview_frame_counts = (0, 0);
             self.operation.preview_bundle_rx = None;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
@@ -6665,7 +6683,32 @@ impl App {
                                     .after
                                     .as_ref()
                                     .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
-                                let picture = frame.media.to_picture(frame.width, frame.height);
+                                let mut replay_request = input.clone();
+                                if let Some(obj) = replay_request.as_object_mut() {
+                                    obj.remove("output");
+                                }
+                                let media_a = out
+                                    .before
+                                    .as_ref()
+                                    .map(|f| &f.media)
+                                    .unwrap_or(&frame.media);
+                                let media_b = out
+                                    .after
+                                    .as_ref()
+                                    .map(|f| &f.media)
+                                    .unwrap_or(&frame.media);
+                                let base_frame_a = media_a.frame_index;
+                                let base_frame_b = media_b.frame_index;
+                                let frame_count_a = media_a.frame_count.max(1);
+                                let frame_count_b = media_b.frame_count.max(1);
+                                let max_frames = frame_count_a.max(frame_count_b);
+                                let mut picture = frame.media.to_picture(frame.width, frame.height);
+                                let max_dur = media_a
+                                    .duration_ms
+                                    .max(media_b.duration_ms)
+                                    .max(picture.duration_ms);
+                                picture.duration_ms =
+                                    max_dur.max(picture.cadence.time_at(max_frames));
                                 let meta_line = format!(
                                     "{} ({}, {}-bit) · {} × {} · frame {}/{} · {}",
                                     frame.media.container.to_uppercase(),
@@ -6695,6 +6738,12 @@ impl App {
                                     after_xrgb,
                                     rendered_xrgb,
                                     source_path,
+                                    request: replay_request,
+                                    base_frame_a,
+                                    base_frame_b,
+                                    frame_count_a,
+                                    frame_count_b,
+                                    initial_frame: frame.media.frame_index,
                                     split_ratio,
                                     meta_line,
                                 });
@@ -6943,12 +6992,21 @@ impl App {
                         self.operation.picture_frame = Some(bundle.frame);
                         self.operation.picture_open = true;
                         self.operation.preview_view.set_picture(bundle.picture);
+                        self.operation
+                            .preview_view
+                            .transport
+                            .seek_frame(bundle.initial_frame);
                         self.operation.preview_view.comparison.enabled = false;
                         self.operation.preview_view.comparison.divider = bundle.split_ratio;
                         self.operation.preview_before = bundle.before_xrgb;
                         self.operation.preview_after = bundle.after_xrgb;
                         self.operation.preview_rendered = Some(bundle.rendered_xrgb);
                         self.operation.preview_source = bundle.source_path;
+                        self.operation.preview_request = Some(bundle.request);
+                        self.operation.preview_base_frames =
+                            (bundle.base_frame_a, bundle.base_frame_b);
+                        self.operation.preview_frame_counts =
+                            (bundle.frame_count_a, bundle.frame_count_b);
                         self.operation.preview_meta = bundle.meta_line;
                     }
                 } else if let Some(frames) = self.operation.picture_result.take() {
@@ -9596,8 +9654,22 @@ mod operation_tests {
         });
         let f0 = vec![0x0010_2030u32; 320 * 180];
         let f1 = vec![0x00a0_2010u32; 320 * 180];
-        app.preview_frames.push((0, f0, None));
-        app.preview_frames.push((42, f1, None));
+        app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+            Some(0),
+            0,
+            crate::preview_viewport::Size::new(320, 180),
+            false,
+            f0,
+            None,
+        ));
+        app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+            Some(1),
+            42,
+            crate::preview_viewport::Size::new(320, 180),
+            false,
+            f1,
+            None,
+        ));
         app.draw(&mut canvas);
         for hit_key in ["pv:step_back", "pv:step_forward", "pv:compare", "pv:scrub"] {
             assert!(
@@ -9652,6 +9724,324 @@ mod operation_tests {
         assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
         assert!(app.preview_pointer_release());
         assert!(app.operation.preview_view.comparison.enabled);
+    }
+
+    fn write_solid_prores_quicktime_mkv(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        fps: (u32, u32),
+        frame_colors: &[[u8; 3]],
+    ) {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+            RecordingVideoCodec,
+        };
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            width as usize,
+            height as usize,
+            fps,
+            20_000,
+            None,
+        );
+        opts.video_codec = RecordingVideoCodec::parse("prores_hq").unwrap();
+        opts.audio_codec = RecordingAudioCodec::Pcm;
+        let mut sink = ContainerMediaSink::create(path, opts).unwrap();
+        for &[r, g, b] in frame_colors {
+            let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+            for _ in 0..(width * height) {
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+            sink.push_bgra(&bgra).unwrap();
+        }
+        sink.finish().unwrap();
+    }
+
+    fn dominant_rgb(xrgb: u32) -> (u8, u8, u8) {
+        (((xrgb >> 16) & 0xff) as u8, ((xrgb >> 8) & 0xff) as u8, (xrgb & 0xff) as u8)
+    }
+
+    #[test]
+    fn operations_stepping_and_scrubbing_reapply_transform_guides_and_advance_both_compare_sources() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-step-reapply");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        let clip_a = data.path.join("clip_a.mkv");
+        let clip_b = data.path.join("clip_b.mkv");
+        // Frame 0..3 with distinct colors so every step is unmistakably measurable in real pixels.
+        write_solid_prores_quicktime_mkv(
+            &clip_a,
+            64,
+            32,
+            (24, 1),
+            &[[220, 20, 20], [20, 220, 20], [20, 20, 220], [220, 220, 20]],
+        );
+        write_solid_prores_quicktime_mkv(
+            &clip_b,
+            64,
+            32,
+            (24, 1),
+            &[[20, 220, 220], [220, 20, 220], [230, 230, 230], [20, 20, 20]],
+        );
+
+        // 1. Transform with resize (64x32 -> 32x16) and safe guides enabled: stepping & scrubbing
+        //    must keep transformed dimensions and drawn guides, never reverting to raw 64x32 source.
+        app.apply_studio_json_setting("preview_viewport.show_safe_guides", "true")
+            .unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:preview_viewport").unwrap();
+        app.action("op:action:transform").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip_a.to_str().unwrap());
+        app.action("op:field:width").unwrap();
+        app.input("32");
+        app.action("op:field:height").unwrap();
+        app.input("16");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open, "{}", app.operation.result);
+
+        let check_transformed_frame = |app: &App, expected_dom: char, label: &str| {
+            let pf = app.operation.picture_frame.as_ref().expect(label);
+            assert_eq!((pf.width, pf.height), (32, 16), "{label}: must preserve transformed 32x16 size");
+            let rendered = app.operation.preview_rendered.as_ref().expect(label);
+            assert_eq!(rendered.len(), 32 * 16, "{label}: rendered xrgb must stay 32x16");
+            // Safe guides: title-safe outline draws pure yellow (0x00FFFF00) and action-safe white (0x00FFFFFF).
+            assert!(
+                rendered.contains(&0x00FF_FF00) && rendered.contains(&0x00FF_FFFF),
+                "{label}: safe guides must stay drawn after stepping/scrubbing"
+            );
+            let center = dominant_rgb(rendered[8 * 32 + 16]);
+            match expected_dom {
+                'r' => assert!(
+                    center.0 >= 40 && center.0 > center.1.saturating_mul(4) && center.0 > center.2.saturating_mul(4),
+                    "{label}: expected tone-mapped red, got {center:?}"
+                ),
+                'g' => assert!(
+                    center.1 >= 40 && center.1 > center.0.saturating_mul(4) && center.1 > center.2.saturating_mul(4),
+                    "{label}: expected tone-mapped green, got {center:?}"
+                ),
+                'b' => assert!(
+                    center.2 >= 30 && center.2 < 120 && center.2 > center.0.saturating_mul(4) && center.2 > center.1.saturating_mul(4),
+                    "{label}: expected tone-mapped blue (proving color management stayed applied), got {center:?}"
+                ),
+                _ => {}
+            }
+        };
+
+        check_transformed_frame(&app, 'r', "transform initial frame 0");
+
+        // Step forward to frame 1 via keyboard/button command.
+        assert!(app.preview_view_command("pv:step_forward"));
+        assert_eq!(app.operation.preview_view.transport.position.frame, 1);
+        check_transformed_frame(&app, 'g', "transform stepped frame 1");
+
+        // Step forward to frame 2 via pointer press on StepForward control.
+        app.draw(&mut canvas);
+        let row = app.operation.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, row.forward.x + 4, row.forward.y + 4));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.operation.preview_view.transport.position.frame, 2);
+        check_transformed_frame(&app, 'b', "transform pointer-stepped frame 2");
+
+        // Scrub back to frame 0 via scrub bar.
+        assert!(app.preview_pointer_press(&canvas, row.bar.x + 1, row.bar.y + 2));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.operation.preview_view.transport.position.frame, 0);
+        check_transformed_frame(&app, 'r', "transform scrubbed back to frame 0");
+        app.action("op:menu-close").unwrap();
+
+        // 2. Compare two multi-frame videos: stepping must advance BOTH source_a and source_b
+        //    and update preview_before, preview_after, and composed preview_rendered.
+        app.apply_studio_json_setting("preview_viewport.show_safe_guides", "false")
+            .unwrap();
+        app.apply_studio_json_setting("preview_viewport.tone_map", "none")
+            .unwrap();
+        app.action("op:action:compare").unwrap();
+        app.action("op:field:source_a").unwrap();
+        app.input(clip_a.to_str().unwrap());
+        app.action("op:field:source_b").unwrap();
+        app.input(clip_b.to_str().unwrap());
+        app.action("op:choice:compare_mode:split").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open, "{}", app.operation.result);
+
+        // Frame 0: left = Red (clip_a[0]), right = Cyan (clip_b[0]).
+        {
+            let before = app.operation.preview_before.as_ref().unwrap();
+            let after = app.operation.preview_after.as_ref().unwrap();
+            let rendered = app.operation.preview_rendered.as_ref().unwrap();
+            let b0 = dominant_rgb(before[16 * 64 + 16]);
+            let a0 = dominant_rgb(after[16 * 64 + 48]);
+            let rl = dominant_rgb(rendered[16 * 64 + 16]);
+            let rr = dominant_rgb(rendered[16 * 64 + 48]);
+            assert!(b0.0 > 120 && b0.1 < 80, "frame 0 before should be red, got {b0:?}");
+            assert!(a0.1 > 120 && a0.2 > 120 && a0.0 < 80, "frame 0 after should be cyan, got {a0:?}");
+            assert!(rl.0 > 120 && rl.1 < 80, "frame 0 left should be red, got {rl:?}");
+            assert!(rr.1 > 120 && rr.2 > 120 && rr.0 < 80, "frame 0 right should be cyan, got {rr:?}");
+        }
+
+        // Step forward to frame 1: BOTH sources must advance -> left = Green (clip_a[1]), right = Magenta (clip_b[1]).
+        assert!(app.preview_view_command("pv:step_forward"));
+        assert_eq!(app.operation.preview_view.transport.position.frame, 1);
+        {
+            let before = app.operation.preview_before.as_ref().unwrap();
+            let after = app.operation.preview_after.as_ref().unwrap();
+            let rendered = app.operation.preview_rendered.as_ref().unwrap();
+            let b1 = dominant_rgb(before[16 * 64 + 16]);
+            let a1 = dominant_rgb(after[16 * 64 + 48]);
+            let rl = dominant_rgb(rendered[16 * 64 + 16]);
+            let rr = dominant_rgb(rendered[16 * 64 + 48]);
+            assert!(b1.1 > 120 && b1.0 < 80, "frame 1 before must advance to green, got {b1:?}");
+            assert!(a1.0 > 120 && a1.2 > 120 && a1.1 < 80, "frame 1 after must advance to magenta, got {a1:?}");
+            assert!(rl.1 > 120 && rl.0 < 80, "frame 1 left must advance to green, got {rl:?}");
+            assert!(rr.0 > 120 && rr.2 > 120 && rr.1 < 80, "frame 1 right must advance to magenta, got {rr:?}");
+        }
+
+        // Step forward to frame 2: left = Blue (clip_a[2]), right = White (clip_b[2]).
+        assert!(app.preview_view_command("pv:step_forward"));
+        assert_eq!(app.operation.preview_view.transport.position.frame, 2);
+        {
+            let after = app.operation.preview_after.as_ref().unwrap();
+            let rendered = app.operation.preview_rendered.as_ref().unwrap();
+            let a2 = dominant_rgb(after[16 * 64 + 48]);
+            let rl = dominant_rgb(rendered[16 * 64 + 16]);
+            let rr = dominant_rgb(rendered[16 * 64 + 48]);
+            assert!(a2.0 > 150 && a2.1 > 150 && a2.2 > 150, "frame 2 after must advance to white, got {a2:?}");
+            assert!(rl.2 > 120 && rl.0 < 80, "frame 2 left must advance to blue, got {rl:?}");
+            assert!(rr.0 > 150 && rr.1 > 150 && rr.2 > 150, "frame 2 right must advance to white, got {rr:?}");
+        }
+    }
+
+    #[test]
+    fn preview_exact_stepping_at_high_fps_and_runtime_configurable_cache_and_radio_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-high-fps-cache");
+        let prev_budget = crate::memory_budget::shared_config();
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Exact frame stepping at 60 fps (16.67 ms/frame < 20 ms) and 120 fps (8.33 ms/frame).
+        for (fps_num, file_name) in [(60u32, "step_60fps.mkv"), (120u32, "step_120fps.mkv")] {
+            let clip = data.path.join(file_name);
+            write_solid_prores_quicktime_mkv(
+                &clip,
+                64,
+                32,
+                (fps_num, 1),
+                &[[220, 20, 20], [20, 220, 20], [20, 20, 220], [220, 220, 20]],
+            );
+            app.page = Page::Preview;
+            app.preview_source = Some(clip);
+            app.preview_frames.clear();
+            app.preview_current = None;
+            let cadence = crate::preview_viewport::Cadence::from_parts(fps_num, 1);
+            app.preview_view.set_picture(crate::preview_viewport::Picture {
+                size: crate::preview_viewport::Size::new(64, 32),
+                pixel_aspect: (1, 1),
+                duration_ms: cadence.time_at(4),
+                cadence,
+            });
+            app.sync_preview_frame_to_transport();
+
+            let sample_canvas_center = |app: &mut App, canvas: &mut Canvas| -> (u8, u8, u8) {
+                app.draw(canvas);
+                let placed = app.preview_view.place(canvas);
+                let cx = (placed.device.x + placed.device.w / 2) as usize;
+                let cy = (placed.device.y + placed.device.h / 2) as usize;
+                let stride = canvas.w as usize;
+                dominant_rgb(canvas.data()[cy * stride + cx])
+            };
+
+            let c0 = sample_canvas_center(&mut app, &mut canvas);
+            assert!(c0.0 > 150 && c0.1 < 80, "{fps_num}fps frame 0 must draw red, got {c0:?}");
+
+            assert!(app.preview_view_command("pv:step_forward"));
+            assert_eq!(app.preview_view.transport.position.frame, 1);
+            let c1 = sample_canvas_center(&mut app, &mut canvas);
+            assert!(c1.1 > 150 && c1.0 < 80, "{fps_num}fps frame 1 must draw green (not stuck on frame 0), got {c1:?}");
+
+            assert!(app.preview_view_command("pv:step_forward"));
+            assert_eq!(app.preview_view.transport.position.frame, 2);
+            let c2 = sample_canvas_center(&mut app, &mut canvas);
+            assert!(c2.2 > 150 && c2.0 < 80, "{fps_num}fps frame 2 must draw blue, got {c2:?}");
+
+            assert!(app.preview_view_command("pv:step_forward"));
+            assert_eq!(app.preview_view.transport.position.frame, 3);
+            let c3 = sample_canvas_center(&mut app, &mut canvas);
+            assert!(c3.0 > 150 && c3.1 > 150 && c3.2 < 80, "{fps_num}fps frame 3 must draw yellow, got {c3:?}");
+        }
+
+        // 2. Preview cache settings are configurable in Settings UI (Tab 3 NLE & Color),
+        //    enforce retained bytes in Standard mode, and lift the 240-frame cap in YOLO.
+        let nle_settings = app.settings_category_keys(3);
+        assert!(nle_settings.iter().any(|r| r.key == "preview_viewport.cache_max_frames"));
+        assert!(nle_settings.iter().any(|r| r.key == "preview_viewport.cache_max_bytes"));
+        app.preview_frames.clear();
+        app.apply_studio_json_setting("preview_viewport.cache_max_frames", "0")
+            .unwrap();
+        // Each 64x32 XRGB frame = 8192 bytes; set byte budget to 16384 (2 frames).
+        app.apply_studio_json_setting("preview_viewport.cache_max_bytes", "16384")
+            .unwrap();
+        for idx in 0..5u64 {
+            app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                Some(idx),
+                idx as i64 * 17,
+                crate::preview_viewport::Size::new(64, 32),
+                false,
+                vec![idx as u32; 64 * 32],
+                None,
+            ));
+        }
+        assert_eq!(app.preview_frames.len(), 2);
+        assert_eq!(app.preview_frames.retained_bytes(), 16_384);
+
+        // Switch to YOLO via Settings UI: 240-frame and byte caps are lifted.
+        app.apply_studio_json_setting("preview_viewport.cache_max_frames", "240")
+            .unwrap();
+        app.apply_studio_json_setting("memory_budget.mode", "yolo")
+            .unwrap();
+        app.preview_frames.clear();
+        for idx in 0..255u64 {
+            app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                Some(idx),
+                idx as i64 * 8,
+                crate::preview_viewport::Size::new(4, 4),
+                false,
+                vec![idx as u32; 16],
+                None,
+            ));
+        }
+        assert_eq!(
+            app.preview_frames.len(),
+            255,
+            "YOLO mode must retain >240 frames without fixed ring eviction"
+        );
+
+        // 3. Radio concurrency setting is exposed in Settings UI (Tab 1 Broadcast & Output),
+        //    configurable above 100 in Standard/Performance without clamping, and uncapped in YOLO.
+        let broadcast_settings = app.settings_category_keys(1);
+        assert!(broadcast_settings.iter().any(|r| r.key == "radio.max_parallel_stations"));
+        assert_eq!(crate::radio_recorder::effective_max_concurrent_stations_opt(None), None);
+        app.apply_studio_json_setting("memory_budget.mode", "standard")
+            .unwrap();
+        app.apply_studio_json_setting("radio.max_parallel_stations", "175")
+            .unwrap();
+        assert_eq!(
+            crate::radio_recorder::effective_max_concurrent_stations_opt(None),
+            Some(175)
+        );
+        assert_eq!(
+            crate::radio_recorder::effective_max_concurrent_stations(Some(260)),
+            260
+        );
+
+        crate::memory_budget::apply_shared_config(prev_budget);
     }
 
     #[test]

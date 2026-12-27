@@ -10453,14 +10453,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let cases = [
-            ("prores_hq.mov", RecordingContainer::QuickTime, "prores_hq", b"apch" as &[u8]),
-            ("prores_4444.mov", RecordingContainer::QuickTime, "prores_4444", b"ap4h" as &[u8]),
-            ("dnxhr_hq.mov", RecordingContainer::QuickTime, "dnxhr_hq", b"AVdn" as &[u8]),
-            ("prores_hq.mkv", RecordingContainer::Matroska, "prores_hq", b"V_PRORES" as &[u8]),
-            ("dnxhr_hq.mkv", RecordingContainer::Matroska, "dnxhr_hq", b"AVdn" as &[u8]),
+            ("prores_hq.mov", RecordingContainer::QuickTime, "prores_hq", b"apch" as &[u8], b"apch" as &[u8]),
+            ("prores_4444.mov", RecordingContainer::QuickTime, "prores_4444", b"ap4h" as &[u8], b"ap4h" as &[u8]),
+            ("dnxhr_hq.mov", RecordingContainer::QuickTime, "dnxhr_hq", b"AVdn" as &[u8], b"AVdn" as &[u8]),
+            ("prores_hq.mkv", RecordingContainer::Matroska, "prores_hq", b"V_QUICKTIME" as &[u8], b"apch" as &[u8]),
+            ("prores_4444.mkv", RecordingContainer::Matroska, "prores_4444", b"V_QUICKTIME" as &[u8], b"ap4h" as &[u8]),
+            ("dnxhr_hq.mkv", RecordingContainer::Matroska, "dnxhr_hq", b"AVdn" as &[u8], b"AVdn" as &[u8]),
         ];
 
-        for (file_name, container, codec_name, marker) in cases {
+        for (file_name, container, codec_name, marker, fourcc_marker) in cases {
             let out = dir.join(file_name);
             let mut opts = ContainerEncodeOptions::basic_default(
                 container,
@@ -10487,6 +10488,11 @@ mod tests {
                 bytes.windows(marker.len()).any(|w| w == marker),
                 "{file_name} must contain codec marker {:?}",
                 std::str::from_utf8(marker)
+            );
+            assert!(
+                bytes.windows(fourcc_marker.len()).any(|w| w == fourcc_marker),
+                "{file_name} must contain fourcc marker {:?}",
+                std::str::from_utf8(fourcc_marker)
             );
             if container == RecordingContainer::QuickTime {
                 let qt = verify_isobmff_ingest_conformance(&bytes, 64, 48, true);
@@ -10526,6 +10532,21 @@ mod tests {
             )
             .unwrap();
             assert_eq!((decoded.width, decoded.height), (64, 48), "{file_name} dimensions");
+            assert_eq!(decoded.media.frame_index, 2, "{file_name} frame index");
+            assert_eq!(decoded.media.frame_count, 4, "{file_name} frame count");
+            if codec_name.starts_with("prores") {
+                assert!(
+                    decoded.media.codec.starts_with("prores"),
+                    "{file_name} codec expected prores*, got {}",
+                    decoded.media.codec
+                );
+            }
+            let min_px = decoded.rgb.iter().copied().min().unwrap_or(0);
+            let max_px = decoded.rgb.iter().copied().max().unwrap_or(0);
+            assert!(
+                max_px > min_px,
+                "{file_name}: decoded frame must contain real picture signal, got flat {min_px}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

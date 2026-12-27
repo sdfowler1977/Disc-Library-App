@@ -4522,6 +4522,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_frames",
+        "Maximum cached preview frames in Standard and Performance modes (0 for byte-budget only)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(240),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_bytes",
+        "Maximum retained bytes for the preview frame cache (0 for automatic R16 memory budget)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "dvd_remote.auto_skip_warnings",

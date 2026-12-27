@@ -257,6 +257,10 @@ impl App {
         }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
+            self.enforce_preview_cache_budget();
+        }
+        if key.starts_with("preview_viewport.cache_") {
+            self.enforce_preview_cache_budget();
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
@@ -1401,6 +1405,7 @@ impl App {
                 return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reloaded settings configuration from disk.".into();
@@ -1440,6 +1445,7 @@ impl App {
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
@@ -1650,6 +1656,10 @@ impl App {
                 }
                 if setting_key.starts_with("memory_budget.") {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
+                }
+                if setting_key.starts_with("preview_viewport.cache_") {
+                    self.enforce_preview_cache_budget();
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();

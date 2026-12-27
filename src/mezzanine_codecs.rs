@@ -400,24 +400,24 @@ const PRORES_LEV_CODEBOOK: [u8; 10] = [
 
 /// Encode one non-negative integer using SMPTE RDD 36 Golomb-Rice / Exp-Golomb codebook.
 fn prores_put_codeword(bw: &mut BitWriter, codebook: u8, val: u32) {
-    let rice_order = codebook & 0x03;
+    let rice_order = (codebook >> 5) & 0x07;
     let exp_order = (codebook >> 2) & 0x07;
-    let switch_bits = (codebook >> 5) & 0x07;
+    let switch_bits = u32::from(codebook & 0x03);
     let rice_limit = (switch_bits + 1) << rice_order;
-    if val < u32::from(rice_limit) {
+    if val < rice_limit {
         let q = val >> rice_order;
         for _ in 0..q {
             bw.write_bit(0);
         }
         bw.write_bit(1);
         if rice_order > 0 {
-            bw.write_bits(val & ((1 << rice_order) - 1), rice_order);
+            bw.write_bits(val & ((1u32 << rice_order) - 1), rice_order);
         }
     } else {
         // Exp-Golomb tail after `switch_bits + 1` zeros.
-        let adj = val - u32::from(rice_limit) + (1u32 << exp_order);
+        let adj = val - rice_limit + (1u32 << exp_order);
         let bits = 32 - adj.leading_zeros();
-        let leading_zeros = (bits - 1) - u32::from(exp_order) + u32::from(switch_bits) + 1;
+        let leading_zeros = (bits - 1) - u32::from(exp_order) + switch_bits + 1;
         for _ in 0..leading_zeros {
             bw.write_bit(0);
         }
@@ -427,18 +427,21 @@ fn prores_put_codeword(bw: &mut BitWriter, codebook: u8, val: u32) {
 
 /// Decode one non-negative integer using SMPTE RDD 36 Golomb-Rice / Exp-Golomb codebook.
 fn prores_get_codeword(br: &mut BitReader<'_>, codebook: u8) -> Result<u32, String> {
-    let rice_order = codebook & 0x03;
+    let rice_order = (codebook >> 5) & 0x07;
     let exp_order = (codebook >> 2) & 0x07;
-    let switch_bits = (codebook >> 5) & 0x07;
+    let switch_bits = u32::from(codebook & 0x03);
 
     let mut q = 0u32;
-    while br.remaining() > 0 && br.read_bit()? == 0 {
+    loop {
+        if br.read_bit()? == 1 {
+            break;
+        }
         q += 1;
-        if q > 30 {
+        if q > 31 {
             return Err("Invalid ProRes codeword (excessive unary prefix)".into());
         }
     }
-    if q <= u32::from(switch_bits) {
+    if q <= switch_bits {
         let rem = if rice_order > 0 {
             br.read_bits(rice_order)?
         } else {
@@ -446,8 +449,8 @@ fn prores_get_codeword(br: &mut BitReader<'_>, codebook: u8) -> Result<u32, Stri
         };
         Ok((q << rice_order) | rem)
     } else {
-        let bits = (q - u32::from(switch_bits) - 1) + u32::from(exp_order);
-        if bits > 24 {
+        let bits = (q - switch_bits - 1) + u32::from(exp_order);
+        if bits > 30 {
             return Err("Invalid ProRes Exp-Golomb length".into());
         }
         let suffix = if bits > 0 {
@@ -455,7 +458,7 @@ fn prores_get_codeword(br: &mut BitReader<'_>, codebook: u8) -> Result<u32, Stri
         } else {
             0
         };
-        let rice_limit = u32::from(switch_bits + 1) << rice_order;
+        let rice_limit = (switch_bits + 1) << rice_order;
         let val = ((1u32 << bits) | suffix) - (1u32 << exp_order) + rice_limit;
         Ok(val)
     }
@@ -492,17 +495,13 @@ fn encode_prores_plane_blocks(blocks: &[[i32; 64]], scan: &[usize; 64]) -> Vec<u
     prores_put_codeword(&mut bw, 0xB8, signed_to_unsigned_prores(first_dc));
     let mut prev_dc = first_dc;
     let mut prev_diff: i32 = 3;
-    let mut sign: i32 = 0;
     for blk in &blocks[1..] {
         let dc = blk[0];
         let diff = dc - prev_dc;
         let cb = PRORES_DC_CODEBOOK[prev_diff.unsigned_abs().min(6) as usize];
-        // SMPTE RDD 36 sign-predicted differential DC coding.
-        let mapped = if sign != 0 { -diff } else { diff };
+        // SMPTE RDD 36 §7.1.1.3 sign-predicted differential DC coding.
+        let mapped = if prev_diff < 0 { -diff } else { diff };
         prores_put_codeword(&mut bw, cb, signed_to_unsigned_prores(mapped));
-        if diff != 0 {
-            sign = if diff < 0 { 1 } else { 0 };
-        }
         prev_diff = diff;
         prev_dc = dc;
     }
@@ -550,16 +549,12 @@ fn decode_prores_plane_blocks(
     let mut prev_dc = unsigned_to_signed_prores(first_u);
     blocks[0][0] = prev_dc;
     let mut prev_diff: i32 = 3;
-    let mut sign: i32 = 0;
     for blk in &mut blocks[1..] {
         let cb = PRORES_DC_CODEBOOK[prev_diff.unsigned_abs().min(6) as usize];
         let u = prores_get_codeword(&mut br, cb)?;
         let mut diff = unsigned_to_signed_prores(u);
-        if sign != 0 {
+        if prev_diff < 0 {
             diff = -diff;
-        }
-        if diff != 0 {
-            sign = if diff < 0 { 1 } else { 0 };
         }
         prev_dc += diff;
         blk[0] = prev_dc;
@@ -572,14 +567,20 @@ fn decode_prores_plane_blocks(
     let mut prev_run = 4usize;
     let mut prev_level = 2usize;
     while ac_pos < total_ac && br.remaining() > 0 {
-        // Check if remaining bits are trailing zero padding (< 8 bits all zero).
-        if br.remaining() < 8 {
+        // Check if all remaining bits in the slice component are zero padding.
+        {
             let saved = br.bit_pos;
-            let rem = br.remaining() as u8;
-            if br.read_bits(rem).unwrap_or(0) == 0 {
-                break;
+            let mut all_zero = true;
+            while br.remaining() > 0 {
+                if br.read_bit().unwrap_or(1) != 0 {
+                    all_zero = false;
+                    break;
+                }
             }
             br.bit_pos = saved;
+            if all_zero {
+                break;
+            }
         }
         let run_cb = PRORES_RUN_CODEBOOK[prev_run.min(15)];
         let run = prores_get_codeword(&mut br, run_cb)? as usize;
@@ -804,8 +805,9 @@ fn encode_prores_planes_10bit(
         let dct = fdct_8x8(spatial);
         let mut q = [0i32; 64];
         for i in 0..64 {
-            // ProRes scales DCT coefficients by 4.0 relative to 10-bit orthonormal DCT.
-            let step = (f64::from(qmat[i]) * qfactor / 4.0).max(1.0);
+            // SMPTE RDD 36 scales DCT coefficients by 4.0 relative to 10-bit orthonormal DCT
+            // and quantizes by `qmat[i] * qscale`.
+            let step = (f64::from(qmat[i].max(1)) * qfactor).max(1.0);
             q[i] = (dct[i] * 4.0 / step).round() as i32;
         }
         q
@@ -1178,7 +1180,7 @@ pub fn decode_prores_frame_within_budget(
     let dequant_idct = |qblk: &[i32; 64], qmat: &[u8; 64], qfactor: f64| -> [f64; 64] {
         let mut dct = [0.0f64; 64];
         for i in 0..64 {
-            let step = (f64::from(qmat[i]) * qfactor / 4.0).max(1.0);
+            let step = (f64::from(qmat[i].max(1)) * qfactor).max(1.0);
             dct[i] = (f64::from(qblk[i]) * step) / 4.0;
         }
         idct_8x8(&dct)

@@ -1119,6 +1119,255 @@ pub struct PreviewOperationOutput {
     pub after: Option<FrameData>,
 }
 
+/// Default maximum cached preview frames in Standard and Performance modes.
+/// Lifted in R16 YOLO mode and runtime-configurable via `preview_viewport.cache_max_frames`.
+pub const DEFAULT_PREVIEW_CACHE_MAX_FRAMES: usize = 240;
+
+/// One cached XRGB preview frame retained for live playback and scrubbing.
+#[derive(Clone, Debug)]
+pub struct CachedPreviewFrame {
+    /// Exact zero-based source frame index when decoded by frame selector
+    /// (`None` for unindexed live stream frames).
+    pub frame_index: Option<u64>,
+    /// Presentation timestamp in milliseconds.
+    pub ms: i64,
+    /// Decoded picture dimensions in pixels.
+    pub size: Size,
+    /// Whether alpha was composited over a checkerboard grid.
+    pub checkerboard: bool,
+    /// Primary/before XRGB display buffer (`0x00RRGGBB`).
+    pub before: Vec<u32>,
+    /// Optional comparison/after XRGB display buffer (`0x00RRGGBB`).
+    pub after: Option<Vec<u32>>,
+}
+
+impl CachedPreviewFrame {
+    /// Construct a cached preview frame entry with exact byte accounting.
+    pub fn new(
+        frame_index: Option<u64>,
+        ms: i64,
+        size: Size,
+        checkerboard: bool,
+        before: Vec<u32>,
+        after: Option<Vec<u32>>,
+    ) -> Self {
+        Self {
+            frame_index,
+            ms,
+            size,
+            checkerboard,
+            before,
+            after,
+        }
+    }
+
+    /// Total pixel buffer bytes retained by this cached entry.
+    pub fn retained_bytes(&self) -> usize {
+        self.before
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(
+                self.after
+                    .as_ref()
+                    .map_or(0, |buf| buf.len().saturating_mul(std::mem::size_of::<u32>())),
+            )
+    }
+}
+
+/// Byte-accounted, runtime-configurable preview frame cache.
+///
+/// In Standard and Performance modes, evicts oldest entries to respect both
+/// `preview_viewport.cache_max_frames` (`0` = byte-budget only) and
+/// `preview_viewport.cache_max_bytes` (`0` = automatic R16 headroom).
+/// In R16 YOLO mode, both software frame-count and byte caps are lifted.
+#[derive(Clone, Debug, Default)]
+pub struct PreviewFrameCache {
+    entries: Vec<CachedPreviewFrame>,
+    retained_bytes: usize,
+}
+
+impl PreviewFrameCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.retained_bytes = 0;
+    }
+
+    /// Total heap pixel bytes currently retained across all cached frames.
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    pub fn entries(&self) -> &[CachedPreviewFrame] {
+        &self.entries
+    }
+
+    /// Evict the oldest retained frame, updating retained byte accounting.
+    pub fn pop_oldest(&mut self) -> Option<CachedPreviewFrame> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let removed = self.entries.remove(0);
+        self.retained_bytes = self.retained_bytes.saturating_sub(removed.retained_bytes());
+        Some(removed)
+    }
+
+    /// Resolve effective `(max_frames, max_bytes)` limits for the active R16 policy
+    /// and runtime settings. Returns `(None, None)` in YOLO mode.
+    pub fn effective_limits(
+        policy: &crate::memory_budget::BudgetPolicy,
+        available_headroom_bytes: u64,
+        configured_max_frames: usize,
+        configured_max_bytes: u64,
+    ) -> (Option<usize>, Option<u64>) {
+        if policy.mode.is_yolo() {
+            return (None, None);
+        }
+        let max_frames = if configured_max_frames == 0 {
+            None
+        } else {
+            Some(configured_max_frames)
+        };
+        let r16_cap = if policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING {
+            None
+        } else {
+            Some(available_headroom_bytes)
+        };
+        let max_bytes = match (configured_max_bytes, r16_cap) {
+            (0, r16) => r16,
+            (cfg, Some(r16)) => Some(cfg.min(r16)),
+            (cfg, None) => Some(cfg),
+        };
+        (max_frames, max_bytes)
+    }
+
+    /// Evict oldest entries until retained count and retained bytes fit within
+    /// `(max_frames, max_bytes)` with room for `incoming_bytes` and `incoming_slots`.
+    pub fn enforce_limits(
+        &mut self,
+        max_frames: Option<usize>,
+        max_bytes: Option<u64>,
+        incoming_bytes: usize,
+        incoming_slots: usize,
+    ) {
+        while !self.entries.is_empty() {
+            let over_frames = max_frames.is_some_and(|limit| {
+                self.entries.len().saturating_add(incoming_slots) > limit
+            });
+            let over_bytes = max_bytes.is_some_and(|limit| {
+                (self.retained_bytes as u64).saturating_add(incoming_bytes as u64) > limit
+            });
+            if !over_frames && !over_bytes {
+                break;
+            }
+            self.pop_oldest();
+        }
+    }
+
+    /// Trim existing entries to satisfy the active policy and runtime limits.
+    pub fn enforce_policy(
+        &mut self,
+        policy: &crate::memory_budget::BudgetPolicy,
+        available_headroom_bytes: u64,
+        configured_max_frames: usize,
+        configured_max_bytes: u64,
+    ) {
+        let (max_frames, max_bytes) = Self::effective_limits(
+            policy,
+            available_headroom_bytes,
+            configured_max_frames,
+            configured_max_bytes,
+        );
+        self.enforce_limits(max_frames, max_bytes, 0, 0);
+    }
+
+    /// Insert a cached preview frame, replacing any prior entry for the same exact
+    /// frame index and enforcing byte and frame limits under `policy`.
+    /// Returns `true` if retained in the cache, `false` if a single frame exceeded
+    /// the active byte budget.
+    pub fn push(
+        &mut self,
+        entry: CachedPreviewFrame,
+        policy: &crate::memory_budget::BudgetPolicy,
+        available_headroom_bytes: u64,
+        configured_max_frames: usize,
+        configured_max_bytes: u64,
+    ) -> bool {
+        if let Some(target_idx) = entry.frame_index {
+            let mut i = 0;
+            while i < self.entries.len() {
+                if self.entries[i].frame_index == Some(target_idx) {
+                    let removed = self.entries.remove(i);
+                    self.retained_bytes =
+                        self.retained_bytes.saturating_sub(removed.retained_bytes());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let (max_frames, max_bytes) = Self::effective_limits(
+            policy,
+            available_headroom_bytes,
+            configured_max_frames,
+            configured_max_bytes,
+        );
+        let incoming = entry.retained_bytes();
+        self.enforce_limits(max_frames, max_bytes, incoming, 1);
+        if max_bytes.is_some_and(|limit| (self.retained_bytes as u64).saturating_add(incoming as u64) > limit) {
+            return false;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(incoming);
+        self.entries.push(entry);
+        true
+    }
+
+    /// Find an exact cached frame matching both `frame_index` and `checkerboard`.
+    pub fn find_exact(&self, frame_index: u64, checkerboard: bool) -> Option<&CachedPreviewFrame> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.frame_index == Some(frame_index) && e.checkerboard == checkerboard)
+    }
+
+    /// Select the best frame to display for `(target_frame, target_ms)`:
+    /// prefers an exact `frame_index` match (matching `checkerboard` first),
+    /// falling back to nearest timestamp for unindexed live stream frames.
+    pub fn select_for_display(
+        &self,
+        target_frame: u64,
+        target_ms: i64,
+        checkerboard: Option<bool>,
+    ) -> Option<&CachedPreviewFrame> {
+        if let Some(cb) = checkerboard {
+            if let Some(exact) = self.find_exact(target_frame, cb) {
+                return Some(exact);
+            }
+        }
+        if let Some(exact) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.frame_index == Some(target_frame))
+        {
+            return Some(exact);
+        }
+        self.entries
+            .iter()
+            .min_by_key(|e| (e.ms - target_ms).abs())
+    }
+}
+
 /// The settings and request fields one operation run resolves up front.
 struct RunSettings {
     /// The framing a request that names none applies.
@@ -1137,6 +1386,10 @@ struct RunSettings {
     tone_map: String,
     /// Default compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
     accelerator: String,
+    /// Maximum cached preview frames in Standard/Performance (`0` = byte-budget only).
+    cache_max_frames: i64,
+    /// Maximum retained bytes for the preview frame cache (`0` = automatic R16 budget).
+    cache_max_bytes: i64,
 }
 
 /// The framing modes the viewport offers.
@@ -1178,6 +1431,8 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         | "display_peak_nits"
         | "output_bit_depth"
         | "accelerator"
+        | "cache_max_frames"
+        | "cache_max_bytes"
         | "include_scopes" => true,
         "source" | "width" | "height" | "frame" | "time_ms" | "timecode" => {
             matches!(action, "inspect" | "transform" | "guides" | "scopes")
@@ -1237,6 +1492,8 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
         resampler: field_text(input, "resampler", "lanczos")?,
         tone_map: field_text(input, "tone_map", "auto")?,
         accelerator: field_text(input, "accelerator", "auto")?,
+        cache_max_frames: field_int(input, "cache_max_frames", DEFAULT_PREVIEW_CACHE_MAX_FRAMES as i64)?,
+        cache_max_bytes: field_int(input, "cache_max_bytes", 0)?,
     };
     for key in ["fit", "default_fit_mode"] {
         let fit = field_text(input, key, "fit")?;
@@ -1281,6 +1538,12 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
     }
     if settings.zoom_step <= 0 {
         return Err("The zoom_step_percent must be positive".into());
+    }
+    if settings.cache_max_frames < 0 {
+        return Err("The cache_max_frames must not be negative".into());
+    }
+    if settings.cache_max_bytes < 0 {
+        return Err("The cache_max_bytes must not be negative".into());
     }
     let zoom = field_float(input, "zoom", 100.0)?;
     if !zoom.is_finite() || zoom <= 0.0 {
@@ -2963,6 +3226,8 @@ fn settings_json(settings: &RunSettings) -> Value {
         "resampler": settings.resampler,
         "tone_map": settings.tone_map,
         "accelerator": settings.accelerator,
+        "cache_max_frames": settings.cache_max_frames,
+        "cache_max_bytes": settings.cache_max_bytes,
     })
 }
 
@@ -4025,5 +4290,90 @@ mod tests {
             rec_cmp.fallback.is_some(),
             "compare GPU fallback must be populated"
         );
+    }
+
+    #[test]
+    fn preview_frame_cache_accounts_for_bytes_honors_runtime_config_and_lifts_240_limit_in_yolo() {
+        use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+
+        let cap = MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false);
+        let std_policy = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let yolo_policy = BudgetPolicy::new(ResourceMode::Yolo, cap);
+        let std_headroom = std_policy.system_ceiling();
+
+        // 1. Byte budget accounting in Standard mode: each 16x16 XRGB frame is 1024 bytes.
+        let mut cache = PreviewFrameCache::new();
+        for idx in 0..10u64 {
+            let entry = CachedPreviewFrame::new(
+                Some(idx),
+                (idx * 17) as i64,
+                Size::new(16, 16),
+                false,
+                vec![idx as u32; 256],
+                None,
+            );
+            assert_eq!(entry.retained_bytes(), 1024);
+            // Frame cap disabled (0 = byte-budget only), explicit byte cap = 3072 (3 frames).
+            assert!(cache.push(entry, &std_policy, std_headroom, 0, 3072));
+            assert!(
+                cache.retained_bytes() <= 3072,
+                "retained bytes {} exceeded 3072",
+                cache.retained_bytes()
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.retained_bytes(), 3072);
+        assert_eq!(cache.entries()[0].frame_index, Some(7));
+        assert_eq!(cache.entries()[2].frame_index, Some(9));
+
+        // 2. Runtime reconfiguration trims immediately when cache_max_bytes shrinks.
+        cache.enforce_policy(&std_policy, std_headroom, 0, 2048);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.retained_bytes(), 2048);
+        assert_eq!(cache.entries()[0].frame_index, Some(8));
+
+        // 3. R16 automatic headroom enforcement (cache_max_bytes = 0) prevents exceeding headroom.
+        let mut r16_cache = PreviewFrameCache::new();
+        for idx in 0..5u64 {
+            let entry = CachedPreviewFrame::new(
+                Some(idx),
+                idx as i64,
+                Size::new(16, 16),
+                false,
+                vec![idx as u32; 256],
+                None,
+            );
+            assert!(r16_cache.push(entry, &std_policy, 2048, 240, 0));
+        }
+        assert_eq!(r16_cache.len(), 2);
+        assert_eq!(r16_cache.retained_bytes(), 2048);
+
+        // 4. YOLO lifts the fixed 240-frame limit and software byte caps.
+        let mut yolo_cache = PreviewFrameCache::new();
+        for idx in 0..265u64 {
+            let entry = CachedPreviewFrame::new(
+                Some(idx),
+                (idx * 8) as i64,
+                Size::new(4, 4),
+                false,
+                vec![idx as u32; 16],
+                None,
+            );
+            assert!(yolo_cache.push(entry, &yolo_policy, 1024, 240, 1024));
+        }
+        assert_eq!(
+            yolo_cache.len(),
+            265,
+            "YOLO must lift the 240-frame and byte cache caps"
+        );
+        assert_eq!(yolo_cache.retained_bytes(), 265 * 64);
+
+        // 5. Exact frame lookup distinguishes 120 fps frames separated by < 20 ms.
+        let f0 = yolo_cache.select_for_display(0, 0, Some(false)).unwrap();
+        let f1 = yolo_cache.select_for_display(1, 8, Some(false)).unwrap();
+        let f2 = yolo_cache.select_for_display(2, 16, Some(false)).unwrap();
+        assert_eq!(f0.before[0], 0);
+        assert_eq!(f1.before[0], 1);
+        assert_eq!(f2.before[0], 2);
     }
 }
