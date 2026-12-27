@@ -3535,8 +3535,7 @@ mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
-#[path = "../src/replay_buffer.rs"]
-mod replay_buffer;
+use disc_library::replay_buffer;
 #[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
 mod streaming_backend;
