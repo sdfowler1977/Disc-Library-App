@@ -84,9 +84,137 @@ struct VideoExportSettings {
     max_bitrate_kbps: Option<u32>,
     qp_crf: u8,
     cfr: Option<bool>,
+    output_fps: Option<(u32, u32)>,
     keyframe_interval: Option<u32>,
     preset: String,
     profile: String,
+}
+
+fn reduce_fps_ratio(mut num: u32, mut den: u32) -> (u32, u32) {
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    if a > 1 {
+        num /= a;
+        den /= a;
+    }
+    (num, den)
+}
+
+fn rational_fps_from_f64(fps: f64) -> R<(u32, u32)> {
+    if !fps.is_finite() || fps <= 0.0 || fps > f64::from(u32::MAX) {
+        return Err("The ab_compare output_fps must be a positive finite frame rate".into());
+    }
+    for &(approx, num, den) in &[
+        (23.976, 24_000u32, 1001u32),
+        (29.97, 30_000u32, 1001u32),
+        (47.952, 48_000u32, 1001u32),
+        (59.94, 60_000u32, 1001u32),
+        (119.88, 120_000u32, 1001u32),
+    ] {
+        if (fps - approx).abs() < 0.002 {
+            return Ok((num, den));
+        }
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 1e-6 && rounded >= 1.0 && rounded <= f64::from(u32::MAX) {
+        return Ok((rounded as u32, 1));
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for scale in [10u32, 100, 1_000, 10_000, 100_000, 1_000_000] {
+        let scaled = (fps * f64::from(scale)).round();
+        if scaled.is_finite() && scaled >= 1.0 && scaled <= f64::from(u32::MAX) {
+            let ratio = reduce_fps_ratio(scaled as u32, scale);
+            let approx = f64::from(ratio.0) / f64::from(ratio.1);
+            if (approx - fps).abs() <= 1e-9 * fps.max(1.0) {
+                return Ok(ratio);
+            }
+            best = Some(ratio);
+        }
+    }
+    best.ok_or_else(|| "The ab_compare output_fps exceeds 32-bit rational range".into())
+}
+
+/// Parse an optional rational output frame-rate value (`"30000/1001"`, `"60"`,
+/// `"29.97"`, `60`, `[30000, 1001]`, or `""`/`"auto"`/`"source"`/`null` for default).
+pub(crate) fn parse_output_fps(value: &Value) -> R<Option<(u32, u32)>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("source")
+            {
+                return Ok(None);
+            }
+            if let Some((n_str, d_str)) = trimmed.split_once('/') {
+                if d_str.contains('/') {
+                    return Err(format!(
+                        "Invalid ab_compare output_fps {raw:?}; expected positive rational N/D"
+                    ));
+                }
+                let n: u32 = n_str.trim().parse().map_err(|_| {
+                    format!("Invalid ab_compare output_fps numerator in {raw:?}")
+                })?;
+                let d: u32 = d_str.trim().parse().map_err(|_| {
+                    format!("Invalid ab_compare output_fps denominator in {raw:?}")
+                })?;
+                if n == 0 || d == 0 {
+                    return Err(format!(
+                        "Invalid ab_compare output_fps {raw:?}; numerator and denominator must be greater than zero"
+                    ));
+                }
+                return Ok(Some(reduce_fps_ratio(n, d)));
+            }
+            let parsed: f64 = trimmed.parse().map_err(|_| {
+                format!(
+                    "Invalid ab_compare output_fps {raw:?}; expected positive number, N/D rational, or auto"
+                )
+            })?;
+            rational_fps_from_f64(parsed).map(Some)
+        }
+        Value::Number(num) => {
+            if let Some(u) = num.as_u64() {
+                if u == 0 {
+                    return Err(
+                        "The ab_compare output_fps must be larger than zero".into(),
+                    );
+                }
+                let n = u32::try_from(u).map_err(|_| {
+                    "The ab_compare output_fps exceeds 32-bit rational range".to_owned()
+                })?;
+                return Ok(Some((n, 1)));
+            }
+            let f = num
+                .as_f64()
+                .ok_or("The ab_compare output_fps must be a positive finite number")?;
+            rational_fps_from_f64(f).map(Some)
+        }
+        Value::Array(items) => {
+            if items.len() != 2 {
+                return Err(
+                    "The ab_compare output_fps rational pair must have exactly two positive integers [num, den]"
+                        .into(),
+                );
+            }
+            let n = items[0]
+                .as_u64()
+                .and_then(|v| (v > 0).then(|| u32::try_from(v).ok()).flatten())
+                .ok_or("The ab_compare output_fps rational numerator must be a positive 32-bit integer")?;
+            let d = items[1]
+                .as_u64()
+                .and_then(|v| (v > 0).then(|| u32::try_from(v).ok()).flatten())
+                .ok_or("The ab_compare output_fps rational denominator must be a positive 32-bit integer")?;
+            Ok(Some(reduce_fps_ratio(n, d)))
+        }
+        other => Err(format!(
+            "The ab_compare output_fps must be text, a positive number, or [num, den], got {other:?}"
+        )),
+    }
 }
 
 fn choice_of(x: &Value, key: &str, default: &str, allowed: &[&str]) -> R<String> {
@@ -158,6 +286,11 @@ fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
         Some(v) => return Err(format!("The ab_compare qp_crf {v} must sit between 0 and 51")),
     };
     let cfr = optional_bool_of(x, "cfr")?;
+    let output_fps = x
+        .get("output_fps")
+        .map(parse_output_fps)
+        .transpose()?
+        .flatten();
     let keyframe_interval = match optional_u32_of(x, "keyframe_interval")? {
         None | Some(0) => None,
         Some(kf) => Some(kf),
@@ -183,6 +316,7 @@ fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
         max_bitrate_kbps,
         qp_crf,
         cfr,
+        output_fps,
         keyframe_interval,
         preset,
         profile,
@@ -1216,7 +1350,7 @@ fn path_of(x: &Value, key: &str) -> R<PathBuf> {
 }
 
 pub fn operation(input: &Value) -> R<Value> {
-    const ALLOWED: [&str; 19] = [
+    const ALLOWED: [&str; 20] = [
         "reference",
         "alignment",
         "source",
@@ -1233,6 +1367,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "max_bitrate_kbps",
         "qp_crf",
         "cfr",
+        "output_fps",
         "keyframe_interval",
         "preset",
         "profile",
@@ -3068,5 +3203,159 @@ mod tests {
             err.contains("Unsupported ITU-T H.273 matrix_coefficients 3"),
             "unexpected error for reserved matrix: {err}"
         );
+    }
+
+    #[test]
+    fn parse_output_fps_accepts_rationals_numbers_arrays_and_rejects_invalid() {
+        assert_eq!(parse_output_fps(&Value::Null).unwrap(), None);
+        assert_eq!(parse_output_fps(&json!("")).unwrap(), None);
+        assert_eq!(parse_output_fps(&json!("   ")).unwrap(), None);
+        assert_eq!(parse_output_fps(&json!("auto")).unwrap(), None);
+        assert_eq!(parse_output_fps(&json!("SOURCE")).unwrap(), None);
+
+        assert_eq!(parse_output_fps(&json!("30000/1001")).unwrap(), Some((30_000, 1001)));
+        assert_eq!(parse_output_fps(&json!("24000 / 1001")).unwrap(), Some((24_000, 1001)));
+        assert_eq!(parse_output_fps(&json!("60/2")).unwrap(), Some((30, 1)));
+        assert_eq!(parse_output_fps(&json!("1/2")).unwrap(), Some((1, 2)));
+        assert_eq!(parse_output_fps(&json!("60")).unwrap(), Some((60, 1)));
+        assert_eq!(parse_output_fps(&json!("29.97")).unwrap(), Some((30_000, 1001)));
+        assert_eq!(parse_output_fps(&json!("23.976")).unwrap(), Some((24_000, 1001)));
+        assert_eq!(parse_output_fps(&json!("59.94")).unwrap(), Some((60_000, 1001)));
+        assert_eq!(parse_output_fps(&json!("12.5")).unwrap(), Some((25, 2)));
+        assert_eq!(parse_output_fps(&json!(48)).unwrap(), Some((48, 1)));
+        assert_eq!(parse_output_fps(&json!(29.97)).unwrap(), Some((30_000, 1001)));
+        assert_eq!(parse_output_fps(&json!([30_000, 1001])).unwrap(), Some((30_000, 1001)));
+        assert_eq!(parse_output_fps(&json!([120, 2])).unwrap(), Some((60, 1)));
+
+        for bad in [
+            json!("0"),
+            json!("0/1"),
+            json!("30/0"),
+            json!("-25"),
+            json!("30/1/2"),
+            json!("abc"),
+            json!(0),
+            json!(-24),
+            json!(0.0),
+            json!([0, 1]),
+            json!([30, 0]),
+            json!([30]),
+            json!([30, 1, 1]),
+            json!(true),
+            json!({}),
+        ] {
+            assert!(
+                parse_output_fps(&bad).is_err(),
+                "parse_output_fps must refuse {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_fps_overrides_still_default_and_video_source_cadence_on_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("ab-output-fps-core");
+        let budget = BudgetGuard::active();
+
+        // Real 32x32 PNG stills.
+        let still_a = dir.path.join("a.png");
+        let still_b = dir.path.join("b.png");
+        let mut rgb_a = vec![0u8; 32 * 32 * 3];
+        let mut rgb_b = vec![0u8; 32 * 32 * 3];
+        for i in 0..(32 * 32) {
+            rgb_a[i * 3] = ((i * 5) & 0xFF) as u8;
+            rgb_a[i * 3 + 1] = 80;
+            rgb_a[i * 3 + 2] = 160;
+            rgb_b[i * 3] = rgb_a[i * 3].saturating_add(12);
+            rgb_b[i * 3 + 1] = 80;
+            rgb_b[i * 3 + 2] = 160;
+        }
+        std::fs::write(&still_a, encode_png_with_budget(32, 32, &rgb_a, &budget).unwrap()).unwrap();
+        std::fs::write(&still_b, encode_png_with_budget(32, 32, &rgb_b, &budget).unwrap()).unwrap();
+
+        // 1. Default still -> video keeps 25/1 fps.
+        let still_def = dir.path.join("still_default.mp4");
+        let res_def = operation(&json!({
+            "source": still_a,
+            "second": still_b,
+            "output": still_def,
+            "mode": "split_vertical",
+        }))
+        .expect("default still MP4 succeeds");
+        assert_eq!(res_def["encode"]["fps"], json!([25, 1]));
+        let tracks_def = crate::media_pipeline::mp4::read_tracks(&still_def).unwrap();
+        let vt_def = tracks_def.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((vt_def.timescale, vt_def.sample_delta), (25, 1));
+
+        // 2. Explicit rational output_fps on stills overrides 25/1 to exact 30000/1001.
+        let still_ntsc = dir.path.join("still_ntsc.mp4");
+        let res_ntsc = operation(&json!({
+            "source": still_a,
+            "second": still_b,
+            "output": still_ntsc,
+            "mode": "split_vertical",
+            "output_fps": "30000/1001",
+        }))
+        .expect("rational still MP4 succeeds");
+        assert_eq!(res_ntsc["encode"]["fps"], json!([30_000, 1001]));
+        let tracks_ntsc = crate::media_pipeline::mp4::read_tracks(&still_ntsc).unwrap();
+        let vt_ntsc = tracks_ntsc.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((vt_ntsc.timescale, vt_ntsc.sample_delta), (30_000, 1001));
+
+        // 3. Real 24fps MP4 video inputs preserve 24/1 source cadence by default,
+        //    and honor explicit rational override [60000, 1001].
+        let vid_a = dir.path.join("vid24_a.mp4");
+        let vid_b = dir.path.join("vid24_b.mp4");
+        let write_cfr_mp4 = |path: &Path, shade: u8| {
+            let opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                32,
+                32,
+                (24, 1),
+                1200,
+                None,
+            );
+            let mut sink = ContainerMediaSink::create(path, opts).unwrap();
+            let mut frame = vec![0u8; 32 * 32 * 4];
+            for idx in 0..3u8 {
+                for px in frame.chunks_exact_mut(4) {
+                    px[0] = shade.wrapping_add(idx * 15);
+                    px[1] = 100;
+                    px[2] = 180;
+                    px[3] = 255;
+                }
+                sink.push_bgra(&frame).unwrap();
+            }
+            sink.finish().unwrap();
+        };
+        write_cfr_mp4(&vid_a, 40);
+        write_cfr_mp4(&vid_b, 90);
+
+        let vid_def = dir.path.join("vid_default.mp4");
+        let res_vdef = operation(&json!({
+            "source": vid_a,
+            "second": vid_b,
+            "output": vid_def,
+            "mode": "side_by_side",
+        }))
+        .expect("default video MP4 preserves source cadence");
+        assert_eq!(res_vdef["encode"]["fps"], json!([24, 1]));
+        let tracks_vdef = crate::media_pipeline::mp4::read_tracks(&vid_def).unwrap();
+        let vt_vdef = tracks_vdef.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((vt_vdef.timescale, vt_vdef.sample_delta), (24, 1));
+
+        let vid_override = dir.path.join("vid_override.mp4");
+        let res_vov = operation(&json!({
+            "source": vid_a,
+            "second": vid_b,
+            "output": vid_override,
+            "mode": "side_by_side",
+            "output_fps": [60_000, 1001],
+        }))
+        .expect("explicit rational output_fps overrides video cadence");
+        assert_eq!(res_vov["encode"]["fps"], json!([60_000, 1001]));
+        let tracks_vov = crate::media_pipeline::mp4::read_tracks(&vid_override).unwrap();
+        let vt_vov = tracks_vov.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((vt_vov.timescale, vt_vov.sample_delta), (60_000, 1001));
     }
 }

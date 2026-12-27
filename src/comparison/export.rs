@@ -134,11 +134,15 @@ fn export(
         } else {
             container
         };
+        let output_fps = video_encode
+            .output_fps
+            .or(a.fps)
+            .unwrap_or(STILL_VIDEO_FPS);
         let mut options = ContainerEncodeOptions::basic_default(
             live,
             w,
             h,
-            a.fps.unwrap_or(STILL_VIDEO_FPS),
+            output_fps,
             video_encode.video_bitrate_kbps,
             None,
         );
@@ -147,7 +151,9 @@ fn export(
         options.multipass = video_encode.multipass.clone();
         options.max_bitrate_kbps = video_encode.max_bitrate_kbps;
         options.qp_crf = video_encode.qp_crf;
-        options.cfr = video_encode.cfr.unwrap_or(!sources.timed);
+        options.cfr = video_encode
+            .cfr
+            .unwrap_or(!sources.timed || video_encode.output_fps.is_some());
         if let Some(kf) = video_encode.keyframe_interval {
             options.keyframe_interval_frames = kf;
         }
@@ -359,6 +365,7 @@ fn export(
             "achieved_bitrate_kbps": rep.achieved_bitrate_kbps,
             "qp_crf": rep.qp_crf,
             "cfr": rep.cfr,
+            "fps": [rep.fps.0, rep.fps.1],
             "keyframe_interval_frames": rep.keyframe_interval_frames,
             "video_bytes": rep.video_bytes,
         });

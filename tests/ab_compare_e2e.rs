@@ -857,6 +857,17 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(properties["max_bitrate_kbps"]["minimum"], json!(0));
     assert_eq!(properties["qp_crf"]["maximum"], json!(51));
     assert_eq!(properties["cfr"]["type"], "boolean");
+    let fps_one_of = properties["output_fps"]["oneOf"]
+        .as_array()
+        .expect("output_fps must declare strict oneOf schema");
+    assert_eq!(fps_one_of.len(), 3, "output_fps supports rational/number string, positive number, or [num, den] array");
+    assert_eq!(fps_one_of[0]["type"], "string");
+    assert!(fps_one_of[0]["pattern"].as_str().is_some_and(|p| p.contains("[1-9]")));
+    assert_eq!(fps_one_of[1]["type"], "number");
+    assert_eq!(fps_one_of[1]["exclusiveMinimum"], json!(0.0));
+    assert_eq!(fps_one_of[2]["type"], "array");
+    assert_eq!(fps_one_of[2]["minItems"], json!(2));
+    assert_eq!(fps_one_of[2]["maxItems"], json!(2));
     assert_eq!(properties["keyframe_interval"]["minimum"], json!(0));
     assert_eq!(schema["oneOf"][0]["required"],json!(["source","second","output"]));
     assert_eq!(schema["oneOf"][1]["maxProperties"],1);
@@ -873,6 +884,7 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
         "ab_compare.split_ratio",
         "ab_compare.difference_gain",
         "ab_compare.metrics",
+        "ab_compare.output_fps",
     ] {
         let got = server.call("settings_get", json!({"key": key}));
         assert_eq!(got["isError"], false, "settings_get {key} failed: {got}");
@@ -1147,6 +1159,7 @@ fn operations_widget_declares_the_ab_compare_control() {
             "keyframe_interval:uint",
             "preset:choice:ultrafast|fast|balanced|quality|max_quality|low_latency",
             "profile:choice:baseline|main|high",
+            "output_fps:text",
         ])
     );
 
@@ -3087,4 +3100,187 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     let yolo_res = run_json(dir, &["--yolo", "--ab-compare", &yolo_req]);
     assert_eq!(yolo_res["metrics"]["identical_frames"], 1);
     assert_eq!(yolo_res["output_bit_depth"], 16);
+}
+
+#[test]
+fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
+    let temp = scratch_dir("ab-output-fps-e2e");
+    let dir = temp.path();
+
+    // Real 32x32 PNG stills.
+    let still_a = dir.join("still_a.png");
+    let still_b = dir.join("still_b.png");
+    let mut rgb_a = vec![0u8; 32 * 32 * 3];
+    let mut rgb_b = vec![0u8; 32 * 32 * 3];
+    for i in 0..(32 * 32) {
+        rgb_a[i * 3] = ((i * 7) & 0xFF) as u8;
+        rgb_a[i * 3 + 1] = 64;
+        rgb_a[i * 3 + 2] = 192;
+        rgb_b[i * 3] = rgb_a[i * 3].saturating_add(16);
+        rgb_b[i * 3 + 1] = 64;
+        rgb_b[i * 3 + 2] = 192;
+    }
+    fs::write(&still_a, make_png(32, 32, &rgb_a)).unwrap();
+    fs::write(&still_b, make_png(32, 32, &rgb_b)).unwrap();
+
+    // 1. Default still -> MP4 keeps 25/1 fps.
+    let still_def = dir.join("still_default.mp4");
+    let res_def = comparison(&still_a, &still_b, &still_def, json!({"mode": "split_vertical"}));
+    assert_eq!(res_def["encode"]["fps"], json!([25, 1]));
+    let rb_def = comparison(&still_def, &still_def, &dir.join("rb_def.png"), json!({"mode": "difference"}));
+    assert_eq!(rb_def["first"]["fps"], json!([25, 1]));
+
+    // 2. CLI explicit rational output_fps ("30000/1001") on stills writes exact rational MP4 and MKV!
+    let still_ntsc = dir.join("still_ntsc.mp4");
+    let res_ntsc = comparison(
+        &still_a,
+        &still_b,
+        &still_ntsc,
+        json!({"mode": "split_vertical", "output_fps": "30000/1001"}),
+    );
+    assert_eq!(res_ntsc["encode"]["fps"], json!([30_000, 1001]));
+    let rb_ntsc = comparison(&still_ntsc, &still_ntsc, &dir.join("rb_ntsc.png"), json!({"mode": "difference"}));
+    assert_eq!(rb_ntsc["first"]["fps"], json!([30_000, 1001]));
+
+    let still_mkv = dir.join("still_60.mkv");
+    let res_mkv = comparison(
+        &still_a,
+        &still_b,
+        &still_mkv,
+        json!({"mode": "split_vertical", "output_fps": "60/1"}),
+    );
+    assert_eq!(res_mkv["encode"]["fps"], json!([60, 1]));
+    let rb_mkv = comparison(&still_mkv, &still_mkv, &dir.join("rb_mkv.png"), json!({"mode": "difference"}));
+    let mkv_fps_num = rb_mkv["first"]["fps"][0].as_f64().unwrap();
+    let mkv_fps_den = rb_mkv["first"]["fps"][1].as_f64().unwrap();
+    assert!(
+        ((mkv_fps_num / mkv_fps_den) - 60.0).abs() < 0.001,
+        "MKV DefaultDuration readback should match 60 fps, got {:?}",
+        rb_mkv["first"]["fps"]
+    );
+
+    // 3. Real 24fps video inputs preserve 24/1 source cadence by default and allow rational override.
+    let vid24_a = dir.join("vid24_a.mp4");
+    let vid24_b = dir.join("vid24_b.mp4");
+    let _ = comparison(&still_a, &still_a, &vid24_a, json!({"mode": "split_vertical", "output_fps": "24/1"}));
+    let _ = comparison(&still_b, &still_b, &vid24_b, json!({"mode": "split_vertical", "output_fps": "24/1"}));
+
+    let vid_def = dir.join("vid_default.mp4");
+    let res_vdef = comparison(&vid24_a, &vid24_b, &vid_def, json!({"mode": "side_by_side"}));
+    assert_eq!(res_vdef["encode"]["fps"], json!([24, 1]));
+    let rb_vdef = comparison(&vid_def, &vid_def, &dir.join("rb_vdef.png"), json!({"mode": "difference"}));
+    assert_eq!(rb_vdef["first"]["fps"], json!([24, 1]));
+
+    let vid_override = dir.join("vid_override.mp4");
+    let res_vov = comparison(
+        &vid24_a,
+        &vid24_b,
+        &vid_override,
+        json!({"mode": "side_by_side", "output_fps": [60_000, 1001]}),
+    );
+    assert_eq!(res_vov["encode"]["fps"], json!([60_000, 1001]));
+    let rb_vov = comparison(&vid_override, &vid_override, &dir.join("rb_vov.png"), json!({"mode": "difference"}));
+    assert_eq!(rb_vov["first"]["fps"], json!([60_000, 1001]));
+
+    // 4. Saved settings precedence: composite ab_compare < child ab_compare.output_fps < explicit CLI ("auto" restores default).
+    let cfg_dir = temp.path().join("settings-precedence");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    run_json(
+        &cfg_dir,
+        &["--settings-set", r#"ab_compare={"output_fps":"48/1"}"#],
+    );
+    let out_comp = cfg_dir.join("from_composite.mp4");
+    let res_comp = run_json(
+        &cfg_dir,
+        &[
+            "--ab-compare",
+            &json!({"source": still_a, "second": still_b, "output": out_comp, "mode": "split_vertical"}).to_string(),
+        ],
+    );
+    assert_eq!(res_comp["encode"]["fps"], json!([48, 1]));
+
+    run_json(&cfg_dir, &["--settings-set", "ab_compare.output_fps=24000/1001"]);
+    let out_child = cfg_dir.join("from_child.mp4");
+    let res_child = run_json(
+        &cfg_dir,
+        &[
+            "--ab-compare",
+            &json!({"source": still_a, "second": still_b, "output": out_child, "mode": "split_vertical"}).to_string(),
+        ],
+    );
+    assert_eq!(res_child["encode"]["fps"], json!([24_000, 1001]));
+
+    // Explicit "auto" overrides saved settings back to 25/1 on stills and 24/1 on 24fps video!
+    let out_auto_still = cfg_dir.join("auto_still.mp4");
+    let res_auto_still = run_json(
+        &cfg_dir,
+        &[
+            "--ab-compare",
+            &json!({"source": still_a, "second": still_b, "output": out_auto_still, "mode": "split_vertical", "output_fps": "auto"}).to_string(),
+        ],
+    );
+    assert_eq!(res_auto_still["encode"]["fps"], json!([25, 1]));
+
+    let out_auto_vid = cfg_dir.join("auto_vid.mp4");
+    let res_auto_vid = run_json(
+        &cfg_dir,
+        &[
+            "--ab-compare",
+            &json!({"source": vid24_a, "second": vid24_b, "output": out_auto_vid, "mode": "split_vertical", "output_fps": "source"}).to_string(),
+        ],
+    );
+    assert_eq!(res_auto_vid["encode"]["fps"], json!([24, 1]));
+
+    // Invalid saved settings are strictly refused at set time.
+    for bad in ["ab_compare.output_fps=0/1", "ab_compare.output_fps=30/0", "ab_compare.output_fps=bogus"] {
+        let err = run_refused(&cfg_dir, &["--settings-set", bad]);
+        assert!(!err.is_empty(), "{bad} must be refused");
+    }
+
+    // 5. MCP server accepts rational string/array/number and rejects invalid output_fps locally without poisoning server health.
+    let mcp_dir = temp.path().join("mcp-fps");
+    fs::create_dir_all(&mcp_dir).unwrap();
+    let server = Serve::start(&mcp_dir);
+
+    let mcp_bad = server.call(
+        "ab_compare",
+        json!({
+            "source": still_a.to_string_lossy(),
+            "second": still_b.to_string_lossy(),
+            "output": mcp_dir.join("bad_fps.mp4").to_string_lossy(),
+            "output_fps": "30/0",
+        }),
+    );
+    assert_eq!(mcp_bad["isError"], true, "invalid output_fps must be refused: {mcp_bad}");
+    assert!(!mcp_dir.join("bad_fps.mp4").exists());
+
+    let mcp_ok_path = mcp_dir.join("mcp_ntsc.mp4");
+    let mcp_ok = server.call(
+        "ab_compare",
+        json!({
+            "source": still_a.to_string_lossy(),
+            "second": still_b.to_string_lossy(),
+            "output": mcp_ok_path.to_string_lossy(),
+            "mode": "split_vertical",
+            "output_fps": "30000/1001",
+        }),
+    );
+    assert_eq!(mcp_ok["isError"], false, "valid MCP output_fps must succeed after scoped error: {mcp_ok}");
+    assert_eq!(mcp_ok["structuredContent"]["encode"]["fps"], json!([30_000, 1001]));
+    let rb_mcp = comparison(&mcp_ok_path, &mcp_ok_path, &mcp_dir.join("rb_mcp.png"), json!({"mode": "difference"}));
+    assert_eq!(rb_mcp["first"]["fps"], json!([30_000, 1001]));
+
+    let mcp_arr_path = mcp_dir.join("mcp_arr.mp4");
+    let mcp_arr = server.call(
+        "ab_compare",
+        json!({
+            "source": still_a.to_string_lossy(),
+            "second": still_b.to_string_lossy(),
+            "output": mcp_arr_path.to_string_lossy(),
+            "mode": "split_vertical",
+            "output_fps": [24_000, 1001],
+        }),
+    );
+    assert_eq!(mcp_arr["isError"], false, "rational array MCP output_fps must succeed: {mcp_arr}");
+    assert_eq!(mcp_arr["structuredContent"]["encode"]["fps"], json!([24_000, 1001]));
 }

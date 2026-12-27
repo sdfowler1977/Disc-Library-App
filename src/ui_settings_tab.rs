@@ -255,6 +255,11 @@ impl App {
         if key == "memory_budget.mode" {
             crate::overrides::remove_cli_override("memory_budget_mode");
         }
+        if key == "ui.window_backend" {
+            // The backend is resolved once at startup; drop any CLI force so
+            // the persisted choice wins on the next launch.
+            crate::overrides::remove_cli_override("window_backend");
+        }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
         }
@@ -529,6 +534,23 @@ impl App {
                     if hot || editing { CYAN } else { LINE },
                 );
                 c.txt(x + sw - 204, y + 5, 104, &shown, 12, true, WHITE);
+                if editing {
+                    self.record_text_caret(
+                        c,
+                        x + sw - 212,
+                        y,
+                        120,
+                        26,
+                        x + sw - 204,
+                        y + 5,
+                        104,
+                        20,
+                        &shown,
+                        12,
+                        true,
+                        false,
+                    );
+                }
                 self.btn(c, x + sw - 86, y, 40, 26, less, "−", 0);
                 self.btn(c, x + sw - 40, y, 40, 26, more, "+", 0);
             }
@@ -918,6 +940,23 @@ impl App {
             false,
             if shown_search.is_empty() { MUTED } else { WHITE },
         );
+        if search_editing {
+            self.record_text_caret(
+                c,
+                ix,
+                body + 6,
+                search_w,
+                26,
+                ix + 8,
+                body + 12,
+                (search_w - 16).max(20),
+                20,
+                &shown_search,
+                12,
+                false,
+                false,
+            );
+        }
         self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
         self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
 
@@ -1083,6 +1122,29 @@ impl App {
                             ],
                         );
                     }
+                    crate::settings_registry::Rule::Choice(_) if view.key == "ui.window_backend" => {
+                        let cur_backend = view.value.as_text().unwrap_or("auto");
+                        self.seg_row(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            &[
+                                (
+                                    "cfg:set:ui.window_backend:auto",
+                                    "Auto",
+                                    cur_backend == "auto",
+                                ),
+                                ("cfg:set:ui.window_backend:x11", "X11", cur_backend == "x11"),
+                                (
+                                    "cfg:set:ui.window_backend:wayland",
+                                    "Wayland",
+                                    cur_backend == "wayland",
+                                ),
+                            ],
+                        );
+                    }
                     crate::settings_registry::Rule::Choice(_) => {
                         self.btn(
                             c,
@@ -1136,6 +1198,23 @@ impl App {
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
                         c.txt(ctrl_x + 8, ry + 9, 168, &shown, 12, true, WHITE);
+                        if editing {
+                            self.record_text_caret(
+                                c,
+                                ctrl_x,
+                                ry + 3,
+                                184,
+                                26,
+                                ctrl_x + 8,
+                                ry + 9,
+                                168,
+                                20,
+                                &shown,
+                                12,
+                                true,
+                                false,
+                            );
+                        }
                         self.btn(c, ctrl_x + 190, ry + 3, 28, 26, &format!("cfg:dec:{}", view.key), "−", 0);
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
                     }
@@ -1166,6 +1245,23 @@ impl App {
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
                         c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                        if editing {
+                            self.record_text_caret(
+                                c,
+                                ctrl_x,
+                                ry + 3,
+                                250,
+                                26,
+                                ctrl_x + 8,
+                                ry + 9,
+                                234,
+                                20,
+                                &shown,
+                                12,
+                                false,
+                                false,
+                            );
+                        }
                     }
                 }
             }

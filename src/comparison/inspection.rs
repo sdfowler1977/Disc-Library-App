@@ -95,7 +95,13 @@ pub(crate) fn preview(input: &Value, index: usize) -> R<PreviewPair> {
                 width: a.width,
                 height: a.height,
                 frames: sources.count,
-                fps: meta.fps.unwrap_or(STILL_VIDEO_FPS),
+                fps: input
+                    .get("output_fps")
+                    .map(parse_output_fps)
+                    .transpose()?
+                    .flatten()
+                    .or(meta.fps)
+                    .unwrap_or(STILL_VIDEO_FPS),
                 mismatch: sources.mismatch,
                 dimension_mismatch: sources.dimension_mismatch,
                 timing_mismatch: sources.timing_mismatch,

@@ -845,6 +845,73 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    push_wrapped(&mut lines, format!("Broadcast capture: {action}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(stations) = response["stations_count"].as_u64() {
+        let wishlist = response["wishlist_count"].as_u64().unwrap_or(0);
+        let podcasts = response["podcasts_count"].as_u64().unwrap_or(0);
+        let schedules = response["schedules_count"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stations: {stations}  ·  Wish list: {wishlist}  ·  Podcasts: {podcasts}  ·  Schedules: {schedules}"
+            ),
+        );
+    }
+    if let Some(next_utc) = response["next_scheduled_utc"].as_str() {
+        push_wrapped(&mut lines, format!("Next scheduled recording: {next_utc}"));
+    }
+    if let Some(station) = response["station"].as_str() {
+        let tracks = response["tracks_written"].as_u64().unwrap_or(0);
+        let bytes = response["bytes_received"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Station: {station}  ·  Tracks written: {tracks}  ·  Bytes received: {bytes}"),
+        );
+    }
+    if let Some(downloaded) = response["downloaded"].as_u64() {
+        let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Downloaded episodes: {downloaded}  ·  Bytes written: {bytes}"),
+        );
+    }
+    if let Some(ran) = response["executed_count"].as_u64() {
+        push_wrapped(&mut lines, format!("Due schedules executed: {ran}"));
+    }
+    if let Some(sched) = response["scheduler"].as_object() {
+        let running = sched
+            .get("running")
+            .and_then(OperationValue::as_bool)
+            .unwrap_or(false);
+        let cont = response["continuation_mode"]
+            .as_str()
+            .or_else(|| sched.get("continuation_mode").and_then(OperationValue::as_str))
+            .unwrap_or("one-shot-cli");
+        let auto_ran = sched
+            .get("auto_executed_count")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let mut line = format!(
+            "Schedule runner: {} ({cont})  ·  Auto-executed: {auto_ran}",
+            if running { "running" } else { "stopped" }
+        );
+        if let Some(poll_ms) = sched.get("poll_interval_ms").and_then(OperationValue::as_u64) {
+            line.push_str(&format!("  ·  Poll: {poll_ms} ms"));
+        }
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -4683,6 +4750,18 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
             format!("Bitrate {achieved_kbps} kbps (target {target_kbps} kbps)"),
             timing.to_owned(),
         ];
+        if let Some(fps_arr) = encode["fps"].as_array() {
+            if let (Some(num), Some(den)) = (
+                fps_arr.first().and_then(OperationValue::as_u64),
+                fps_arr.get(1).and_then(OperationValue::as_u64),
+            ) {
+                if den == 1 {
+                    parts.push(format!("{num} fps"));
+                } else if den > 1 {
+                    parts.push(format!("{num}/{den} fps"));
+                }
+            }
+        }
         if let Some(max_kbps) = encode["max_bitrate_kbps"].as_u64() {
             parts.push(format!("Max {max_kbps} kbps"));
         }
@@ -4798,6 +4877,24 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "time_remap" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64().or_else(|| resp["frames"].as_u64()) {
+                let tracks = resp["audio_tracks"].as_u64().unwrap_or_default();
+                let unit = if tracks == 1 { "track" } else { "tracks" };
+                lines.push(format!("{frames} audio frames   ·   {tracks} {unit}"));
+            }
+            if let Some(rate) = resp["sample_rate"].as_u64() {
+                lines.push(format!("{rate} Hz   ·   {} channels", resp["channels"]));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -4875,6 +4972,12 @@ fn operation_result_lines(
         }
         if kind == "whep_studio" {
             let lines = format_whep_studio_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "broadcast_capture" {
+            let lines = format_broadcast_capture_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -5161,6 +5264,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    remap_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -5218,6 +5322,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
+            remap_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -5707,6 +5812,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -6188,6 +6294,54 @@ impl OperationPanel {
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
+fn ab_compare_effective_output_fps_default(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> Option<String> {
+    let mut effective: Option<String> = None;
+    let format_fps = |val: &OperationValue| -> Option<String> {
+        match val {
+            OperationValue::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("auto")
+                    || trimmed.eq_ignore_ascii_case("source")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            OperationValue::Number(num) => Some(num.to_string()),
+            OperationValue::Array(items) if items.len() == 2 => {
+                Some(format!("{}/{}", items[0], items[1]))
+            }
+            _ => None,
+        }
+    };
+    if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(raw) = defaults.as_text() {
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                    if let Some(fps_val) = parsed.get("output_fps") {
+                        effective = format_fps(fps_val);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.output_fps") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            effective = format_fps(&saved.to_json());
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("ab_compare.output_fps") {
+        if crate::comparison::parse_output_fps(&OperationValue::String(raw.clone())).is_ok() {
+            effective = format_fps(&OperationValue::String(raw));
+        }
+    }
+    effective
+}
+
 fn ab_compare_effective_bool_default(
     settings: &crate::settings_registry::SettingsRegistry,
     field: &str,
@@ -6267,6 +6421,10 @@ impl App {
             object.retain(|key,_|matches!(key.as_str(),"source"|"second"));
             object.insert("alignment".into(), self.operation.field("alignment").to_owned().into());
             object.insert("reference".into(), self.operation.field("reference").to_owned().into());
+            let fps_field = self.operation.field("output_fps").trim();
+            if !fps_field.is_empty() {
+                object.insert("output_fps".into(), fps_field.to_owned().into());
+            }
         }
         match crate::comparison::preview(&input, index) {
             Ok(pair) => {
@@ -6659,6 +6817,15 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
+                if self.operation.kind == "time_remap"
+                    && matches!(field.as_str(), "speed_points" | "segments")
+                {
+                    let mut rows = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    rows.push(OperationValue::Object(row.clone()));
+                    let mut options = serde_json::Map::new();
+                    options.insert(field.clone(), OperationValue::Array(rows));
+                    crate::sound::validate_remap_options(&options)?;
+                }
                 self.operation
                     .rows
                     .entry(field)
@@ -6733,8 +6900,33 @@ impl App {
                 "render"
             };
             self.operation.fields.clear();
+            // Defaults are hints only. Leaving a field untouched lets the
+            // engine resolve current settings again at execution time.
+            self.operation.remap_defaults = if value == "time_remap" {
+                crate::engine_cli::operation_input(value, "{}", true)?
+            } else {
+                OperationValue::Null
+            };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "time_remap" {
+                let cfr = self
+                    .operation
+                    .remap_defaults
+                    .get("cfr")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                let preserve_alpha = self
+                    .operation
+                    .remap_defaults
+                    .get("preserve_alpha")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                self.operation.bool_defaults.insert("cfr".into(), cfr);
+                self.operation
+                    .bool_defaults
+                    .insert("preserve_alpha".into(), preserve_alpha);
+            }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
@@ -7442,6 +7634,39 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
+        let hint = if self.operation.kind == "time_remap" {
+            let defaults = &self.operation.remap_defaults;
+            match key {
+                "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
+                    "Saved curve".to_owned()
+                }
+                _ if defaults[key].is_number() => format!("Default   {}", defaults[key]),
+                _ if defaults[key].as_str().is_some_and(|s| !s.is_empty()) => {
+                    format!("Default   {}", defaults[key].as_str().unwrap_or_default())
+                }
+                "search_radius"
+                | "window_radius"
+                | "bitrate_kbps"
+                | "max_bitrate_kbps"
+                | "audio_bitrate_kbps"
+                | "keyframe_interval"
+                | "target_fps" => "Automatic".to_owned(),
+                "audio_sync_max_offset_ms" => "Uncapped (0)".to_owned(),
+                "audio_resync_horizon_ms" => "Default   5000".to_owned(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "ab_compare" && key == "output_fps" {
+            let live = match crate::engine_cli::runtime_settings() {
+                Ok(s) => ab_compare_effective_output_fps_default(&s),
+                Err(_) => ab_compare_effective_output_fps_default(&self.studio_settings),
+            };
+            match live {
+                Some(saved) => format!("Default   {saved}"),
+                None => "Auto (source / 25 fps)".to_owned(),
+            }
+        } else {
+            "Click to enter".to_owned()
+        };
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -7459,7 +7684,7 @@ impl App {
             35,
             &format!("op:field:{key}"),
             if value.is_empty() {
-                "Click to enter"
+                &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -7467,6 +7692,30 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            let shown = if value.is_empty() {
+                ""
+            } else if key == "passphrase" || key == "stream_key" {
+                "••••••••"
+            } else {
+                &value
+            };
+            self.record_text_caret(
+                c,
+                x,
+                y + 22,
+                entry_width,
+                35,
+                x + 4,
+                y + 22,
+                (entry_width - 8).max(20),
+                35,
+                shown,
+                13,
+                true,
+                true,
+            );
+        }
         if browse {
             self.btn(
                 c,
@@ -7829,6 +8078,8 @@ impl App {
                 let label = match (self.operation.kind, *name) {
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
+                    ("time_remap", "bezier_first") => "Bezier first speed".into(),
+                    ("time_remap", "bezier_second") => "Bezier second speed".into(),
                     _ => name.replace('_', " "),
                 };
                 c.txt(left, top, col, &label, 14, true, SOFT);
@@ -7863,11 +8114,13 @@ impl App {
                     &value
                 };
                 let action = if toggle { "column" } else { "cell" };
+                let cell_w = col - if path { 80 } else { 0 };
+                let cell_active = !toggle && self.operation.dynamic_editing == key;
                 self.btn(
                     c,
                     left,
                     top + 22,
-                    col - if path { 80 } else { 0 },
+                    cell_w,
                     36,
                     &format!("op:{action}:{name}"),
                     label,
@@ -7877,6 +8130,23 @@ impl App {
                         0
                     },
                 );
+                if cell_active {
+                    self.record_text_caret(
+                        c,
+                        left,
+                        top + 22,
+                        cell_w,
+                        36,
+                        left + 4,
+                        top + 22,
+                        (cell_w - 8).max(20),
+                        36,
+                        &value,
+                        13,
+                        true,
+                        true,
+                    );
+                }
                 if path {
                     self.btn(
                         c,
@@ -8137,6 +8407,11 @@ impl App {
             }
         }
         let action_rows = actions.len().div_ceil(action_cols) as i32;
+        if self.operation.kind == "time_remap" {
+            c.txt(x + 24, 233, width - 48,
+                "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
+                14, false, SOFT);
+        }
         let top = if self.operation.kind == "transport_srt" {
             316
         } else if action_rows > 1 {
@@ -8201,7 +8476,18 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                let label = if self.operation.kind == "photo_slideshow" { "Photos in order".into() } else { key.replace('_', " ") };
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "speed_points" => "Speed points",
+                        "segments" => "Timeline segments",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "photo_slideshow" {
+                    "Photos in order".into()
+                } else {
+                    key.replace('_', " ")
+                };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 self.btn(
                     c,
@@ -8234,14 +8520,33 @@ impl App {
                     },
                 );
             } else if kind == "choice" {
-                let label = match (self.operation.kind, key) {
-                    ("photo_slideshow", "fit") => "Framing".into(),
-                    ("photo_slideshow", "controls") => "Controls".into(),
-                    ("photo_slideshow", "transition") => "Transition".into(),
-                    ("photo_slideshow", "motion") => "Motion".into(),
-                    ("photo_slideshow", "codec") => "Video codec".into(),
-                    ("photo_slideshow", "container") => "Container".into(),
-                    _ => key.replace('_', " "),
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "interpolation" => "Interpolation",
+                        "direction" => "Playback direction",
+                        "ramp_shape" => "Ramp curve",
+                        "audio_mode" => "Audio stretch",
+                        "audio_resync" => "Audio resync",
+                        "container" => "Container",
+                        "video_codec" => "Video codec",
+                        "audio_codec" => "Audio codec",
+                        "rate_control" => "Rate control",
+                        "bit_depth" => "Bit depth",
+                        "chroma" => "Chroma sampling",
+                        "accelerator" => "Compute route",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else {
+                    match key {
+                        "fit" if self.operation.kind == "photo_slideshow" => "Framing",
+                        "controls" if self.operation.kind == "photo_slideshow" => "Controls",
+                        "transition" if self.operation.kind == "photo_slideshow" => "Transition",
+                        "motion" if self.operation.kind == "photo_slideshow" => "Motion",
+                        "codec" if self.operation.kind == "photo_slideshow" => "Video codec",
+                        "container" if self.operation.kind == "photo_slideshow" => "Container",
+                        _ => key,
+                    }.replace('_', " ")
                 };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
@@ -8335,7 +8640,11 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if self.operation.field(key) == *choice {
+                        if self.operation.field(key) == *choice
+                            || (self.operation.kind == "time_remap"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.remap_defaults[key] == *choice)
+                        {
                             2
                         } else {
                             0
@@ -8343,7 +8652,30 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "dvd_remote" {
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "speed" => "Duration ratio",
+                        "refinements" => "Motion refinements",
+                        "bitrate_kbps" => "Target bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps)",
+                        "search_radius" => "Search radius (px)",
+                        "window_radius" => "Window radius (px)",
+                        "audio_sync_offset_ms" => "Audio sync offset (ms)",
+                        "audio_sync_max_offset_ms" => "Max sync offset (ms, 0=uncapped)",
+                        "audio_resync_horizon_ms" => "Resync search horizon (ms)",
+                        "sync_reference" => "Sync reference",
+                        "target_fps" => "Target frame rate",
+                        "qp" => "Quantizer (QP)",
+                        "crf" => "Quality factor (CRF)",
+                        "passes" => "VBR passes (1 or 2)",
+                        "keyframe_interval" => "Keyframe interval",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        "audio_bit_depth" => "Audio bit depth (16/24)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "dvd_remote" {
                     match key {
                         "button" if self.operation.action == "press" => "Button or alias",
                         "repeat_delay_ms" => "Repeat delay (ms)",
@@ -8372,6 +8704,18 @@ impl App {
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "ab_compare" {
+                    match key {
+                        "output_fps" => "Output frame rate",
+                        "video_bitrate_kbps" => "Video bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps)",
+                        "qp_crf" => "Quality (QP / CRF)",
+                        "keyframe_interval" => "Keyframe interval",
+                        "split_ratio" => "Split ratio (0..1)",
+                        "difference_gain" => "Difference gain",
+                        _ => key,
+                    }
+                    .replace('_', " ")
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -10160,6 +10504,380 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn time_remap_panel_uses_live_defaults_and_explicit_edits() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remap-panel");
+        let source = data.path.join("original.m2v");
+        let output = data.path.join("retimed.mp4");
+        fs::write(&source, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 8,
+            telecined: false, letterboxed: false, luma_level: 100,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("cfg:open_nle").unwrap();
+        let items = app.settings_category_keys(3);
+        for field in [
+            "speed",
+            "interpolation",
+            "refinements",
+            "search_radius",
+            "window_radius",
+            "target_fps",
+            "audio_sync_offset_ms",
+            "audio_sync_max_offset_ms",
+            "audio_resync_horizon_ms",
+        ] {
+            assert!(items.iter().any(|row| row.key == format!("time_remap.{field}")));
+        }
+        for action in [
+            r#"cfg:set:time_remap:{"speed":2,"interpolation":"motion","refinements":6}"#,
+            "cfg:set:time_remap.refinements:8", "cfg:set:time_remap.search_radius:7",
+            "cfg:set:time_remap.target_fps:2400", "cfg:set:time_remap.target_fps:",
+            "cfg:set:time_remap.audio_sync_offset_ms:65000", "cfg:set:time_remap.audio_sync_offset_ms:0",
+            "cfg:set:time_remap.audio_sync_max_offset_ms:90000", "cfg:set:time_remap.audio_sync_max_offset_ms:0",
+            "cfg:set:time_remap.audio_resync_horizon_ms:12000", "cfg:set:time_remap.audio_resync_horizon_ms:5000",
+        ] {
+            app.action(action).unwrap();
+        }
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for action in [
+            r#"cfg:set:time_remap:{"source":"redirect.mp4"}"#,
+            "cfg:set:time_remap.speed:0", "cfg:set:time_remap.interpolation:invalid",
+            "cfg:set:time_remap.refinements:4294967296",
+        ] {
+            assert!(app.action(action).is_err());
+            assert_eq!(fs::read(&settings).unwrap(), saved);
+        }
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:field:speed", "op:list:speed_points", "op:field:refinements",
+            "op:field:search_radius", "op:field:window_radius", "op:field:bitrate_kbps",
+            "op:choice:interpolation:motion", "op:choice:interpolation:blend", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert_eq!(app.operation.remap_defaults["refinements"], 8);
+        assert_eq!(app.operation.remap_defaults["search_radius"], 7);
+        assert!(app.operation.remap_defaults.get("window_radius").is_none());
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("speed", "1.5"), ("refinements", "2"), ("bitrate_kbps", "600"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:interpolation:blend").unwrap();
+        let request = app.operation.payload().unwrap();
+        let resolved = crate::engine_cli::operation_input("time_remap", &request, true).unwrap();
+        assert_eq!(resolved["speed"], 1.5);
+        assert_eq!(resolved["refinements"], 2);
+        assert_eq!(resolved["interpolation"], "blend");
+        assert_eq!(resolved["bitrate_kbps"], 600);
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["video_frames"], 12);
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 12);
+        let lines = operation_result_lines("time_remap", Some(result), "").unwrap().0;
+        assert!(lines.iter().any(|line| line.contains("12 video frames")));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        if let Some(path) = std::env::var_os("DISC_REMAP_PANEL_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:preview").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.viewport.stats().published == 0 {
+            app.poll();
+            assert!(app.prev_error.is_empty() && Instant::now() < deadline,
+                "Retimed preview failed {}", app.prev_error);
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.action("close").unwrap();
+        assert!(app.page == Page::Operations);
+
+        let before = fs::read(&output).unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("new path"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.preview.is_none());
+        assert_eq!(fs::read(&output).unwrap(), before);
+        app.action("op:list:speed_points").unwrap();
+        app.action("op:cell:at_seconds").unwrap();
+        app.input("0");
+        assert!(app.action("op:row").is_err());
+        app.action("op:cell:speed").unwrap();
+        app.input("0.5");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.operation.output = data.path.join("curve.mp4").to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["video_frames"], 4);
+        let steps = serde_json::json!([{"operation":"time_remap","speed":0.5}]);
+        let delivered = crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps).unwrap();
+        assert_eq!(delivered["steps"][0]["frames"], 4);
+        assert_eq!(delivered["frames"], 4);
+
+        // Pages 1-3 expose curve, resync, container/codec/rate-control, precision,
+        // and accelerator controls without scrolling, and build valid payloads.
+        app.action("op:kind:time_remap").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:choice:direction:reverse",
+            "op:list:segments",
+            "op:choice:audio_mode:wsola",
+            "op:choice:audio_resync:auto",
+            "op:field:audio_sync_offset_ms",
+            "op:field:target_fps",
+            "op:toggle:cfr",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 1 missing {hit}");
+        }
+        app.action("op:choice:direction:reverse").unwrap();
+        app.action("op:choice:audio_mode:wsola").unwrap();
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:max_bitrate_kbps",
+            "op:field:qp",
+            "op:field:crf",
+            "op:field:passes",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 2 missing {hit}");
+        }
+        app.action("op:fields:3").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:toggle:preserve_alpha",
+            "op:field:audio_bitrate_kbps",
+            "op:field:audio_bit_depth",
+            "op:field:audio_sync_max_offset_ms",
+            "op:field:audio_resync_horizon_ms",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 3 missing {hit}");
+        }
+        app.action("op:field:audio_sync_max_offset_ms").unwrap();
+        app.input("90000");
+        app.action("op:field:audio_resync_horizon_ms").unwrap();
+        app.input("12000");
+        let payload = app.operation.payload().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["direction"], "reverse");
+        assert_eq!(parsed["audio_mode"], "wsola");
+        assert_eq!(parsed["audio_sync_max_offset_ms"], 90000);
+        assert_eq!(parsed["audio_resync_horizon_ms"], 12000);
+    }
+
+    #[test]
+    fn time_remap_gui_exposes_and_executes_bezier_handles_for_speed_points_and_segments() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remap-bezier-gui");
+        let source = data.path.join("source.m2v");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 8,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+
+        // Verify operations widget declaration digest and list columns for both lists.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        for list_name in ["speed_points", "segments"] {
+            let cols = list_columns("time_remap", list_name);
+            assert!(
+                cols.contains(&("bezier_first", "float")),
+                "time_remap.{list_name} missing bezier_first.float"
+            );
+            assert!(
+                cols.contains(&("bezier_second", "float")),
+                "time_remap.{list_name} missing bezier_second.float"
+            );
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+
+        // 1. Speed points popup exposes bezier_first and bezier_second, validates them,
+        // and drives real retimed output on the MPEG-2 fixture.
+        app.action("op:list:speed_points").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_first"));
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_second"));
+
+        // Reject invalid bezier handles without mutating rows.
+        for (bad_key, bad_val) in [("bezier_first", "0"), ("bezier_first", "-1"), ("bezier_second", "abc")] {
+            app.operation.fields.retain(|k, _| !k.starts_with("cell."));
+            for (k, v) in [("at_seconds", "0"), ("speed", "1"), ("shape", "bezier"), (bad_key, bad_val)] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            assert!(
+                app.action("op:row").is_err(),
+                "speed_points must reject {bad_key}={bad_val}"
+            );
+            assert!(app.operation.rows.get("speed_points").map_or(true, Vec::is_empty));
+        }
+        app.action("op:row-close").unwrap();
+
+        let run_speed_points = |app: &mut App,
+                                canvas: &mut Canvas,
+                                b1: &str,
+                                b2: &str,
+                                out: &std::path::Path| -> usize {
+            app.action("op:kind:time_remap").unwrap();
+            app.operation.source.clear();
+            app.operation.output.clear();
+            app.operation.rows.clear();
+            app.action("op:list:speed_points").unwrap();
+            for (k, v) in [
+                ("at_seconds", "0"),
+                ("speed", "1"),
+                ("shape", "bezier"),
+                ("bezier_first", b1),
+                ("bezier_second", b2),
+            ] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            for (k, v) in [("at_seconds", "0.25"), ("speed", "1")] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+            for (k, v) in [
+                ("source", source.to_str().unwrap()),
+                ("output", out.to_str().unwrap()),
+                ("bitrate_kbps", "600"),
+            ] {
+                app.action(&format!("op:field:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:choice:interpolation:blend").unwrap();
+            let payload = app.operation.payload().unwrap();
+            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(resolved["speed_points"][0]["bezier_first"], b1.parse::<f64>().unwrap());
+            assert_eq!(resolved["speed_points"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            execute(app, canvas);
+            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let frames = resp["video_frames"].as_u64().unwrap() as usize;
+            assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
+            frames
+        };
+
+        let sp_high_out = data.path.join("sp_bezier_high.mp4");
+        let sp_low_out = data.path.join("sp_bezier_low.mp4");
+        let sp_high_frames = run_speed_points(&mut app, &mut canvas, "3.0", "3.0", &sp_high_out);
+        let sp_low_frames = run_speed_points(&mut app, &mut canvas, "0.25", "0.25", &sp_low_out);
+        assert!(
+            sp_high_frames > sp_low_frames,
+            "expected higher bezier control speeds to produce more frames ({sp_high_frames} vs {sp_low_frames})"
+        );
+
+        // 2. Segments popup exposes bezier_first and bezier_second for play segments,
+        // rejects them on hold segments, and drives real retimed output.
+        app.action("op:kind:time_remap").unwrap();
+        app.operation.rows.clear();
+        app.action("op:list:segments").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_first"));
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_second"));
+
+        for (k, v) in [
+            ("kind", "hold"),
+            ("at", "0"),
+            ("duration", "0.1"),
+            ("bezier_first", "1.5"),
+        ] {
+            app.action(&format!("op:cell:{k}")).unwrap();
+            app.input(v);
+        }
+        assert!(
+            app.action("op:row").is_err(),
+            "hold segment must reject bezier_first"
+        );
+        assert!(app.operation.rows.get("segments").map_or(true, Vec::is_empty));
+        app.action("op:row-close").unwrap();
+
+        let run_segment = |app: &mut App,
+                           canvas: &mut Canvas,
+                           b1: &str,
+                           b2: &str,
+                           out: &std::path::Path| -> usize {
+            app.action("op:kind:time_remap").unwrap();
+            app.operation.source.clear();
+            app.operation.output.clear();
+            app.operation.rows.clear();
+            app.action("op:list:segments").unwrap();
+            for (k, v) in [
+                ("kind", "play"),
+                ("start", "0"),
+                ("end", "0.25"),
+                ("from_speed", "1"),
+                ("to_speed", "1"),
+                ("direction", "forward"),
+                ("shape", "bezier"),
+                ("bezier_first", b1),
+                ("bezier_second", b2),
+            ] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+            for (k, v) in [
+                ("source", source.to_str().unwrap()),
+                ("output", out.to_str().unwrap()),
+                ("bitrate_kbps", "600"),
+            ] {
+                app.action(&format!("op:field:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:choice:interpolation:blend").unwrap();
+            let payload = app.operation.payload().unwrap();
+            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(resolved["segments"][0]["bezier_first"], b1.parse::<f64>().unwrap());
+            assert_eq!(resolved["segments"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            execute(app, canvas);
+            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let frames = resp["video_frames"].as_u64().unwrap() as usize;
+            assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
+            frames
+        };
+
+        let seg_high_out = data.path.join("seg_bezier_high.mp4");
+        let seg_low_out = data.path.join("seg_bezier_low.mp4");
+        let seg_high_frames = run_segment(&mut app, &mut canvas, "3.0", "3.0", &seg_high_out);
+        let seg_low_frames = run_segment(&mut app, &mut canvas, "0.25", "0.25", &seg_low_out);
+        assert!(
+            seg_high_frames > seg_low_frames,
+            "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
+        );
     }
 
     #[test]
@@ -13667,6 +14385,129 @@ mod operation_tests {
             serde_json::json!(true),
             "explicit GUI cfr=true must override saved ab_compare.cfr=false: {resp_cfr}"
         );
+    }
+
+    #[test]
+    fn ab_compare_gui_output_fps_control_and_saved_defaults() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _env_guard = EnvGuard("DISC_LIBRARY_AB_COMPARE_OUTPUT_FPS");
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_OUTPUT_FPS");
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-output-fps");
+
+        let write_bmp = |path: &std::path::Path, shade: u8| {
+            let (w, h) = (32u32, 32u32);
+            let stride = w * 3;
+            let image_size = stride * h;
+            let total = 54 + image_size;
+            let mut bmp = vec![0u8; total as usize];
+            bmp[0..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&total.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&w.to_le_bytes());
+            bmp[22..26].copy_from_slice(&h.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            bmp[34..38].copy_from_slice(&image_size.to_le_bytes());
+            for px in bmp[54..].chunks_exact_mut(3) {
+                px[0] = shade;
+                px[1] = shade.saturating_add(20);
+                px[2] = shade.saturating_add(40);
+            }
+            fs::write(path, &bmp).unwrap();
+        };
+        let first = data.path.join("first.bmp");
+        let second = data.path.join("second.bmp");
+        write_bmp(&first, 50);
+        write_bmp(&second, 120);
+
+        // Save rational default via settings CLI before opening ab_compare.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.output_fps=30000/1001".to_owned(),
+        ])
+        .expect("save ab_compare.output_fps=30000/1001");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+
+        // Navigate to page 2 where output_fps is rendered and verify hit target exists.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output_fps"),
+            "ab_compare page 2 must render op:field:output_fps control"
+        );
+
+        // 1. Untouched GUI output_fps inherits saved 30000/1001 on real MP4 export.
+        let out_saved = data.path.join("gui_saved_ntsc.mp4");
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_saved.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let resp_saved = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed: {}", app.operation.result));
+        assert_eq!(resp_saved["encode"]["fps"], serde_json::json!([30_000, 1001]));
+        let lines_saved = format_ab_compare_lines(resp_saved);
+        assert!(
+            lines_saved.iter().any(|l| l.contains("30000/1001 fps")),
+            "formatted GUI summary must show rational fps: {lines_saved:?}"
+        );
+
+        // 2. Explicit GUI output_fps="60" overrides saved 30000/1001.
+        let out_explicit = data.path.join("gui_explicit_60.mp4");
+        app.action("op:fields:2").unwrap();
+        app.action("op:field:output_fps").unwrap();
+        app.input("60");
+        app.operation.output = out_explicit.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_explicit = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare explicit 60 fps run should succeed: {}", app.operation.result));
+        assert_eq!(resp_explicit["encode"]["fps"], serde_json::json!([60, 1]));
+        let lines_explicit = format_ab_compare_lines(resp_explicit);
+        assert!(
+            lines_explicit.iter().any(|l| l.contains("60 fps")),
+            "formatted GUI summary must show integer fps: {lines_explicit:?}"
+        );
+
+        // 3. Explicit GUI output_fps="auto" overrides saved 30000/1001 back to 25 fps still default.
+        let out_auto = data.path.join("gui_auto_still.mp4");
+        app.operation.fields.insert("output_fps".into(), "auto".into());
+        app.operation.output = out_auto.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_auto = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare auto fps run should succeed: {}", app.operation.result));
+        assert_eq!(resp_auto["encode"]["fps"], serde_json::json!([25, 1]));
     }
 
     #[test]

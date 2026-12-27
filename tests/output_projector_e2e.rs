@@ -9,9 +9,12 @@
 
 use serde_json::{json, Value};
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader};
-
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as file_link;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as file_link;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "linux")]
@@ -1173,50 +1176,31 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
+    let link_request = |output: &Path, overwrite: bool| {
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "overwrite": overwrite,
+            "badge": ""
+        })
+    };
     match file_symlink(&link_target, &link_path) {
         Ok(()) => {
-            let refusal = run_cli_failure(
-                &data,
-                "--output-projector",
-                json!({
-                    "action": "render_frame",
-                    "projector": "projector-0",
-                    "source_path": source.to_string_lossy(),
-                    "output": link_path.to_string_lossy(),
-                    "overwrite": true,
-                    "badge": ""
-                }),
-            );
-            assert!(
-                refusal.contains("link"),
-                "the refusal does not name the link: {refusal}"
-            );
-            assert_eq!(
-                fs::read(&link_target).expect("the target reads"),
-                b"the bytes that must survive",
-                "the refused write reached through the link"
-            );
-
-            // A link that names nothing is refused as well.
             let dangling = data.join("dangling.bmp");
             file_symlink(&data.join("nowhere.bmp"), &dangling).expect("the link creates");
-            let refusal = run_cli_failure(
-                &data,
-                "--output-projector",
-                json!({
-                    "action": "render_frame",
-                    "projector": "projector-0",
-                    "source_path": source.to_string_lossy(),
-                    "output": dangling.to_string_lossy(),
-                    "overwrite": true,
-                    "badge": ""
-                }),
-            );
-            assert!(
-                refusal.contains("link"),
-                "the refusal does not name the link: {refusal}"
-            );
+            for output in [&link_path, &dangling] {
+                let refusal = run_cli_failure(
+                    &data, "--output-projector", link_request(output, true),
+                );
+                assert!(refusal.contains("symbolic link"), "{refusal}");
+            }
+            assert!(!data.join("nowhere.bmp").exists());
         }
+        // ERROR_PRIVILEGE_NOT_HELD. A Windows account without symlink
+        // privileges can still verify that replacing a hard link atomically
+        // leaves the other name's bytes intact.
         #[cfg(windows)]
         Err(err)
             if err.raw_os_error() == Some(1314)
@@ -1233,14 +1217,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             let refusal = run_cli_failure(
                 &data,
                 "--output-projector",
-                json!({
-                    "action": "render_frame",
-                    "projector": "projector-0",
-                    "source_path": source.to_string_lossy(),
-                    "output": link_path.to_string_lossy(),
-                    "overwrite": true,
-                    "badge": ""
-                }),
+                link_request(&link_path, true),
             );
             assert!(
                 refusal.contains("link"),
@@ -1261,14 +1238,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             let refusal = run_cli_failure(
                 &data,
                 "--output-projector",
-                json!({
-                    "action": "render_frame",
-                    "projector": "projector-0",
-                    "source_path": source.to_string_lossy(),
-                    "output": dangling.to_string_lossy(),
-                    "overwrite": true,
-                    "badge": ""
-                }),
+                link_request(&dangling, true),
             );
             assert!(
                 refusal.contains("link"),
@@ -1276,9 +1246,23 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             );
             let _ = fs::remove_dir(&link_path);
             let _ = fs::remove_dir(&dangling);
+
+            // Also verify that replacing a hard link atomically leaves the other name's bytes intact.
+            fs::hard_link(&link_target, &link_path).expect("the hard link creates");
+            let refusal = run_cli_failure(
+                &data, "--output-projector", link_request(&link_path, false),
+            );
+            assert!(refusal.contains("already exists"), "{refusal}");
+            run_cli(&data, "--output-projector", link_request(&link_path, true));
+            assert_eq!(fs::read(&link_path).unwrap(), written);
         }
-        Err(err) => panic!("the link creates: {err}"),
+        Err(error) => panic!("cannot create the test link: {error}"),
     }
+    assert_eq!(
+        fs::read(&link_target).expect("the target reads"),
+        b"the bytes that must survive",
+        "the write reached through the link"
+    );
 
     // A path that walks out of its folder is refused.
     let outside = data.join("..").join("outside.bmp");
