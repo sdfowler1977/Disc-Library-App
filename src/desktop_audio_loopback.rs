@@ -9,7 +9,7 @@
 //! bounded capture queue never drops audio: it grows up to a one-second budget
 //! and the capture loop drains it as fast as it is produced.
 
-use crate::studio_audio_mixer::{Block, BusSettings, Mixer, MixReport, Route, TrackSettings};
+use crate::studio_audio_mixer::{Block, Mixer, MixReport, TrackSettings};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -306,6 +306,10 @@ mod platform {
     struct WasapiSource {
         loopback: WasapiLoopback,
     }
+
+    // SAFETY: the session's capture worker thread exclusively owns the loopback
+    // client and its COM interface pointers for the lifetime of the session.
+    unsafe impl Send for WasapiSource {}
 
     impl CaptureSource for WasapiSource {
         fn read(&self) -> Result<Vec<f32>, String> {
@@ -893,6 +897,7 @@ pub fn operation(input: &Value) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studio_audio_mixer::{BusSettings, Route};
 
     #[test]
     fn stereo_to_mono_averages_the_channels() {

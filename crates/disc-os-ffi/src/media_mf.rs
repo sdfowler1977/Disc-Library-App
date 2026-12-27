@@ -93,6 +93,8 @@ extern "system" {
 }
 #[cfg_attr(windows, link(name = "mfreadwrite"))]
 extern "system" {
+    #[cfg(windows)]
+    fn MFCreateSourceReaderFromMediaSource(source: P, attr: P, p: *mut P) -> i32;
     fn MFCreateSourceReaderFromURL(w: *const u16, attr: P, p: *mut P) -> i32;
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
@@ -100,7 +102,7 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+    pub(crate) fn PropVariantClear(value: *mut PropVariant) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -124,10 +126,10 @@ fn path(p: &Path) -> R<Vec<u16>> {
 // a counted pointer. MF_PD_DURATION uses its unsigned 64-bit member.
 #[repr(C)]
 #[derive(Default)]
-struct PropVariant {
-    vt: u16,
+pub(crate) struct PropVariant {
+    pub(crate) vt: u16,
     reserved: [u16; 3],
-    value: u64,
+    pub(crate) value: u64,
     #[cfg(target_pointer_width = "64")]
     tail: u64,
 }
@@ -341,6 +343,19 @@ impl C {
         }
         id.0
     }
+    /// # Safety
+    /// The caller must hold a live IMFMediaSource on the current apartment
+    /// for this call. A successful reader retains and shuts down the source.
+    #[cfg(windows)]
+    pub(crate) unsafe fn from_device(source: P) -> R<Self> {
+        let a = C::attr()?;
+        a.u(PROCESS, 1)?;
+        Self::output(a.session()?, Interface::Reader, "Opening capture device", |out| {
+            // SAFETY: source is borrowed from the caller, a and out are live.
+            unsafe { MFCreateSourceReaderFromMediaSource(source, a.0, out) }
+        })
+    }
+
     pub fn reader(src: &Path) -> R<Self> {
         let a = C::attr()?;
         a.u(PROCESS, 1)?;
