@@ -372,6 +372,9 @@ pub fn interface_for_global(name: &str) -> Option<*const WlInterface> {
         "wl_compositor" => core_interface("compositor"),
         "wl_shm" => core_interface("shm"),
         "wl_seat" => core_interface("seat"),
+        "zxdg_output_manager_v1" => Some(zxdg_output_manager_v1()),
+        "zwp_text_input_manager_v3" => Some(zwp_text_input_manager_v3()),
+        "xx_hotkey_manager_v1" => Some(xx_hotkey_manager_v1()),
         "wl_output" => core_interface("output"),
         "xdg_wm_base" => Some(xdg_wm_base_interface()),
         "wp_fractional_scale_manager_v1" => Some(fractional_scale_manager_interface()),
@@ -450,6 +453,8 @@ macro_rules! cell {
         SLOT.get_or_init(|| Iface($body())).0
     }};
 }
+
+include!("input_protocols.rs");
 
 pub fn xdg_wm_base_interface() -> *const WlInterface {
     cell!(|| unsafe {
@@ -916,6 +921,7 @@ pub fn safe_xkb_state_update_key(st: P, key: u32, direction: i32) -> i32 {
 /// Whether a named modifier is active under `mask` (a combination of
 /// XKB_STATE_MODS_* bits). Returns false for a null state or an unknown name.
 pub fn safe_xkb_state_mod_name_is_active(st: P, name: &str, mask: u32) -> bool {
+    if st.is_null() { return false; }
     let c = cs(name);
     // SAFETY: st is live; c is a NUL-terminated modifier name valid for the call.
     (unsafe { xkb_state_mod_name_is_active(st, c.as_ptr(), mask) }) > 0
@@ -924,7 +930,7 @@ pub fn safe_xkb_state_mod_name_is_active(st: P, name: &str, mask: u32) -> bool {
 /// wl_keyboard.modifiers event describes it. The event's depressed/latched/
 /// locked masks are xkb modifier bitmasks for the same keymap this state was
 /// built from, so they pass through unchanged; `group` is the current layout
-/// index and fills all three layout slots.
+/// index and is applied once as the locked layout.
 pub fn safe_xkb_state_update_mask(
     st: P,
     depressed: u32,
@@ -934,7 +940,7 @@ pub fn safe_xkb_state_update_mask(
 ) -> i32 {
     // SAFETY: st is live; the masks are valid xkb_mod_mask_t values for the
     // keymap the state was compiled from; group is a valid layout index.
-    unsafe { xkb_state_update_mask(st, depressed, latched, locked, group, group, group) }
+    unsafe { xkb_state_update_mask(st, depressed, latched, locked, 0, 0, group) }
 }
 
 // ---------------------------------------------------------------------------

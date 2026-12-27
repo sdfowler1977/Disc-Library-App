@@ -511,7 +511,7 @@ pub(crate) fn show_pixels(w: H, buf: &[u32], cw: i32, ch: i32) {
     })
 }
 
-fn key_token_to_x11_keysym(token: &str) -> Option<H> {
+pub(super) fn key_token_to_x11_keysym(token: &str) -> Option<H> {
     let lower = token.trim().to_ascii_lowercase();
     if lower.len() == 1 {
         let b = lower.as_bytes()[0];

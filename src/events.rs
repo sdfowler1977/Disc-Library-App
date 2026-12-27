@@ -168,6 +168,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut msg = Msg::default();
     let mut last = Instant::now();
     loop {
+        #[cfg(target_os="linux")]
+        wayland::editing(win, a.is_text_input_focused());
         while peek_message(&mut msg) {
             let mut hit = None;
             let ctrl = get_key_state(17) < 0;
@@ -315,6 +317,25 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         }
                     }
                 }
+                #[cfg(target_os="linux")]
+                0x8001 => {
+                    if let Some(text) = wayland::take_commit(msg.hwnd) {
+                        if msg.hwnd == win && a.is_text_input_focused() {
+                            if msg.lp == 0 {
+                                a.delete_before_cursor(msg.wp);
+                            }
+                            if !text.is_empty() {
+                                a.input(&text);
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+                #[cfg(target_os = "linux")]
+                0x8002 => {
+                    a.status = "The compositor revoked a background shortcut.".into();
+                    dirty = true;
+                }
                 0x102 if !ctrl => {
                     if let Some(ch) = char::from_u32(msg.wp as u32) {
                         a.input(&ch.to_string());
@@ -419,6 +440,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
+                #[cfg(target_os="linux")]
+                {
+                    let preview = wayland::preedit(win);
+                    if !preview.is_empty() {
+                        let width = (c.w as f32 / c.scale) as i32 - 32;
+                        c.fill_rect(8, 4, width + 16, 30, PANEL);
+                        c.txt(16, 8, width, &preview, 16, true, WHITE);
+                    }
+                }
                 c.show(win)
             }
             dirty = false;
@@ -432,3 +462,4 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     Ok(())
 }
+include!("text_cursor.rs");

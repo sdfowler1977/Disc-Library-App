@@ -34,9 +34,15 @@ const SNAP_RELEASE: Duration = Duration::from_millis(500);
 /// Win32 WM_SIZE, the message the redraw loop watches to rebuild the canvas.
 const WM_SIZE: u32 = 5;
 
+include!("surface_events.rs");
+
 /// One top-level window: its xdg shell objects, its double-buffered shm
 /// surface, and the scale/snap state the resize path needs.
 struct Win {
+    entered: Vec<wl::P>,
+    integer_scale: u32,
+    output_scale: u32,
+    bounds: (u32, u32),
     hwnd: H,
     configured: bool,
     closed: bool,
@@ -71,6 +77,10 @@ struct Win {
 impl Win {
     fn new(hwnd: H) -> Self {
         Self {
+            entered: vec![],
+            integer_scale: 0,
+            output_scale: 0,
+            bounds: (0, 0),
             hwnd,
             configured: false,
             closed: false,
@@ -117,6 +127,10 @@ pub(crate) struct WState {
     xctx: wl::P,
     xkm: wl::P,
     xst: wl::P,
+    // wl_display_dispatch_pending can deliver several modifier changes
+    // before the application consumes a single key.
+    dispatch_mods: Option<isize>,
+    translated: bool,
     shift: bool,
     ctrl: bool,
     alt: bool,
@@ -138,38 +152,34 @@ pub(crate) struct WState {
     cursor_map: wl::P,
     cursor_kind: u32,
     cursor_applied: u32,
-    out_scale_120: u32,
-    frac_scale_120: u32,
     session_scale_120: u32,
     shm_format: u32,
-    output: Output,
+    outputs: Vec<Output>,
+    logical_manager: wl::P,
+    compose: wl::Compose,
+    ime: Input,
+    shortcuts: Shortcuts,
     screen_w: u32,
     screen_h: u32,
     hidden: bool,
     wins: Vec<Win>,
     next_hwnd: H,
     pub(crate) pending: VecDeque<Msg>,
-    text: Option<Msg>,
 }
 
 #[derive(Default)]
 struct Output {
-    bound: bool,
+    name: u32,
+    proxy: wl::P,
+    logical: wl::P,
+    size: (u32, u32),
+    position: (i32, i32),
     mode: (u32, u32),
     scale: u32,
     rotated: bool,
 }
 
 impl WState {
-    fn update_bounds(&mut self) {
-        let (w, h) = self.output.mode;
-        let scale = self.output.scale.max(1);
-        let (w, h) = if self.output.rotated { (h, w) } else { (w, h) };
-        // Window geometry is in surface coordinates. apply_scale converts back to pixels.
-        self.screen_w = w / scale;
-        self.screen_h = h / scale;
-    }
-
     fn new() -> Self {
         Self {
             d: null_mut(),
@@ -185,6 +195,8 @@ impl WState {
             xctx: null_mut(),
             xkm: null_mut(),
             xst: null_mut(),
+            dispatch_mods: None,
+            translated: false,
             shift: false,
             ctrl: false,
             alt: false,
@@ -206,18 +218,19 @@ impl WState {
             cursor_map: null_mut(),
             cursor_kind: 0,
             cursor_applied: u32::MAX,
-            out_scale_120: 0,
-            frac_scale_120: 0,
             session_scale_120: 120,
             shm_format: wl::WL_SHM_FORMAT_ARGB8888,
-            output: Output::default(),
+            outputs: vec![],
+            logical_manager: null_mut(),
+            compose: Default::default(),
+            ime: Default::default(),
+            shortcuts: Default::default(),
             screen_w: 0,
             screen_h: 0,
             hidden: false,
             wins: Vec::new(),
             next_hwnd: 2,
             pending: VecDeque::new(),
-            text: None,
         }
     }
 }
@@ -339,9 +352,6 @@ unsafe extern "C" fn on_global(
     let Some(iface) = wl::interface_for_global(&iface_name) else {
         return;
     };
-    if iface_name == "wl_output" && state(|s| s.output.bound) {
-        return;
-    }
     let v = version.min(wl::interface_version(iface));
     let proxy = wl::bind_global(registry, name, iface, v);
     match iface_name.as_str() {
@@ -362,8 +372,17 @@ unsafe extern "C" fn on_global(
                 cell_ptr(),
             );
         }
+        "zxdg_output_manager_v1" => state(|s| s.logical_manager = proxy),
+        "zwp_text_input_manager_v3" => state(|s| s.ime.manager = proxy),
+        "xx_hotkey_manager_v1" => state(|s| s.shortcuts.init(proxy, name)),
         "wl_output" => {
-            state(|s| s.output.bound = true);
+            state(|s| {
+                s.outputs.push(Output {
+                    name,
+                    proxy,
+                    ..Default::default()
+                })
+            });
             wl::add_listener(
                 proxy,
                 &OUTPUT_LISTENER as *const wl::WlOutputListener as *const c_void,
@@ -382,9 +401,17 @@ unsafe extern "C" fn on_global(
         "wp_viewporter" => state(|s| s.viewporter = proxy),
         _ => {}
     }
+    state(|s| {
+        s.ime.bind(s.seat);
+        for out in &mut s.outputs {
+            out.bind(s.logical_manager);
+        }
+    });
 }
 
-unsafe extern "C" fn on_global_remove(_data: wl::P, _registry: wl::P, _name: u32) {}
+unsafe extern "C" fn on_global_remove(_data: wl::P, _registry: wl::P, name: u32) {
+    state(|s| s.remove_global(name));
+}
 
 unsafe extern "C" fn on_shm_format(_data: wl::P, _shm: wl::P, format: u32) {
     // ARGB8888 is mandatory and matches the canvas. Its value (zero)
@@ -452,7 +479,9 @@ unsafe extern "C" fn on_output_geometry(
     transform: i32,
 ) {
     state(|s| {
-        s.output.rotated = matches!(transform, 1 | 3 | 5 | 7);
+        if let Some(out) = s.outputs.iter_mut().find(|o| o.proxy == _output) {
+            out.rotated = matches!(transform, 1 | 3 | 5 | 7);
+        }
         s.update_bounds();
     });
 }
@@ -460,8 +489,9 @@ unsafe extern "C" fn on_output_geometry(
 unsafe extern "C" fn on_output_scale(_data: wl::P, _output: wl::P, scale: i32) {
     if scale > 0 {
         state(|s| {
-            s.output.scale = scale as u32;
-            s.out_scale_120 = s.output.scale.saturating_mul(120);
+            if let Some(out) = s.outputs.iter_mut().find(|o| o.proxy == _output) {
+                out.scale = scale as u32;
+            }
             s.update_bounds();
         });
     }
@@ -479,7 +509,9 @@ unsafe extern "C" fn on_output_mode(
 ) {
     if flags & wl::WL_OUTPUT_MODE_CURRENT != 0 && w > 0 && h > 0 {
         state(|s| {
-            s.output.mode = (w as u32, h as u32);
+            if let Some(out) = s.outputs.iter_mut().find(|o| o.proxy == _output) {
+                out.mode = (w as u32, h as u32);
+            }
             s.update_bounds();
         });
     }
@@ -512,6 +544,10 @@ unsafe extern "C" fn on_keymap(
     let buf = wl::read_all(fd, size as usize);
     wl::close_fd(fd);
     state(|s| {
+        s.shift = false;
+        s.ctrl = false;
+        s.alt = false;
+        s.super_key = false;
         if s.xctx.is_null() {
             s.xctx = wl::safe_xkb_context_new(wl::XKB_CONTEXT_NO_FLAGS);
         }
@@ -524,6 +560,7 @@ unsafe extern "C" fn on_keymap(
             s.xst = null_mut();
         }
         if !s.xctx.is_null() && !buf.is_empty() && buf.len() == size as usize {
+            s.compose = wl::Compose::new(s.xctx);
             let text = buf.strip_suffix(&[0]).unwrap_or(&buf);
             s.xkm = wl::safe_xkb_keymap_new_from_buffer(s.xctx, text);
             if !s.xkm.is_null() {
@@ -545,6 +582,7 @@ unsafe extern "C" fn on_keyboard_enter(
             s.kbd_hwnd = w.hwnd;
             s.focused = true;
             s.focused_hwnd = w.hwnd;
+            s.update_bounds();
         }
     });
 }
@@ -554,6 +592,11 @@ unsafe extern "C" fn on_keyboard_leave(_data: wl::P, _keyboard: wl::P, _serial: 
         if let Some(w) = s.wins.iter().find(|w| w.surface == surface) {
             if s.kbd_hwnd == w.hwnd {
                 s.kbd_hwnd = 0;
+                s.compose.reset();
+                s.shift = false;
+                s.ctrl = false;
+                s.alt = false;
+                s.super_key = false;
                 s.focused = false;
                 if s.focused_hwnd == w.hwnd {
                     s.focused_hwnd = 0;
@@ -581,41 +624,31 @@ unsafe extern "C" fn on_key(
         if s.xst.is_null() {
             return;
         }
-        let direction = if pressed {
-            wl::XKB_KEY_DOWN
-        } else {
-            wl::XKB_KEY_UP
-        };
-        wl::safe_xkb_state_update_key(s.xst, key, direction);
         let sym = wl::safe_xkb_state_key_get_one_sym(s.xst, key);
         let vk = super::x11::keysym_to_vk(sym);
         let m = Msg {
             hwnd: s.kbd_hwnd,
             id: if pressed { 0x100 } else { 0x101 },
             wp: vk,
-            lp: 0,
+            lp: 16
+                | (s.alt as isize)
+                | ((s.ctrl as isize) << 1)
+                | ((s.shift as isize) << 2)
+                | ((s.super_key as isize) << 3),
         };
+        s.pending.push_back(m);
+        // An input method consumes handled keys. Unhandled keys still
+        // arrive via wl_keyboard and need local text translation.
         if pressed && !s.ctrl && !s.alt && !s.super_key {
-            let mut buf = [0u8; 8];
-            let n = wl::safe_xkb_state_key_get_utf8(
-                s.xst,
-                key,
-                buf.as_mut_ptr() as *mut std::ffi::c_char,
-                8,
-            );
-            if n > 0 && (n as usize) < buf.len() && (buf[0] >= 32 || buf[0] == 8) {
-                let ch = std::str::from_utf8(&buf[..n as usize])
-                    .ok()
-                    .and_then(|v| v.chars().next())
-                    .unwrap_or(buf[0] as char);
-                s.text = Some(Msg {
+            let text = s.compose.text(s.xst, key, sym);
+            for ch in text.chars().filter(|c| !c.is_control() || *c == '\x08') {
+                s.pending.push_back(Msg {
                     id: 0x102,
                     wp: ch as usize,
                     ..m
                 });
             }
         }
-        s.pending.push_back(m);
     });
 }
 
@@ -632,11 +665,14 @@ unsafe extern "C" fn on_modifiers(
         if !s.xst.is_null() {
             wl::safe_xkb_state_update_mask(s.xst, depressed, latched, locked, group);
         }
-        let eff = depressed | latched | locked;
-        s.shift = eff & wl::XKB_MOD_SHIFT != 0;
-        s.ctrl = eff & wl::XKB_MOD_CONTROL != 0;
-        s.alt = eff & wl::XKB_MOD_MOD1 != 0;
-        s.super_key = eff & wl::XKB_MOD_MOD4 != 0;
+        let active = |name: &str| {
+            !s.xst.is_null()
+                && wl::safe_xkb_state_mod_name_is_active(s.xst, name, wl::XKB_STATE_MODS_EFFECTIVE)
+        };
+        s.shift = active("Shift");
+        s.ctrl = active("Control");
+        s.alt = active("Mod1");
+        s.super_key = active("Mod4");
     });
 }
 
@@ -777,9 +813,13 @@ unsafe extern "C" fn on_buffer_release(_data: wl::P, buffer: wl::P) {
     });
 }
 
-unsafe extern "C" fn on_surface_enter(_data: wl::P, _surface: wl::P, _output: wl::P) {}
+unsafe extern "C" fn on_surface_enter(_: wl::P, surface: wl::P, output: wl::P) {
+    membership(surface, output, true)
+}
 
-unsafe extern "C" fn on_surface_leave(_data: wl::P, _surface: wl::P, _output: wl::P) {}
+unsafe extern "C" fn on_surface_leave(_: wl::P, surface: wl::P, output: wl::P) {
+    membership(surface, output, false)
+}
 
 unsafe extern "C" fn on_surface_preferred_buffer_scale(
     _data: wl::P,
@@ -790,10 +830,10 @@ unsafe extern "C" fn on_surface_preferred_buffer_scale(
         return;
     }
     state(|s| {
-        s.out_scale_120 = (scale as u32) * 120;
         let ctx = scale_ctx(s);
         for w in s.wins.iter_mut() {
             if w.surface == surface {
+                w.integer_scale = (scale as u32).saturating_mul(120);
                 if w.configured {
                     alloc_buffers(w, ctx);
                 }
@@ -834,12 +874,27 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
         let Some(win) = s.wins.iter_mut().find(|x| x.toplevel == toplevel && !x.closed) else {
             return;
         };
+        let (bw, bh) = win.screen(&s.outputs);
+        let fallback = |size: u32, bound: u32| {
+            if !win.configured && bound > 0 {
+                size.min(bound) as i32
+            } else {
+                size as i32
+            }
+        };
+        let w = if w > 0 { w } else { fallback(win.surf_w, bw) };
+        let h = if h > 0 { h } else { fallback(win.surf_h, bh) };
         let changed = w > 0 && h > 0 && (w as u32 != win.surf_w || h as u32 != win.surf_h);
         if changed {
             win.surf_w = w as u32;
             win.surf_h = h as u32;
-            if win.configured { alloc_buffers(win, ctx); }
             release_snap(win);
+            // The initial configure precedes canvas creation. Only subsequent
+            // resizes invalidate an existing canvas.
+            if !win.configured {
+                return;
+            }
+            alloc_buffers(win, ctx);
             s.pending.push_back(Msg {
                 hwnd: win.hwnd,
                 id: WM_SIZE,
@@ -867,6 +922,11 @@ unsafe extern "C" fn on_xdg_toplevel_configure_bounds(
     _w: i32,
     _h: i32,
 ) {
+    state(|s| {
+        if let Some(win) = s.wins.iter_mut().find(|w| w.toplevel == _toplevel) {
+            win.bounds = (_w.max(0) as u32, _h.max(0) as u32);
+        }
+    });
 }
 
 unsafe extern "C" fn on_xdg_toplevel_wm_capabilities(
@@ -881,7 +941,6 @@ unsafe extern "C" fn on_fractional_preferred_scale(_data: wl::P, frac_obj: wl::P
         return;
     }
     state(|s| {
-        s.frac_scale_120 = scale;
         let ctx = scale_ctx(s);
         for w in s.wins.iter_mut() {
             if w.frac_obj == frac_obj {
@@ -904,8 +963,6 @@ unsafe extern "C" fn on_fractional_preferred_scale(_data: wl::P, frac_obj: wl::P
 #[derive(Clone, Copy)]
 struct ScaleCtx {
     display: wl::P,
-    frac_scale_120: u32,
-    out_scale_120: u32,
     session_scale_120: u32,
     viewporter: wl::P,
     shm: wl::P,
@@ -915,8 +972,6 @@ struct ScaleCtx {
 fn scale_ctx(s: &WState) -> ScaleCtx {
     ScaleCtx {
         display: s.d,
-        frac_scale_120: s.frac_scale_120,
-        out_scale_120: s.out_scale_120,
         session_scale_120: s.session_scale_120,
         viewporter: s.viewporter,
         shm: s.shm,
@@ -954,7 +1009,7 @@ fn set_viewport(w: &Win, bw: i32, bh: i32, sw: i32, sh: i32) {
 /// surface. Leaves `buf_w`/`buf_h` set to the chosen buffer size.
 ///
 /// The scale in 120ths that applies: the window's own fractional-scale report
-/// first, then the last global one, then the output scale, then the session
+/// first, then its preferred integer scale, then the output scale, then the session
 /// DPI seed, then 1x.
 fn apply_scale(w: &mut Win, ctx: ScaleCtx) {
     if w.surf_w == 0 || w.surf_h == 0 {
@@ -962,8 +1017,8 @@ fn apply_scale(w: &mut Win, ctx: ScaleCtx) {
     }
     let s120 = [
         w.preferred_scale_120,
-        ctx.frac_scale_120,
-        ctx.out_scale_120,
+        w.integer_scale,
+        w.output_scale,
         ctx.session_scale_120,
         120,
     ]
@@ -985,7 +1040,13 @@ fn apply_scale(w: &mut Win, ctx: ScaleCtx) {
         let mut args = [wl::WlArgument { i: k }];
         wl::marshal(w.surface, 8, null_mut(), 1, 0, args.as_mut_ptr());
         if !w.viewport_obj.is_null() {
-            set_viewport(w, bw as i32, bh as i32, w.surf_w as i32, w.surf_h as i32);
+            set_viewport(
+                w,
+                w.surf_w as i32,
+                w.surf_h as i32,
+                w.surf_w as i32,
+                w.surf_h as i32,
+            );
         }
     } else {
         // Fractional: keep the buffer scale at 1x and let the viewport do it.
@@ -1540,7 +1601,8 @@ pub(crate) fn create(
     let (sw, sh) = {
         let (w, h) = state(|s| (s.screen_w, s.screen_h));
         if w == 0 || h == 0 {
-            (1920i32, 1080i32)
+            // No output has announced geometry. Defer fitting to configure.
+            (i32::MAX, i32::MAX)
         } else {
             (w as i32, h as i32)
         }
@@ -1550,7 +1612,13 @@ pub(crate) fn create(
         .or_else(|| std::env::var("QT_SCALE_FACTOR").ok())
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.5 && *v <= 3.0)
-        .unwrap_or_else(|| if sw >= 2560 && sh >= 1440 { 1.25 } else { 1.0 });
+        .unwrap_or_else(|| {
+            if sw != i32::MAX && sw >= 2560 && sh >= 1440 {
+                1.25
+            } else {
+                1.0
+            }
+        });
     let (w, h, scale) = if menu {
         let dpi = dpi_x1000
             .map(|v| v as f32 / 1000.0)
@@ -1753,6 +1821,16 @@ pub(crate) fn create(
 pub(crate) fn destroy_window(hwnd: H) {
     state(|s| {
         if let Some(pos) = s.wins.iter().position(|w| w.hwnd == hwnd) {
+            if s.shortcuts.keys.iter().any(|b| b.message.hwnd == hwnd) {
+                s.shortcuts.clear();
+            }
+            if s.ime.focus == hwnd {
+                s.ime.wanted = 0;
+                s.ime.sync();
+                s.ime.focus = 0;
+            }
+            s.ime.commits.retain(|(h, _)| *h != hwnd);
+            s.pending.retain(|msg| msg.hwnd != hwnd);
             let mut w = s.wins.remove(pos);
             destroy_win_assets(s, &mut w);
             if s.focused_hwnd == hwnd {
@@ -1769,6 +1847,9 @@ pub(crate) fn destroy_window(hwnd: H) {
 pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
     let first = state(|s| {
         if let Some(msg) = s.pending.pop_front() {
+            s.dispatch_mods =
+                (matches!(msg.id, 0x100..=0x102) && msg.lp & 16 != 0).then_some(msg.lp);
+            s.translated = false;
             *m = msg;
             true
         } else {
@@ -1783,6 +1864,9 @@ pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
     state(release_snap_timeouts);
     state(|s| {
         if let Some(msg) = s.pending.pop_front() {
+            s.dispatch_mods =
+                (matches!(msg.id, 0x100..=0x102) && msg.lp & 16 != 0).then_some(msg.lp);
+            s.translated = false;
             *m = msg;
             1
         } else {
@@ -1792,15 +1876,22 @@ pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
 }
 
 pub(crate) fn TranslateMessage(_m: &Msg) {
+    state(|s| s.translated = true);
+}
+pub(crate) fn DispatchMessageW(m: &Msg) {
     state(|s| {
-        if let Some(m) = s.text.take() {
-            s.pending.push_back(m)
+        s.dispatch_mods = None;
+        // A control that handled the key skipped TranslateMessage.
+        if m.id == 0x100 && !s.translated {
+            while s
+                .pending
+                .front()
+                .is_some_and(|next| next.id == 0x102 && next.hwnd == m.hwnd)
+            {
+                s.pending.pop_front();
+            }
         }
     })
-}
-
-pub(crate) fn DispatchMessageW(_m: &Msg) {
-    state(|s| s.text = None)
 }
 
 pub(crate) fn GetClientRect(w: H, r: &mut Rect) {
@@ -1814,6 +1905,16 @@ pub(crate) fn GetClientRect(w: H, r: &mut Rect) {
 
 pub(crate) fn GetKeyState(k: i32) -> i16 {
     state(|s| {
+        if let Some(mods) = s.dispatch_mods {
+            let bit = match k {
+                16 => 4,
+                17 => 2,
+                18 => 1,
+                91 | 92 => 8,
+                _ => 0,
+            };
+            return if mods & bit != 0 { -1 } else { 0 };
+        }
         let held = match k {
             16 => s.shift,
             17 => s.ctrl,
@@ -1840,11 +1941,20 @@ pub(crate) fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
         if w.toplevel.is_null() {
             return;
         }
+        let (bw, bh) = w.screen(&s.outputs);
         let (fw, fh) = crate::layout_scaling::fit_gui_window(
             target_w.max(1),
             target_h.max(1),
-            s.screen_w.max(1),
-            s.screen_h.max(1),
+            if bw > 0 {
+                bw
+            } else {
+                target_w.saturating_add(margin.saturating_mul(2))
+            },
+            if bh > 0 {
+                bh
+            } else {
+                target_h.saturating_add(margin.saturating_mul(2))
+            },
             margin,
         );
         let fw = fw.max(1) as i32;
@@ -1884,14 +1994,6 @@ pub(crate) fn window_is_focused(win: H) -> bool {
     })
 }
 
-/// Core Wayland delivers focused input only. No global grabs were installed.
-pub(crate) fn sync_global_hotkeys(
-    _win: H,
-    _strokes: &[disc_library::hotkey_macros::KeyStroke],
-    _enabled: bool,
-) -> usize {
-    0
-}
 
 fn present(win: &mut Win, slot: usize) {
     if !win.configured { return; }
@@ -2053,6 +2155,9 @@ mod wayland_tests {
         });
         // SAFETY: the callback ignores both pointers and uses the live state above.
         unsafe {
+            on_modifiers(null_mut(), null_mut(), 0, 1, 4, 8, 0);
+            state(|s| assert!(s.shift && s.ctrl && s.alt && !s.super_key));
+            on_modifiers(null_mut(), null_mut(), 0, 0, 0, 0, 0);
             on_key(null_mut(), null_mut(), 0, 0, 30, 1);
             on_key(null_mut(), null_mut(), 0, 0, 30, 0);
         }
@@ -2061,11 +2166,11 @@ mod wayland_tests {
             wl::safe_xkb_keymap_unref(s.xkm);
             wl::safe_xkb_context_unref(s.xctx);
             let old = std::mem::replace(s, WState::new());
-            assert_eq!(old.text.unwrap().wp, 'a' as usize);
-            assert_eq!(old.pending.len(), 2);
+            assert_eq!(old.pending[1].wp, 'a' as usize);
+            assert_eq!(old.pending.len(), 3);
             assert_eq!(old.pending[0].wp, 'A' as usize);
-            assert_eq!(old.pending[1].wp, old.pending[0].wp);
-            assert_eq!(old.pending[1].id, 0x101);
+            assert_eq!(old.pending[2].wp, old.pending[0].wp);
+            assert_eq!(old.pending[2].id, 0x101);
         });
     }
 
@@ -2074,6 +2179,7 @@ mod wayland_tests {
         let p = null_mut();
         // SAFETY: these callbacks only use scalar arguments and thread-local state.
         unsafe {
+            state(|s| s.outputs.push(Output::default()));
             on_output_scale(p, p, 2);
             on_output_mode(p, p, 3, 3840, 2160, 60000);
             on_output_geometry(p, p, 0, 0, 600, 340, 0, p.cast(), p.cast(), 0);
