@@ -860,7 +860,7 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     assert_eq!(properties["keyframe_interval"]["minimum"], json!(0));
     assert_eq!(schema["oneOf"][0]["required"],json!(["source","second","output"]));
     assert_eq!(schema["oneOf"][1]["maxProperties"],1);
-    let wrapped=&schema["oneOf"][1]["properties"]["input"]["oneOf"][0];
+    let wrapped=&schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
     assert_eq!(wrapped["additionalProperties"],false);
     assert_eq!(wrapped["properties"]["alignment"],properties["alignment"]);
 

@@ -107,6 +107,7 @@ impl LoadedInput {
     fn video(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
         Self::video_with_precision(path, width, height, fps, false)
     }
+    #[cfg(test)]
     fn video_precise(path: &Path, width: usize, height: usize, fps: (u32, u32)) -> R<Self> {
         Self::video_with_precision(path, width, height, fps, true)
     }

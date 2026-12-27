@@ -230,6 +230,7 @@ fn alloc_precise_buffer(
 
 /// Render one comparison frame for the requested mode under the active R16
 /// memory budget.
+#[cfg(test)]
 fn render_comparison(
     mode: &str,
     first: &Frame,

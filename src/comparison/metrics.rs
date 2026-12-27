@@ -340,6 +340,7 @@ struct RowAccum {
     alpha: bool,
 }
 
+#[cfg(test)]
 fn compare_frames(
     first: &Frame,
     second: &Frame,

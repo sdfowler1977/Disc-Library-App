@@ -3453,8 +3453,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]
