@@ -1206,33 +1206,62 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Use a validated optional override or the standalone binding.
+/// Inspect an optional on-disk declaration for diagnostics. This must not be
+/// called on the startup or operation path: the embedded declaration is the
+/// binding's runtime contract.
 fn load_shipped(
     document_path: &str,
-    embedded_validator: fn() -> Result<Value, BindingError>,
     widget: &str,
     commands: &[&str],
-) -> Result<Value, BindingError> {
-    resolve_widget_document_path(document_path)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| validate_declaration(&text, widget, commands).ok())
-        .map_or_else(embedded_validator, Ok)
+) -> Result<Option<Value>, BindingError> {
+    match resolve_widget_document_path(document_path) {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
+                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
+            })?;
+            validate_declaration(&text, widget, commands).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
-/// Validate the declarations when this widget operation is requested.
-pub fn validate_shipped_declarations() -> Result<(), BindingError> {
+/// Diagnose optional on-disk widget declarations. A missing or stale
+/// declaration can be reported here without disabling unrelated workflows.
+pub fn diagnose_shipped_declarations() -> Result<(), BindingError> {
+    capture_studio_declaration()?;
+    stream_deck_pad_declaration()?;
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,
-        capture_studio_declaration,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
     )?;
     load_shipped(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        stream_deck_pad_declaration,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
     )?;
+    Ok(())
+}
+
+/// A valid local declaration may override the embedded one. Optional
+/// document errors are reported only by the explicit diagnostics command.
+pub fn validate_shipped_declarations() -> Result<(), BindingError> {
+    load_shipped(
+        CAPTURE_STUDIO_DOCUMENT_PATH,
+        CAPTURE_STUDIO_WIDGET,
+        &CAPTURE_STUDIO_COMMANDS,
+    )
+    .ok()
+    .flatten()
+    .map_or_else(capture_studio_declaration, Ok)?;
+    load_shipped(
+        STREAM_DECK_PAD_DOCUMENT_PATH,
+        STREAM_DECK_PAD_WIDGET,
+        &STREAM_DECK_PAD_COMMANDS,
+    )
+    .ok()
+    .flatten()
+    .map_or_else(stream_deck_pad_declaration, Ok)?;
     Ok(())
 }
 
@@ -3282,7 +3311,7 @@ fn run_operation(
     allow_live: bool,
 ) -> Result<Value, String> {
     // The runtime consumes the requested state and commands. Optional design
-    // documents are inspected separately by validate_shipped_declarations.
+    // documents are inspected separately by diagnose_shipped_declarations.
     let (mut studio, mut pad) = states_from_document(input)?;
     studio.sync_live_state(
         live.recording,

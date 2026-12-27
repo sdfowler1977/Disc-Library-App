@@ -940,7 +940,11 @@ fn cli_rejects_missing_corrupt_spoofed_and_unknown_inputs() {
             "preserve_timecode": "yes",
         }),
     );
-    assert!(wrong_type.contains("must be a boolean"));
+    assert!(
+        wrong_type.contains("must be a boolean")
+            || wrong_type.contains("Invalid preserve_timecode"),
+        "expected preserve_timecode type rejection, got: {wrong_type}"
+    );
     let bad_action = intake_cli_fails(
         &data,
         json!({
@@ -948,7 +952,11 @@ fn cli_rejects_missing_corrupt_spoofed_and_unknown_inputs() {
             "source": dv.display().to_string(),
         }),
     );
-    assert!(bad_action.contains("Unknown legacy_intake action"));
+    assert!(
+        bad_action.contains("Unknown legacy_intake action")
+            || bad_action.contains("Invalid action"),
+        "expected unknown action rejection, got: {bad_action}"
+    );
     let no_source = cli_fails(&data, &["--legacy-intake", "{}"]);
     assert!(no_source.contains("requires a source path"));
 }
@@ -3352,7 +3360,7 @@ fn audit_p1_04_bounded_radio_concurrency_and_schedule_admission_cap_e2e() {
                 "stations": stations,
                 "output_dir": par_dir.display().to_string(),
                 "max_bytes": 16_384,
-                "max_seconds": 5
+                "timeout_ms": 5_000
             })
             .to_string(),
         ],
@@ -5024,4 +5032,41 @@ fn parallel_batch_intake_honors_workers_cli_settings_rpc_and_uncapped_yolo() {
     );
     assert_eq!(recovered["sources"], json!(2));
     assert_eq!(recovered["workers"], json!(2));
+    drop(server);
+
+    // 5. Concurrent default Performance batches over live MCP/RPC share the
+    //    process compute coordinator cleanly without deadlocking and preserve
+    //    exact deterministic input ordering and scoped failure isolation.
+    let _ = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "performance" }).to_string(),
+        ],
+    );
+    let perf_server = Server::start(&data);
+    perf_server.handshake();
+    let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let expected_perf_workers = host_cores.min(sources.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let srv = &perf_server;
+            let batch_sources = sources.clone();
+            let barrier = std::sync::Arc::clone(&start_barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                srv.call(
+                    "legacy_intake",
+                    json!({ "action": "probe", "sources": batch_sources, "workers": 0 }),
+                )
+            }));
+        }
+        for handle in handles {
+            let res = handle.join().expect("concurrent RPC batch completes");
+            assert_eq!(res["resource_mode"], json!("performance"));
+            assert_eq!(res["workers"], json!(expected_perf_workers));
+            assert_eq!(res["files"], one_worker["files"]);
+        }
+    });
 }

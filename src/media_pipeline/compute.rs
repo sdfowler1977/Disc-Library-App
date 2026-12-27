@@ -11,8 +11,9 @@
 
 use super::types::{ExecReceipt, MemoryPolicy};
 use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 // True while this thread is executing a pool job's closure. The pool holds a
@@ -204,13 +205,127 @@ struct JobCtx {
     f: &'static (dyn Fn(usize) + Sync),
     next: AtomicUsize,
     tasks: usize,
-    /// When there are no more tasks than threads each thread takes exactly
-    /// one task by id, so a delayed thread can never make a fast one run two
-    /// slices back to back.
+    /// Maximum number of threads (caller `worker_id = 0` plus pool workers
+    /// `1..active_workers`) allowed to execute tasks for this job.
+    active_workers: usize,
+    /// When there are no more tasks than active threads each thread takes
+    /// exactly one task by id, so a delayed thread can never make a fast one
+    /// run two slices back to back.
     static_dispatch: bool,
     /// Captures the first task panic payload so workers unwind cleanly without
     /// leaving `remaining > 0` and deadlocking `wait_done()`.
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+struct BudgetState {
+    active: usize,
+    next_ticket: u64,
+    waiters: VecDeque<u64>,
+}
+
+/// Process-wide CPU worker coordinator shared by `parallel_for`,
+/// `parallel_map`, and `parallel_map_scheduled`.
+///
+/// Default Standard/Performance batches and shared-pool jobs acquire bounded
+/// slots from this coordinator in FIFO order so concurrent batches across the
+/// process cannot oversubscribe the host CPU cores or starve full-core
+/// Performance batches. Explicit user worker overrides reserve their workers
+/// immediately without blocking so caller-requested worker counts are
+/// preserved while still keeping concurrent default batches coordinated around
+/// them. Uncapped YOLO mode bypasses this coordinator completely.
+struct ComputeBudget {
+    capacity: usize,
+    state: Mutex<BudgetState>,
+    cv: Condvar,
+}
+
+struct BudgetGuard {
+    budget: &'static ComputeBudget,
+    slots: usize,
+}
+
+impl BudgetGuard {
+    fn slots(&self) -> usize {
+        self.slots
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        self.budget.release(self.slots);
+    }
+}
+
+impl ComputeBudget {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(BudgetState {
+                active: 0,
+                next_ticket: 0,
+                waiters: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire_bounded(&'static self, desired: usize) -> BudgetGuard {
+        let needed = desired.clamp(1, self.capacity);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiters.is_empty() && state.active.saturating_add(needed) <= self.capacity {
+            state.active += needed;
+            return BudgetGuard {
+                budget: self,
+                slots: needed,
+            };
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.waiters.push_back(ticket);
+        while state.waiters.front().copied() != Some(ticket)
+            || state.active.saturating_add(needed) > self.capacity
+        {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiters.pop_front();
+        state.active += needed;
+        if !state.waiters.is_empty() {
+            self.cv.notify_all();
+        }
+        BudgetGuard {
+            budget: self,
+            slots: needed,
+        }
+    }
+
+    fn reserve_override(&'static self, slots: usize) -> BudgetGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_add(slots);
+        BudgetGuard {
+            budget: self,
+            slots,
+        }
+    }
+
+    fn release(&self, slots: usize) {
+        if slots == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(slots);
+        self.cv.notify_all();
+    }
+}
+
+fn compute_budget() -> &'static ComputeBudget {
+    static BUDGET: OnceLock<ComputeBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        ComputeBudget::new(cores)
+    })
 }
 
 struct FinishGuard<'a>(&'a ThreadPool);
@@ -311,24 +426,21 @@ impl ThreadPool {
         }
     }
 
-    fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
-        if tasks == 0 {
-            return;
-        }
-        if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
-            for index in 0..tasks {
-                f(index);
-            }
-            return;
-        }
-        let _submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let static_dispatch = tasks <= self.workers + 1;
+    fn run_locked<F: Fn(usize) + Sync>(
+        &self,
+        tasks: usize,
+        active_workers: usize,
+        f: F,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let active_workers = active_workers.clamp(1, self.workers + 1);
+        let static_dispatch = tasks <= active_workers;
         let ctx = JobCtx {
             f: unsafe {
                 std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(&f)
             },
             next: AtomicUsize::new(0),
             tasks,
+            active_workers,
             static_dispatch,
             panic: Mutex::new(None),
         };
@@ -362,14 +474,62 @@ impl ThreadPool {
             }
         }
         self.wait_done();
-        let panic_payload = ctx
-            .panic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let panic_payload = ctx.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
+        panic_payload
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
+        if tasks == 0 {
+            return;
+        }
+        if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
+            for index in 0..tasks {
+                f(index);
+            }
+            return;
+        }
+        let desired = tasks.min(self.workers + 1);
+        let budget_guard = compute_budget().acquire_bounded(desired);
+        let active_workers = budget_guard.slots();
+        let panic_payload = if active_workers <= 1 {
+            let _nested = NestedJobGuard::enter();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for index in 0..tasks {
+                    f(index);
+                }
+            }))
+            .err()
+        } else {
+            let submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let payload = self.run_locked(tasks, active_workers, f);
+            drop(submit);
+            payload
+        };
+        drop(budget_guard);
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    /// Submit a job to the shared pool only if it is immediately available,
+    /// without blocking on `submit_lock`. Callers that already coordinated via
+    /// `compute_budget()` (or uncapped YOLO callers) use this to reuse warm
+    /// pool threads when idle and fall back to scoped workers when busy.
+    fn try_run<F: Fn(usize) + Sync>(&self, tasks: usize, active_workers: usize, f: &F) -> bool {
+        if self.workers == 0 || tasks == 0 || active_workers <= 1 {
+            return false;
+        }
+        let submit = match self.submit_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let panic_payload = self.run_locked(tasks, active_workers, |idx| f(idx));
+        drop(submit);
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
+        true
     }
 }
 
@@ -410,17 +570,19 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         let _finish_guard = FinishGuard(&pool);
         let _nested = NestedJobGuard::enter();
         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if ctx.static_dispatch {
-                if worker_id < ctx.tasks {
-                    (ctx.f)(worker_id);
-                }
-            } else {
-                loop {
-                    let index = ctx.next.fetch_add(1, Ordering::Relaxed);
-                    if index >= ctx.tasks {
-                        break;
+            if worker_id < ctx.active_workers {
+                if ctx.static_dispatch {
+                    if worker_id < ctx.tasks {
+                        (ctx.f)(worker_id);
                     }
-                    (ctx.f)(index);
+                } else {
+                    loop {
+                        let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                        if index >= ctx.tasks {
+                            break;
+                        }
+                        (ctx.f)(index);
+                    }
                 }
             }
         }));
@@ -579,78 +741,103 @@ where
     let (results, actual_workers) = if target_workers <= 1 || items.len() <= 1 {
         (items.iter().map(&f).collect(), 1)
     } else {
-        struct Slot<T>(UnsafeCell<Option<T>>);
-        unsafe impl<T: Send> Sync for Slot<T> {}
-        impl<T> Slot<T> {
-            fn new() -> Self {
-                Self(UnsafeCell::new(None))
+        // Coordinate default Standard/Performance batches across the process
+        // via the shared compute budget so concurrent batches and shared-pool
+        // stages never oversubscribe the host CPU cores. Explicit user worker
+        // overrides preserve their requested concurrency while accounting for
+        // their active workers; YOLO mode remains completely uncapped.
+        let (_budget_guard, active_workers) = match (topology.memory.policy, requested_workers) {
+            (MemoryPolicy::Yolo, _) => (None, target_workers),
+            (_, 0) => {
+                let guard = compute_budget().acquire_bounded(target_workers);
+                let slots = guard.slots();
+                (Some(guard), slots)
             }
-            unsafe fn write(&self, value: T) {
-                *self.0.get() = Some(value);
-            }
-            fn into_inner(self) -> Option<T> {
-                self.0.into_inner()
-            }
-        }
-
-        let slots: Vec<Slot<R>> = (0..items.len()).map(|_| Slot::new()).collect();
-        let next = AtomicUsize::new(0);
-        let drain = || {
-            loop {
-                if next.load(Ordering::Relaxed) >= items.len() {
-                    break;
-                }
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= items.len() {
-                    break;
-                }
-                let value = f(&items[idx]);
-                // Safety: `AtomicUsize::fetch_add` hands each `idx < items.len()`
-                // to at most one worker, so every slot is written exclusively once.
-                unsafe {
-                    slots[idx].write(value);
-                }
+            (_, _) => {
+                let guard = compute_budget().reserve_override(target_workers);
+                (Some(guard), target_workers)
             }
         };
 
-        let shared_pool = pool();
-        let pool_capacity = shared_pool.workers + 1;
-        let launched_workers = if target_workers <= pool_capacity {
-            shared_pool.run(target_workers, |_| drain());
-            target_workers
+        if active_workers <= 1 {
+            let _nested = NestedJobGuard::enter();
+            (items.iter().map(&f).collect(), 1)
         } else {
-            let mut spawned = 0usize;
-            std::thread::scope(|scope| {
-                let drain_ref = &drain;
-                let mut handles = Vec::with_capacity(target_workers.saturating_sub(1));
-                for _ in 1..target_workers {
-                    match std::thread::Builder::new()
-                        .name("disc-compute-worker".to_string())
-                        .spawn_scoped(scope, move || {
-                            let _nested = NestedJobGuard::enter();
-                            drain_ref();
-                        }) {
-                        Ok(handle) => handles.push(handle),
-                        Err(_) => break,
-                    }
+            struct Slot<T>(UnsafeCell<Option<T>>);
+            unsafe impl<T: Send> Sync for Slot<T> {}
+            impl<T> Slot<T> {
+                fn new() -> Self {
+                    Self(UnsafeCell::new(None))
                 }
-                spawned = handles.len();
-                let _nested = NestedJobGuard::enter();
-                drain_ref();
-                for handle in handles {
-                    if let Err(payload) = handle.join() {
-                        std::panic::resume_unwind(payload);
-                    }
+                unsafe fn write(&self, value: T) {
+                    *self.0.get() = Some(value);
                 }
-            });
-            spawned + 1
-        };
+                fn into_inner(self) -> Option<T> {
+                    self.0.into_inner()
+                }
+            }
 
-        let out = slots
-            .into_iter()
-            .map(|slot| slot.into_inner().expect("scheduled item result"))
-            .collect();
-        (out, launched_workers)
+            let slots: Vec<Slot<R>> = (0..items.len()).map(|_| Slot::new()).collect();
+            let next = AtomicUsize::new(0);
+            let drain = || {
+                loop {
+                    if next.load(Ordering::Relaxed) >= items.len() {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let value = f(&items[idx]);
+                    // Safety: `AtomicUsize::fetch_add` hands each `idx < items.len()`
+                    // to at most one worker, so every slot is written exclusively once.
+                    unsafe {
+                        slots[idx].write(value);
+                    }
+                }
+            };
+
+            let shared_pool = pool();
+            let pool_capacity = shared_pool.workers + 1;
+            let drain_task = |_| drain();
+            let launched_workers = if active_workers <= pool_capacity
+                && shared_pool.try_run(active_workers, active_workers, &drain_task)
+            {
+                active_workers
+            } else {
+                let mut spawned = 0usize;
+                std::thread::scope(|scope| {
+                    let drain_ref = &drain;
+                    let mut handles = Vec::with_capacity(active_workers.saturating_sub(1));
+                    for _ in 1..active_workers {
+                        match std::thread::Builder::new()
+                            .name("disc-compute-worker".to_string())
+                            .spawn_scoped(scope, move || {
+                                let _nested = NestedJobGuard::enter();
+                                drain_ref();
+                            }) {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => break,
+                        }
+                    }
+                    spawned = handles.len();
+                    let _nested = NestedJobGuard::enter();
+                    drain_ref();
+                    for handle in handles {
+                        if let Err(payload) = handle.join() {
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
+                });
+                spawned + 1
+            };
+
+            let out = slots
+                .into_iter()
+                .map(|slot| slot.into_inner().expect("scheduled item result"))
+                .collect();
+            (out, launched_workers)
+        }
     };
     let receipt = ExecReceipt {
         operation: operation.to_string(),
@@ -795,5 +982,367 @@ mod tests {
             });
         assert_eq!(bounded_receipt.threads, 2);
         assert_eq!(bounded_out, vec![0, 2]);
+    }
+
+    #[test]
+    fn concurrent_default_standard_and_performance_batches_coordinate_without_oversubscription() {
+        use std::sync::Barrier;
+
+        let host_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let items: Vec<usize> = (0..(host_cores * 2).max(4)).collect();
+        let perf_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Performance),
+            accelerators_enabled: true,
+        };
+        let std_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Standard),
+            accelerators_enabled: true,
+        };
+
+        // 1. Three concurrent default Performance full-core batches must never
+        //    oversubscribe host_cores across the process.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(3));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for batch_id in 0..3usize {
+                let topo = perf_topo.clone();
+                let batch_items = items.clone();
+                let in_flight = Arc::clone(&in_flight);
+                let peak_in_flight = Arc::clone(&peak_in_flight);
+                let start_barrier = Arc::clone(&start_barrier);
+                handles.push(scope.spawn(move || {
+                    start_barrier.wait();
+                    let (out, receipt) = parallel_map_scheduled(
+                        &topo,
+                        "concurrent_default_perf",
+                        0,
+                        &batch_items,
+                        |&item| {
+                            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_in_flight.fetch_max(active, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(12));
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            batch_id * 1_000 + item
+                        },
+                    );
+                    assert!(receipt.threads >= 1 && receipt.threads <= host_cores);
+                    let expected: Vec<usize> = batch_items
+                        .iter()
+                        .map(|&item| batch_id * 1_000 + item)
+                        .collect();
+                    assert_eq!(out, expected);
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("concurrent perf batch completes");
+            }
+        });
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        let peak_perf = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak_perf <= host_cores,
+            "concurrent default Performance batches oversubscribed host cores: peak={peak_perf}, host_cores={host_cores}"
+        );
+        if host_cores > 1 {
+            assert!(
+                peak_perf >= 2,
+                "expected multicore execution across concurrent batches, got peak={peak_perf}"
+            );
+        }
+
+        // 2. Mixed concurrent default Standard batch, default Performance batch,
+        //    and shared-pool parallel_for must coordinate without oversubscription.
+        let mixed_in_flight = Arc::new(AtomicUsize::new(0));
+        let mixed_peak = Arc::new(AtomicUsize::new(0));
+        let mixed_barrier = Arc::new(Barrier::new(3));
+        std::thread::scope(|scope| {
+            let b1 = Arc::clone(&mixed_barrier);
+            let f1 = Arc::clone(&mixed_in_flight);
+            let p1 = Arc::clone(&mixed_peak);
+            let t_pool = scope.spawn(move || {
+                b1.wait();
+                parallel_for((host_cores * 2).max(4), |_| {
+                    let active = f1.fetch_add(1, Ordering::SeqCst) + 1;
+                    p1.fetch_max(active, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    f1.fetch_sub(1, Ordering::SeqCst);
+                });
+            });
+
+            let b2 = Arc::clone(&mixed_barrier);
+            let f2 = Arc::clone(&mixed_in_flight);
+            let p2 = Arc::clone(&mixed_peak);
+            let topo_std = std_topo.clone();
+            let items_std = items.clone();
+            let t_std = scope.spawn(move || {
+                b2.wait();
+                let (out, _receipt) = parallel_map_scheduled(
+                    &topo_std,
+                    "concurrent_default_std",
+                    0,
+                    &items_std,
+                    |&item| {
+                        let active = f2.fetch_add(1, Ordering::SeqCst) + 1;
+                        p2.fetch_max(active, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        f2.fetch_sub(1, Ordering::SeqCst);
+                        item + 10
+                    },
+                );
+                let expected: Vec<usize> = items_std.iter().map(|&i| i + 10).collect();
+                assert_eq!(out, expected);
+            });
+
+            let b3 = Arc::clone(&mixed_barrier);
+            let f3 = Arc::clone(&mixed_in_flight);
+            let p3 = Arc::clone(&mixed_peak);
+            let topo_perf = perf_topo.clone();
+            let items_perf = items.clone();
+            let t_perf = scope.spawn(move || {
+                b3.wait();
+                let (out, _receipt) = parallel_map_scheduled(
+                    &topo_perf,
+                    "concurrent_default_perf_mixed",
+                    0,
+                    &items_perf,
+                    |&item| {
+                        let active = f3.fetch_add(1, Ordering::SeqCst) + 1;
+                        p3.fetch_max(active, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        f3.fetch_sub(1, Ordering::SeqCst);
+                        item + 20
+                    },
+                );
+                let expected: Vec<usize> = items_perf.iter().map(|&i| i + 20).collect();
+                assert_eq!(out, expected);
+            });
+
+            t_pool.join().expect("pool job completes");
+            t_std.join().expect("std batch completes");
+            t_perf.join().expect("perf batch completes");
+        });
+        assert_eq!(mixed_in_flight.load(Ordering::SeqCst), 0);
+        let peak_mixed = mixed_peak.load(Ordering::SeqCst);
+        assert!(
+            peak_mixed <= host_cores,
+            "mixed concurrent Standard/Performance/pool batches oversubscribed host cores: peak={peak_mixed}, host_cores={host_cores}"
+        );
+
+        // 3. Nested parallel_map_scheduled and parallel_for inside a default
+        //    Performance batch must run inline without deadlock.
+        let nested_items: Vec<usize> = (0..host_cores.max(2)).collect();
+        let (nested_out, _receipt) = parallel_map_scheduled(
+            &perf_topo,
+            "outer_default_perf",
+            0,
+            &nested_items,
+            |&outer| {
+                let inner_src = [outer, outer + 1, outer + 2];
+                let (inner_vals, inner_receipt) = parallel_map_scheduled(
+                    &perf_topo,
+                    "inner_default_perf",
+                    0,
+                    &inner_src,
+                    |&v| v * 2,
+                );
+                assert_eq!(inner_receipt.threads, 1);
+                let acc = AtomicUsize::new(0);
+                parallel_for(3, |k| {
+                    acc.fetch_add(inner_vals[k], Ordering::Relaxed);
+                });
+                acc.load(Ordering::Relaxed)
+            },
+        );
+        let expected_nested: Vec<usize> = nested_items
+            .iter()
+            .map(|&o| o * 2 + (o + 1) * 2 + (o + 2) * 2)
+            .collect();
+        assert_eq!(nested_out, expected_nested);
+
+        // 4. Panic inside a coordinated default Performance batch must release
+        //    all permits cleanly so subsequent batches still complete.
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = parallel_map_scheduled(&perf_topo, "panic_perf", 0, &items, |&item| {
+                if item == 1 {
+                    panic!("simulated coordinated batch panic");
+                }
+                item
+            });
+        });
+        assert!(panicked.is_err());
+
+        let (recovered, recovered_receipt) =
+            parallel_map_scheduled(&perf_topo, "post_panic_perf", 0, &items, |&item| item + 1);
+        assert!(recovered_receipt.threads >= 1 && recovered_receipt.threads <= host_cores);
+        let expected_recovered: Vec<usize> = items.iter().map(|&i| i + 1).collect();
+        assert_eq!(recovered, expected_recovered);
+
+        // 5. Three concurrent default Standard batches must never oversubscribe
+        //    host_cores across the process.
+        let std_in_flight = Arc::new(AtomicUsize::new(0));
+        let std_peak = Arc::new(AtomicUsize::new(0));
+        let std_start = Arc::new(Barrier::new(3));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for batch_id in 0..3usize {
+                let topo = std_topo.clone();
+                let batch_items = items.clone();
+                let std_in_flight = Arc::clone(&std_in_flight);
+                let std_peak = Arc::clone(&std_peak);
+                let std_start = Arc::clone(&std_start);
+                handles.push(scope.spawn(move || {
+                    std_start.wait();
+                    let (out, receipt) = parallel_map_scheduled(
+                        &topo,
+                        "concurrent_default_std_only",
+                        0,
+                        &batch_items,
+                        |&item| {
+                            let active = std_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            std_peak.fetch_max(active, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(12));
+                            std_in_flight.fetch_sub(1, Ordering::SeqCst);
+                            batch_id * 10_000 + item
+                        },
+                    );
+                    assert!(receipt.threads >= 1 && receipt.threads <= host_cores);
+                    let expected: Vec<usize> = batch_items
+                        .iter()
+                        .map(|&item| batch_id * 10_000 + item)
+                        .collect();
+                    assert_eq!(out, expected);
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("concurrent std batch completes");
+            }
+        });
+        assert_eq!(std_in_flight.load(Ordering::SeqCst), 0);
+        let peak_std = std_peak.load(Ordering::SeqCst);
+        assert!(
+            peak_std <= host_cores,
+            "concurrent default Standard batches oversubscribed host cores: peak={peak_std}, host_cores={host_cores}"
+        );
+
+        // 6. Explicit user worker override in Standard/Performance preserves the
+        //    exact requested worker count (up to cpu_cores) while keeping
+        //    concurrent default batches coordinated around it.
+        let override_items: Vec<usize> = (0..host_cores.max(2)).collect();
+        let override_barrier = Barrier::new(host_cores);
+        let (override_out, override_receipt) = parallel_map_scheduled(
+            &std_topo,
+            "explicit_full_core_override",
+            host_cores,
+            &override_items,
+            |&item| {
+                override_barrier.wait();
+                item * 3
+            },
+        );
+        assert_eq!(override_receipt.threads, host_cores);
+        let expected_override: Vec<usize> = override_items.iter().map(|&i| i * 3).collect();
+        assert_eq!(override_out, expected_override);
+
+        // An explicit full-core override running concurrently with a default
+        // Performance batch keeps the default batch coordinated instead of
+        // piling extra default workers on top of the active override.
+        let ov_in_flight = Arc::new(AtomicUsize::new(0));
+        let ov_peak = Arc::new(AtomicUsize::new(0));
+        let ov_ready = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let f1 = Arc::clone(&ov_in_flight);
+            let p1 = Arc::clone(&ov_peak);
+            let ready1 = Arc::clone(&ov_ready);
+            let topo_ov = std_topo.clone();
+            let items_ov = items.clone();
+            let t_override = scope.spawn(move || {
+                let first_notified = std::sync::atomic::AtomicBool::new(false);
+                let (out, receipt) = parallel_map_scheduled(
+                    &topo_ov,
+                    "explicit_override_with_default_peer",
+                    host_cores,
+                    &items_ov,
+                    |&item| {
+                        let active = f1.fetch_add(1, Ordering::SeqCst) + 1;
+                        p1.fetch_max(active, Ordering::SeqCst);
+                        if !first_notified.swap(true, Ordering::SeqCst) {
+                            ready1.wait();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        f1.fetch_sub(1, Ordering::SeqCst);
+                        item + 50
+                    },
+                );
+                assert_eq!(receipt.threads, host_cores);
+                assert_eq!(out, items_ov.iter().map(|&i| i + 50).collect::<Vec<_>>());
+            });
+
+            let f2 = Arc::clone(&ov_in_flight);
+            let p2 = Arc::clone(&ov_peak);
+            let ready2 = Arc::clone(&ov_ready);
+            let topo_def = perf_topo.clone();
+            let items_def = items.clone();
+            let t_default = scope.spawn(move || {
+                ready2.wait();
+                let (out, receipt) = parallel_map_scheduled(
+                    &topo_def,
+                    "default_perf_peer_of_override",
+                    0,
+                    &items_def,
+                    |&item| {
+                        let active = f2.fetch_add(1, Ordering::SeqCst) + 1;
+                        p2.fetch_max(active, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        f2.fetch_sub(1, Ordering::SeqCst);
+                        item + 60
+                    },
+                );
+                assert_eq!(receipt.threads, host_cores);
+                assert_eq!(out, items_def.iter().map(|&i| i + 60).collect::<Vec<_>>());
+            });
+
+            t_override.join().expect("override batch completes");
+            t_default.join().expect("default peer completes");
+        });
+        assert_eq!(ov_in_flight.load(Ordering::SeqCst), 0);
+        let peak_ov = ov_peak.load(Ordering::SeqCst);
+        assert!(
+            peak_ov <= host_cores,
+            "default batch oversubscribed on top of explicit override: peak={peak_ov}, host_cores={host_cores}"
+        );
+
+        // 7. Uncapped YOLO mode runs above host_cores without being throttled by
+        //    the Standard/Performance compute budget.
+        let yolo_workers = host_cores.saturating_add(4).max(6);
+        let yolo_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Yolo),
+            accelerators_enabled: true,
+        };
+        let yolo_items: Vec<usize> = (0..yolo_workers).collect();
+        let yolo_barrier = Barrier::new(yolo_workers);
+        let (yolo_out, yolo_receipt) = parallel_map_scheduled(
+            &yolo_topo,
+            "uncapped_yolo_batch",
+            yolo_workers,
+            &yolo_items,
+            |&item| {
+                yolo_barrier.wait();
+                item + 100
+            },
+        );
+        assert_eq!(yolo_receipt.threads, yolo_workers);
+        let expected_yolo: Vec<usize> = yolo_items.iter().map(|&i| i + 100).collect();
+        assert_eq!(yolo_out, expected_yolo);
     }
 }

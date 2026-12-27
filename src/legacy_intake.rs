@@ -13090,4 +13090,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn concurrent_default_standard_and_performance_batch_intake_coordinates_real_material() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+        let dir = scratch("concurrent-batch");
+        let dv = put(&dir, "clip_a.dv", &build_dv(false, 2, Some((1, 2, 3, 4, false))));
+        let avi = put(&dir, "clip_b.avi", &build_avi(true, true, 30, 1));
+        let bink = put(
+            &dir,
+            "clip_c.bik",
+            &build_bink(false, &[], &[(true, vec![], vec![9; 10])]),
+        );
+        let corrupt = put(&dir, "spoofed.dv", &build_avi(false, true, 25, 1));
+        let missing = dir.join("missing.dv");
+
+        let host_cores = crate::memory_budget::host_cpu_cores();
+        let batch_len = (host_cores * 2).max(6);
+        let mut sources = Vec::with_capacity(batch_len);
+        for idx in 0..batch_len {
+            match idx % 5 {
+                0 => sources.push(dv.display().to_string()),
+                1 => sources.push(missing.display().to_string()),
+                2 => sources.push(avi.display().to_string()),
+                3 => sources.push(corrupt.display().to_string()),
+                _ => sources.push(bink.display().to_string()),
+            }
+        }
+
+        let baseline = operation(&json!({
+            "action": "inspect",
+            "sources": sources,
+            "workers": 1,
+        }))
+        .expect("serial baseline batch");
+
+        for (mode, expected_workers) in [
+            (
+                crate::memory_budget::ResourceMode::Performance,
+                host_cores.min(batch_len),
+            ),
+            (
+                crate::memory_budget::ResourceMode::Standard,
+                if host_cores <= 1 {
+                    1
+                } else {
+                    (host_cores / 2).max(2).min(host_cores).min(batch_len)
+                },
+            ),
+        ] {
+            crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig::new(mode));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..3 {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let batch_sources = sources.clone();
+                    handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        operation(&json!({
+                            "action": "inspect",
+                            "sources": batch_sources,
+                            "workers": 0,
+                        }))
+                        .expect("concurrent batch succeeds")
+                    }));
+                }
+                for handle in handles {
+                    let result = handle.join().expect("concurrent batch thread joins");
+                    assert_eq!(result["sources"], batch_len);
+                    assert_eq!(result["resource_mode"], mode.key());
+                    assert_eq!(result["workers"], expected_workers);
+                    assert_eq!(result["files"], baseline["files"]);
+                }
+            });
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

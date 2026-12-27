@@ -67,6 +67,7 @@ mod codec_widgets;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
+mod operation_contract;
 mod streaming_backend;
 mod disc;
 mod bdmv_reader;
