@@ -11978,6 +11978,11 @@ mod operation_tests {
                 // hides and omits it so lossless stream copy never fails on stale fields.
                 app.action("op:choice:video_codec:h264").unwrap();
             }
+            if action == "remux" {
+                // Verify large audio_resync_ms (> 600,000 ms) works end-to-end through the GUI.
+                app.action("op:field:audio_resync_ms").unwrap();
+                app.input("900000");
+            }
             let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
             assert!(request.get("sources").is_none());
             if action == "remux" {
@@ -11985,12 +11990,16 @@ mod operation_tests {
                     request.get("video_codec").is_none(),
                     "remux payload must omit convert-only transcode fields: {request}"
                 );
+                assert_eq!(request["audio_resync_ms"], 900_000);
             }
             assert_eq!(request["action"], action);
             execute(&mut app, &mut canvas);
             assert!(target.exists(), "{}", app.operation.result);
             let answer = app.operation.last_response.as_ref().unwrap();
             assert_eq!(answer["action"], action);
+            if action == "remux" {
+                assert_eq!(answer["audio_resync_ms"], 900_000);
+            }
             let lines = format_legacy_intake_lines(answer);
             assert!(lines.iter().any(|s| s.contains(if action == "demux" { "Demux" } else { "Output" })));
         }

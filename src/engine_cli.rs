@@ -6426,7 +6426,10 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
-        "legacy_intake" => crate::legacy_intake::operation(&x),
+        "legacy_intake" => {
+            sync_memory_budget_settings()?;
+            crate::legacy_intake::operation(&x)
+        }
         "radio_podcast" => crate::radio_podcast::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {

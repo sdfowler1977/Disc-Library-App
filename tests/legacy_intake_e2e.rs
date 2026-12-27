@@ -25,24 +25,37 @@ const AUDIO_PAYLOAD: &[u8] = &[
     0x37, 0x47, 0x18, 0x28, 0x38, 0x48, 0x19, 0x29, 0x39, 0x49,
 ];
 
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    created: bool,
+}
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir()
-            .join(format!("intake-{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("the scratch folder is created");
-        Scratch(path)
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..1024 {
+            let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+            let path = root.join(format!("intake-{label}-{pid}-{nanos}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Scratch { path, created: true },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("the scratch folder is created at {}: {err}", path.display()),
+            }
+        }
+        panic!("could not allocate a unique scratch directory for {label}");
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     fn data(&self) -> PathBuf {
-        let data = self.0.join("data");
+        let data = self.path.join("data");
         fs::create_dir_all(&data).expect("the data folder is created");
         data
     }
@@ -50,7 +63,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.created {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -4613,4 +4628,266 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
             || bad_set.to_ascii_lowercase().contains("zero"),
         "unexpected error for zero fallback_fps: {bad_set}"
     );
+}
+
+#[test]
+fn uncapped_intake_limits_preserve_valid_media_across_cli_rpc_and_yolo_policy() {
+    let scratch = Scratch::new("uncapped-intake");
+    let data = scratch.data();
+
+    // 1. FLV with >1,024 metadata entries + nested 0x0A strict array (>4,096 items) +
+    //    nested 0x08 ECMA array (>4,096 items) parses completely via CLI and served MCP/RPC.
+    let mut amf = Vec::new();
+    amf.push(0x02);
+    amf.extend_from_slice(&10u16.to_be_bytes());
+    amf.extend_from_slice(b"onMetaData");
+    amf.push(0x08);
+    amf.extend_from_slice(&1_250u32.to_be_bytes());
+    let write_key = |buf: &mut Vec<u8>, k: &str| {
+        buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        buf.extend_from_slice(k.as_bytes());
+    };
+    write_key(&mut amf, "keyframes");
+    amf.push(0x03);
+    write_key(&mut amf, "times");
+    amf.push(0x0A);
+    amf.extend_from_slice(&4_500u32.to_be_bytes());
+    for i in 0..4_500u32 {
+        amf.push(0x00);
+        amf.extend_from_slice(&f64::from(i).to_be_bytes());
+    }
+    write_key(&mut amf, "nested_map");
+    amf.push(0x08);
+    amf.extend_from_slice(&4_200u32.to_be_bytes());
+    for i in 0..4_200u32 {
+        let k = format!("k{i}");
+        write_key(&mut amf, &k);
+        amf.push(0x00);
+        amf.extend_from_slice(&f64::from(i).to_be_bytes());
+    }
+    amf.extend_from_slice(&[0x00, 0x00, 0x09]); // end nested_map
+    amf.extend_from_slice(&[0x00, 0x00, 0x09]); // end keyframes
+    for i in 0..1_100u32 {
+        let k = format!("prop_{i}");
+        write_key(&mut amf, &k);
+        amf.push(0x01);
+        amf.push(1);
+    }
+    for (k, v) in [
+        ("duration", 1234.5f64),
+        ("width", 1920.0),
+        ("height", 1080.0),
+        ("framerate", 25.0),
+    ] {
+        write_key(&mut amf, k);
+        amf.push(0x00);
+        amf.extend_from_slice(&v.to_be_bytes());
+    }
+    amf.extend_from_slice(&[0x00, 0x00, 0x09]);
+
+    let avcc = disc_library::media_pipeline::h264::RealH264Encoder::new(64, 64, 25, 800)
+        .avcc_record();
+    let mut avc_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    avc_seq.extend_from_slice(&avcc);
+
+    let big_meta_flv = scratch.path().join("big_meta.flv");
+    let mut flv_bytes = flv_header();
+    flv_bytes.extend_from_slice(&flv_tag(18, 0, &amf));
+    flv_bytes.extend_from_slice(&flv_tag(9, 0, &avc_seq));
+    flv_bytes.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x11, 0x90])); // AAC 48 kHz stereo
+    flv_bytes.extend_from_slice(&flv_tag(
+        9,
+        0,
+        &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88],
+    ));
+    flv_bytes.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
+    fs::write(&big_meta_flv, &flv_bytes).unwrap();
+
+    let cli_probe = intake_cli(
+        &data,
+        json!({ "action": "probe", "source": big_meta_flv.display().to_string() }),
+    );
+    assert_eq!(cli_probe["duration_ms"], json!(1_234_500));
+    assert_eq!(cli_probe["video"]["fps"], json!("25000/1000"));
+
+    // 2. audio_resync_ms beyond +-600,000 ms (+900,000 ms and -900,000 ms) works across
+    //    CLI, MCP tool schema, and served RPC, writing exact 64-bit ISO-BMFF elst ticks.
+    let resync_pos_mp4 = scratch.path().join("resync_pos_900s.mp4");
+    let resync_pos = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": big_meta_flv.display().to_string(),
+            "output": resync_pos_mp4.display().to_string(),
+            "audio_resync_ms": 900_000,
+        }),
+    );
+    assert_eq!(resync_pos["audio_resync_ms"], json!(900_000));
+    let pos_bytes = fs::read(&resync_pos_mp4).unwrap();
+    let pos_elsts = find_iso_boxes(&pos_bytes, b"elst");
+    assert!(
+        pos_elsts.iter().any(|elst| {
+            // v1 elst: version/flags(4) + entry_count(4) + segment_duration(8) + media_time(8)
+            elst.len() >= 24
+                && u64::from_be_bytes([
+                    elst[8], elst[9], elst[10], elst[11], elst[12], elst[13], elst[14], elst[15],
+                ]) == 81_000_000
+        }),
+        "MP4 elst must record exact 81,000,000 movie ticks (900,000 ms * 90 kHz)"
+    );
+
+    let server = Server::start(&data);
+    let tools = server.handshake();
+    let intake_tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == json!("legacy_intake"))
+        .expect("legacy_intake tool listed");
+    let resync_schema = &intake_tool["inputSchema"]["properties"]["audio_resync_ms"];
+    assert_eq!(resync_schema["type"], json!("integer"));
+    assert!(
+        resync_schema.get("minimum").is_none() && resync_schema.get("maximum").is_none(),
+        "MCP schema for audio_resync_ms must not impose a +-600,000 ms cap: {resync_schema}"
+    );
+    let rpc_probe = server.call(
+        "legacy_intake",
+        json!({ "action": "probe", "source": big_meta_flv.display().to_string() }),
+    );
+    assert_eq!(rpc_probe["duration_ms"], json!(1_234_500));
+
+    let resync_neg_mp4 = scratch.path().join("resync_neg_900s.mp4");
+    let rpc_resync = server.call(
+        "legacy_intake",
+        json!({
+            "action": "remux",
+            "source": big_meta_flv.display().to_string(),
+            "output": resync_neg_mp4.display().to_string(),
+            "audio_resync_ms": -900_000,
+        }),
+    );
+    assert_eq!(rpc_resync["audio_resync_ms"], json!(-900_000));
+    drop(server);
+
+    // 3. VFR FLV with a 650-second gap (> 600 s old clamp) conformed to CFR at 1/10 fps
+    //    must preserve the full 650-second span (66 frames), NOT clamp to 600 s (61 frames).
+    let mut enc = disc_library::media_pipeline::h264::RealH264Encoder::new(64, 64, 1, 400);
+    let topo = disc_library::media_pipeline::active_topology(false);
+    let y = vec![128u8; 64 * 64];
+    let uv = vec![128u8; 32 * 32];
+    let (f0, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, 0, true);
+    let (f1, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, 650_000_000, true);
+    let mut vfr_flv = flv_header();
+    let mut seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq.extend_from_slice(&enc.avcc_record());
+    vfr_flv.extend_from_slice(&flv_tag(9, 0, &seq));
+    let mut pkt0 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    pkt0.extend_from_slice(&f0.avcc_sample);
+    vfr_flv.extend_from_slice(&flv_tag(9, 0, &pkt0));
+    let mut pkt1 = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+    pkt1.extend_from_slice(&f1.avcc_sample);
+    vfr_flv.extend_from_slice(&flv_tag(9, 650_000, &pkt1));
+    let vfr_path = scratch.path().join("gap_650s.flv");
+    fs::write(&vfr_path, &vfr_flv).unwrap();
+
+    let cfr_out = scratch.path().join("gap_650s_cfr.mp4");
+    let cfr_res = intake_cli(
+        &data,
+        json!({
+            "action": "convert",
+            "source": vfr_path.display().to_string(),
+            "output": cfr_out.display().to_string(),
+            "video_codec": "h264",
+            "cfr": true,
+            "target_fps": "1/10",
+        }),
+    );
+    assert_eq!(cfr_res["cfr"], json!(true));
+    assert_eq!(cfr_res["cfr_applied"], json!(true));
+    assert_eq!(
+        cfr_res["frames_out"],
+        json!(66),
+        "650 s VFR gap at 1/10 fps must emit 66 CFR frames (never clamped at 600 s)"
+    );
+
+    // 4. Multi-page AVI index (> 64 KiB): O(1) probe succeeds under a tight Standard
+    //    memory budget, demux refuses truthfully under the tight budget, and YOLO mode
+    //    demuxes all frames cleanly without truncation.
+    let avi_frames = 5_000u32;
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+    let mut avih = Vec::new();
+    avih.extend_from_slice(&40_000u32.to_le_bytes());
+    avih.extend_from_slice(&[0u8; 12]);
+    avih.extend_from_slice(&avi_frames.to_le_bytes());
+    avih.extend_from_slice(&[0u8; 12]);
+    avih.extend_from_slice(&320u32.to_le_bytes());
+    avih.extend_from_slice(&240u32.to_le_bytes());
+    avih.extend_from_slice(&[0u8; 16]);
+    let mut strh = b"vids".to_vec();
+    strh.extend_from_slice(b"MJPG");
+    strh.extend_from_slice(&[0u8; 12]);
+    strh.extend_from_slice(&1u32.to_le_bytes());
+    strh.extend_from_slice(&25u32.to_le_bytes());
+    strh.extend_from_slice(&[0u8; 28]);
+    let mut strf = Vec::new();
+    strf.extend_from_slice(&40u32.to_le_bytes());
+    strf.extend_from_slice(&320u32.to_le_bytes());
+    strf.extend_from_slice(&240u32.to_le_bytes());
+    strf.extend_from_slice(&1u16.to_le_bytes());
+    strf.extend_from_slice(&24u16.to_le_bytes());
+    strf.extend_from_slice(b"MJPG");
+    strf.extend_from_slice(&[0u8; 20]);
+    let mut hdrl = Vec::new();
+    hdrl.extend_from_slice(&riff_chunk(b"avih", &avih));
+    let mut strl = Vec::new();
+    strl.extend_from_slice(&riff_chunk(b"strh", &strh));
+    strl.extend_from_slice(&riff_chunk(b"strf", &strf));
+    hdrl.extend_from_slice(&riff_list(b"strl", &strl));
+    let mut movi = Vec::new();
+    let mut idx1 = Vec::new();
+    let mut off = 4u32;
+    for _ in 0..avi_frames {
+        let c = riff_chunk(b"00dc", &jpeg);
+        idx1.extend_from_slice(&riff_index_entry(b"00dc", true, off, jpeg.len() as u32));
+        movi.extend_from_slice(&c);
+        off += c.len() as u32;
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&riff_list(b"hdrl", &hdrl));
+    body.extend_from_slice(&riff_list(b"movi", &movi));
+    body.extend_from_slice(&riff_chunk(b"idx1", &idx1));
+    let mut avi_bytes = b"RIFF".to_vec();
+    avi_bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    avi_bytes.extend_from_slice(b"AVI ");
+    avi_bytes.extend_from_slice(&body);
+    let large_avi = scratch.path().join("indexed_5000.avi");
+    fs::write(&large_avi, &avi_bytes).unwrap();
+
+    let _ = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 16_384 }).to_string(),
+        ],
+    );
+    let tight_err = intake_cli_fails(
+        &data,
+        json!({ "action": "probe", "source": large_avi.display().to_string() }),
+    );
+    assert!(
+        tight_err.contains("AVI frame index") || tight_err.contains("ceiling"),
+        "tight Standard budget must refuse cleanly when demuxing 5,000-entry index: {tight_err}"
+    );
+    let _ = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "yolo" }).to_string(),
+        ],
+    );
+    let yolo_probe = intake_cli(
+        &data,
+        json!({ "action": "probe", "source": large_avi.display().to_string() }),
+    );
+    assert_eq!(yolo_probe["video_packets"], json!(5_000));
 }

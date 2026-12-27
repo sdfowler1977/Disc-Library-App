@@ -1070,11 +1070,16 @@ impl FlvWalker {
 
     /// Read the body of a tag into a buffer, leaving the pass where it was.
     fn read_body(&mut self, tag: &FlvTag, buffer: &mut Vec<u8>) -> R<()> {
+        let len = usize::try_from(tag.size)
+            .map_err(|_| format!("FLV tag size {} exceeds addressable memory", tag.size))?;
         self.file
             .seek(SeekFrom::Start(tag.offset))
             .map_err(|e| format!("Cannot read the file: {e}"))?;
         buffer.clear();
-        buffer.resize(tag.size as usize, 0);
+        buffer
+            .try_reserve(len)
+            .map_err(|e| format!("Cannot allocate FLV tag buffer ({len} bytes): {e}"))?;
+        buffer.resize(len, 0);
         let filled = read_partial(&mut self.file, buffer)?;
         if filled < buffer.len() {
             return Err("The Flash file ends inside a tag".into());
@@ -1091,7 +1096,8 @@ impl FlvWalker {
 /// Accepts both standard AMF0 script tags starting with the `0x02` String
 /// type marker before `"onMetaData"` and bare string-prefixed script tags,
 /// and supports both `0x08` ECMA Array (including count=0 arrays terminated
-/// by `0x00 0x00 0x09`) and `0x03` AMF0 Object payloads.
+/// by `0x00 0x00 0x09`) and `0x03` AMF0 Object payloads without arbitrary
+/// property-count truncation.
 fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
     let mut reader = AmfReader::new(body);
     if body.first() == Some(&0x02) {
@@ -1102,23 +1108,15 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
         return None;
     }
     let kind = reader.u8()?;
-    let limit = match kind {
+    match kind {
         0x08 => {
-            let declared = reader.u32()?;
-            if declared == 0 {
-                1024
-            } else {
-                declared.min(1024)
-            }
+            let _declared = reader.u32()?;
         }
-        0x03 => 1024,
+        0x03 => {}
         _ => return None,
-    };
+    }
     let mut meta = FlvMetadata::default();
-    for _ in 0..limit {
-        if reader.at >= reader.data.len() {
-            break;
-        }
+    while reader.at < reader.data.len() {
         let Some(key) = reader.string() else {
             break;
         };
@@ -1130,13 +1128,17 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
         };
         match val {
             AmfScalar::Number(number) => match key.as_str() {
-                "duration" if number >= 0.0 => {
+                "duration" if number.is_finite() && number >= 0.0 => {
                     meta.duration_ms = Some((number * 1000.0).round() as u64)
                 }
-                "width" if number > 0.0 => meta.width = Some(number as u32),
-                "height" if number > 0.0 => meta.height = Some(number as u32),
-                "framerate" | "frame rate" | "frm rate" if (1.0..=240.0).contains(&number) => {
-                    meta.fps = Some(((number * 1000.0).round() as u32, 1000))
+                "width" if number.is_finite() && number > 0.0 => meta.width = Some(number as u32),
+                "height" if number.is_finite() && number > 0.0 => meta.height = Some(number as u32),
+                "framerate" | "frame rate" | "frm rate"
+                    if number.is_finite()
+                        && number > 0.0
+                        && number <= f64::from(u32::MAX / 1000) =>
+                {
+                    meta.fps = Some(((number * 1000.0).round().max(1.0) as u32, 1000))
                 }
                 _ => {}
             },
@@ -1433,58 +1435,137 @@ impl<'a> AmfReader<'a> {
         Some(())
     }
 
-    /// Read one value and walk past whatever it holds.
+    fn skip_string(&mut self) -> Option<usize> {
+        let length = self.u16()? as usize;
+        self.skip(length)?;
+        Some(length)
+    }
+
+    /// Read one value and walk past whatever it holds iteratively (no
+    /// arbitrary nesting or element-count truncation and no call-stack risk).
     fn value(&mut self) -> Option<AmfScalar> {
-        match self.u8()? {
-            0x00 => Some(AmfScalar::Number(self.f64()?)),
+        enum AmfContainer {
+            /// AMF0 Object (`0x03`), Typed Object (`0x10`), or ECMA Array (`0x08`),
+            /// all terminated by the `0x00 0x00 0x09` object-end marker.
+            Keyed,
+            /// AMF0 Strict Array (`0x0A`) carrying an exact element count.
+            StrictArray(u32),
+        }
+
+        let marker = self.u8()?;
+        let mut stack: Vec<AmfContainer> = Vec::new();
+        let top_result = match marker {
+            0x00 => return Some(AmfScalar::Number(self.f64()?)),
             0x01 => {
                 self.u8()?;
-                Some(AmfScalar::Other)
+                return Some(AmfScalar::Other);
             }
             0x02 => {
-                self.string()?;
-                Some(AmfScalar::Text)
+                self.skip_string()?;
+                return Some(AmfScalar::Text);
             }
             0x03 => {
-                // An object: properties until the empty key and the end marker.
-                loop {
-                    let key = self.string()?;
-                    if key.is_empty() && self.data.get(self.at) == Some(&0x09) {
-                        self.at += 1;
-                        break;
-                    }
-                    self.value()?;
-                }
-                Some(AmfScalar::Other)
+                stack.push(AmfContainer::Keyed);
+                AmfScalar::Other
             }
-            0x05 | 0x06 => Some(AmfScalar::Other),
+            0x05 | 0x06 => return Some(AmfScalar::Other),
+            0x07 => {
+                self.u16()?;
+                return Some(AmfScalar::Other);
+            }
             0x08 => {
-                let count = self.u32()?;
-                for _ in 0..count.min(4096) {
-                    let _ = self.string()?;
-                    self.value()?;
-                }
-                Some(AmfScalar::Other)
+                let _declared = self.u32()?;
+                stack.push(AmfContainer::Keyed);
+                AmfScalar::Other
             }
             0x0A => {
                 let count = self.u32()?;
-                for _ in 0..count.min(4096) {
-                    self.value()?;
+                if count == 0 {
+                    return Some(AmfScalar::Other);
                 }
-                Some(AmfScalar::Other)
+                stack.push(AmfContainer::StrictArray(count));
+                AmfScalar::Other
             }
             0x0B => {
                 self.f64()?;
                 self.u16()?;
-                Some(AmfScalar::Other)
+                return Some(AmfScalar::Other);
             }
-            0x0C => {
+            0x0C | 0x0F => {
                 let length = self.u32()? as usize;
                 self.skip(length)?;
-                Some(AmfScalar::Other)
+                return Some(AmfScalar::Other);
             }
-            _ => None,
+            0x10 => {
+                self.skip_string()?;
+                stack.push(AmfContainer::Keyed);
+                AmfScalar::Other
+            }
+            _ => return None,
+        };
+
+        while let Some(frame) = stack.last_mut() {
+            match frame {
+                AmfContainer::Keyed => {
+                    let key_len = self.skip_string()?;
+                    if key_len == 0 && self.data.get(self.at) == Some(&0x09) {
+                        self.at += 1;
+                        stack.pop();
+                        continue;
+                    }
+                }
+                AmfContainer::StrictArray(remaining) => {
+                    if *remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    *remaining -= 1;
+                }
+            }
+
+            match self.u8()? {
+                0x00 => {
+                    self.f64()?;
+                }
+                0x01 => {
+                    self.u8()?;
+                }
+                0x02 => {
+                    self.skip_string()?;
+                }
+                0x03 => {
+                    stack.push(AmfContainer::Keyed);
+                }
+                0x05 | 0x06 => {}
+                0x07 => {
+                    self.u16()?;
+                }
+                0x08 => {
+                    let _declared = self.u32()?;
+                    stack.push(AmfContainer::Keyed);
+                }
+                0x0A => {
+                    let count = self.u32()?;
+                    if count > 0 {
+                        stack.push(AmfContainer::StrictArray(count));
+                    }
+                }
+                0x0B => {
+                    self.f64()?;
+                    self.u16()?;
+                }
+                0x0C | 0x0F => {
+                    let length = self.u32()? as usize;
+                    self.skip(length)?;
+                }
+                0x10 => {
+                    self.skip_string()?;
+                    stack.push(AmfContainer::Keyed);
+                }
+                _ => return None,
+            }
         }
+        Some(top_result)
     }
 }
 
@@ -1549,8 +1630,7 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
                         }
                     }
                 }
-                if is_sequence_header && codec_id == 7 && track.width == 0 && tag.size <= 1_048_576
-                {
+                if is_sequence_header && codec_id == 7 && track.width == 0 {
                     budget.reserve(tag.size, "FLV AVC sequence header")?;
                     let r = walker.read_body(&tag, &mut body);
                     budget.release(tag.size);
@@ -1597,7 +1677,7 @@ fn probe_flv(path: &Path, size: u64) -> R<LegacySurvey> {
                     }
                 }
             }
-            18 if tag.size <= 4 * 1024 * 1024 => {
+            18 => {
                 budget.reserve(tag.size, "FLV script metadata tag")?;
                 let r = walker.read_body(&tag, &mut body);
                 budget.release(tag.size);
@@ -1764,8 +1844,8 @@ struct AviStream {
 
 /// One entry of an interleaved file index as a walk of the file reads it.
 struct AviIndexEntry {
-    /// The label the entry names a stream by.
-    ckid: String,
+    /// The 4-byte chunk identifier naming the stream.
+    ckid: [u8; 4],
     /// True when the entry flags a key frame.
     keyframe: bool,
     /// Where the packet begins in the file.
@@ -1784,6 +1864,7 @@ struct AviScan {
     movi_start: Option<u64>,
     movi_end: Option<u64>,
     streams: Vec<AviStream>,
+    index_entries: u64,
     index: Vec<AviIndexEntry>,
 }
 
@@ -1808,8 +1889,19 @@ fn avi_audio_codec(tag: u16) -> LegacyCodec {
     }
 }
 
+/// Walk one pass of an interleaved file and collect headers and index counts
+/// without materializing the full index in RAM.
+fn scan_avi_headers(path: &Path) -> R<AviScan> {
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    scan_avi_inner(path, false, &mut budget)
+}
+
 /// Walk one pass of an interleaved file and collect what it states.
-fn scan_avi(path: &Path) -> R<AviScan> {
+fn scan_avi_inner(
+    path: &Path,
+    load_index: bool,
+    budget: &mut IntakeBudgetTracker,
+) -> R<AviScan> {
     let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
     let size = metadata(path)
         .map_err(|e| format!("Cannot read the file: {e}"))?
@@ -1820,12 +1912,19 @@ fn scan_avi(path: &Path) -> R<AviScan> {
         return Err("The interleaved file has no header".into());
     }
     let mut scan = AviScan::default();
-    walk_avi(&mut file, 12, size, &mut scan)?;
+    walk_avi(&mut file, 12, size, &mut scan, load_index, budget)?;
     Ok(scan)
 }
 
 /// Walk the chunks of one list of an interleaved file.
-fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> {
+fn walk_avi(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    scan: &mut AviScan,
+    load_index: bool,
+    budget: &mut IntakeBudgetTracker,
+) -> R<()> {
     let mut at = start;
     while at + 8 <= end {
         file.seek(SeekFrom::Start(at))
@@ -1850,18 +1949,22 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
             let filled = read_partial(file, &mut list_type)?;
             if filled == list_type.len() {
                 match &list_type {
-                    b"hdrl" | b"strl" => walk_avi(file, body + 4, chunk_end, scan)?,
+                    b"hdrl" | b"strl" => {
+                        walk_avi(file, body + 4, chunk_end, scan, load_index, budget)?
+                    }
                     b"movi" => {
                         scan.movi_start = Some(body);
                         scan.movi_end = Some(chunk_end);
                     }
-                    b"idx1" => read_avi_index(file, body + 4, chunk_end, scan)?,
+                    b"idx1" => {
+                        read_avi_index(file, body + 4, chunk_end, scan, load_index, budget)?
+                    }
 
                     _ => {}
                 }
             }
         } else if kind == b"idx1" {
-            read_avi_index(file, body, chunk_end, scan)?;
+            read_avi_index(file, body, chunk_end, scan, load_index, budget)?;
         } else if kind == b"avih" && chunk_end >= body + 40 {
             let mut buffer = [0u8; 40];
             file.seek(SeekFrom::Start(body))
@@ -1913,18 +2016,39 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
     Ok(())
 }
 
-/// Read the entries of an interleaved file index in bounded 64 KiB pages.
-fn read_avi_index(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> {
+/// Read the entries of an interleaved file index in streaming 64 KiB pages,
+/// governed by the active R16 resource policy (uncapped in YOLO mode) without
+/// silently truncating valid index entries.
+fn read_avi_index(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    scan: &mut AviScan,
+    load_index: bool,
+    budget: &mut IntakeBudgetTracker,
+) -> R<()> {
     if end < start {
         return Ok(());
     }
-    let count = ((end - start) / 16).min(1 << 24);
-    let mut budget = IntakeBudgetTracker::from_active_policy();
-    let table_bytes = count.saturating_mul(std::mem::size_of::<AviIndexEntry>() as u64);
+    let count = (end - start) / 16;
+    scan.index_entries = scan.index_entries.saturating_add(count);
+    if count == 0 || !load_index {
+        return Ok(());
+    }
+    let count_usize = usize::try_from(count)
+        .map_err(|_| format!("AVI frame index has {count} entries, exceeding addressable memory"))?;
+    let table_bytes = count
+        .checked_mul(std::mem::size_of::<AviIndexEntry>() as u64)
+        .ok_or("AVI frame index size overflow")?;
     budget.reserve(table_bytes, "AVI frame index")?;
+    scan.index
+        .try_reserve(count_usize)
+        .map_err(|e| format!("Cannot allocate AVI frame index ({table_bytes} bytes): {e}"))?;
     file.seek(SeekFrom::Start(start))
         .map_err(|e| format!("Cannot read the file: {e}"))?;
-    let mut remaining = count * 16;
+    let mut remaining = count
+        .checked_mul(16)
+        .ok_or("AVI frame index byte length overflow")?;
     let mut chunk_buf = [0u8; 64 * 1024];
     while remaining > 0 {
         let want = (remaining as usize).min(chunk_buf.len());
@@ -1934,7 +2058,7 @@ fn read_avi_index(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> 
         }
         for entry in chunk_buf[..filled - filled % 16].chunks(16) {
             scan.index.push(AviIndexEntry {
-                ckid: String::from_utf8_lossy(&entry[..4]).trim_end().to_owned(),
+                ckid: [entry[0], entry[1], entry[2], entry[3]],
                 keyframe: le32(entry, 4).unwrap_or(0) & 0x10 != 0,
                 offset: u64::from(le32(entry, 8).unwrap_or(0)),
                 size: u64::from(le32(entry, 12).unwrap_or(0)),
@@ -1950,7 +2074,7 @@ fn read_avi_index(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> 
 
 /// Read what an interleaved file states about itself.
 fn probe_avi(path: &Path, size: u64) -> R<LegacySurvey> {
-    let scan = scan_avi(path)?;
+    let scan = scan_avi_headers(path)?;
     let mut survey = LegacySurvey {
         family: LegacyFamily::Avi,
         size_bytes: size,
@@ -2020,7 +2144,8 @@ fn probe_avi(path: &Path, size: u64) -> R<LegacySurvey> {
 /// that follow the real ones, are passed over. The index does not state a
 /// time for a sound packet, so a sound packet carries no time.
 fn demux_avi(path: &Path) -> R<Vec<FramePacket>> {
-    let scan = scan_avi(path)?;
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    let scan = scan_avi_inner(path, true, &mut budget)?;
     if scan.index.is_empty() {
         return Err("The interleaved file carries no frame index".into());
     }
@@ -2044,11 +2169,18 @@ fn demux_avi(path: &Path) -> R<Vec<FramePacket>> {
             next_audio_ord += 1;
         }
     }
-    let mut packets = Vec::with_capacity(scan.index.len());
+    let packet_bytes = (scan.index.len() as u64)
+        .checked_mul(std::mem::size_of::<FramePacket>() as u64)
+        .ok_or("AVI packet table size overflow")?;
+    budget.reserve(packet_bytes, "AVI demux packet table")?;
+    let mut packets = Vec::new();
+    packets
+        .try_reserve(scan.index.len())
+        .map_err(|e| format!("Cannot allocate AVI demux packet table ({packet_bytes} bytes): {e}"))?;
     let mut video_frame = 0u64;
     let mut audio_frame = 0u64;
     for entry in &scan.index {
-        let Some(number) = entry.ckid.as_bytes().get(..2).and_then(hex_pair) else {
+        let Some(number) = hex_pair(&entry.ckid[..2]) else {
             continue;
         };
         let Some(stream) = scan.streams.get(usize::from(number)) else {
@@ -2079,7 +2211,7 @@ fn demux_avi(path: &Path) -> R<Vec<FramePacket>> {
         let mut resolved_offset = entry.offset;
         if has_movi_data {
             let movi = scan.movi_start.unwrap();
-            let ckid_bytes = entry.ckid.as_bytes();
+            let ckid_bytes = entry.ckid;
             let mut probe_tag = [0u8; 4];
             let rel_header = movi.checked_add(entry.offset).ok_or(
                 "The interleaved file carries an overflowing frame index offset",
@@ -4308,9 +4440,9 @@ fn validate_intake_input(input: &Value) -> R<()> {
             let n = value
                 .as_i64()
                 .ok_or_else(|| format!("legacy_intake field {field:?} must be an integer"))?;
-            if !(-600_000..=600_000).contains(&n) {
+            if n.checked_mul(i64::from(MOVIE_TIMESCALE / 1_000)).is_none() {
                 return Err(format!(
-                    "legacy_intake field {field:?} must be between -600000 and 600000 ms"
+                    "legacy_intake field {field:?} overflows 64-bit container timestamp range"
                 ));
             }
         }
@@ -4429,7 +4561,7 @@ fn single_operation(input: &Value, settings: &LegacyIntakeSettings, action: &str
     // An index-only AVI can describe a tape capture without embedding its
     // payload. It remains useful for survey, never for packet publication.
     let index_only = survey.family == LegacyFamily::Avi && {
-        let scan = scan_avi(path)?;
+        let scan = scan_avi_headers(path)?;
         scan.movi_start.map(|start| start + 4) == scan.movi_end
     };
     if index_only && !survey_only {
@@ -4646,8 +4778,8 @@ fn validate_strict_structure(
                 return Err("Truncated interleaved file: shorter than a RIFF header".into());
             }
             if strict {
-                let scan = scan_avi(path)?;
-                if scan.index.is_empty() {
+                let scan = scan_avi_headers(path)?;
+                if scan.index_entries == 0 {
                     return Err("The interleaved file carries no frame index".into());
                 }
                 if scan.streams.is_empty() {
@@ -7108,12 +7240,25 @@ struct CfrConformPlan {
 /// bursts) when `force_cfr` is enabled, or preserve real per-frame variable
 /// timestamps at exact container timescale (or 90 kHz for ms-only containers)
 /// when `force_cfr` is false on a VFR source.
+#[cfg(test)]
 fn build_cfr_conform_plan(
     frames: &[DecodedVideoFrame],
     source_fps: (u32, u32),
     target_fps: (u32, u32),
     source_vfr: bool,
     force_cfr: bool,
+) -> R<CfrConformPlan> {
+    let mut budget = IntakeBudgetTracker::from_active_policy();
+    build_cfr_conform_plan_budgeted(frames, source_fps, target_fps, source_vfr, force_cfr, &mut budget)
+}
+
+fn build_cfr_conform_plan_budgeted(
+    frames: &[DecodedVideoFrame],
+    source_fps: (u32, u32),
+    target_fps: (u32, u32),
+    source_vfr: bool,
+    force_cfr: bool,
+    budget: &mut IntakeBudgetTracker,
 ) -> R<CfrConformPlan> {
     let frames_in = frames.len();
     let (vid_ts, vid_delta) = rational_video_clock(target_fps);
@@ -7234,29 +7379,27 @@ fn build_cfr_conform_plan(
 
     let mut rel_pts_ticks: Vec<u128> = Vec::with_capacity(frames_in);
     let mut prev_ticks = 0u128;
-    let max_step_ticks = src_ts_u.saturating_mul(600); // 600 s safety cap per gap
     for (i, frame) in frames.iter().enumerate() {
         let cur = if let Some(t) = frame_pts_tick(frame) {
             t.saturating_sub(first_tick).max(0) as u128
         } else {
             ((i as u128) * src_ts_u * src_fps_den) / src_fps_num
         };
-        let clamped = if i == 0 {
-            0
-        } else {
-            cur.max(prev_ticks)
-                .min(prev_ticks.saturating_add(max_step_ticks))
-        };
-        rel_pts_ticks.push(clamped);
-        prev_ticks = clamped;
+        let monotonic = if i == 0 { 0 } else { cur.max(prev_ticks) };
+        rel_pts_ticks.push(monotonic);
+        prev_ticks = monotonic;
     }
 
     // Exact rational comparison domain: multiply times by `tgt_fps_num`, so:
     //   frame time `rel_ticks / src_ts`  <=>  `rel_ticks * tgt_fps_num`
     //   grid slot `k * tgt_den / tgt_num` <=> `k * tgt_fps_den * src_ts`
-    let grid_step_num = tgt_fps_den.saturating_mul(src_ts_u);
+    let grid_step_num = tgt_fps_den
+        .checked_mul(src_ts_u)
+        .ok_or("CFR conform grid step overflow")?;
     let tail_num = if !source_vfr {
-        src_slot_ticks.saturating_mul(tgt_fps_num)
+        src_slot_ticks
+            .checked_mul(tgt_fps_num)
+            .ok_or("CFR conform tail duration overflow")?
     } else {
         grid_step_num
     };
@@ -7264,14 +7407,23 @@ fn build_cfr_conform_plan(
         .last()
         .copied()
         .unwrap_or(0)
-        .saturating_mul(tgt_fps_num)
-        .saturating_add(tail_num);
-    let estimated_out = ((total_num + grid_step_num - 1) / grid_step_num).max(1);
-    if estimated_out > 5_000_000 {
-        return Err(format!(
-            "CFR conform would emit {estimated_out} frames, exceeding safety bound"
-        ));
-    }
+        .checked_mul(tgt_fps_num)
+        .and_then(|v| v.checked_add(tail_num))
+        .ok_or("CFR conform timeline duration overflow")?;
+    let estimated_out = total_num
+        .checked_add(grid_step_num - 1)
+        .map(|n| (n / grid_step_num).max(1))
+        .ok_or("CFR conform frame count overflow")?;
+    let estimated_out_usize = usize::try_from(estimated_out)
+        .map_err(|_| format!("CFR conform would emit {estimated_out} frames, exceeding addressable memory"))?;
+    let per_frame_plan_bytes =
+        (std::mem::size_of::<usize>() + std::mem::size_of::<u32>()) as u64;
+    let plan_bytes = u64::try_from(estimated_out)
+        .ok()
+        .and_then(|n| n.checked_mul(per_frame_plan_bytes))
+        .and_then(|b| b.checked_add(frames_in as u64))
+        .ok_or("CFR conform frame plan memory size overflow")?;
+    budget.reserve(plan_bytes, "CFR conform frame plan")?;
 
     // Tolerance: ms-quantized sources (src_ts == 1000, e.g. FLV) need 1 ms
     // rounding slack for 29.97 fps (33/34 ms), whereas sub-ms rational clocks
@@ -7283,11 +7435,17 @@ fn build_cfr_conform_plan(
         (grid_step_num / 10).min(one_ms_num)
     };
 
-    let mut indices = Vec::with_capacity(estimated_out as usize);
+    let mut indices = Vec::new();
+    if let Err(err) = indices.try_reserve_exact(estimated_out_usize) {
+        budget.release(plan_bytes);
+        return Err(format!(
+            "Cannot allocate CFR conform frame plan ({estimated_out_usize} frames, {plan_bytes} bytes): {err}"
+        ));
+    }
     let mut used = vec![false; frames_in];
     let mut cur = 0usize;
     let mut k = 0u128;
-    while k < 5_000_000 {
+    loop {
         let grid_num = k.saturating_mul(grid_step_num);
         if grid_num.saturating_add(tol_num) >= total_num && k > 0 {
             break;
@@ -7298,9 +7456,33 @@ fn build_cfr_conform_plan(
         {
             cur += 1;
         }
-        indices.push(cur);
         used[cur] = true;
-        k += 1;
+        let stop_num = if cur + 1 < frames_in {
+            total_num.min(rel_pts_ticks[cur + 1].saturating_mul(tgt_fps_num))
+        } else {
+            total_num
+        };
+        let end_k = if stop_num <= tol_num {
+            k.saturating_add(1)
+        } else {
+            (((stop_num - tol_num - 1) / grid_step_num) + 1).max(k.saturating_add(1))
+        };
+        let run = usize::try_from(end_k.saturating_sub(k)).unwrap_or(1);
+        let new_len = indices.len().saturating_add(run);
+        if new_len > indices.capacity() {
+            let extra = new_len - indices.capacity();
+            let extra_bytes = (extra as u64).saturating_mul(per_frame_plan_bytes);
+            if let Err(e) = budget.reserve(extra_bytes, "CFR conform frame plan") {
+                budget.release(plan_bytes);
+                return Err(e);
+            }
+            if let Err(err) = indices.try_reserve(extra) {
+                budget.release(plan_bytes.saturating_add(extra_bytes));
+                return Err(format!("Cannot grow CFR conform frame plan: {err}"));
+            }
+        }
+        indices.resize(new_len, cur);
+        k = end_k;
     }
     if indices.is_empty() && frames_in > 0 {
         indices.push(0);
@@ -7312,8 +7494,17 @@ fn build_cfr_conform_plan(
     let frames_duplicated = frames_out.saturating_sub(unique_used);
     let frames_dropped = frames_in.saturating_sub(unique_used);
 
+    let mut durations = Vec::new();
+    if let Err(err) = durations.try_reserve_exact(frames_out) {
+        budget.release(plan_bytes);
+        return Err(format!(
+            "Cannot allocate CFR conform durations ({frames_out} frames): {err}"
+        ));
+    }
+    durations.resize(frames_out, vid_delta);
+
     Ok(CfrConformPlan {
-        durations: vec![vid_delta; frames_out],
+        durations,
         indices,
         timescale: vid_ts,
         first_pts_ticks,
@@ -7575,12 +7766,13 @@ fn convert_transcode_operation(
             .map(|f| (f.y.len() + f.u.len() + f.v.len()) as u64)
             .sum();
 
-        let plan = build_cfr_conform_plan(
+        let plan = build_cfr_conform_plan_budgeted(
             &raw_frames,
             source_fps,
             out_fps,
             source_vfr,
             opts.cfr,
+            &mut budget,
         )?;
         actual_cfr = plan.actual_cfr;
         cfr_applied = plan.cfr_applied;
@@ -8724,13 +8916,15 @@ fn build_iso_moov(
 }
 
 fn audio_edit_list_offsets(first_pts_ms: u64, resync_ms: i64, sample_rate: u32) -> (u64, i64) {
-    let net_ms = (first_pts_ms as i64).saturating_add(resync_ms);
+    let net_ms = i128::from(first_pts_ms) + i128::from(resync_ms);
     if net_ms > 0 {
-        ((net_ms as u64).saturating_mul(90), 0)
+        let ticks = (net_ms as u128).saturating_mul(u128::from(MOVIE_TIMESCALE / 1_000));
+        (u64::try_from(ticks).unwrap_or(u64::MAX), 0)
     } else if net_ms < 0 {
+        let abs_ms = net_ms.unsigned_abs();
         let advance_ticks =
-            (((-net_ms) as u128 * u128::from(sample_rate.max(1)) + 500) / 1000) as i64;
-        (0, advance_ticks)
+            (abs_ms.saturating_mul(u128::from(sample_rate.max(1))).saturating_add(500)) / 1_000;
+        (0, i64::try_from(advance_ticks).unwrap_or(i64::MAX))
     } else {
         (0, 0)
     }
@@ -9632,7 +9826,8 @@ fn stream_write_matroska(
                         let ts_base = sample_ticks_to_ms(pkt.pts_ticks, pkt.timescale)
                             .or(pkt.timestamp_ms)
                             .unwrap_or_else(|| ((a_ticks[idx] as f64) * 1000.0 / sr).round() as u64);
-                        let ts_ms = (ts_base as i64 + ap.resync_ms).max(0) as u64;
+                        let ts_ms = (i128::from(ts_base) + i128::from(ap.resync_ms))
+                            .clamp(0, i128::from(u64::MAX)) as u64;
                         let dur = audio_sample_duration_ticks(
                             ap.codec,
                             ap.sample_rate,
@@ -9702,7 +9897,8 @@ fn stream_write_matroska(
                 let ts_base = sample_ticks_to_ms(s.pts_ticks, s.timescale)
                     .or(s.timestamp_ms)
                     .unwrap_or_else(|| ((acc_ticks as f64) * 1000.0 / sr).round() as u64);
-                let ts_ms = (ts_base as i64 + ap.resync_ms).max(0) as u64;
+                let ts_ms = (i128::from(ts_base) + i128::from(ap.resync_ms))
+                            .clamp(0, i128::from(u64::MAX)) as u64;
                 acc_ticks = acc_ticks.saturating_add(u64::from(s.duration_ticks));
                 let end_ms = ts_ms as f64 + (f64::from(s.duration_ticks) * 1000.0 / sr);
                 max_duration_ms = max_duration_ms.max(end_ms);
@@ -9889,7 +10085,8 @@ fn write_encoded_matroska(
         let start_ms = a.first_pts_ms;
         for (data, kf, dur) in &a.samples {
             let ts_base = start_ms.saturating_add(((acc as f64) * 1000.0 / sr).round() as u64);
-            let ts_ms = (ts_base as i64 + a.resync_ms).max(0) as u64;
+            let ts_ms = (i128::from(ts_base) + i128::from(a.resync_ms))
+                .clamp(0, i128::from(u64::MAX)) as u64;
             acc = acc.saturating_add(u64::from(*dur));
             max_duration_ms =
                 max_duration_ms.max(ts_ms as f64 + (f64::from(*dur) * 1000.0 / sr));
@@ -10651,16 +10848,25 @@ mod tests {
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
-    /// A scratch directory for one test.
+    /// A scratch directory for one test (exclusively created; never deletes a
+    /// pre-existing path).
     fn scratch(tag: &str) -> PathBuf {
-        let seq = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "disc-legacy-intake-{}-{seq}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("scratch");
-        path
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..1024 {
+            let seq = NEXT_SCRATCH.fetch_add(1, Ordering::SeqCst);
+            let path = root.join(format!("disc-legacy-intake-{pid}-{nanos}-{seq}-{tag}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("scratch {}: {err}", path.display()),
+            }
+        }
+        panic!("could not create a unique scratch directory for {tag}");
     }
 
     /// Write bytes to a file and return its path.
@@ -12324,5 +12530,273 @@ mod tests {
             "zero fallback_fps must be rejected"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flv_metadata_and_nested_amf_have_no_1024_or_4096_truncation_caps() {
+        let dir = scratch("flv-uncapped-amf");
+        let mut amf = Vec::new();
+        amf.push(0x02);
+        amf.extend_from_slice(&10u16.to_be_bytes());
+        amf.extend_from_slice(b"onMetaData");
+        amf.push(0x08); // ECMA Array
+        amf.extend_from_slice(&1_300u32.to_be_bytes());
+
+        // 1. Nested 0x0A Strict Array with 5,000 elements (> 4,096 old cap).
+        let write_key = |buf: &mut Vec<u8>, k: &str| {
+            buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            buf.extend_from_slice(k.as_bytes());
+        };
+        write_key(&mut amf, "keyframes");
+        amf.push(0x03); // Object
+        write_key(&mut amf, "times");
+        amf.push(0x0A); // Strict Array
+        amf.extend_from_slice(&5_000u32.to_be_bytes());
+        for i in 0..5_000u32 {
+            amf.push(0x00);
+            amf.extend_from_slice(&(f64::from(i) * 2.0).to_be_bytes());
+        }
+        // 2. Nested 0x08 ECMA Array with 4,500 entries (> 4,096 old cap) and 00 00 09 end marker.
+        write_key(&mut amf, "cue_points");
+        amf.push(0x08);
+        amf.extend_from_slice(&4_500u32.to_be_bytes());
+        for i in 0..4_500u32 {
+            let k = format!("c{i}");
+            write_key(&mut amf, &k);
+            amf.push(0x00);
+            amf.extend_from_slice(&f64::from(i).to_be_bytes());
+        }
+        amf.extend_from_slice(&[0x00, 0x00, 0x09]); // end nested ECMA Array
+        amf.extend_from_slice(&[0x00, 0x00, 0x09]); // end keyframes Object
+
+        // 3. Deeply nested AMF0 objects (256 levels) — parsed iteratively without stack overflow.
+        write_key(&mut amf, "deep");
+        for _ in 0..256 {
+            amf.push(0x03);
+            write_key(&mut amf, "n");
+        }
+        amf.push(0x05); // Null
+        for _ in 0..256 {
+            amf.extend_from_slice(&[0x00, 0x00, 0x09]);
+        }
+
+        // 4. 1,200 top-level filler properties (> 1,024 old cap) BEFORE width/height/duration/framerate.
+        for i in 0..1_200u32 {
+            let k = format!("extra_{i}");
+            write_key(&mut amf, &k);
+            amf.push(0x01); // Boolean
+            amf.push(1);
+        }
+        for (k, v) in [
+            ("duration", 10_000.5f64),
+            ("width", 1920.0),
+            ("height", 1080.0),
+            ("framerate", 300.0),
+        ] {
+            write_key(&mut amf, k);
+            amf.push(0x00);
+            amf.extend_from_slice(&v.to_be_bytes());
+        }
+        amf.extend_from_slice(&[0x00, 0x00, 0x09]);
+
+        let parsed = read_flv_metadata(&amf).expect("uncapped AMF0 metadata parses");
+        assert_eq!(parsed.duration_ms, Some(10_000_500));
+        assert_eq!(parsed.width, Some(1920));
+        assert_eq!(parsed.height, Some(1080));
+        assert_eq!(parsed.fps, Some((300_000, 1000)));
+
+        // Also verify real FLV file probe with this metadata tag.
+        let mut flv = flv_header(9);
+        flv.extend_from_slice(&flv_tag(18, 0, &amf));
+        flv.extend_from_slice(&flv_tag(9, 0, &[0x12, 0x00, 0x00, 0x01]));
+        let path = put(&dir, "large_meta.flv", &flv);
+        let survey = probe(&path).expect("probe large-metadata FLV");
+        let v = survey.video.expect("video track");
+        assert_eq!((v.width, v.height), (1920, 1080));
+        assert_eq!(v.fps, Some((300_000, 1000)));
+        assert_eq!(survey.duration_ms, Some(10_000_500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfr_conform_preserves_long_gaps_and_exceeds_5m_frames_under_yolo_policy() {
+        let mk = |pts_ms: u64| DecodedVideoFrame {
+            y: vec![0; 4],
+            u: vec![0; 1],
+            v: vec![0; 1],
+            pts_ms: Some(pts_ms),
+            pts_ticks: None,
+            timescale: None,
+        };
+        // 1. 900-second gap (> 600 s old clamp) at 25 fps must preserve full timeline.
+        let long_gap = vec![mk(0), mk(900_000), mk(900_040)];
+        let mut yolo = IntakeBudgetTracker {
+            ceiling: None,
+            mode_label: "YOLO",
+            resident_bytes: 0,
+            peak_bytes: 0,
+        };
+        let gap_plan =
+            build_cfr_conform_plan_budgeted(&long_gap, (25, 1), (25, 1), true, true, &mut yolo)
+                .expect("900 s gap CFR plan");
+        assert_eq!(
+            gap_plan.frames_out, 22_502,
+            "900.08 s at 25 fps must emit 22,502 frames (not clamped at 600 s)"
+        );
+        assert_eq!(gap_plan.indices[0], 0);
+        assert_eq!(gap_plan.indices[22_499], 0);
+        assert_eq!(gap_plan.indices[22_500], 1);
+        assert_eq!(gap_plan.indices[22_501], 2);
+
+        // 2. 25-hour timeline at 60 fps = 5,400,001 frames (> 5,000,000 old cap).
+        let ultra_long = vec![mk(0), mk(90_000_000)];
+        let mut tight_standard = IntakeBudgetTracker {
+            ceiling: Some(1_048_576),
+            mode_label: "Standard",
+            resident_bytes: 0,
+            peak_bytes: 0,
+        };
+        let refused = build_cfr_conform_plan_budgeted(
+            &ultra_long,
+            (60, 1),
+            (60, 1),
+            true,
+            true,
+            &mut tight_standard,
+        );
+        assert!(
+            refused.is_err(),
+            "tight Standard ceiling must refuse truthfully rather than silently truncating"
+        );
+        let mut yolo_uncapped = IntakeBudgetTracker {
+            ceiling: None,
+            mode_label: "YOLO",
+            resident_bytes: 0,
+            peak_bytes: 0,
+        };
+        let yolo_plan = build_cfr_conform_plan_budgeted(
+            &ultra_long,
+            (60, 1),
+            (60, 1),
+            true,
+            true,
+            &mut yolo_uncapped,
+        )
+        .expect("YOLO mode must emit >5,000,000 CFR frames without artificial cap");
+        assert_eq!(yolo_plan.frames_out, 5_400_001);
+        assert_eq!(yolo_plan.indices[0], 0);
+        assert_eq!(yolo_plan.indices[5_400_000], 1);
+    }
+
+    #[test]
+    fn avi_index_probe_is_o1_and_demux_honors_budget_without_truncation() {
+        let dir = scratch("avi-budget-index");
+        // Build an AVI with 5,000 indexed frames (> 64 KiB idx1 chunk) to exercise
+        // multi-page streaming and budget enforcement.
+        let frame_count = 5_000u32;
+        let frame_payload = [0xFF, 0xD8, 0xFF, 0xD9]; // minimal 4-byte MJPEG marker
+        let mut avih = Vec::new();
+        avih.extend_from_slice(&40_000u32.to_le_bytes());
+        avih.extend_from_slice(&[0u8; 12]);
+        avih.extend_from_slice(&frame_count.to_le_bytes());
+        avih.extend_from_slice(&[0u8; 12]);
+        avih.extend_from_slice(&320u32.to_le_bytes());
+        avih.extend_from_slice(&240u32.to_le_bytes());
+        avih.extend_from_slice(&[0u8; 16]);
+        let mut strh = b"vids".to_vec();
+        strh.extend_from_slice(b"MJPG");
+        strh.extend_from_slice(&[0u8; 12]);
+        strh.extend_from_slice(&1u32.to_le_bytes());
+        strh.extend_from_slice(&25u32.to_le_bytes());
+        strh.extend_from_slice(&[0u8; 28]);
+        let mut strf = Vec::new();
+        strf.extend_from_slice(&40u32.to_le_bytes());
+        strf.extend_from_slice(&320u32.to_le_bytes());
+        strf.extend_from_slice(&240u32.to_le_bytes());
+        strf.extend_from_slice(&1u16.to_le_bytes());
+        strf.extend_from_slice(&24u16.to_le_bytes());
+        strf.extend_from_slice(b"MJPG");
+        strf.extend_from_slice(&[0u8; 20]);
+
+        let mut hdrl = Vec::new();
+        hdrl.extend_from_slice(&riff_chunk(b"avih", &avih));
+        let mut strl = Vec::new();
+        strl.extend_from_slice(&riff_chunk(b"strh", &strh));
+        strl.extend_from_slice(&riff_chunk(b"strf", &strf));
+        hdrl.extend_from_slice(&riff_list(b"strl", &strl));
+
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        let mut off = 4u32;
+        for _ in 0..frame_count {
+            let c = riff_chunk(b"00dc", &frame_payload);
+            idx1.extend_from_slice(b"00dc");
+            idx1.extend_from_slice(&0x10u32.to_le_bytes());
+            idx1.extend_from_slice(&off.to_le_bytes());
+            idx1.extend_from_slice(&(frame_payload.len() as u32).to_le_bytes());
+            movi.extend_from_slice(&c);
+            off += c.len() as u32;
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&riff_list(b"hdrl", &hdrl));
+        body.extend_from_slice(&riff_list(b"movi", &movi));
+        body.extend_from_slice(&riff_chunk(b"idx1", &idx1));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(&body);
+        let path = put(&dir, "many_frames.avi", &avi);
+
+        // Header-only scan counts all 5,000 entries without allocating scan.index,
+        // even under a 4 KiB budget ceiling.
+        let mut tiny_budget = IntakeBudgetTracker {
+            ceiling: Some(4_096),
+            mode_label: "Standard",
+            resident_bytes: 0,
+            peak_bytes: 0,
+        };
+        let hdr_scan = scan_avi_inner(&path, false, &mut tiny_budget).expect("O(1) AVI header scan");
+        assert_eq!(hdr_scan.index_entries, u64::from(frame_count));
+        assert!(hdr_scan.index.is_empty());
+
+        // Full index load under a 4 KiB budget refuses cleanly instead of truncating.
+        let refused = scan_avi_inner(&path, true, &mut tiny_budget);
+        assert!(refused.is_err());
+
+        // Full index load under YOLO loads every single entry.
+        let mut yolo = IntakeBudgetTracker {
+            ceiling: None,
+            mode_label: "YOLO",
+            resident_bytes: 0,
+            peak_bytes: 0,
+        };
+        let full_scan = scan_avi_inner(&path, true, &mut yolo).expect("YOLO AVI index scan");
+        assert_eq!(full_scan.index.len(), frame_count as usize);
+
+        let located = demux(&path).expect("demux 5,000-frame AVI");
+        assert_eq!(located.packets.len(), frame_count as usize);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_resync_accepts_offsets_beyond_600_seconds_with_exact_edit_list_ticks() {
+        validate_intake_input(&json!({ "audio_resync_ms": 900_000 }))
+            .expect("+900,000 ms (+15 min) audio_resync_ms must be accepted");
+        validate_intake_input(&json!({ "audio_resync_ms": -900_000 }))
+            .expect("-900,000 ms (-15 min) audio_resync_ms must be accepted");
+        validate_intake_input(&json!({ "audio_resync_ms": 3_600_000 }))
+            .expect("+1 hour audio_resync_ms must be accepted");
+        assert!(
+            validate_intake_input(&json!({ "audio_resync_ms": i64::MAX })).is_err(),
+            "genuine 64-bit container timestamp overflow must still be rejected"
+        );
+        assert_eq!(
+            audio_edit_list_offsets(0, 900_000, 48_000),
+            (81_000_000, 0)
+        );
+        assert_eq!(
+            audio_edit_list_offsets(0, -900_000, 48_000),
+            (0, 43_200_000)
+        );
     }
 }

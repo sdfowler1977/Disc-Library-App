@@ -5678,7 +5678,7 @@ impl Desktop {
                     "target_fps": {"type": "string"},
                     "fps": {"type": "string"},
                     "fallback_fps": {"type": "string"},
-                    "audio_resync_ms": {"type": "integer", "minimum": -600000, "maximum": 600000}
+                    "audio_resync_ms": {"type": "integer"}
                 });
             } else if name == "radio_podcast" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
