@@ -2440,11 +2440,12 @@ impl RateController {
         match self.mode {
             RateControlMode::Lossless => 0,
             RateControlMode::Cqp { qp } => {
-                if is_idr {
+                // Strictly constant quantizer (no motion/complexity adaptation).
+                return if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
                 } else {
                     qp.min(51)
-                }
+                };
             }
             RateControlMode::Crf { crf } => {
                 let base_qs = qp_to_qscale(f64::from(crf.min(51)));
@@ -3933,6 +3934,80 @@ impl RealH264Encoder {
         out.extend_from_slice(&(self.pps_nal.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.pps_nal);
         out
+    }
+
+    /// Execute a genuine 2-pass VBR encode over a sequence of YUV420p frames:
+    /// Pass 1 measures per-frame complexity and solves the global bit budget
+    /// against `target_bitrate_kbps` and `max_bitrate_kbps`; Pass 2 encodes
+    /// every frame with the solved rate plan.
+    pub fn encode_two_pass_yuv420p(
+        topo: &ComputeTopology,
+        mut config: H264EncoderConfig,
+        frames: &[(&[u8], &[u8], &[u8], u64)],
+    ) -> (Vec<u8>, Vec<(CompressedFrame, ExecReceipt)>, Vec<TwoPassFramePlan>) {
+        config.rate_control = RateControlMode::Vbr2Pass;
+        let mut stats = Vec::with_capacity(frames.len());
+        let mut prev_y: Option<&[u8]> = None;
+        let mut frames_since_idr = 0u32;
+        for (idx, &(y, _, _, pts_us)) in frames.iter().enumerate() {
+            let s = analyze_frame_pass1(
+                y,
+                prev_y,
+                config.width,
+                config.height,
+                idx as u64,
+                pts_us,
+                idx == 0,
+                frames_since_idr,
+                config.keyframe_interval,
+                false,
+            );
+            frames_since_idr = if s.is_keyframe { 1 } else { frames_since_idr + 1 };
+            stats.push(s);
+            prev_y = Some(y);
+        }
+        let plan = solve_two_pass_plan(
+            &stats,
+            f64::from(config.fps.max(1)),
+            config.bitrate_kbps,
+            config.max_bitrate_kbps,
+            None,
+            config.qp_min,
+            config.qp_max,
+        );
+        let mut encoder = Self::with_config(config);
+        encoder.set_two_pass_plan(plan.clone());
+        let avcc = encoder.avcc_record();
+        let mut out = Vec::with_capacity(frames.len());
+        for (idx, &(y, u, v, pts_us)) in frames.iter().enumerate() {
+            let force_idr = stats.get(idx).is_some_and(|s| s.is_keyframe);
+            out.push(encoder.encode_yuv420p(topo, y, u, v, pts_us, force_idr));
+        }
+        (avcc, out, plan)
+    }
+
+    /// Fast 4x4-strided spatial standard deviation for perceptual CRF adaptation.
+    #[allow(dead_code)]
+    fn compute_spatial_std(&self, y: &[u8]) -> f64 {
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut cnt = 0u64;
+        let mut py = 0usize;
+        while py < self.height {
+            let row_off = py * self.width;
+            let mut px = 0usize;
+            while px < self.width {
+                let v = f64::from(y[row_off + px]);
+                sum += v;
+                sum_sq += v * v;
+                cnt += 1;
+                px += 4;
+            }
+            py += 4;
+        }
+        let n = cnt.max(1) as f64;
+        let mean = sum / n;
+        (sum_sq / n - mean * mean).max(0.0).sqrt()
     }
 
     /// Fast 4x4-strided temporal luma MAD between current frame and last reference for
@@ -11482,6 +11557,8 @@ pub(crate) struct SpsData {
     pub(crate) vui_matrix_coefficients: Option<u8>,
     pub(crate) vui_primaries: Option<u8>,
     pub(crate) vui_transfer: Option<u8>,
+    pub(crate) vui_num_units_in_tick: Option<u32>,
+    pub(crate) vui_time_scale: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -11695,6 +11772,8 @@ pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         vui_matrix_coefficients: vui.matrix_coefficients,
         vui_primaries: vui.primaries,
         vui_transfer: vui.transfer,
+        vui_num_units_in_tick: vui.num_units_in_tick,
+        vui_time_scale: vui.time_scale,
     })
 }
 
@@ -11707,6 +11786,8 @@ struct SpsVuiInfo {
     matrix_coefficients: Option<u8>,
     primaries: Option<u8>,
     transfer: Option<u8>,
+    num_units_in_tick: Option<u32>,
+    time_scale: Option<u32>,
 }
 
 impl Default for SpsVuiInfo {
@@ -11720,6 +11801,8 @@ impl Default for SpsVuiInfo {
             matrix_coefficients: None,
             primaries: None,
             transfer: None,
+            num_units_in_tick: None,
+            time_scale: None,
         }
     }
 }
@@ -11801,10 +11884,20 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
     let Ok(timing_present) = br.read_bit() else {
         return info;
     };
-    if timing_present != 0
-        && (br.read_bits(32).is_err() || br.read_bits(32).is_err() || br.read_bit().is_err())
-    {
-        return info;
+    if timing_present != 0 {
+        let Ok(num_units) = br.read_bits(32) else {
+            return info;
+        };
+        let Ok(time_scale) = br.read_bits(32) else {
+            return info;
+        };
+        if br.read_bit().is_err() {
+            return info;
+        }
+        if num_units > 0 && time_scale > 0 {
+            info.num_units_in_tick = Some(num_units);
+            info.time_scale = Some(time_scale);
+        }
     }
     let mut cpb_bits = 24u8;
     let mut dpb_bits = 24u8;
@@ -16512,6 +16605,43 @@ impl BaselineH264Decoder {
                 .any(|sps| !sps.frame_mbs_only)
     }
 
+    /// Nominal frame rate `(num, den)` signalled in the active SPS VUI timing_info, if valid.
+    /// Per ITU-T H.264 Annex E, frame rate is `time_scale / (2 * num_units_in_tick)`.
+    pub fn vui_fps(&self) -> Option<(u32, u32)> {
+        let sps = self
+            .sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
+            .filter(|sps| sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some())
+            .or_else(|| {
+                self.sps_list
+                    .iter()
+                    .flatten()
+                    .find(|sps| sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some())
+            })?;
+        let units = u64::from(sps.vui_num_units_in_tick?);
+        let scale = u64::from(sps.vui_time_scale?);
+        if units == 0 || scale == 0 {
+            return None;
+        }
+        let den = units.checked_mul(2)?;
+        let mut a = scale;
+        let mut b = den;
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        let g = a.max(1);
+        let num = u32::try_from(scale / g).ok()?;
+        let den = u32::try_from(den / g).ok()?;
+        if num > 0 && den > 0 {
+            Some((num, den))
+        } else {
+            None
+        }
+    }
+
     /// ITU-T H.273 `matrix_coefficients` signalled in the active SPS VUI, if present.
     pub fn vui_matrix_coefficients(&self) -> Option<u8> {
         self.sps_list
@@ -18473,6 +18603,79 @@ mod tests {
         for frame in &coded {
             let pic = dec.decode_avcc_sample(&frame.avcc_sample).expect("decode 2-pass frame");
             assert_eq!((pic.width, pic.height), (w, h));
+        }
+    }
+
+    #[test]
+    fn crf_modulates_qp_by_motion_while_cqp_remains_constant() {
+        let mut rc_crf =
+            RateController::with_mode(4000, None, 30, RateControlMode::Crf { crf: 24 }, 4, 46);
+        let mut rc_cqp =
+            RateController::with_mode(4000, None, 30, RateControlMode::Cqp { qp: 24 }, 4, 46);
+
+        let crf_static_qp = rc_crf.select_qp_for_picture(false, 6.0, 0.2);
+        let crf_high_motion_qp = rc_crf.select_qp_for_picture(false, 48.0, 28.0);
+        assert!(
+            crf_high_motion_qp > crf_static_qp,
+            "CRF must raise QP on high-motion high-complexity scenes ({crf_high_motion_qp} vs {crf_static_qp})"
+        );
+
+        let cqp_static_qp = rc_cqp.select_qp_for_picture(false, 6.0, 0.2);
+        let cqp_high_motion_qp = rc_cqp.select_qp_for_picture(false, 48.0, 28.0);
+        assert_eq!(cqp_static_qp, 24, "CQP must stay fixed at 24");
+        assert_eq!(cqp_high_motion_qp, 24, "CQP must stay fixed at 24 under high motion");
+    }
+
+    #[test]
+    fn two_pass_vbr_allocates_bits_across_scenes_and_decodes_cleanly() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (128usize, 96usize);
+        let mut frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> = Vec::new();
+        for f in 0..10usize {
+            let (mut y, u, v) = moving_picture(w, h, if f < 5 { 0 } else { f * 3 });
+            if f >= 5 {
+                // Inject high-frequency texture burst in second half of clip
+                for py in 0..h {
+                    for px in 0..w {
+                        if (px + py + f) % 2 == 0 {
+                            y[py * w + px] = y[py * w + px].saturating_add(40);
+                        }
+                    }
+                }
+            }
+            frames.push((y, u, v, f as u64 * 40_000));
+        }
+
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::Vbr2Pass,
+            max_bitrate_kbps: Some(1_200),
+            keyframe_interval: 10,
+            ..H264EncoderConfig::new(w, h, 25, 600)
+        };
+        let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = frames
+            .iter()
+            .map(|(y, u, v, pts)| (y.as_slice(), u.as_slice(), v.as_slice(), *pts))
+            .collect();
+        let (avcc, coded, plan) =
+            RealH264Encoder::encode_two_pass_yuv420p(&topo, cfg, &frame_refs);
+        assert_eq!(plan.len(), frames.len());
+        assert_eq!(coded.len(), frames.len());
+
+        // High-complexity second half must receive larger target budgets than static first half
+        let static_budget: f64 =
+            plan[1..5].iter().map(|p| p.target_bits).sum::<u64>() as f64 / 4.0;
+        let complex_budget: f64 =
+            plan[5..10].iter().map(|p| p.target_bits).sum::<u64>() as f64 / 5.0;
+        assert!(
+            complex_budget > static_budget,
+            "2-pass allocator must shift bits toward complex scenes ({complex_budget:.1} vs {static_budget:.1})"
+        );
+
+        let mut dec = BaselineH264Decoder::from_avcc(&avcc).expect("parse avcc");
+        for (i, (cf, _)) in coded.iter().enumerate() {
+            let decoded = dec.decode_avcc_sample(&cf.avcc_sample).expect("decode 2-pass frame");
+            let psnr = compute_psnr_db(&frames[i].0, &decoded.y);
+            assert!(psnr > 26.0, "2-pass frame {i} PSNR too low: {psnr:.2} dB");
         }
     }
 

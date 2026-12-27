@@ -2789,8 +2789,8 @@ impl Mp4SinkWriter {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
             | EncodeRateControl::VariableBitrate2Pass
-            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;

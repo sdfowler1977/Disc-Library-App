@@ -1739,6 +1739,8 @@ mod tests {
             vui_matrix_coefficients: None,
             vui_primaries: None,
             vui_transfer: None,
+            vui_num_units_in_tick: None,
+            vui_time_scale: None,
         }
     }
 

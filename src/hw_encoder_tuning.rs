@@ -1228,6 +1228,8 @@ pub struct RateControlSettings {
     pub quantizer: u8,
     /// How many pictures the encoder looks at before it spends the rate.
     pub lookahead_frames: u32,
+    /// Number of encoding passes (1 for CBR/1-pass VBR/CQP; 2 for 2-pass VBR/CRF).
+    pub passes: u8,
     /// Whether the encoder makes two passes over the picture.
     pub two_pass: bool,
     /// Explicit VBR pass selection (`OnePass` vs `TwoPass`).
@@ -1236,23 +1238,50 @@ pub struct RateControlSettings {
 
 impl RateControlSettings {
     /// The settings a negotiated profile and codec work with.
+    ///
+    /// A quality target is met in two passes, because the encoder has to see
+    /// the whole picture before it can work out what the picture costs. A
+    /// rate target defaults to one pass unless explicit 2-pass VBR is selected.
     pub fn for_profile(profile: &NegotiatedProfile, codec: &NegotiatedCodec) -> Self {
         Self::for_rate(&profile.rate, codec)
     }
 
     /// The settings a rate and a negotiated codec work with.
     pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
-        let two_pass = matches!(
+        let default_passes = if matches!(
             codec.rate_control,
             RateControlMode::ConstantQuality | RateControlMode::VariableBitrateTwoPass
-        );
+        ) {
+            2
+        } else {
+            1
+        };
+        Self::for_rate_with_passes(rate, codec, default_passes)
+    }
+
+    /// The settings a rate, negotiated codec, and explicit VBR pass count (`1` or `2`) work with.
+    pub fn for_rate_with_passes(
+        rate: &RateProfile,
+        codec: &NegotiatedCodec,
+        vbr_passes: u8,
+    ) -> Self {
+        let passes = match codec.rate_control {
+            RateControlMode::VariableBitrate => vbr_passes.clamp(1, 2),
+            RateControlMode::VariableBitrateTwoPass => 2,
+            RateControlMode::ConstantQuality => vbr_passes.clamp(1, 2),
+            RateControlMode::ConstantRateFactor
+            | RateControlMode::ConstantBitrate
+            | RateControlMode::ConstantQuantizer => 1,
+        };
+        let two_pass = passes >= 2;
         Self {
             mode: codec.rate_control,
             target_bitrate_kbps: rate.target_bitrate_kbps,
-            max_bitrate_kbps: rate.max_bitrate_kbps,
+            max_bitrate_kbps: rate.max_bitrate_kbps.max(rate.target_bitrate_kbps),
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
+            passes,
             two_pass,
             vbr_pass_mode: if two_pass {
                 VbrPassMode::TwoPass
@@ -1267,14 +1296,16 @@ impl RateControlSettings {
     pub fn vbr(target_bitrate_kbps: u32, max_bitrate_kbps: u32, pass_mode: VbrPassMode) -> Self {
         let target = target_bitrate_kbps.max(1);
         let max_br = max_bitrate_kbps.max(target);
+        let two_pass = pass_mode == VbrPassMode::TwoPass;
         Self {
             mode: RateControlMode::VariableBitrate,
             target_bitrate_kbps: target,
             max_bitrate_kbps: max_br,
             min_bitrate_kbps: target / 2,
             quantizer: 20,
-            lookahead_frames: if pass_mode == VbrPassMode::TwoPass { 32 } else { 4 },
-            two_pass: pass_mode == VbrPassMode::TwoPass,
+            lookahead_frames: if two_pass { 32 } else { 4 },
+            passes: if two_pass { 2 } else { 1 },
+            two_pass,
             vbr_pass_mode: pass_mode,
         }
     }
@@ -1289,6 +1320,7 @@ impl RateControlSettings {
             min_bitrate_kbps: br,
             quantizer: 22,
             lookahead_frames: 0,
+            passes: 1,
             two_pass: false,
             vbr_pass_mode: VbrPassMode::OnePass,
         }
@@ -1304,6 +1336,7 @@ impl RateControlSettings {
             min_bitrate_kbps: 0,
             quantizer: crf.min(51),
             lookahead_frames: 4,
+            passes: 1,
             two_pass: false,
             vbr_pass_mode: VbrPassMode::OnePass,
         }
@@ -1318,6 +1351,7 @@ impl RateControlSettings {
             min_bitrate_kbps: 0,
             quantizer: qp.min(51),
             lookahead_frames: 0,
+            passes: 1,
             two_pass: false,
             vbr_pass_mode: VbrPassMode::OnePass,
         }
@@ -1333,6 +1367,7 @@ impl RateControlSettings {
         }
         cfg.max_bitrate_kbps = (self.max_bitrate_kbps > 0).then_some(self.max_bitrate_kbps);
         cfg.vbr_two_pass = self.two_pass
+            || self.passes >= 2
             || self.vbr_pass_mode == VbrPassMode::TwoPass
             || self.mode == RateControlMode::VariableBitrateTwoPass;
         cfg.rate_control = match self.mode {
@@ -1785,6 +1820,12 @@ pub struct TuningInput {
     /// The rate the software encoder is given when the hardware path is
     /// refused.
     pub software_bitrate_kbps: u32,
+    /// Optional explicit rate-control mode (`cbr`, `vbr`, `vbr_1pass`, `vbr_2pass`, `crf`, `cqp`).
+    pub rate_control: Option<RateControlMode>,
+    /// Requested VBR pass count (`1` or `2`).
+    pub vbr_passes: u8,
+    /// Optional explicit peak bitrate ceiling in kilobits per second.
+    pub max_bitrate_kbps: Option<u32>,
 }
 
 /// The saved delivery settings the negotiation seeds from.
@@ -1810,7 +1851,7 @@ pub struct NegotiatedTuning {
     pub codec: NegotiatedCodec,
 }
 
-const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
+const HW_ENCODER_TUNING_FIELDS: [&str; 11] = [
     "action",
     "codec",
     "hardware",
@@ -1819,6 +1860,9 @@ const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
     "height",
     "frame_rate",
     "bitrate_kbps",
+    "rate_control",
+    "vbr_passes",
+    "max_bitrate_kbps",
 ];
 
 fn tuning_text<'a>(
@@ -1908,6 +1952,35 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
     let frame_rate = tuning_positive_u32(map, "frame_rate")?.unwrap_or(25);
     let software_bitrate_kbps = tuning_positive_u32(map, "bitrate_kbps")?
         .unwrap_or_else(|| saved.bitrate_kbps.max(1));
+    let mut default_passes = 1u8;
+    let rate_control = match tuning_text(map, "rate_control")? {
+        None | Some("auto") => None,
+        Some("cbr") => Some(RateControlMode::ConstantBitrate),
+        Some("vbr") | Some("vbr_1pass") | Some("abr") => {
+            default_passes = 1;
+            Some(RateControlMode::VariableBitrate)
+        }
+        Some("vbr_2pass") => {
+            default_passes = 2;
+            Some(RateControlMode::VariableBitrate)
+        }
+        Some("crf") => {
+            default_passes = 2;
+            Some(RateControlMode::ConstantQuality)
+        }
+        Some("cqp") => {
+            default_passes = 1;
+            Some(RateControlMode::ConstantQuantizer)
+        }
+        Some(other) => return Err(format!("Unknown rate_control {other:?}")),
+    };
+    let vbr_passes = match tuning_positive_u32(map, "vbr_passes")? {
+        None => default_passes,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(other) => return Err(format!("vbr_passes must be 1 or 2, got {other}")),
+    };
+    let max_bitrate_kbps = tuning_positive_u32(map, "max_bitrate_kbps")?;
     Ok(TuningInput {
         action,
         codec,
@@ -1915,6 +1988,9 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
         step,
         format: PictureFormat::new(width, height, frame_rate),
         software_bitrate_kbps,
+        rate_control,
+        vbr_passes,
+        max_bitrate_kbps,
     })
 }
 
@@ -1926,7 +2002,7 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
 pub fn negotiate_tuning(input: &TuningInput, families: &[CodecSupport]) -> R<NegotiatedTuning> {
     let platform = EncoderPlatform::host();
     let capabilities = HardwareCapabilities::for_platform(platform);
-    let plan = plan(PlanRequest {
+    let mut plan = plan(PlanRequest {
         platform,
         format: input.format,
         step: input.step,
@@ -1934,6 +2010,12 @@ pub fn negotiate_tuning(input: &TuningInput, families: &[CodecSupport]) -> R<Neg
         software_bitrate_kbps: input.software_bitrate_kbps,
         capabilities: &capabilities,
     });
+    if let Some(requested_mode) = input.rate_control {
+        plan.profile.rate.mode = requested_mode;
+    }
+    if let Some(max_kbps) = input.max_bitrate_kbps {
+        plan.profile.rate.max_bitrate_kbps = max_kbps.max(plan.profile.rate.target_bitrate_kbps);
+    }
     let negotiated = negotiate_codec(
         &CodecProfile {
             codec: input.codec,
@@ -1988,13 +2070,17 @@ pub fn operation(
     let tuning = negotiate_tuning(&read_tuning_input(input, saved)?, families)?;
     let input = &tuning.input;
     let profile = tuning.plan.profile();
+    let rc_settings =
+        RateControlSettings::for_rate_with_passes(&profile.rate, &tuning.codec, input.vbr_passes);
     let rate = serde_json::json!({
         "mode": mode_label(profile.rate.mode),
         "target_bitrate_kbps": profile.rate.target_bitrate_kbps,
-        "max_bitrate_kbps": profile.rate.max_bitrate_kbps,
+        "max_bitrate_kbps": rc_settings.max_bitrate_kbps,
         "buffer_size_kbits": profile.rate.buffer_size_kbits,
         "min_quantizer": profile.rate.min_quantizer,
         "max_quantizer": profile.rate.max_quantizer,
+        "passes": rc_settings.passes,
+        "two_pass": rc_settings.two_pass,
     });
     let gop = serde_json::json!({
         "keyframe_interval_frames": profile.gop.keyframe_interval_frames,
@@ -2753,5 +2839,57 @@ mod tests {
         assert_eq!(settings.min_bitrate_kbps, 4_000);
         assert_eq!(settings.lookahead_frames, 3);
         assert!(settings.two_pass, "a quality target is met in two passes");
+        assert_eq!(settings.passes, 2);
+    }
+
+    #[test]
+    fn vbr_supports_explicit_1pass_and_2pass_and_peak_bitrate() {
+        let rate = RateProfile::for_bitrate(10_000, RateControlMode::VariableBitrate);
+        let codec = NegotiatedCodec {
+            codec: VideoCodec::H264,
+            pixel_format: PixelFormat::Nv12,
+            bit_depth: 8,
+            hardware: false,
+            rate_control: RateControlMode::VariableBitrate,
+            lookahead_frames: 2,
+            adjustments: Vec::new(),
+        };
+        let one = RateControlSettings::for_rate_with_passes(&rate, &codec, 1);
+        assert_eq!(one.passes, 1);
+        assert!(!one.two_pass);
+        let two = RateControlSettings::for_rate_with_passes(&rate, &codec, 2);
+        assert_eq!(two.passes, 2);
+        assert!(two.two_pass);
+
+        let saved = SavedDelivery {
+            output_height: 1080,
+            bitrate_kbps: 10_000,
+        };
+        let families = [CodecSupport {
+            codec: VideoCodec::H264,
+            max_bit_depth: 8,
+            rate_control_modes: &[
+                RateControlMode::VariableBitrate,
+                RateControlMode::ConstantBitrate,
+                RateControlMode::ConstantQuality,
+                RateControlMode::ConstantQuantizer,
+            ],
+            max_lookahead_frames: 4,
+            hardware: false,
+        }];
+        let out = operation(
+            &serde_json::json!({
+                "codec": "h264",
+                "rate_control": "vbr_2pass",
+                "bitrate_kbps": 10000,
+                "max_bitrate_kbps": 18000,
+            }),
+            &saved,
+            &families,
+        )
+        .expect("vbr_2pass operation");
+        assert_eq!(out["rate"]["passes"], 2);
+        assert_eq!(out["rate"]["two_pass"], true);
+        assert_eq!(out["rate"]["max_bitrate_kbps"], 18000);
     }
 }

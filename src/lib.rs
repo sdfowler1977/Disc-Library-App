@@ -29,6 +29,11 @@ pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
+pub mod legacy_intake;
+pub mod radio_podcast;
+pub mod tape_media;
+pub mod vhs_restore;
+pub mod vhs_tbc;
 pub mod live_chapter_markers;
 pub mod media_organizer;
 pub mod media_hub;
@@ -80,6 +85,8 @@ pub mod media_pipeline {
     pub(crate) mod dnxhr_tables;
     #[path = "ffv1.rs"]
     pub mod ffv1;
+    #[path = "flv1.rs"]
+    pub mod flv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
@@ -140,6 +147,10 @@ pub mod media_pipeline {
     pub use source::{probe, SourceKind};
     pub use types::{MarkerSpan, MediaTags};
 
+    #[path = "topology.rs"]
+    mod topology;
+    pub use topology::{active_memory_policy, active_topology};
+
     /// A scratch directory for a test, emptied before the test uses it.
     ///
     /// The name carries a stamp, so two test runs on the same machine never
@@ -157,7 +168,6 @@ pub mod media_pipeline {
         dir
     }
 }
-pub mod radio_podcast;
 pub mod render_queue;
 #[cfg(windows)]
 #[path = "win_platform.rs"]

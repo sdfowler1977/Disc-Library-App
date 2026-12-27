@@ -36,10 +36,7 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{
-    BrowserFrameSource, ColorSource, FrameSource, GameCaptureSource, ImageFrameSource, SourceKind,
-    TextFrameSource,
-};
+use super::sources::{ColorSource, FrameSource, SourceKind};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{
@@ -4513,25 +4510,19 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                 }
             }
             SourceKind::Image => {
-                if let Ok(src) = ImageFrameSource::open(Path::new(&id)) {
-                    session.registry_mut().register(&id, Box::new(src));
-                }
+                let _ = session.registry_mut().register_image(&id, &id);
             }
             SourceKind::Text => {
-                if let Ok(src) = TextFrameSource::from_spec_id(&id, w, h) {
-                    session.registry_mut().register(&id, Box::new(src));
-                }
+                session.registry_mut().register_text(&id, &id, w, h);
             }
             SourceKind::Browser => {
-                if let Ok(src) = BrowserFrameSource::from_spec_id(&id, w, h) {
-                    session.registry_mut().register(&id, Box::new(src));
-                }
+                let stop_preview = Arc::new(AtomicBool::new(true));
+                let _ = session
+                    .registry_mut()
+                    .register_browser(&id, &id, w, h, stop_preview);
             }
             SourceKind::GameCapture => {
-                session.registry_mut().register(
-                    &id,
-                    Box::new(GameCaptureSource::from_spec_id(&id, clock.clone())),
-                );
+                session.registry_mut().register_game_capture(&id, &id);
             }
             _ => {}
         }
@@ -4619,30 +4610,24 @@ fn register_scene_sources(
             }
             SourceKind::Image => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_image(&id, Path::new(&id))?;
+                    session.registry_mut().register_image(&id, &id)?;
                 }
             }
             SourceKind::Text => {
                 if !session.registry_mut().contains(&id) {
-                    session
-                        .registry_mut()
-                        .register_text(&id, TextFrameSource::from_spec_id(&id, width, height)?);
+                    session.registry_mut().register_text(&id, &id, width, height);
                 }
             }
-            SourceKind::Browser => {
+            SourceKind::Browser if is_active => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_browser(
-                        &id,
-                        BrowserFrameSource::from_spec_id(&id, width, height)?,
-                    );
+                    session
+                        .registry_mut()
+                        .register_browser(&id, &id, width, height, stop.clone())?;
                 }
             }
             SourceKind::GameCapture => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_game_capture(
-                        &id,
-                        GameCaptureSource::from_spec_id(&id, clock.clone()),
-                    );
+                    session.registry_mut().register_game_capture(&id, &id);
                 }
             }
             SourceKind::Srt if is_active => {
@@ -5697,7 +5682,7 @@ impl EncodedStreamSink {
             inner,
             encoder,
             encoder_label,
-            topology: crate::media_pipeline::active_topology(false),
+            topology: crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled()),
             pixel_buf: vec![0u8; buf_len],
             width,
             height,

@@ -4394,7 +4394,7 @@ impl ContainerMediaSink {
                 },
             },
             "lossless" => RateControlMode::Lossless,
-            "vbr_2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
             _ => {
                 if options.is_two_pass() {
                     RateControlMode::Vbr2Pass
@@ -12236,6 +12236,7 @@ mod tests {
             min_bitrate_kbps: 600,
             quantizer: 20,
             lookahead_frames: 8,
+            passes: 2,
             two_pass: true,
             vbr_pass_mode: crate::hw_encoder_tuning::VbrPassMode::TwoPass,
         };

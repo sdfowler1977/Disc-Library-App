@@ -29,6 +29,8 @@
 pub mod browser_engine;
 #[path = "studio/sources.rs"]
 pub mod sources;
+#[path = "studio/scene_sources.rs"]
+pub mod scene_sources;
 #[path = "studio/filters.rs"]
 pub mod filters;
 #[path = "studio/scene.rs"]

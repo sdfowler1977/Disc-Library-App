@@ -603,7 +603,7 @@ pub(crate) fn render_ai_gap_bridge(
     let mut enc_cfg = H264EncoderConfig::new(left.width, left.height, fps, bitrate_kbps);
     ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     let mut writer = Mp4Writer::create(
         bridge_mp4,
