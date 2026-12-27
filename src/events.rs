@@ -497,7 +497,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         crate::output_projector::close_all_native_windows_on_exit();
     }
     crate::dvd_remote_window::close_active_window();
-    Ok(())
+    crate::per_app_audio::shutdown()
 }
 #[cfg(target_os = "linux")]
 fn sync_wayland_text_input(win: H, app: &App) -> bool {

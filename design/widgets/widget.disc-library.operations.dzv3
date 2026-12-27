@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6424d26c39079bbb061d69c3e7d0237b57c833aab48587f59d3e5330091b583e",
+  "content_digest": "sha256:bfe2509e25769b94f21d33fe08451262d715d661f4f11b12b318d2aadbcd1ca0",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -249,6 +249,35 @@
         "destination:path",
         "file_name:text",
         "directory:path"
+      ]
+    },
+    "per_app_audio": {
+      "label": "Per-app audio",
+      "actions": [
+        "list_sessions",
+        "start",
+        "stop",
+        "status"
+      ],
+      "fields": [
+        "pid:uint",
+        "window:text",
+        "executable:text",
+        "match_priority:choice:class|executable|title",
+        "mode:choice:single_pid|include_tree|exclude_from_system_mix",
+        "label:text",
+        "output:path",
+        "format:choice:wav|flac|aac",
+        "overwrite:bool",
+        "audio_source:choice:per_application|system_loopback",
+        "bit_depth:choice:16|24|32",
+        "bitrate_kbps:uint",
+        "duration_ms:uint",
+        "mute_speakers:bool",
+        "sample_rate:uint",
+        "channel_layout:choice:source|mono|stereo|surround_2_1|surround_3_0|surround_4_0|surround_5_0|surround_5_1|surround_7_1",
+        "channels:uint",
+        "channel_map:text"
       ]
     },
     "disc_mastering": {

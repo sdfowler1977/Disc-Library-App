@@ -615,8 +615,13 @@ pub fn install_shutdown_handler() {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn handle_win_ctrl_event(_ctrl_type: u32) -> i32 {
+pub(crate) fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_win_ctrl_event(_ctrl_type: u32) -> i32 {
+    request_shutdown();
     1
 }
 

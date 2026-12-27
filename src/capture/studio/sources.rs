@@ -25,6 +25,9 @@ use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use std::time::Duration;
 
+#[path = "application_audio.rs"]
+pub(super) mod application_audio;
+
 /// The kinds of input a Studio scene layer can name (full OBS Studio source parity
 /// including pure-Rust Browser, Game Capture, Image/Slideshow, Text, Nested Scene,
 /// and Group sources, plus broadcast SDI, SRT, Network, and WHEP inputs).

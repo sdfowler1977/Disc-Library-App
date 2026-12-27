@@ -3661,6 +3661,25 @@ use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+mod per_app_audio {
+    #[path = "../../src/per_app_audio/source.rs"]
+    mod source;
+    pub(crate) use source::AppStream;
+    type R<T> = Result<T, String>;
+    fn text<'a>(input: &'a serde_json::Value, key: &str) -> R<Option<&'a str>> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
+                Ok(Some(s.trim()))
+            }
+            Some(serde_json::Value::String(_)) => {
+                Err(format!("The {key} must not be blank or contain NUL."))
+            }
+            _ => Err(format!("The {key} must be text.")),
+        }
+    }
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

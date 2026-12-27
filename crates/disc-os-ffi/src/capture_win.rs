@@ -37,9 +37,9 @@ const fn nil() -> P {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct G(u32, u16, u16, [u8; 8]);
-const fn g(v: u128) -> G {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct G(u32, u16, u16, [u8; 8]);
+pub(crate) const fn g(v: u128) -> G {
     let b = v.to_be_bytes();
     G(
         u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
@@ -94,7 +94,8 @@ const IID_IDXGIFACTORY1: G = g(0x770aae78f26f4dbaa829253c83d1b387);
 const IID_ID3D11_TEXTURE2D: G = g(0x6f15aaf2d2084e899ab4489535d34f9c);
 const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
-const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
+const IID_IMMENDPOINT: G = g(0x1be09788689440898586_9a2a6c265ac5);
+pub(crate) const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
@@ -106,8 +107,8 @@ const IID_GRAPHICS_CAPTURE_SESSION2: G = g(0x2c39ae407d2e5044804e8b6799d4cf9e);
 const IID_GRAPHICS_CAPTURE_SESSION_STATICS: G = g(0x2224a540597449aab2320882536f4cb5);
 const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
 
-const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
-const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+pub(crate) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+pub(crate) const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
 const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
@@ -147,8 +148,10 @@ pub(crate) struct BitmapInfoHeader {
     pub(crate) clr_important: u32,
 }
 
-#[repr(C)]
-struct WaveFormatEx {
+// WAVEFORMATEX is packed in the system ABI, including when a driver
+// allocates just the 18-byte base format without extension bytes.
+#[repr(C, packed)]
+pub(crate) struct WaveFormatEx {
     format_tag: u16,
     channels: u16,
     samples_per_sec: u32,
@@ -158,12 +161,54 @@ struct WaveFormatEx {
     cb_size: u16,
 }
 
+impl WaveFormatEx {
+    #[cfg(test)]
+    pub(crate) fn stereo_float(sample_rate: u32) -> Self {
+        Self::pcm_float(sample_rate, 2)
+    }
+
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16) -> Self {
+        let block_align = channels.saturating_mul(4);
+        Self {
+            format_tag: 3,
+            channels,
+            samples_per_sec: sample_rate,
+            avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+            block_align,
+            bits_per_sample: 32,
+            cb_size: 0,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<WaveFormatEx>() == 18);
+
 #[repr(C)]
-struct WaveFormatExtensible {
+pub(crate) struct WaveFormatExtensible {
     format: WaveFormatEx,
     valid_bits_per_sample: u16,
     channel_mask: u32,
     sub_format: G,
+}
+
+impl WaveFormatExtensible {
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16, channel_mask: u32) -> Self {
+        let block_align = channels.saturating_mul(4);
+        Self {
+            format: WaveFormatEx {
+                format_tag: 0xFFFE,
+                channels,
+                samples_per_sec: sample_rate,
+                avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+                block_align,
+                bits_per_sample: 32,
+                cb_size: 22,
+            },
+            valid_bits_per_sample: 32,
+            channel_mask,
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        }
+    }
 }
 
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT `{00000003-0000-0010-8000-00aa00389b71}`
@@ -401,10 +446,10 @@ extern "system" {
 }
 #[link(name = "ole32")]
 extern "system" {
-    fn CoInitializeEx(a: P, f: u32) -> i32;
-    fn CoUninitialize();
+    pub(crate) fn CoInitializeEx(a: P, f: u32) -> i32;
+    pub(crate) fn CoUninitialize();
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
-    fn CoTaskMemFree(p: *mut u16);
+    pub(crate) fn CoTaskMemFree(p: *mut u16);
 }
 #[link(name = "mfplat")]
 extern "system" {
@@ -441,7 +486,7 @@ pub fn qpc_now() -> i64 {
     c
 }
 
-struct Com(P);
+pub(crate) struct Com(pub(crate) P);
 impl Default for Com {
     fn default() -> Self {
         Self(nil())
@@ -474,6 +519,8 @@ macro_rules! vcall {
     };
 }
 
+pub(crate) use vcall;
+
 macro_rules! vcall_void {
     ($obj:expr, $idx:expr $(, $ty:ty => $arg:expr)*) => {
         unsafe {
@@ -495,7 +542,7 @@ fn com_addref(c: &Com) -> Com {
     Com(c.0)
 }
 
-fn ck(hr: i32, ctx: &str) -> R<()> {
+pub(crate) fn ck(hr: i32, ctx: &str) -> R<()> {
     if hr < 0 {
         Err(format!("{ctx}: HRESULT 0x{:08x}", hr as u32))
     } else {
@@ -1310,6 +1357,37 @@ fn close_iclosable(c: &Com) {
     }
 }
 
+pub(crate) fn audio_endpoints() -> R<Com> {
+    let mut enumerator = Com::default();
+    // SAFETY: both GUIDs are static and the output owns the returned reference.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+            0,
+            23,
+            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+            &mut enumerator.0 as *mut P as *mut H,
+        )
+    };
+    ck(hr, "Audio device enumerator")?;
+    if enumerator.0.is_null() {
+        return Err("No audio device enumerator".into());
+    }
+    Ok(enumerator)
+}
+
+pub(crate) fn audio_capture_service(client: &Com) -> R<Com> {
+    let mut capture = Com::default();
+    ck(
+        vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0),
+        "IAudioClient::GetService",
+    )?;
+    if capture.0.is_null() {
+        return Err("No audio capture service".into());
+    }
+    Ok(capture)
+}
+
 pub struct WasapiLoopback {
     client: Com,
     capture: Com,
@@ -1322,21 +1400,7 @@ pub struct WasapiLoopback {
 
 impl WasapiLoopback {
     pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
-        // an interface GUID and an out pointer for the new object.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+        let enumerator = audio_endpoints().ok()?;
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => 0, u32 => 0, *mut P => &mut device.0) < 0 {
             return None;
@@ -1369,10 +1433,7 @@ impl WasapiLoopback {
         if init_hr < 0 {
             return None;
         }
-        let mut capture = Com::default();
-        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0 {
-            return None;
-        }
+        let capture = audio_capture_service(&client).ok()?;
         if vcall!(client, 10) < 0 {
             return None;
         }
@@ -1515,24 +1576,38 @@ pub struct WasapiMicCapture {
 }
 
 impl WasapiMicCapture {
+    /// Resolve a user-selected capture endpoint by its exact device ID.
+    /// A missing or render-only endpoint must never select the default mic.
+    pub fn open_endpoint(id: &str) -> Option<Self> {
+        if id.is_empty() || id.contains('\0') {
+            return None;
+        }
+        let enumerator = audio_endpoints().ok()?;
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut device = Com::default();
+        if vcall!(enumerator, 5, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
+            || device.0.is_null()
+        {
+            return None;
+        }
+        let mut endpoint = Com::default();
+        if vcall!(device, 0, *const G => &IID_IMMENDPOINT, *mut P => &mut endpoint.0) < 0
+            || endpoint.0.is_null()
+        {
+            return None;
+        }
+        let mut flow = 0u32;
+        if vcall!(endpoint, 3, *mut u32 => &mut flow) < 0 || flow != 1 {
+            return None;
+        }
+        Self::open_device(device)
+    }
+
     /// Open the system default capture (microphone/multichannel interface) endpoint, trying
     /// `eCommunications` first and falling back to `eConsole`. Returns `None` cleanly if no
     /// capture hardware is attached or permissions are denied.
     pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+        let enumerator = audio_endpoints().ok()?;
         // EDataFlow::eCapture = 1; try ERole::eCommunications (2) then ERole::eConsole (0).
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0
@@ -1545,6 +1620,10 @@ impl WasapiMicCapture {
                 return None;
             }
         }
+        Self::open_device(device)
+    }
+
+    fn open_device(device: Com) -> Option<Self> {
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
             < 0
@@ -1575,11 +1654,7 @@ impl WasapiMicCapture {
         if init_hr < 0 {
             return None;
         }
-        let mut capture = Com::default();
-        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0
-        {
-            return None;
-        }
+        let capture = audio_capture_service(&client).ok()?;
         if vcall!(client, 10) < 0 {
             return None;
         }
@@ -2277,6 +2352,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_microphone_ids_are_never_reinterpreted_as_defaults() {
+        for id in ["", "unused\0endpoint"] {
+            assert!(WasapiMicCapture::open_endpoint(id).is_none());
+        }
+    }
+
+    #[test]
     fn source_hwnd_encoding_maps_displays_and_windows() {
         assert_eq!(display_index_for_hwnd(0), Some(0));
         assert_eq!(display_index_for_hwnd(-1), Some(1));
@@ -2324,7 +2406,6 @@ mod tests {
         assert_eq!(round(1920), 1920);
         assert_eq!(round(1), 2);
     }
-
     #[test]
     fn wasapi_extensible_7_1_float_and_pcm24_preserve_all_eight_discrete_channels() {
         // Verify WaveFormatExtensible parsing for 7.1 (8-channel) 32-bit IEEE float.

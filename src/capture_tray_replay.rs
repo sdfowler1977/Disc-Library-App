@@ -409,6 +409,13 @@ pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError>
     buffer.extend_from_slice(&CLIP_MAGIC);
     for packet in &clip.packets {
         buffer.push(packet.kind.code());
+        if let PacketKind::AudioAux(index) = packet.kind {
+            if index >= PacketKind::INLINE_AUDIO_TRACKS {
+                buffer.extend_from_slice(&(index as u64).to_le_bytes());
+            } else if index == 0 {
+                return Err(ClipError::UnknownKind(PacketKind::EXTENDED_AUDIO_CODE));
+            }
+        }
         buffer.extend_from_slice(&packet.pts_ms.to_le_bytes());
         buffer.extend_from_slice(&(packet.bytes.len() as u64).to_le_bytes());
         buffer.extend_from_slice(&packet.bytes);
@@ -433,8 +440,22 @@ pub fn read_clip_file(path: &Path) -> Result<Vec<ReplayPacket>, ClipError> {
         if bytes.len() - offset < 17 {
             return Err(ClipError::Truncated);
         }
-        let kind = PacketKind::from_code(bytes[offset]).ok_or(ClipError::UnknownKind(bytes[offset]))?;
+        let code = bytes[offset];
         offset += 1;
+        let kind = if code == PacketKind::EXTENDED_AUDIO_CODE {
+            if bytes.len() - offset < 24 {
+                return Err(ClipError::Truncated);
+            }
+            let index = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            offset += 8;
+            let index = usize::try_from(index).map_err(|_| ClipError::UnknownKind(code))?;
+            if index < PacketKind::INLINE_AUDIO_TRACKS {
+                return Err(ClipError::UnknownKind(code));
+            }
+            PacketKind::AudioAux(index)
+        } else {
+            PacketKind::from_code(code).ok_or(ClipError::UnknownKind(code))?
+        };
         let pts_ms =
             u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"));
         offset += 8;
@@ -1257,6 +1278,21 @@ mod tests {
         assert_eq!(saved.clip.packet_count, 0);
         let read_back = read_clip_file(&saved.path).expect("the empty clip reads back");
         assert!(read_back.is_empty());
+    }
+
+    #[test]
+    fn clip_files_preserve_large_audio_track_indices_with_legacy_packets() {
+        let directory = scratch_directory("many-audio-tracks");
+        let mut controller = running_controller();
+        controller.set_save_directory(directory.path().to_path_buf());
+        controller.ingest(packet(PacketKind::KeyFrame, 0, 32)).unwrap();
+        for index in [0, 1, 5, 6, 256, 1024] {
+            controller.ingest(packet(PacketKind::audio_for_track(index), 20, 8)).unwrap();
+        }
+        let saved = controller.save_replay().unwrap();
+        let packets = read_clip_file(&saved.path).unwrap();
+        assert_eq!(packets, saved.clip.packets);
+        assert_eq!(saved.clip.audio_track_indices(), [0, 1, 5, 6, 256, 1024]);
     }
 
     #[test]
