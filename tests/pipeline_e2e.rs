@@ -3503,9 +3503,6 @@ mod snapshot_png;
 #[cfg(windows)]
 use disc_library::studio_compositor;
 #[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
-#[cfg(windows)]
 #[path = "../src/media.rs"]
 mod media;
 #[cfg(target_os = "linux")]
