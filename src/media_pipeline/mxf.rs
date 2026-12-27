@@ -6246,7 +6246,7 @@ pub fn compute_mxf_batch_plan(
             } else {
                 total_frames
                     .filter(|&t| t > 0)
-                    .unwrap_or_else(|| workers.saturating_mul(64))
+                    .unwrap_or(usize::MAX)
                     .max(1)
             };
             MxfBatchPlan {
@@ -7333,6 +7333,27 @@ mod tests {
         assert_eq!(
             p_tight_yolo.batch_frames, 500,
             "YOLO must ignore software ceiling and use available host RAM"
+        );
+
+        // Unmeasured host memory + unknown stream length (e.g. MPEG-2 ES / Matroska):
+        // YOLO must not impose an artificial workers*64 software fallback limit,
+        // while still honoring an explicit runtime-configured batch_frames override.
+        let unmeasured_cap = MemoryCapacity::new(0, 0, 0, 0, false);
+        let unmeasured_yolo = BudgetPolicy::new(ResourceMode::Yolo, unmeasured_cap);
+        let p_unmeasured_unknown =
+            compute_mxf_batch_plan(&unmeasured_yolo, 1920, 1080, 8, None, None, Some(8));
+        assert!(p_unmeasured_unknown.uncapped_yolo);
+        assert_eq!(p_unmeasured_unknown.batch_memory_budget_bytes, UNBOUNDED_CEILING);
+        assert_eq!(
+            p_unmeasured_unknown.batch_frames,
+            usize::MAX,
+            "YOLO with unmeasured memory and unknown total_frames must have no artificial software batch limit"
+        );
+        let p_unmeasured_explicit =
+            compute_mxf_batch_plan(&unmeasured_yolo, 1920, 1080, 8, None, Some(12), Some(8));
+        assert_eq!(
+            p_unmeasured_explicit.batch_frames, 12,
+            "Explicit runtime batch_frames override must remain respected in YOLO"
         );
     }
 }

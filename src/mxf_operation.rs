@@ -1233,6 +1233,277 @@ fn remap_pcm_channels_i32(samples: &[i32], src_ch: usize, dst_ch: usize) -> Vec<
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mp4PcmFormat {
+    U8,
+    S16Le,
+    S16Be,
+    S24Le,
+    S24Be,
+    S32Le,
+    S32Be,
+    F32Le,
+    F32Be,
+}
+
+impl Mp4PcmFormat {
+    fn from_track(track: &mp4::Mp4Track) -> Option<Self> {
+        match track.codec.as_str() {
+            "raw " => Some(Self::U8),
+            "sowt" => Some(Self::S16Le),
+            "twos" => Some(Self::S16Be),
+            "in24" => Some(if track.pcm_little_endian {
+                Self::S24Le
+            } else {
+                Self::S24Be
+            }),
+            "in32" => Some(if track.pcm_little_endian {
+                Self::S32Le
+            } else {
+                Self::S32Be
+            }),
+            "fl32" => Some(if track.pcm_little_endian {
+                Self::F32Le
+            } else {
+                Self::F32Be
+            }),
+            "lpcm" => {
+                let bits = if track.pcm_bits_per_sample > 0 {
+                    track.pcm_bits_per_sample
+                } else {
+                    16
+                };
+                match (bits, track.pcm_little_endian, track.pcm_is_float) {
+                    (8, _, false) => Some(Self::U8),
+                    (16, true, false) => Some(Self::S16Le),
+                    (16, false, false) => Some(Self::S16Be),
+                    (24, true, false) => Some(Self::S24Le),
+                    (24, false, false) => Some(Self::S24Be),
+                    (32, true, false) => Some(Self::S32Le),
+                    (32, false, false) => Some(Self::S32Be),
+                    (32, true, true) => Some(Self::F32Le),
+                    (32, false, true) => Some(Self::F32Be),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::S16Le | Self::S16Be => 2,
+            Self::S24Le | Self::S24Be => 3,
+            Self::S32Le | Self::S32Be | Self::F32Le | Self::F32Be => 4,
+        }
+    }
+
+    fn decode_into_i32(self, pending: &mut Vec<u8>, out: &mut VecDeque<i32>) {
+        let bps = self.bytes_per_sample();
+        let valid = (pending.len() / bps) * bps;
+        if valid == 0 {
+            return;
+        }
+        match self {
+            Self::U8 => {
+                for &b in &pending[..valid] {
+                    out.push_back((i32::from(b) - 128) << 24);
+                }
+            }
+            Self::S16Le => {
+                for c in pending[..valid].chunks_exact(2) {
+                    out.push_back(i32::from(i16::from_le_bytes([c[0], c[1]])) << 16);
+                }
+            }
+            Self::S16Be => {
+                for c in pending[..valid].chunks_exact(2) {
+                    out.push_back(i32::from(i16::from_be_bytes([c[0], c[1]])) << 16);
+                }
+            }
+            Self::S24Le => {
+                for c in pending[..valid].chunks_exact(3) {
+                    let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let v24 = i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                    out.push_back(v24 << 8);
+                }
+            }
+            Self::S24Be => {
+                for c in pending[..valid].chunks_exact(3) {
+                    let sign = if (c[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let v24 = i32::from_be_bytes([sign, c[0], c[1], c[2]]);
+                    out.push_back(v24 << 8);
+                }
+            }
+            Self::S32Le => {
+                for c in pending[..valid].chunks_exact(4) {
+                    out.push_back(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+            Self::S32Be => {
+                for c in pending[..valid].chunks_exact(4) {
+                    out.push_back(i32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+            Self::F32Le => {
+                for c in pending[..valid].chunks_exact(4) {
+                    let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(-1.0, 1.0);
+                    out.push_back((f64::from(s) * 2_147_483_647.0).round() as i32);
+                }
+            }
+            Self::F32Be => {
+                for c in pending[..valid].chunks_exact(4) {
+                    let s = f32::from_be_bytes([c[0], c[1], c[2], c[3]]).clamp(-1.0, 1.0);
+                    out.push_back((f64::from(s) * 2_147_483_647.0).round() as i32);
+                }
+            }
+        }
+        pending.drain(..valid);
+    }
+}
+
+/// Return the exact MXF audio codec when an MP4 audio track can be byte-copied
+/// directly into MXF OP1a without re-encoding or mislabeling bytes.
+pub(crate) fn mp4_track_direct_mxf_copy_codec(track: &mp4::Mp4Track) -> Option<MxfAudioCodec> {
+    if track.is_ac3 {
+        return Some(MxfAudioCodec::Ac3);
+    }
+    match track.codec.as_str() {
+        "mp4a" => Some(MxfAudioCodec::Aac),
+        ".mp2" => Some(MxfAudioCodec::Mp2),
+        "sowt" => Some(MxfAudioCodec::Pcm16Le),
+        "twos" => Some(MxfAudioCodec::Pcm16Be),
+        "in24" => Some(if track.pcm_little_endian {
+            MxfAudioCodec::Pcm24Le
+        } else {
+            MxfAudioCodec::Pcm24Be
+        }),
+        "in32" if track.pcm_little_endian => Some(MxfAudioCodec::Pcm32Le),
+        "lpcm" if !track.pcm_is_float => {
+            let bits = if track.pcm_bits_per_sample > 0 {
+                track.pcm_bits_per_sample
+            } else {
+                16
+            };
+            match (bits, track.pcm_little_endian) {
+                (16, true) => Some(MxfAudioCodec::Pcm16Le),
+                (16, false) => Some(MxfAudioCodec::Pcm16Be),
+                (24, true) => Some(MxfAudioCodec::Pcm24Le),
+                (24, false) => Some(MxfAudioCodec::Pcm24Be),
+                (32, true) => Some(MxfAudioCodec::Pcm32Le),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Preferred lossless MXF PCM codec when decoding a supported MP4 audio track
+/// that cannot be raw-copied directly into MXF.
+pub(crate) fn mp4_track_preferred_mxf_pcm_codec(track: &mp4::Mp4Track) -> MxfAudioCodec {
+    match track.codec.as_str() {
+        "in32" | "fl32" => MxfAudioCodec::Pcm32Le,
+        "lpcm" if track.pcm_bits_per_sample >= 32 => MxfAudioCodec::Pcm32Le,
+        "alac" | "fLaC" | "in24" => MxfAudioCodec::Pcm24Le,
+        "lpcm" if track.pcm_bits_per_sample >= 24 => MxfAudioCodec::Pcm24Le,
+        _ => MxfAudioCodec::Pcm16Le,
+    }
+}
+
+/// Read contiguous MP4 samples starting at `*cursor` into one buffer up to
+/// `target_bytes`, avoiding per-frame seeks on 1-frame-per-sample PCM tracks.
+fn read_mp4_contiguous_pcm_chunk(
+    file: &mut File,
+    track: &mp4::Mp4Track,
+    cursor: &mut usize,
+    target_bytes: usize,
+) -> R<Vec<u8>> {
+    let total = track.sizes.len();
+    if *cursor >= total {
+        return Ok(Vec::new());
+    }
+    let start_off = *track
+        .offsets
+        .get(*cursor)
+        .ok_or_else(|| "MP4 sample offset out of range".to_owned())?;
+    let mut byte_len = usize::try_from(track.sizes[*cursor]).unwrap_or(0);
+    *cursor += 1;
+    let max_bytes = target_bytes.saturating_mul(2).max(64 * 1024);
+    while *cursor < total && byte_len < target_bytes {
+        let Some(&next_off) = track.offsets.get(*cursor) else {
+            break;
+        };
+        if next_off != start_off.saturating_add(byte_len as u64) {
+            break;
+        }
+        let sz = usize::try_from(track.sizes[*cursor]).unwrap_or(0);
+        if byte_len.saturating_add(sz) > max_bytes {
+            break;
+        }
+        byte_len += sz;
+        *cursor += 1;
+    }
+    let mut buf = vec![0u8; byte_len];
+    if byte_len > 0 {
+        file.seek(SeekFrom::Start(start_off))
+            .map_err(|e| format!("Cannot seek to MP4 audio sample: {e}"))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("Cannot read MP4 audio sample: {e}"))?;
+    }
+    Ok(buf)
+}
+
+/// Read MP4 samples in `start_idx..end_idx`, coalescing contiguous runs into
+/// single file reads for fast streaming copy of PCM and compressed tracks.
+pub(crate) fn read_mp4_sample_range(
+    file: &mut File,
+    track: &mp4::Mp4Track,
+    start_idx: usize,
+    end_idx: usize,
+    strip_aac_fill: bool,
+) -> R<Vec<u8>> {
+    if start_idx >= end_idx {
+        return Ok(Vec::new());
+    }
+    if strip_aac_fill {
+        let mut out = Vec::new();
+        for ai in start_idx..end_idx {
+            let s = mp4::read_sample(file, track, ai)?;
+            out.extend_from_slice(&aac_lc::strip_aac_non_playback_fill(&s));
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    let mut idx = start_idx;
+    while idx < end_idx {
+        let start_off = *track
+            .offsets
+            .get(idx)
+            .ok_or_else(|| "MP4 sample offset out of range".to_owned())?;
+        let mut run_len = usize::try_from(track.sizes[idx]).unwrap_or(0);
+        idx += 1;
+        while idx < end_idx {
+            let Some(&next_off) = track.offsets.get(idx) else {
+                break;
+            };
+            if next_off != start_off.saturating_add(run_len as u64) {
+                break;
+            }
+            run_len = run_len.saturating_add(usize::try_from(track.sizes[idx]).unwrap_or(0));
+            idx += 1;
+        }
+        if run_len > 0 {
+            let prev_len = out.len();
+            out.resize(prev_len + run_len, 0);
+            file.seek(SeekFrom::Start(start_off))
+                .map_err(|e| format!("Cannot seek to MP4 audio sample: {e}"))?;
+            file.read_exact(&mut out[prev_len..])
+                .map_err(|e| format!("Cannot read MP4 audio sample: {e}"))?;
+        }
+    }
+    Ok(out)
+}
+
 enum Mp4AudioCodecDecoder {
     Ac3 {
         decoder: Box<ac3::Ac3StreamDecoder>,
@@ -1245,23 +1516,37 @@ enum Mp4AudioCodecDecoder {
         decoder: Box<mp2::Mp2Decoder>,
         pending_bytes: Vec<u8>,
     },
+    Mp3Buffered(VecDeque<i32>),
+    Alac {
+        decoder: Box<disc_library::audio_codecs::alac::AlacStreamDecoder>,
+    },
+    Flac {
+        header: Vec<u8>,
+    },
+    Pcm {
+        format: Mp4PcmFormat,
+        pending_bytes: Vec<u8>,
+    },
 }
 
-/// Streaming MP4 audio track decoder reading one sample at a time via
-/// `mp4::read_sample` so MP4 audio tracks never load into memory at once.
-struct Mp4AudioStreamSource {
+/// Streaming MP4 audio track decoder reading bounded samples/chunks via
+/// `mp4::read_sample` so MP4 audio tracks never load into memory at once and
+/// unsupported codecs fail cleanly instead of being silently dropped.
+pub(crate) struct Mp4AudioStreamSource {
     file: File,
     track: mp4::Mp4Track,
     sample_cursor: usize,
+    sample_rate: u32,
     channels: usize,
     decoder: Mp4AudioCodecDecoder,
     pcm_queue: VecDeque<i32>,
 }
 
 impl Mp4AudioStreamSource {
-    fn open(source: &Path, track: mp4::Mp4Track) -> R<Option<Self>> {
-        let channels = usize::from(track.channels.max(1));
-        let sample_rate = track.sample_rate.max(8_000);
+    pub(crate) fn open(source: &Path, track: mp4::Mp4Track) -> R<Self> {
+        let mut channels = usize::from(track.channels.max(1));
+        let mut sample_rate = track.sample_rate.max(8_000);
+        let mut file = File::open(source).map_err(|e| format!("Open MP4 audio: {e}"))?;
         let decoder = if track.is_ac3 {
             Mp4AudioCodecDecoder::Ac3 {
                 decoder: Box::new(ac3::Ac3StreamDecoder::new()),
@@ -1276,32 +1561,102 @@ impl Mp4AudioStreamSource {
                 decoder: Box::new(mp2::Mp2Decoder::new()),
                 pending_bytes: Vec::new(),
             }
+        } else if track.codec == ".mp3" {
+            let raw = read_mp4_sample_range(&mut file, &track, 0, track.sizes.len(), false)?;
+            let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&raw)?;
+            sample_rate = decoded.sample_rate.max(8_000);
+            channels = decoded.channels.max(1);
+            let q: VecDeque<i32> = decoded
+                .samples
+                .into_iter()
+                .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
+                .collect();
+            Mp4AudioCodecDecoder::Mp3Buffered(q)
+        } else if track.codec == "alac" {
+            let dec = disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)?;
+            sample_rate = dec.sample_rate().max(8_000);
+            channels = dec.channels().max(1);
+            Mp4AudioCodecDecoder::Alac {
+                decoder: Box::new(dec),
+            }
+        } else if track.codec == "fLaC" {
+            if track.flac_dfla.len() < 42 {
+                return Err("MP4 FLAC audio track is missing dfLa STREAMINFO metadata".into());
+            }
+            let mut header = Vec::with_capacity(4 + track.flac_dfla.len() - 4);
+            header.extend_from_slice(b"fLaC");
+            header.extend_from_slice(&track.flac_dfla[4..]);
+            Mp4AudioCodecDecoder::Flac { header }
+        } else if let Some(format) = Mp4PcmFormat::from_track(&track) {
+            if track.sample_rate == 0 || track.channels == 0 {
+                return Err(format!(
+                    "MP4 PCM audio track ({}) has invalid sample rate ({}) or channels ({})",
+                    track.codec, track.sample_rate, track.channels
+                ));
+            }
+            Mp4AudioCodecDecoder::Pcm {
+                format,
+                pending_bytes: Vec::new(),
+            }
         } else {
-            return Ok(None);
+            return Err(format!(
+                "Unsupported MP4 audio codec {:?}; cannot preserve audio track in MXF",
+                track.codec
+            ));
         };
-        let file = File::open(source).map_err(|e| format!("Open MP4 audio: {e}"))?;
-        Ok(Some(Self {
+        Ok(Self {
             file,
             track,
             sample_cursor: 0,
+            sample_rate,
             channels,
             decoder,
             pcm_queue: VecDeque::new(),
-        }))
+        })
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
     }
 }
 
 impl MxfPcmChunkSource for Mp4AudioStreamSource {
     fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
         let need_samples = max_frames.max(1) * self.channels;
+        if let Mp4AudioCodecDecoder::Mp3Buffered(buf) = &mut self.decoder {
+            let take = need_samples.min(buf.len());
+            return Ok(buf.drain(..take).collect());
+        }
         while self.pcm_queue.len() < need_samples && self.sample_cursor < self.track.sizes.len() {
-            let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
-            self.sample_cursor += 1;
             match &mut self.decoder {
+                Mp4AudioCodecDecoder::Pcm {
+                    format,
+                    pending_bytes,
+                } => {
+                    let missing_samples = need_samples - self.pcm_queue.len();
+                    let target_bytes = missing_samples.saturating_mul(format.bytes_per_sample());
+                    let chunk = read_mp4_contiguous_pcm_chunk(
+                        &mut self.file,
+                        &self.track,
+                        &mut self.sample_cursor,
+                        target_bytes,
+                    )?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    pending_bytes.extend_from_slice(&chunk);
+                    format.decode_into_i32(pending_bytes, &mut self.pcm_queue);
+                }
                 Mp4AudioCodecDecoder::Ac3 {
                     decoder,
                     pending_bytes,
                 } => {
+                    let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+                    self.sample_cursor += 1;
                     pending_bytes.extend_from_slice(&sample);
                     let split = ac3::split_syncframes(pending_bytes);
                     let mut decoded = Vec::new();
@@ -1313,6 +1668,8 @@ impl MxfPcmChunkSource for Mp4AudioStreamSource {
                     self.pcm_queue.extend(decoded);
                 }
                 Mp4AudioCodecDecoder::Aac { decoder } => {
+                    let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+                    self.sample_cursor += 1;
                     let mut floats = Vec::new();
                     decoder.decode_frame(&sample, &mut floats)?;
                     self.pcm_queue.extend(floats.into_iter().map(|s| {
@@ -1323,6 +1680,8 @@ impl MxfPcmChunkSource for Mp4AudioStreamSource {
                     decoder,
                     pending_bytes,
                 } => {
+                    let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+                    self.sample_cursor += 1;
                     pending_bytes.extend_from_slice(&sample);
                     let split = mp2::split_syncframes(pending_bytes);
                     let mut floats = Vec::new();
@@ -1335,6 +1694,29 @@ impl MxfPcmChunkSource for Mp4AudioStreamSource {
                         (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
                     }));
                 }
+                Mp4AudioCodecDecoder::Alac { decoder } => {
+                    let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+                    self.sample_cursor += 1;
+                    let mut floats = Vec::new();
+                    decoder.decode_packet(&sample, &mut floats)?;
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                Mp4AudioCodecDecoder::Flac { header } => {
+                    let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+                    self.sample_cursor += 1;
+                    if !sample.is_empty() {
+                        let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+                            header,
+                            std::slice::from_ref(&sample),
+                        )?;
+                        self.pcm_queue.extend(decoded.samples.into_iter().map(|s| {
+                            (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                        }));
+                    }
+                }
+                Mp4AudioCodecDecoder::Mp3Buffered(_) => unreachable!(),
             }
         }
         let take = need_samples.min(self.pcm_queue.len());
@@ -1342,8 +1724,8 @@ impl MxfPcmChunkSource for Mp4AudioStreamSource {
     }
 }
 
-/// Open all supported MP4 audio tracks as streaming decoders without buffering
-/// compressed samples or decoded PCM tracks in memory.
+/// Open all MP4 audio tracks (up to `max_tracks`) as streaming decoders without
+/// silently dropping any unsupported track.
 fn open_mp4_audio_streams(
     source: &Path,
     tracks: &[mp4::Mp4Track],
@@ -1360,15 +1742,16 @@ fn open_mp4_audio_streams(
                 break;
             }
         }
-        if let Some(stream) = Mp4AudioStreamSource::open(source, at.clone())? {
-            audio_out.push(OpenedAudioStream {
-                name: format!("Sound {}", idx + 1),
-                codec: target_audio_codec,
-                sample_rate: at.sample_rate.max(8_000),
-                channels: u32::from(at.channels.max(1)),
-                source: Box::new(stream),
-            });
-        }
+        let stream = Mp4AudioStreamSource::open(source, at.clone())?;
+        let sr = stream.sample_rate();
+        let ch = stream.channels() as u32;
+        audio_out.push(OpenedAudioStream {
+            name: format!("Sound {}", idx + 1),
+            codec: target_audio_codec,
+            sample_rate: sr,
+            channels: ch,
+            source: Box::new(stream),
+        });
     }
     Ok(audio_out)
 }
@@ -1524,6 +1907,10 @@ enum MkvAudioTrackDecoder {
         decoder: Box<mp2::Mp2Decoder>,
         pending_bytes: Vec<u8>,
     },
+    Mp3Buffered(VecDeque<i32>),
+    Flac {
+        header: Vec<u8>,
+    },
     Pcm(MxfAudioCodec),
 }
 
@@ -1538,9 +1925,10 @@ struct MkvAudioStreamSource {
 }
 
 impl MkvAudioStreamSource {
-    fn open(source: &Path, track: &mkv::MkvDemuxTrack) -> R<Option<Self>> {
+    fn open(source: &Path, track: &mkv::MkvDemuxTrack) -> R<Self> {
         let channels = usize::from(track.channels.max(1));
         let sample_rate = track.sample_rate.max(8_000);
+        let mut reader = mkv::MkvStreamReader::open(source)?;
         let decoder = match track.codec_id.as_str() {
             "A_AC3" => MkvAudioTrackDecoder::Ac3 {
                 decoder: Box::new(ac3::Ac3StreamDecoder::new()),
@@ -1553,25 +1941,53 @@ impl MkvAudioStreamSource {
                 decoder: Box::new(mp2::Mp2Decoder::new()),
                 pending_bytes: Vec::new(),
             },
+            "A_MPEG/L3" => {
+                let mut raw = Vec::new();
+                while let Some(blk) = reader.next_block_for_track(track.track_number)? {
+                    raw.extend_from_slice(&blk.data);
+                }
+                let decoded = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&raw)?;
+                let q: VecDeque<i32> = decoded
+                    .samples
+                    .into_iter()
+                    .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
+                    .collect();
+                MkvAudioTrackDecoder::Mp3Buffered(q)
+            }
+            "A_FLAC" => {
+                if track.codec_private.len() < 34 {
+                    return Err("Matroska A_FLAC track is missing STREAMINFO codec private".into());
+                }
+                MkvAudioTrackDecoder::Flac {
+                    header: track.codec_private.clone(),
+                }
+            }
             "A_PCM/INT/LIT" => MkvAudioTrackDecoder::Pcm(MxfAudioCodec::Pcm16Le),
             "A_PCM/INT/BIG" => MkvAudioTrackDecoder::Pcm(MxfAudioCodec::Pcm16Be),
-            _ => return Ok(None),
+            other => {
+                return Err(format!(
+                    "Unsupported Matroska audio codec {other:?}; cannot preserve audio track in MXF"
+                ));
+            }
         };
-        let reader = mkv::MkvStreamReader::open(source)?;
-        Ok(Some(Self {
+        Ok(Self {
             reader,
             track_number: track.track_number,
             channels,
             decoder,
             pcm_queue: VecDeque::new(),
             eof: false,
-        }))
+        })
     }
 }
 
 impl MxfPcmChunkSource for MkvAudioStreamSource {
     fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
         let need_samples = max_frames.max(1) * self.channels;
+        if let MkvAudioTrackDecoder::Mp3Buffered(buf) = &mut self.decoder {
+            let take = need_samples.min(buf.len());
+            return Ok(buf.drain(..take).collect());
+        }
         while self.pcm_queue.len() < need_samples && !self.eof {
             let Some(blk) = self.reader.next_block_for_track(self.track_number)? else {
                 self.eof = true;
@@ -1615,10 +2031,22 @@ impl MxfPcmChunkSource for MkvAudioStreamSource {
                         (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
                     }));
                 }
+                MkvAudioTrackDecoder::Flac { header } => {
+                    if !blk.data.is_empty() {
+                        let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+                            header,
+                            std::slice::from_ref(&blk.data),
+                        )?;
+                        self.pcm_queue.extend(decoded.samples.into_iter().map(|s| {
+                            (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                        }));
+                    }
+                }
                 MkvAudioTrackDecoder::Pcm(codec) => {
                     let (_, _, full_i32) = mxf::decode_pcm_bytes_full(*codec, &blk.data)?;
                     self.pcm_queue.extend(full_i32);
                 }
+                MkvAudioTrackDecoder::Mp3Buffered(_) => unreachable!(),
             }
         }
         let take = need_samples.min(self.pcm_queue.len());
@@ -1682,9 +2110,18 @@ fn wrap_mp4_copy_video_to_mxf(
     let src_audio_tracks: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
 
     // Pure audio copy is used ONLY when explicitly requested (`audio_codec == "copy"`),
+    // every kept source track has a direct byte-compatible MXF essence codec,
     // no extra audio sources are added, no sample-rate/channel conversion is required,
     // and requested track count does not require padding new tracks.
+    let keep_count = audio_layout
+        .target_track_count
+        .unwrap_or(src_audio_tracks.len())
+        .min(src_audio_tracks.len());
+    let all_direct_copy = src_audio_tracks[..keep_count]
+        .iter()
+        .all(|at| mp4_track_direct_mxf_copy_codec(at).is_some());
     let can_stream_copy_audio = copy_audio
+        && all_direct_copy
         && extra_audio_streams.is_empty()
         && audio_layout.target_sample_rate.is_none()
         && audio_layout.target_channels.is_none()
@@ -1695,22 +2132,16 @@ fn wrap_mp4_copy_video_to_mxf(
     let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
 
     if can_stream_copy_audio {
-        let keep_count = audio_layout
-            .target_track_count
-            .unwrap_or(src_audio_tracks.len());
         let kept = &src_audio_tracks[..keep_count];
         let mut audio_specs = Vec::with_capacity(kept.len());
         let mut audio_cursors = vec![0usize; kept.len()];
         for (idx, at) in kept.iter().enumerate() {
-            let acodec = if at.is_ac3 {
-                MxfAudioCodec::Ac3
-            } else if at.codec == "mp4a" {
-                MxfAudioCodec::Aac
-            } else if at.codec == ".mp2" {
-                MxfAudioCodec::Mp2
-            } else {
-                MxfAudioCodec::Pcm16Le
-            };
+            let acodec = mp4_track_direct_mxf_copy_codec(at).ok_or_else(|| {
+                format!(
+                    "Unsupported MP4 audio codec {:?} for direct MXF stream copy",
+                    at.codec
+                )
+            })?;
             let mut spec = mxf::MxfAudioTrackSpec::new(
                 format!("Sound {}", idx + 1),
                 acodec,
@@ -1754,21 +2185,23 @@ fn wrap_mp4_copy_video_to_mxf(
             let mut ap_owned = Vec::with_capacity(kept.len());
             for (ti, at) in kept.iter().enumerate() {
                 let total_a = at.sizes.len();
-                let mut pkt = Vec::new();
-                while audio_cursors[ti] < total_a {
-                    let ai = audio_cursors[ti];
-                    let target_eu = ((ai * total_v) / total_a.max(1)).min(total_v - 1);
+                let start_ai = audio_cursors[ti];
+                let mut end_ai = start_ai;
+                while end_ai < total_a {
+                    let target_eu = ((end_ai * total_v) / total_a.max(1)).min(total_v - 1);
                     if target_eu > vi {
                         break;
                     }
-                    let s = mp4::read_sample(&mut file, at, ai)?;
-                    if at.codec == "mp4a" {
-                        pkt.extend_from_slice(&aac_lc::strip_aac_non_playback_fill(&s));
-                    } else {
-                        pkt.extend_from_slice(&s);
-                    }
-                    audio_cursors[ti] += 1;
+                    end_ai += 1;
                 }
+                let pkt = read_mp4_sample_range(
+                    &mut file,
+                    at,
+                    start_ai,
+                    end_ai,
+                    at.codec == "mp4a",
+                )?;
+                audio_cursors[ti] = end_ai;
                 ap_owned.push(pkt);
             }
             let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
@@ -2376,19 +2809,18 @@ fn transcode_source_streaming_to_mxf(
                 {
                     break;
                 }
-                if let Some(st) = MkvAudioStreamSource::open(source, atrk)? {
-                    source_audio.push(OpenedAudioStream {
-                        name: if atrk.name.trim().is_empty() {
-                            format!("Sound {}", idx + 1)
-                        } else {
-                            atrk.name.clone()
-                        },
-                        codec: target_audio_codec,
-                        sample_rate: atrk.sample_rate.max(8_000),
-                        channels: u32::from(atrk.channels.max(1)),
-                        source: Box::new(st),
-                    });
-                }
+                let st = MkvAudioStreamSource::open(source, atrk)?;
+                source_audio.push(OpenedAudioStream {
+                    name: if atrk.name.trim().is_empty() {
+                        format!("Sound {}", idx + 1)
+                    } else {
+                        atrk.name.clone()
+                    },
+                    codec: target_audio_codec,
+                    sample_rate: atrk.sample_rate.max(8_000),
+                    channels: u32::from(atrk.channels.max(1)),
+                    source: Box::new(st),
+                });
             }
             source_audio.extend(extra_audio_streams);
             let audio_streams =

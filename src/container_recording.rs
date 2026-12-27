@@ -660,7 +660,8 @@ impl ContainerEncodeOptions {
         }
         if let Ok(abr) = reg.get_int("output.audio_bitrate_kbps") {
             if abr > 0 && (is_explicit("output.audio_bitrate_kbps") || !is_explicit("nle.delivery_preset")) {
-                self.audio_bitrate_kbps = abr as u32;
+                self.audio_bitrate_kbps = u32::try_from(abr)
+                    .map_err(|_| "Audio bitrate exceeds the encoder field range")?;
             }
         }
         if let Ok(depth) = reg.get_int("audio.bit_depth") {
@@ -3201,7 +3202,7 @@ impl Drop for TwoPassVbrState {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 9639 Lossless FLAC Encoder (Verbatim subframes + CRC-8 / CRC-16)
+// RFC 9639 Lossless FLAC Encoder (constant and verbatim subframes + CRC-8 / CRC-16)
 // ---------------------------------------------------------------------------
 
 struct FlacStreamEncoder {
@@ -3216,9 +3217,13 @@ struct FlacStreamEncoder {
 
 impl FlacStreamEncoder {
     fn new(sample_rate: u32, channels: usize, bits_per_sample: u16) -> Self {
-        let bps = if bits_per_sample >= 24 { 24 } else { 16 };
+        let bps = match bits_per_sample {
+            32 => 32,
+            24.. => 24,
+            _ => 16,
+        };
         Self {
-            sample_rate: sample_rate.clamp(8_000, 192_000),
+            sample_rate: sample_rate.clamp(1, 655_350),
             channels: channels.clamp(1, 8),
             bits_per_sample: bps,
             block_size: 1024,
@@ -3238,10 +3243,12 @@ impl FlacStreamEncoder {
         let sr = self.sample_rate & 0xFFFFF;
         let ch_m1 = ((self.channels - 1) & 0x07) as u32;
         let bps_m1 = ((self.bits_per_sample - 1) & 0x1F) as u32;
-        let hi_total = ((self.total_samples >> 32) & 0x0F) as u32;
+        // A zero count means unknown. Never wrap a long recording's 36-bit count.
+        let total = if self.total_samples < 1 << 36 { self.total_samples } else { 0 };
+        let hi_total = (total >> 32) as u32;
         let packed = (sr << 12) | (ch_m1 << 9) | (bps_m1 << 4) | hi_total;
         s[10..14].copy_from_slice(&packed.to_be_bytes());
-        s[14..18].copy_from_slice(&(self.total_samples as u32).to_be_bytes());
+        s[14..18].copy_from_slice(&(total as u32).to_be_bytes());
         // s[18..34] = 16-byte MD5 (0 = unset per RFC 9639)
         s
     }
@@ -3264,17 +3271,18 @@ impl FlacStreamEncoder {
     }
 
     fn push_f32(&mut self, interleaved: &[f32]) -> Vec<(Vec<u8>, u32)> {
-        let scale = if self.bits_per_sample == 24 { 8_388_607.0 } else { 32_767.0 };
-        let min_v = if self.bits_per_sample == 24 { -8_388_608.0 } else { -32_768.0 };
-        for &s in interleaved {
-            let v = (f64::from(s) * -min_v).round().clamp(min_v, scale) as i32;
-            self.pending_pcm.push(v);
-        }
+        let scale = f64::from(1u32 << (self.bits_per_sample - 1));
         let mut frames = Vec::new();
         let stride = self.block_size * self.channels;
-        while self.pending_pcm.len() >= stride {
-            let chunk: Vec<i32> = self.pending_pcm.drain(..stride).collect();
-            frames.push((self.encode_block(&chunk, self.block_size), self.block_size as u32));
+        for &s in interleaved {
+            let v = (f64::from(s) * scale).round().clamp(-scale, scale - 1.0) as i32;
+            self.pending_pcm.push(v);
+            if self.pending_pcm.len() == stride {
+                let mut chunk = std::mem::take(&mut self.pending_pcm);
+                frames.push((self.encode_block(&chunk, self.block_size), self.block_size as u32));
+                chunk.clear();
+                self.pending_pcm = chunk;
+            }
         }
         frames
     }
@@ -3293,7 +3301,8 @@ impl FlacStreamEncoder {
     }
 
     fn encode_block(&mut self, interleaved: &[i32], samples_per_ch: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + interleaved.len() * 3);
+        let width = usize::from(self.bits_per_sample / 8);
+        let mut out = Vec::with_capacity(32 + interleaved.len() * width);
         // Sync code 0xFFF8 (fixed blocksize = 0)
         out.push(0xFF);
         out.push(0xF8);
@@ -3303,7 +3312,11 @@ impl FlacStreamEncoder {
         let sr_code = if explicit_sr { 0x0D } else { 0x00 };
         out.push(0x70 | sr_code);
         let ch_code = ((self.channels - 1) as u8) & 0x07;
-        let bps_code = if self.bits_per_sample == 24 { 0b110 } else { 0b100 };
+        let bps_code = match self.bits_per_sample {
+            16 => 0b100,
+            24 => 0b110,
+            _ => 0, // 32-bit PCM, precision supplied by STREAMINFO
+        };
         out.push((ch_code << 4) | (bps_code << 1));
         write_flac_utf8_u64(&mut out, self.frame_number);
         self.frame_number += 1;
@@ -3315,20 +3328,12 @@ impl FlacStreamEncoder {
         let crc8 = flac_crc8(&out);
         out.push(crc8);
 
-        // Verbatim subframes (header byte 0x02 = 0 | 000001 | 0)
         for ch in 0..self.channels {
-            out.push(0x02);
-            if self.bits_per_sample == 24 {
-                for i in 0..samples_per_ch {
-                    let s = interleaved[i * self.channels + ch];
-                    let b = s.to_be_bytes();
-                    out.extend_from_slice(&[b[1], b[2], b[3]]);
-                }
-            } else {
-                for i in 0..samples_per_ch {
-                    let s = interleaved[i * self.channels + ch] as i16;
-                    out.extend_from_slice(&s.to_be_bytes());
-                }
+            let channel = interleaved[ch..].iter().step_by(self.channels);
+            let constant = channel.clone().all(|&sample| sample == interleaved[ch]);
+            out.push(if constant { 0x00 } else { 0x02 });
+            for &sample in channel.take(if constant { 1 } else { samples_per_ch }) {
+                out.extend_from_slice(&sample.to_be_bytes()[4 - width..]);
             }
         }
         let crc16 = flac_crc16(&out);
@@ -3338,20 +3343,40 @@ impl FlacStreamEncoder {
 }
 
 fn write_flac_utf8_u64(out: &mut Vec<u8>, v: u64) {
-    if v < 0x80 {
-        out.push(v as u8);
-    } else if v < 0x800 {
-        out.push(0xC0 | ((v >> 6) as u8));
-        out.push(0x80 | ((v & 0x3F) as u8));
-    } else if v < 0x1_0000 {
-        out.push(0xE0 | ((v >> 12) as u8));
-        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
-        out.push(0x80 | ((v & 0x3F) as u8));
-    } else {
-        out.push(0xF0 | (((v >> 18) & 0x07) as u8));
-        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
-        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
-        out.push(0x80 | ((v & 0x3F) as u8));
+    // Fixed-block streams use the full 31-bit frame number. Four bytes alone
+    // would repeat a frame number after about 12 hours at 48 kHz / 1024.
+    let (prefix, extra) = match v {
+        0..=0x7f => (0, 0),
+        0x80..=0x7ff => (0xc0, 1),
+        0x800..=0xffff => (0xe0, 2),
+        0x1_0000..=0x1f_ffff => (0xf0, 3),
+        0x20_0000..=0x3ff_ffff => (0xf8, 4),
+        _ => (0xfc, 5),
+    };
+    out.push(prefix | (v >> (extra * 6)) as u8);
+    for n in (0..extra).rev() {
+        out.push(0x80 | ((v >> (n * 6)) as u8 & 0x3f));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn flac_long_recording_counters_preserve_frame_boundaries() {
+    for (frame, encoded) in [
+        (0x1f_ffff, &[0xf7, 0xbf, 0xbf, 0xbf][..]),
+        (0x20_0000, &[0xf8, 0x88, 0x80, 0x80, 0x80]),
+        (0x400_0000, &[0xfc, 0x84, 0x80, 0x80, 0x80, 0x80]),
+        (0x7fff_ffff, &[0xfd, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf]),
+    ] {
+        let mut bytes = Vec::new();
+        write_flac_utf8_u64(&mut bytes, frame);
+        assert_eq!(bytes, encoded);
+    }
+    let mut stream = FlacStreamEncoder::new(48_000, 2, 32);
+    for (total, expected) in [((1 << 36) - 1, (1 << 36) - 1), ((1 << 36) + 13, 0)] {
+        stream.total_samples = total;
+        let fields = u64::from_be_bytes(stream.streaminfo()[10..18].try_into().unwrap());
+        assert_eq!(fields & ((1 << 36) - 1), expected);
     }
 }
 
@@ -3424,6 +3449,8 @@ struct ExtraAudioTrackState {
     output_frames: u64,
     samples_pushed: u64,
     samples_emitted: u64,
+    sync_prepend_frames: usize,
+    sync_drop_frames: usize,
 }
 
 enum MuxBackend {
@@ -3673,6 +3700,102 @@ impl MxfRecordingMuxer {
         self.flush_ready(true)?;
         self.writer.finish()?;
         Ok(())
+    }
+}
+
+/// Incremental standalone FLAC on an already reserved output handle. Only the
+/// 34-byte STREAMINFO payload is rewritten after the last block has been emitted.
+pub(crate) struct FlacFile {
+    file: File,
+    encoder: FlacStreamEncoder,
+}
+
+fn flac_vorbis_comment_block(tags: &[String]) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Playback-only metadata: empty vendor string (zero provenance).
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+    for tag in tags {
+        body.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        body.extend_from_slice(tag.as_bytes());
+    }
+    let len = body.len();
+    let mut block = Vec::with_capacity(4 + len);
+    // Last-metadata-block flag (0x80) | block type 4 (VORBIS_COMMENT)
+    block.push(0x84);
+    block.push(((len >> 16) & 0xFF) as u8);
+    block.push(((len >> 8) & 0xFF) as u8);
+    block.push((len & 0xFF) as u8);
+    block.extend_from_slice(&body);
+    block
+}
+
+impl FlacFile {
+    pub(crate) fn new(
+        file: File,
+        sample_rate: u32,
+        channels: usize,
+        bits_per_sample: u16,
+    ) -> std::io::Result<Self> {
+        Self::new_with_channel_mask(file, sample_rate, channels, bits_per_sample, 0)
+    }
+
+    pub(crate) fn new_with_channel_mask(
+        mut file: File,
+        sample_rate: u32,
+        channels: usize,
+        bits_per_sample: u16,
+        channel_mask: u32,
+    ) -> std::io::Result<Self> {
+        let encoder = FlacStreamEncoder::new(sample_rate, channels, bits_per_sample);
+        if encoder.channels != channels || encoder.sample_rate != sample_rate
+            || encoder.bits_per_sample != bits_per_sample
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid FLAC format."));
+        }
+        let mut header = encoder.mkv_codec_private();
+        if channels > 2 && channel_mask != 0 {
+            // Clear is_last on STREAMINFO (byte 4) because VORBIS_COMMENT follows.
+            header[4] &= 0x7F;
+            let tag = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x{channel_mask:08X}");
+            header.extend_from_slice(&flac_vorbis_comment_block(&[tag]));
+        }
+        file.write_all(&header)?;
+        Ok(Self { file, encoder })
+    }
+
+    pub(crate) fn write(&mut self, samples: &[f32]) -> std::io::Result<()> {
+        let stride = self.encoder.block_size * self.encoder.channels;
+        for block in samples.chunks(stride) {
+            let remaining = ((1u64 << 31) - self.encoder.frame_number) * stride as u64;
+            if (self.encoder.pending_pcm.len() + block.len()) as u64 > remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "The recording exceeds FLAC's 31-bit fixed block frame number.",
+                ));
+            }
+            for (frame, _) in self.encoder.push_f32(block) {
+                self.file.write_all(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> std::io::Result<File> {
+        if self.encoder.pending_pcm.len() % self.encoder.channels != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Incomplete FLAC channel group.",
+            ));
+        }
+        if let Some((frame, _)) = self.encoder.flush() {
+            self.file.write_all(&frame)?;
+        }
+        // Rewrite only the 34-byte STREAMINFO body (bytes 8..42) so any
+        // trailing VORBIS_COMMENT block (e.g. multichannel mask) is preserved.
+        self.file.seek(std::io::SeekFrom::Start(8))?;
+        self.file.write_all(&self.encoder.streaminfo())?;
+        Ok(self.file)
     }
 }
 
@@ -4295,6 +4418,10 @@ impl ContainerMediaSink {
                     output_frames: 0,
                     samples_pushed: 0,
                     samples_emitted: 0,
+                    sync_prepend_frames: ((options.audio_sync_offset_ms.max(0) as u64
+                        * u64::from(ex_rate)) / 1_000) as usize,
+                    sync_drop_frames: ((options.audio_sync_offset_ms.min(0).unsigned_abs()
+                        * u64::from(extra.sample_rate)) / 1_000) as usize,
                 });
             }
         }
@@ -4732,24 +4859,26 @@ impl ContainerMediaSink {
                 tracks.push(v_track);
                 let mut has_audio = false;
                 if let Some(ac) = audio_coder {
-                    if let Some(frag_a) = build_frag_audio_track(
+                    if let Some(mut frag_a) = build_frag_audio_track(
                         ac,
                         output_rate,
                         audio_channels as u16,
                         options.primary_audio_language,
                     ) {
+                        frag_a.name.clone_from(&options.primary_audio_name);
                         tracks.push(frag_a);
                         has_audio = true;
                     }
                 }
                 let mut extra_audio_track_indices = Vec::with_capacity(extra_audio.len());
                 for ex in extra_audio {
-                    if let Some(frag_a) = build_frag_audio_track(
+                    if let Some(mut frag_a) = build_frag_audio_track(
                         &ex.coder,
                         ex.output_rate,
                         ex.audio_channels as u16,
                         ex.language,
                     ) {
+                        frag_a.name.clone_from(&ex.name);
                         extra_audio_track_indices.push(tracks.len());
                         tracks.push(frag_a);
                     }
@@ -5459,6 +5588,12 @@ impl ContainerMediaSink {
         if samples.len() % track.input_channels != 0 {
             return Err("Secondary audio samples are not channel-aligned".into());
         }
+        let drop_now = track.sync_drop_frames.min(samples.len() / track.input_channels);
+        track.sync_drop_frames -= drop_now;
+        let samples = &samples[drop_now * track.input_channels..];
+        if samples.is_empty() {
+            return Ok(());
+        }
         let mapped: Vec<f32> = if track.input_channels == track.audio_channels {
             samples.to_vec()
         } else {
@@ -5484,7 +5619,7 @@ impl ContainerMediaSink {
             }
             remapped
         };
-        let resampled_f32: Vec<f32> = if track.input_rate == track.output_rate {
+        let mut resampled_f32: Vec<f32> = if track.input_rate == track.output_rate {
             mapped
         } else {
             let mut converted = Vec::new();
@@ -5514,6 +5649,12 @@ impl ContainerMediaSink {
             }
             converted
         };
+        if track.sync_prepend_frames != 0 {
+            let mut delayed = vec![0.0; track.sync_prepend_frames * track.audio_channels];
+            track.sync_prepend_frames = 0;
+            delayed.extend_from_slice(&resampled_f32);
+            resampled_f32 = delayed;
+        }
         if track.audio_channels > 0 {
             track.samples_pushed = track
                 .samples_pushed
@@ -6554,6 +6695,7 @@ struct QtSample {
 }
 
 struct QtAudioTrack {
+    name: String,
     fourcc: [u8; 4],
     entry: Vec<u8>,
     timescale: u32,
@@ -6580,6 +6722,7 @@ struct QuickTimeWriter {
     v_fourcc: [u8; 4],
     v_entry: Vec<u8>,
     v_samples: Vec<QtSample>,
+    a_name: String,
     a_fourcc: Option<[u8; 4]>,
     a_entry: Vec<u8>,
     a_timescale: u32,
@@ -6779,6 +6922,7 @@ impl QuickTimeWriter {
                 ex.audio_channels as u16,
             ) {
                 extra_audio.push(QtAudioTrack {
+                    name: ex.name.clone(),
                     fourcc,
                     entry,
                     timescale: ex.output_rate.max(1),
@@ -6880,6 +7024,7 @@ impl QuickTimeWriter {
             v_fourcc,
             v_entry,
             v_samples: Vec::new(),
+            a_name: options.primary_audio_name.clone(),
             a_fourcc,
             a_entry,
             a_timescale: audio_rate.max(1),
@@ -7009,7 +7154,7 @@ impl QuickTimeWriter {
                     track_id,
                     self.quicktime_brand,
                     *b"soun",
-                    "SoundHandler",
+                    &self.a_name,
                     0,
                     0,
                     self.a_timescale,
@@ -7032,7 +7177,7 @@ impl QuickTimeWriter {
                 track_id,
                 self.quicktime_brand,
                 *b"soun",
-                "SoundHandler",
+                &ex.name,
                 0,
                 0,
                 ex.timescale,
@@ -7340,8 +7485,8 @@ struct MatroskaWriter {
     segment_data_start: u64,
     duration_float_pos: u64,
     has_audio: bool,
-    extra_audio_track_numbers: Vec<u8>,
-    subtitle_blocks: Vec<(u8, u64, Vec<u8>)>,
+    extra_audio_track_numbers: Vec<usize>,
+    subtitle_blocks: Vec<(usize, u64, Vec<u8>)>,
     chapters: Vec<MarkerSpan>,
     cluster_open: bool,
     cluster_start_ms: u64,
@@ -7545,11 +7690,11 @@ impl MatroskaWriter {
 
         // Track 2: Primary Audio (optional)
         let mut has_audio = false;
-        let mut next_track_num = 2u8;
+        let mut next_track_num = 2usize;
         if let Some(ac) = audio_coder {
             push_ebml_audio_track(
                 &mut tracks_body,
-                u64::from(next_track_num),
+                next_track_num as u64,
                 ac,
                 audio_rate,
                 audio_channels,
@@ -7561,12 +7706,9 @@ impl MatroskaWriter {
         }
         let mut extra_audio_track_numbers = Vec::with_capacity(extra_audio.len());
         for ex in extra_audio {
-            if next_track_num >= 120 {
-                break;
-            }
             push_ebml_audio_track(
                 &mut tracks_body,
-                u64::from(next_track_num),
+                next_track_num as u64,
                 &ex.coder,
                 ex.output_rate,
                 ex.audio_channels as u16,
@@ -7579,12 +7721,12 @@ impl MatroskaWriter {
         let mut subtitle_blocks = Vec::new();
         if options.container == RecordingContainer::Matroska {
             for sub in &options.subtitles {
-                if sub.cues.is_empty() || next_track_num >= 126 {
+                if sub.cues.is_empty() {
                     continue;
                 }
                 let mut s_track = Vec::new();
-                ebml_push_uint(&mut s_track, 0xD7, u64::from(next_track_num));
-                ebml_push_uint(&mut s_track, 0x73C5, u64::from(next_track_num));
+                ebml_push_uint(&mut s_track, 0xD7, next_track_num as u64);
+                ebml_push_uint(&mut s_track, 0x73C5, next_track_num as u64);
                 ebml_push_uint(&mut s_track, 0x83, 17); // TrackType = 17 (subtitle)
                 if sub.language.iter().all(u8::is_ascii_lowercase) {
                     ebml_push_bytes(&mut s_track, 0x22B59C, &sub.language);
@@ -7680,10 +7822,11 @@ impl MatroskaWriter {
         Ok(())
     }
 
-    fn write_simple_block(&mut self, track_num: u8, pts_ms: u64, keyframe: bool, payload: &[u8]) {
+    fn write_simple_block(&mut self, track_num: usize, pts_ms: u64, keyframe: bool, payload: &[u8]) {
         let rel = (pts_ms as i64 - self.cluster_start_ms as i64).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
-        let mut block = Vec::with_capacity(4 + payload.len());
-        block.push(0x80 | track_num);
+        // SimpleBlock track IDs are variable-width EBML integers.
+        let mut block = Vec::with_capacity(ebml_vint_len(track_num) + 3 + payload.len());
+        ebml_write_size(&mut block, track_num);
         block.extend_from_slice(&rel.to_be_bytes());
         block.push(if keyframe { 0x80 } else { 0x00 });
         block.extend_from_slice(payload);
@@ -7707,7 +7850,7 @@ impl MatroskaWriter {
 
     fn write_extra_audio(&mut self, extra_index: usize, sample: &[u8], pts_ms: u64) -> R<()> {
         let Some(&track_num) = self.extra_audio_track_numbers.get(extra_index) else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
         if sample.is_empty() {
             return Ok(());
@@ -7717,7 +7860,7 @@ impl MatroskaWriter {
         Ok(())
     }
 
-    fn write_timed_packet(&mut self, track: u8, packet: TimedPacket<'_>) -> R<()> {
+    fn write_timed_packet(&mut self, track: usize, packet: TimedPacket<'_>) -> R<()> {
         if !self.precision_timebase {
             return Err("Timed packets require a nanosecond Matroska timebase".into());
         }
@@ -7730,8 +7873,8 @@ impl MatroskaWriter {
         // exactly zero. This preserves arbitrary nanosecond PTS without rounding.
         self.flush_cluster()?;
         self.ensure_cluster(packet.pts_ns, track == 1 && packet.keyframe)?;
-        let mut block = Vec::with_capacity(packet.data.len() + 4);
-        block.push(0x80 | track);
+        let mut block = Vec::with_capacity(ebml_vint_len(track) + 3 + packet.data.len());
+        ebml_write_size(&mut block, track);
         block.extend_from_slice(&0i16.to_be_bytes());
         block.push(0); // Block reserves the SimpleBlock keyframe flag.
         block.extend_from_slice(packet.data);
@@ -8622,6 +8765,8 @@ impl PrecisionMatroskaSink {
                     output_frames: 0,
                     samples_emitted: 0,
                     samples_pushed: 0,
+                    sync_prepend_frames: 0,
+                    sync_drop_frames: 0,
                 });
             }
         }

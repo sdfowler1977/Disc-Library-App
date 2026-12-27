@@ -1584,3 +1584,516 @@ fn mxf_streaming_mp4_audio_hevc_mpeg2_mkv_and_runtime_batch_modes_e2e() {
         "YOLO mode must lift both software memory ceiling and the old 64-frame cap (got {yolo_batch})"
     );
 }
+
+#[test]
+fn e2e_mp4_pcm_alac_and_unsupported_audio_codecs_in_wrap_and_convert() {
+    let dir = ScratchDir::new("mp4-audio-regression");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let w = 64usize;
+    let h = 48usize;
+    let fps = 25u32;
+    let frame_count = 10usize;
+    let sr = 48_000u32;
+    let ch = 2usize;
+    let samples_per_frame = (sr / fps) as usize; // 1920 audio frames per 25fps video frame
+    let total_audio_frames = samples_per_frame * frame_count;
+
+    let frames = make_gradient_yuv420p(w, h, frame_count);
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, fps, 1200));
+    let mut encoded_video = Vec::with_capacity(frame_count);
+    for (i, (y, u, v)) in frames.iter().enumerate() {
+        let (cf, _) = enc.encode_yuv420p(&topo, y, u, v, (i as u64) * 40_000, i % 5 == 0);
+        encoded_video.push(cf);
+    }
+    let avcc = enc.avcc_record();
+
+    // Generate deterministic stereo 16-bit PCM sine wave (440 Hz L, 660 Hz R)
+    let pcm16: Vec<i16> = (0..total_audio_frames)
+        .flat_map(|i| {
+            let t = i as f64 / f64::from(sr);
+            let l = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 14_000.0).round() as i16;
+            let r = ((2.0 * std::f64::consts::PI * 660.0 * t).sin() * 10_000.0).round() as i16;
+            [l, r]
+        })
+        .collect();
+
+    // 1. Real MP4 with H.264 video + stereo 16-bit PCM (`sowt`)
+    let pcm16_mp4 = dir.join("h264_pcm16_sowt.mp4");
+    {
+        let mut writer = mp4::Mp4Writer::create(
+            &pcm16_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &metadata::playback_tags(&MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(avcc.clone());
+        let aidx = writer.add_audio(mp4::AudioTrackSpec::pcm("PCM Stereo", *b"eng", sr, ch as u16, 16));
+        for (i, cf) in encoded_video.iter().enumerate() {
+            writer.write_video_sample(&cf.avcc_sample, cf.keyframe).unwrap();
+            let start = i * samples_per_frame * ch;
+            let end = (i + 1) * samples_per_frame * ch;
+            let mut raw = Vec::with_capacity((end - start) * 2);
+            for &s in &pcm16[start..end] {
+                raw.extend_from_slice(&s.to_le_bytes());
+            }
+            writer.set_audio_frame_samples(aidx, samples_per_frame as u32);
+            writer.write_audio_sample(aidx, &raw).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    // 1a. Wrap with video copy + pcm24 audio (exact P1 repro path!)
+    let mxf_pcm24 = dir.join("from_sowt_copy_pcm24.mxf");
+    let res_pcm24 = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": pcm16_mp4.to_str().unwrap(),
+            "output": mxf_pcm24.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "pcm24"
+        }),
+    );
+    assert_eq!(res_pcm24["valid"], json!(true), "{res_pcm24}");
+    assert_eq!(res_pcm24["clean_metadata"], json!(true), "{res_pcm24}");
+    assert_eq!(
+        res_pcm24["audio_tracks"],
+        json!(1),
+        "MP4 16-bit PCM audio track must never be silently dropped: {res_pcm24}"
+    );
+    assert_eq!(res_pcm24["audio_track_details"][0]["codec"], json!("pcm24"));
+    let mut r_pcm24 = MxfReader::open(&mxf_pcm24).unwrap();
+    let dec_pcm24 = r_pcm24.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_pcm24.pcm_i16.len(), pcm16.len());
+    assert_eq!(&dec_pcm24.pcm_i16[..128], &pcm16[..128]);
+
+    // 1b. Wrap with video copy + audio copy (must map sowt -> pcm16le losslessly)
+    let mxf_copy = dir.join("from_sowt_copy_copy.mxf");
+    let res_copy = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": pcm16_mp4.to_str().unwrap(),
+            "output": mxf_copy.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "copy"
+        }),
+    );
+    assert_eq!(res_copy["valid"], json!(true), "{res_copy}");
+    assert_eq!(res_copy["audio_tracks"], json!(1), "{res_copy}");
+    assert_eq!(res_copy["audio_track_details"][0]["codec"], json!("pcm16"));
+    let mut r_copy = MxfReader::open(&mxf_copy).unwrap();
+    let dec_copy = r_copy.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_copy.pcm_i16, pcm16);
+
+    // 1c. Wrap with transcode video (ProRes 422) + pcm24 audio
+    let mxf_prores = dir.join("from_sowt_prores_pcm24.mxf");
+    let res_prores = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": pcm16_mp4.to_str().unwrap(),
+            "output": mxf_prores.to_str().unwrap(),
+            "video_codec": "prores_422",
+            "audio_codec": "pcm24"
+        }),
+    );
+    assert_eq!(res_prores["valid"], json!(true), "{res_prores}");
+    assert_eq!(res_prores["audio_tracks"], json!(1), "{res_prores}");
+    let mut r_prores = MxfReader::open(&mxf_prores).unwrap();
+    let dec_prores = r_prores.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(&dec_prores.pcm_i16[..128], &pcm16[..128]);
+
+    // 1d. --convert MP4 (sowt PCM) -> MXF
+    let conv_sowt_mxf = dir.join("convert_from_sowt.mxf");
+    let out_conv_sowt = bin_cmd(&data_dir)
+        .args([
+            "--convert",
+            pcm16_mp4.to_str().unwrap(),
+            conv_sowt_mxf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_conv_sowt.status.success(),
+        "--convert sowt MP4->MXF failed: {}",
+        String::from_utf8_lossy(&out_conv_sowt.stderr)
+    );
+    let mut r_conv_sowt = MxfReader::open(&conv_sowt_mxf).unwrap();
+    assert!(r_conv_sowt.validate_streaming().is_valid());
+    assert_eq!(r_conv_sowt.metadata().audio_tracks.len(), 1);
+    assert_eq!(r_conv_sowt.metadata().audio_tracks[0].codec, MxfAudioCodec::Pcm16Le);
+    let dec_conv_sowt = r_conv_sowt.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_conv_sowt.pcm_i16, pcm16);
+
+    // 2. Real MP4 with H.264 video + stereo 24-bit BE PCM (`in24`)
+    let pcm24_mp4 = dir.join("h264_pcm24_in24.mp4");
+    let pcm24_i32: Vec<i32> = (0..total_audio_frames)
+        .flat_map(|i| {
+            let t = i as f64 / f64::from(sr);
+            let l = ((2.0 * std::f64::consts::PI * 330.0 * t).sin() * 4_500_000.0).round() as i32;
+            let r = ((2.0 * std::f64::consts::PI * 550.0 * t).sin() * 3_200_000.0).round() as i32;
+            [l, r]
+        })
+        .collect();
+    {
+        let mut writer = mp4::Mp4Writer::create(
+            &pcm24_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &metadata::playback_tags(&MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(avcc.clone());
+        let aidx = writer.add_audio(mp4::AudioTrackSpec::pcm("PCM 24-bit", *b"eng", sr, ch as u16, 24));
+        for (i, cf) in encoded_video.iter().enumerate() {
+            writer.write_video_sample(&cf.avcc_sample, cf.keyframe).unwrap();
+            let start = i * samples_per_frame * ch;
+            let end = (i + 1) * samples_per_frame * ch;
+            let mut raw = Vec::with_capacity((end - start) * 3);
+            for &s in &pcm24_i32[start..end] {
+                let b = s.to_be_bytes();
+                raw.extend_from_slice(&b[1..4]);
+            }
+            writer.set_audio_frame_samples(aidx, samples_per_frame as u32);
+            writer.write_audio_sample(aidx, &raw).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let mxf_in24 = dir.join("from_in24_copy.mxf");
+    let res_in24 = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": pcm24_mp4.to_str().unwrap(),
+            "output": mxf_in24.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "copy"
+        }),
+    );
+    assert_eq!(res_in24["valid"], json!(true), "{res_in24}");
+    assert_eq!(res_in24["audio_tracks"], json!(1), "{res_in24}");
+    assert_eq!(res_in24["audio_track_details"][0]["codec"], json!("pcm24be"));
+    let mut r_in24 = MxfReader::open(&mxf_in24).unwrap();
+    let dec_in24 = r_in24.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_in24.pcm_i32, pcm24_i32);
+
+    // 3. Real MP4 with H.264 video + compressed ALAC audio:
+    // Both --mxf-container wrap AND --convert MUST decode ALAC into real PCM,
+    // never dropping the track and never labeling compressed ALAC bytes as PCM16Le!
+    let alac_mp4 = dir.join("h264_alac.mp4");
+    let alac_f32: Vec<f32> = pcm16.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    {
+        let pcm_track = disc_library::audio_codecs::PcmTrack::new(sr, ch, alac_f32.clone());
+        let (cookie, packets) =
+            disc_library::audio_codecs::alac::encode_alac_packets(&pcm_track).unwrap();
+        let mut writer = mp4::Mp4Writer::create(
+            &alac_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &metadata::playback_tags(&MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(avcc.clone());
+        let aidx = writer.add_audio(mp4::AudioTrackSpec::alac(
+            "ALAC Master",
+            *b"eng",
+            sr,
+            ch as u16,
+            cookie,
+        ));
+        for cf in &encoded_video {
+            writer.write_video_sample(&cf.avcc_sample, cf.keyframe).unwrap();
+        }
+        for (pkt, dur) in &packets {
+            writer
+                .write_audio_sample_with_duration(aidx, pkt, *dur)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    let mxf_alac_wrap = dir.join("from_alac_wrap.mxf");
+    let res_alac_wrap = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": alac_mp4.to_str().unwrap(),
+            "output": mxf_alac_wrap.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "copy"
+        }),
+    );
+    assert_eq!(res_alac_wrap["valid"], json!(true), "{res_alac_wrap}");
+    assert_eq!(res_alac_wrap["audio_tracks"], json!(1), "{res_alac_wrap}");
+    assert_eq!(res_alac_wrap["audio_track_details"][0]["codec"], json!("pcm24"));
+    let mut r_alac_wrap = MxfReader::open(&mxf_alac_wrap).unwrap();
+    let dec_alac_wrap = r_alac_wrap.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_alac_wrap.pcm_i16.len(), pcm16.len());
+    for (a, b) in dec_alac_wrap.pcm_i16.iter().zip(&pcm16).take(1024) {
+        assert!(
+            (i32::from(*a) - i32::from(*b)).abs() <= 2,
+            "ALAC wrap must decode lossless PCM, got {a} vs {b}"
+        );
+    }
+
+    let mxf_alac_conv = dir.join("from_alac_convert.mxf");
+    let out_alac_conv = bin_cmd(&data_dir)
+        .args([
+            "--convert",
+            alac_mp4.to_str().unwrap(),
+            mxf_alac_conv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_alac_conv.status.success(),
+        "--convert ALAC MP4->MXF failed: {}",
+        String::from_utf8_lossy(&out_alac_conv.stderr)
+    );
+    let mut r_alac_conv = MxfReader::open(&mxf_alac_conv).unwrap();
+    assert!(r_alac_conv.validate_streaming().is_valid());
+    assert_eq!(r_alac_conv.metadata().audio_tracks.len(), 1);
+    assert_eq!(
+        r_alac_conv.metadata().audio_tracks[0].codec,
+        MxfAudioCodec::Pcm24Le,
+        "--convert must decode ALAC to real PCM24Le, never raw bytes labeled as PCM16Le"
+    );
+    let dec_alac_conv = r_alac_conv.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(dec_alac_conv.pcm_i16.len(), pcm16.len());
+    for (a, b) in dec_alac_conv.pcm_i16.iter().zip(&pcm16).take(1024) {
+        assert!(
+            (i32::from(*a) - i32::from(*b)).abs() <= 2,
+            "--convert ALAC must decode lossless PCM, got {a} vs {b}"
+        );
+    }
+
+    // 4. Unsupported MP4 audio codec (`Opus`): must FAIL cleanly in BOTH wrap and --convert
+    // without dropping the track or writing compressed bytes labeled as PCM, while keeping
+    // failures scoped so subsequent valid operations still succeed!
+    let unsupported_mp4 = dir.join("h264_opus_unsupported.mp4");
+    {
+        let mut raw_mp4 = fs::read(&pcm16_mp4).unwrap();
+        let pos = raw_mp4
+            .windows(4)
+            .position(|w| w == b"sowt")
+            .expect("find sowt stsd entry");
+        raw_mp4[pos..pos + 4].copy_from_slice(b"Opus");
+        fs::write(&unsupported_mp4, &raw_mp4).unwrap();
+    }
+
+    for (label, req_vcodec, req_acodec) in [
+        ("wrap-copy-pcm24", "copy", "pcm24"),
+        ("wrap-copy-copy", "copy", "copy"),
+        ("wrap-prores-pcm24", "prores_422", "pcm24"),
+    ] {
+        let bad_out = dir.join(format!("should_not_exist_{label}.mxf"));
+        let err = cli_mxf_err(
+            &data_dir,
+            &json!({
+                "action": "wrap",
+                "source": unsupported_mp4.to_str().unwrap(),
+                "output": bad_out.to_str().unwrap(),
+                "video_codec": req_vcodec,
+                "audio_codec": req_acodec
+            }),
+        );
+        assert!(
+            err.contains("Opus") && err.contains("Unsupported MP4 audio codec"),
+            "{label} must report unsupported Opus codec cleanly, got: {err}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "{label} must not leave a partial/corrupt MXF output behind"
+        );
+    }
+
+    let bad_conv_out = dir.join("should_not_exist_convert.mxf");
+    let out_bad_conv = bin_cmd(&data_dir)
+        .args([
+            "--convert",
+            unsupported_mp4.to_str().unwrap(),
+            bad_conv_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bad_conv.status.success(),
+        "--convert must fail cleanly on unsupported MP4 audio codec"
+    );
+    let conv_err = String::from_utf8_lossy(&out_bad_conv.stderr);
+    assert!(
+        conv_err.contains("Opus") && conv_err.contains("Unsupported MP4 audio codec"),
+        "--convert must report unsupported Opus codec cleanly, got: {conv_err}"
+    );
+    assert!(
+        !bad_conv_out.exists(),
+        "--convert must not leave a corrupt MXF labeled as PCM behind"
+    );
+
+    // Explicit audio_tracks=0 on the unsupported-audio MP4 strips audio as requested.
+    let strip_out = dir.join("explicit_strip_audio.mxf");
+    let res_strip = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": unsupported_mp4.to_str().unwrap(),
+            "output": strip_out.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_tracks": 0
+        }),
+    );
+    assert_eq!(res_strip["valid"], json!(true), "{res_strip}");
+    assert_eq!(res_strip["audio_tracks"], json!(0), "{res_strip}");
+
+    // Scoped-failure isolation: immediately wrapping a valid PCM MP4 still succeeds!
+    let recovery_mxf = dir.join("after_scoped_failure.mxf");
+    let res_recovery = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": pcm16_mp4.to_str().unwrap(),
+            "output": recovery_mxf.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "pcm24"
+        }),
+    );
+    assert_eq!(res_recovery["valid"], json!(true), "{res_recovery}");
+    assert_eq!(res_recovery["audio_tracks"], json!(1), "{res_recovery}");
+}
+
+#[test]
+fn e2e_yolo_unknown_length_stream_has_no_artificial_batch_limit_and_stays_configurable() {
+    use disc_library::media_pipeline::{ffv1, mkv, mpeg2};
+
+    let dir = ScratchDir::new("yolo-unknown-len");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Real MPEG-2 elementary stream (.m2v -> total_frames = None)
+    let m2v_path = dir.join("unknown_len.m2v");
+    let m2v_bytes = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 12,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 3,
+    });
+    fs::write(&m2v_path, &m2v_bytes).unwrap();
+
+    // Real Matroska FFV1 stream (.mkv -> total_frames = None)
+    let mkv_path = dir.join("unknown_len.mkv");
+    {
+        let w = 64usize;
+        let h = 48usize;
+        let mut enc = ffv1::Ffv1Encoder::new(w, h);
+        let tracks = vec![mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_FFV1".into(),
+            codec_private: enc.config.configuration_record().to_vec(),
+            language: *b"und",
+            name: "FFV1".into(),
+            default_track: true,
+            kind: mkv::MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 40_000_000,
+                colour: profile::Colour::default(),
+                bits_per_channel: 8,
+            },
+        }];
+        let mut wtr = mkv::MkvWriter::create(&mkv_path, "", &tracks).unwrap();
+        let frames = make_gradient_yuv420p(w, h, 10);
+        for (i, (y, u, v)) in frames.iter().enumerate() {
+            let payload = enc.encode_yuv420p(y, u, v);
+            wtr.write_block(1, (i as u64) * 40, true, &payload).unwrap();
+        }
+        wtr.finish(Some(400)).unwrap();
+    }
+
+    for (label, src_path, expected_frames) in [
+        ("m2v", &m2v_path, 12u64),
+        ("mkv", &mkv_path, 10u64),
+    ] {
+        // 1. YOLO with automatic batching: uncapped (no workers*64 software cap)
+        let yolo_auto_mxf = dir.join(format!("yolo_auto_{label}.mxf"));
+        let out_auto = bin_cmd(&data_dir)
+            .args([
+                "--yolo",
+                "--mxf-container",
+                &json!({
+                    "action": "wrap",
+                    "source": src_path.to_str().unwrap(),
+                    "output": yolo_auto_mxf.to_str().unwrap(),
+                    "video_codec": "ffv1",
+                    "audio_tracks": 0,
+                    "workers": 2
+                })
+                .to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_auto.status.success(),
+            "YOLO auto wrap for {label} failed: {}",
+            String::from_utf8_lossy(&out_auto.stderr)
+        );
+        let res_auto: Value = serde_json::from_slice(&out_auto.stdout).unwrap();
+        assert_eq!(res_auto["valid"], json!(true), "{res_auto}");
+        assert_eq!(res_auto["edit_units"], json!(expected_frames), "{res_auto}");
+        assert_eq!(res_auto["resource_mode"], json!("yolo"), "{res_auto}");
+        assert_eq!(res_auto["uncapped_yolo"], json!(true), "{res_auto}");
+        let bf = res_auto["batch_frames"].as_u64().unwrap();
+        assert!(
+            bf > 2 * 64,
+            "YOLO {label} auto batch_frames ({bf}) must not hit an artificial workers*64 cap"
+        );
+
+        // 2. YOLO with explicit runtime-configured batch_frames override
+        let yolo_cfg_mxf = dir.join(format!("yolo_cfg_{label}.mxf"));
+        let out_cfg = bin_cmd(&data_dir)
+            .args([
+                "--yolo",
+                "--mxf-container",
+                &json!({
+                    "action": "wrap",
+                    "source": src_path.to_str().unwrap(),
+                    "output": yolo_cfg_mxf.to_str().unwrap(),
+                    "video_codec": "ffv1",
+                    "audio_tracks": 0,
+                    "batch_frames": 3,
+                    "workers": 2
+                })
+                .to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_cfg.status.success(),
+            "YOLO configured batch wrap for {label} failed: {}",
+            String::from_utf8_lossy(&out_cfg.stderr)
+        );
+        let res_cfg: Value = serde_json::from_slice(&out_cfg.stdout).unwrap();
+        assert_eq!(res_cfg["valid"], json!(true), "{res_cfg}");
+        assert_eq!(res_cfg["edit_units"], json!(expected_frames), "{res_cfg}");
+        assert_eq!(res_cfg["resource_mode"], json!("yolo"), "{res_cfg}");
+        assert_eq!(res_cfg["uncapped_yolo"], json!(true), "{res_cfg}");
+        assert_eq!(
+            res_cfg["batch_frames"],
+            json!(3),
+            "Explicit batch_frames must remain runtime-configurable in YOLO"
+        );
+    }
+}

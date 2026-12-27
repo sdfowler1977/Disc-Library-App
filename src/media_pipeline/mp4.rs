@@ -1902,6 +1902,10 @@ pub struct Mp4Track {
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
+    pub flac_dfla: Vec<u8>,
+    pub pcm_bits_per_sample: u16,
+    pub pcm_little_endian: bool,
+    pub pcm_is_float: bool,
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
@@ -2777,7 +2781,11 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
+        flac_dfla,
         pcm_frame_bytes,
+        pcm_bits_per_sample,
+        pcm_little_endian,
+        pcm_is_float,
         is_ac3,
         channels,
         sample_rate,
@@ -2954,6 +2962,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
+        flac_dfla,
+        pcm_bits_per_sample,
+        pcm_little_endian,
+        pcm_is_float,
         is_ac3,
         timescale,
         sample_delta,
@@ -3013,7 +3025,11 @@ type StsdInfo = (
     [u8; 2],
     Vec<u8>,
     Vec<u8>,
+    Vec<u8>,
     u32,
+    u16,
+    bool,
+    bool,
     bool,
     u16,
     u32,
@@ -3035,7 +3051,11 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
+    let mut flac_dfla = Vec::new();
     let mut pcm_frame_bytes = 0u32;
+    let mut pcm_bits_per_sample = 0u16;
+    let mut pcm_little_endian = false;
+    let mut pcm_is_float = false;
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
@@ -3105,12 +3125,14 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             | b".mp2"
             | b".mp3"
             | b"alac"
+            | b"fLaC"
             | b"lpcm"
             | b"sowt"
             | b"twos"
             | b"fl32"
             | b"in24"
             | b"in32"
+            | b"raw "
     ) {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
@@ -3118,6 +3140,8 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         channels = u16::from_be_bytes([body[16], body[17]]);
         let sample_bits = u16::from_be_bytes([body[18], body[19]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
+        let mut v2_bits_per_channel = 0u16;
+        let mut v2_format_flags = None;
         let child_offset = match sound_version {
             1 if body.len() >= 44 => {
                 let bpf = u32::from_be_bytes([body[36], body[37], body[38], body[39]]);
@@ -3135,23 +3159,104 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
                 if ch_u32 > 0 && ch_u32 <= u32::from(u16::MAX) {
                     channels = ch_u32 as u16;
                 }
+                let bpc = u32::from_be_bytes(body[48..52].try_into().unwrap_or([0; 4]));
+                if bpc > 0 && bpc <= u32::from(u16::MAX) {
+                    v2_bits_per_channel = bpc as u16;
+                }
+                v2_format_flags = Some(u32::from_be_bytes(
+                    body[52..56].try_into().unwrap_or([0; 4]),
+                ));
+                let bpap = u32::from_be_bytes(body[56..60].try_into().unwrap_or([0; 4]));
+                if bpap > 0 {
+                    pcm_frame_bytes = bpap;
+                }
                 64
             }
             _ => 28,
         };
+        let enda_le = find_child_box(body, child_offset, b"enda")
+            .or_else(|| {
+                find_child_box(body, child_offset, b"wave").and_then(|wave| find_box(wave, b"enda"))
+            })
+            .or_else(|| find_child_box(body, 28, b"enda"))
+            .and_then(|e| (e.len() >= 2).then(|| u16::from_be_bytes([e[0], e[1]]) == 1));
         if matches!(
             &code,
-            b"lpcm" | b"sowt" | b"twos" | b"fl32" | b"in24" | b"in32"
-        ) && pcm_frame_bytes == 0
-        {
-            let bps: u32 = match &code {
-                b"in24" => 3,
-                b"in32" | b"fl32" => 4,
-                _ => u32::from((sample_bits.max(16) / 8).max(2)),
-            };
-            pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
+            b"lpcm" | b"sowt" | b"twos" | b"fl32" | b"in24" | b"in32" | b"raw "
+        ) {
+            match &code {
+                b"raw " => {
+                    pcm_bits_per_sample = 8;
+                    pcm_little_endian = false;
+                    pcm_is_float = false;
+                }
+                b"sowt" => {
+                    pcm_bits_per_sample = 16;
+                    pcm_little_endian = true;
+                    pcm_is_float = false;
+                }
+                b"twos" => {
+                    pcm_bits_per_sample = 16;
+                    pcm_little_endian = false;
+                    pcm_is_float = false;
+                }
+                b"in24" => {
+                    pcm_bits_per_sample = 24;
+                    pcm_little_endian = enda_le.unwrap_or(false);
+                    pcm_is_float = false;
+                }
+                b"in32" => {
+                    pcm_bits_per_sample = 32;
+                    pcm_little_endian = enda_le.unwrap_or(false);
+                    pcm_is_float = false;
+                }
+                b"fl32" => {
+                    pcm_bits_per_sample = 32;
+                    pcm_little_endian = enda_le.unwrap_or(false);
+                    pcm_is_float = true;
+                }
+                b"lpcm" => {
+                    if let Some(flags) = v2_format_flags {
+                        pcm_bits_per_sample = if v2_bits_per_channel > 0 {
+                            v2_bits_per_channel
+                        } else {
+                            sample_bits.max(16)
+                        };
+                        pcm_is_float = (flags & 0x01) != 0;
+                        pcm_little_endian = (flags & 0x02) == 0;
+                    } else {
+                        pcm_bits_per_sample = sample_bits.max(16);
+                        pcm_little_endian = enda_le.unwrap_or(false);
+                        pcm_is_float = false;
+                    }
+                }
+                _ => {}
+            }
+            if pcm_frame_bytes == 0 {
+                let bps: u32 = u32::from((pcm_bits_per_sample / 8).max(1));
+                pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
+            }
         }
-        if &code == b"alac" {
+        if &code == b"fLaC" {
+            if let Some(dfla) = find_child_box(body, child_offset, b"dfLa")
+                .or_else(|| find_child_box(body, 28, b"dfLa"))
+            {
+                flac_dfla = dfla.to_vec();
+                if dfla.len() >= 42 {
+                    let si = &dfla[8..42];
+                    let sr = (u32::from(si[10]) << 12)
+                        | (u32::from(si[11]) << 4)
+                        | (u32::from(si[12]) >> 4);
+                    let ch = u16::from(((si[12] >> 1) & 0x07) + 1);
+                    if sr > 0 {
+                        sample_rate = sr;
+                    }
+                    if ch > 0 {
+                        channels = ch;
+                    }
+                }
+            }
+        } else if &code == b"alac" {
             let found = find_child_box(body, child_offset, b"alac")
                 .or_else(|| {
                     find_child_box(body, child_offset, b"wave")
@@ -3215,7 +3320,11 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
+        flac_dfla,
         pcm_frame_bytes,
+        pcm_bits_per_sample,
+        pcm_little_endian,
+        pcm_is_float,
         is_ac3,
         channels,
         sample_rate,

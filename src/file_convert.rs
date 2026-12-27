@@ -498,32 +498,53 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
             let mut vspec = mxf::MxfVideoTrackSpec::new(vcodec, video.width, video.height, edit_rate);
             vspec.codec_private = video.avcc_record.clone();
 
+            enum ConvertMxfAudioTrack {
+                Copy {
+                    cursor: usize,
+                    strip_aac_fill: bool,
+                },
+                Transcode(mxf::MxfStreamingAudioTrack),
+            }
+
             let audio_tracks: Vec<&mp4::Mp4Track> =
                 tracks.iter().filter(|t| t.is_audio()).collect();
             let mut audio_specs = Vec::with_capacity(audio_tracks.len());
-            let mut audio_cursors = vec![0usize; audio_tracks.len()];
+            let mut audio_handlers = Vec::with_capacity(audio_tracks.len());
             let mut file = File::open(&req.source).map_err(|e| format!("Open MP4: {e}"))?;
             let total_v = video.sizes.len().max(1);
             for (idx, at) in audio_tracks.iter().enumerate() {
-                let acodec = if at.is_ac3 {
-                    mxf::MxfAudioCodec::Ac3
-                } else if at.codec == "mp4a" {
-                    mxf::MxfAudioCodec::Aac
-                } else if at.codec == ".mp2" {
-                    mxf::MxfAudioCodec::Mp2
+                let track_name = format!("Sound {}", idx + 1);
+                if let Some(acodec) = crate::mxf_operation::mp4_track_direct_mxf_copy_codec(at) {
+                    let mut aspec = mxf::MxfAudioTrackSpec::new(
+                        track_name,
+                        acodec,
+                        at.sample_rate.max(8_000),
+                        u32::from(at.channels.max(1)),
+                    );
+                    if acodec == mxf::MxfAudioCodec::Aac {
+                        aspec.codec_private = at.audio_specific_config.to_vec();
+                    }
+                    audio_specs.push(aspec);
+                    audio_handlers.push(ConvertMxfAudioTrack::Copy {
+                        cursor: 0,
+                        strip_aac_fill: at.codec == "mp4a",
+                    });
                 } else {
-                    mxf::MxfAudioCodec::Pcm16Le
-                };
-                let mut aspec = mxf::MxfAudioTrackSpec::new(
-                    format!("Sound {}", idx + 1),
-                    acodec,
-                    at.sample_rate.max(8_000),
-                    u32::from(at.channels.max(1)),
-                );
-                if acodec == mxf::MxfAudioCodec::Aac {
-                    aspec.codec_private = at.audio_specific_config.to_vec();
+                    let stream =
+                        crate::mxf_operation::Mp4AudioStreamSource::open(&req.source, (*at).clone())?;
+                    let sr = stream.sample_rate();
+                    let ch = stream.channels() as u32;
+                    let pcm_codec = crate::mxf_operation::mp4_track_preferred_mxf_pcm_codec(at);
+                    let (aspec, mxf_stream) = mxf::MxfStreamingAudioTrack::from_stream_source(
+                        track_name,
+                        pcm_codec,
+                        sr,
+                        ch,
+                        Box::new(stream),
+                    )?;
+                    audio_specs.push(aspec);
+                    audio_handlers.push(ConvertMxfAudioTrack::Transcode(mxf_stream));
                 }
-                audio_specs.push(aspec);
             }
 
             let mut writer = mxf::MxfWriter::create(
@@ -540,6 +561,7 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
                     write_rip: true,
                 },
             )?;
+            let last_vi = video.sizes.len().saturating_sub(1);
             for vi in 0..video.sizes.len() {
                 let raw = mp4::read_sample(&mut file, video, vi)?;
                 let kf = video.sync_samples.is_empty()
@@ -556,26 +578,43 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
                 } else {
                     raw
                 };
+                let is_last = vi == last_vi;
                 let mut ap_owned = Vec::with_capacity(audio_tracks.len());
                 for (ti, at) in audio_tracks.iter().enumerate() {
-                    let total_a = at.sizes.len();
-                    let mut pkt = Vec::new();
-                    while audio_cursors[ti] < total_a {
-                        let ai = audio_cursors[ti];
-                        let target_eu = ((ai * total_v) / total_a.max(1)).min(total_v - 1);
-                        if target_eu > vi {
-                            break;
+                    let pkt = match &mut audio_handlers[ti] {
+                        ConvertMxfAudioTrack::Copy {
+                            cursor,
+                            strip_aac_fill,
+                        } => {
+                            let total_a = at.sizes.len();
+                            let start_ai = *cursor;
+                            let mut end_ai = start_ai;
+                            while end_ai < total_a {
+                                let target_eu =
+                                    ((end_ai * total_v) / total_a.max(1)).min(total_v - 1);
+                                if target_eu > vi {
+                                    break;
+                                }
+                                end_ai += 1;
+                            }
+                            let bytes = crate::mxf_operation::read_mp4_sample_range(
+                                &mut file,
+                                at,
+                                start_ai,
+                                end_ai,
+                                *strip_aac_fill,
+                            )?;
+                            *cursor = end_ai;
+                            bytes
                         }
-                        let s = mp4::read_sample(&mut file, at, ai)?;
-                        if at.codec == "mp4a" {
-                            pkt.extend_from_slice(
-                                &crate::media_pipeline::aac_lc::strip_aac_non_playback_fill(&s),
-                            );
-                        } else {
-                            pkt.extend_from_slice(&s);
+                        ConvertMxfAudioTrack::Transcode(st) => {
+                            let mut bytes = st.next_edit_unit_bytes(vi as u64, edit_rate)?;
+                            if is_last {
+                                bytes.extend_from_slice(&st.flush_remaining_bytes()?);
+                            }
+                            bytes
                         }
-                        audio_cursors[ti] += 1;
-                    }
+                    };
                     ap_owned.push(pkt);
                 }
                 let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
