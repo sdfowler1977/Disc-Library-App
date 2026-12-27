@@ -344,6 +344,16 @@ fn timed_header(id: &[u8; 4], bytes: &[u8], duration: u64) -> R<Vec<u8>> {
     Ok(box_wrap(id, &body))
 }
 
+fn write_stsz(sizes: &[u32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + sizes.len() * 4);
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+    for &sz in sizes {
+        body.extend_from_slice(&sz.to_be_bytes());
+    }
+    full_box(b"stsz", 0, 0, &body)
+}
+
 fn timing(id: &[u8; 4], version: u8, values: impl Iterator<Item = u32>) -> Vec<u8> {
     let mut body = vec![0; 4];
     let mut prev = None;
