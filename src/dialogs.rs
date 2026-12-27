@@ -3908,11 +3908,17 @@ impl App {
         match self.mcp.replay_save(u64::from(window_seconds), None) {
             Ok(val) => {
                 let saved = val["saved"].as_str().map(str::to_owned);
+                let requested_seconds = val["requested_duration_seconds"]
+                    .as_u64()
+                    .and_then(|s| u32::try_from(s).ok())
+                    .unwrap_or(window_seconds);
+                let duration_ms = val["duration_ms"].as_u64();
                 let packet_count = val["packet_count"].as_u64().unwrap_or(0);
                 let byte_count = val["byte_count"].as_u64().unwrap_or(0);
                 let retention_grown = val["retention_grown"].as_bool().unwrap_or(false);
                 let receipt = crate::capture_studio_widgets::ClipReceipt {
-                    requested_seconds: window_seconds,
+                    requested_seconds,
+                    duration_ms,
                     retention_grown,
                     packet_count,
                     byte_count,
@@ -3921,12 +3927,23 @@ impl App {
                 };
                 self.capture_studio.record_clip(receipt.clone());
                 self.stream_deck.record_clip(receipt);
-                self.status = format!(
-                    "Replay clip saved: {} ({} packets, {} bytes).",
-                    saved.as_deref().unwrap_or("replay clip"),
-                    packet_count,
-                    byte_count
-                );
+                self.status = match duration_ms {
+                    Some(ms) => format!(
+                        "Replay clip saved ({}, req {} s, {} packets, {} bytes): {}",
+                        crate::capture_studio_widgets::format_clip_duration_ms(ms),
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                    None => format!(
+                        "Replay clip saved (req {} s, {} packets, {} bytes): {}",
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                };
             }
             Err(e) => {
                 self.status = format!("Replay save failed: {e}");

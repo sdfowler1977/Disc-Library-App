@@ -2446,3 +2446,61 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn clip_receipt_duration_formatting_distinguishes_actual_duration_from_requested_window() {
+    use capture_studio_widgets::{format_clip_duration_ms, ClipReceipt};
+
+    assert_eq!(format_clip_duration_ms(0), "0.0 s");
+    assert_eq!(format_clip_duration_ms(33), "33 ms");
+    assert_eq!(format_clip_duration_ms(999), "999 ms");
+    assert_eq!(format_clip_duration_ms(1_000), "1 s");
+    assert_eq!(format_clip_duration_ms(2_940), "2.9 s");
+    assert_eq!(format_clip_duration_ms(2_982), "3.0 s");
+    assert_eq!(format_clip_duration_ms(60_000), "60 s");
+    // Uncapped multi-hour/multi-day durations preserve exact tenths with no cap.
+    assert_eq!(format_clip_duration_ms(100_000_500), "100000.5 s");
+
+    let short_actual = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: Some(2_982),
+        retention_grown: true,
+        packet_count: 90,
+        byte_count: 24_576,
+        empty: false,
+        saved_path: Some("/tmp/replay.mp4".to_owned()),
+    };
+    assert_eq!(short_actual.pad_summary(), "Saved 3.0 s (req 60 s, 90 pkts)");
+    assert_eq!(
+        short_actual.studio_summary(),
+        "last clip 3.0 s (req 60 s, 90 pkts)"
+    );
+
+    let sub_second = ClipReceipt {
+        requested_seconds: 30,
+        duration_ms: Some(450),
+        retention_grown: false,
+        packet_count: 14,
+        byte_count: 4_096,
+        empty: false,
+        saved_path: Some("/tmp/short.mp4".to_owned()),
+    };
+    assert_eq!(sub_second.pad_summary(), "Saved 450 ms (req 30 s, 14 pkts)");
+    assert_eq!(
+        sub_second.studio_summary(),
+        "last clip 450 ms (req 30 s, 14 pkts)"
+    );
+
+    // Unmeasured widget-only receipts must not falsely report "Saved N s".
+    let unmeasured = ClipReceipt {
+        requested_seconds: 60,
+        duration_ms: None,
+        retention_grown: false,
+        packet_count: 0,
+        byte_count: 0,
+        empty: true,
+        saved_path: None,
+    };
+    assert_eq!(unmeasured.pad_summary(), "Requested 60 s (0 pkts)");
+    assert_eq!(unmeasured.studio_summary(), "last clip req 60 s (0 pkts)");
+}

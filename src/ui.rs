@@ -976,10 +976,11 @@ impl App {
             self.tray_reported_error = None;
             if let Some(saved) = last_save {
                 self.status = format!(
-                    "Tray replay saved: {} ({} packets, {} bytes).",
-                    saved.path.display(),
+                    "Tray replay saved ({}, {} packets, {} bytes): {}",
+                    crate::capture_studio_widgets::format_clip_duration_ms(saved.clip.duration_ms),
                     saved.clip.packet_count,
-                    saved.clip.byte_count
+                    saved.clip.byte_count,
+                    saved.path.display()
                 );
             }
         } else if let Some(msg) = last_error_msg {
@@ -4391,6 +4392,168 @@ mod ui_tests {
             QUIT.swap(false, Ordering::Relaxed),
             "MENU_QUIT must signal the product event loop to quit cleanly"
         );
+    }
+
+    #[test]
+    fn gui_replay_clip_displays_actual_saved_duration_from_duration_ms_on_real_capture() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-replay-actual-duration");
+
+        // Compact 64x64 scene so live H.264 CPU capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+
+        // Request a 60-second replay window while capturing only ~1.5 seconds of real video.
+        app.stream_deck.set_clip_window(60).unwrap();
+        app.pad_clip_window_buf = "60".to_owned();
+
+        // Start real studio capture through the GUI capture action on the Color source.
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(
+            app.capture.is_some(),
+            "live capture must start: {}",
+            app.status
+        );
+
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(8);
+        let mut saw_packets = false;
+        while Instant::now() < deadline {
+            app.poll();
+            if started_at.elapsed() >= Duration::from_millis(1_300)
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets >= 15 && bytes > 0)
+            {
+                saw_packets = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_packets, "live capture did not populate replay ring packets");
+
+        // Trigger Instant clip from the Macro Pad requesting 60 seconds.
+        app.action("pad_instant_clip").unwrap();
+        let pad_receipt = app
+            .stream_deck
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("pad_instant_clip did not record a clip: {}", app.status));
+        assert_eq!(pad_receipt.requested_seconds, 60);
+        let pad_duration_ms = pad_receipt
+            .duration_ms
+            .expect("live replay clip receipt must populate measured duration_ms");
+        assert!(
+            pad_duration_ms > 0 && pad_duration_ms < 20_000,
+            "actual saved duration must reflect short real capture, not 60s window: {pad_duration_ms} ms"
+        );
+        let pad_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(pad_duration_ms);
+        let pad_note = app.macro_pad_clip_note();
+        assert!(
+            pad_note.starts_with(&format!("Saved {pad_expected_span} (req 60 s,")),
+            "Macro Pad note must display actual saved duration and distinguish requested window: {pad_note:?}"
+        );
+        assert!(
+            !pad_note.starts_with("Saved 60 s"),
+            "Macro Pad note must never misreport requested 60 s as saved duration: {pad_note:?}"
+        );
+        let studio_note = app.capture_studio_clip_note();
+        assert!(
+            studio_note.starts_with(&format!("last clip {pad_expected_span} (req 60 s,")),
+            "Capture Studio note must display actual saved duration and distinguish requested window: {studio_note:?}"
+        );
+        assert!(
+            !studio_note.starts_with("last clip 60 s"),
+            "Capture Studio note must never misreport requested 60 s as saved duration: {studio_note:?}"
+        );
+        assert!(
+            app.status.contains(&pad_expected_span) && app.status.contains("req 60 s"),
+            "GUI status must report actual saved duration and requested window: {}",
+            app.status
+        );
+        let pad_path = pad_receipt
+            .saved_path
+            .as_deref()
+            .expect("saved MP4 path must be recorded");
+        let pad_decoded = crate::footage::read(std::path::Path::new(pad_path))
+            .expect("saved replay clip must decode as real video");
+        assert!(!pad_decoded.frames.is_empty());
+
+        // Trigger Save clip from Capture Studio as well and verify the same contract.
+        app.action("cs_clip").unwrap();
+        let cs_receipt = app
+            .capture_studio
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("cs_clip did not record a clip: {}", app.status));
+        assert_eq!(cs_receipt.requested_seconds, 60);
+        let cs_duration_ms = cs_receipt
+            .duration_ms
+            .expect("cs_clip receipt must carry measured duration_ms");
+        assert!(
+            cs_duration_ms > 0 && cs_duration_ms < 20_000,
+            "cs_clip duration_ms must reflect actual captured span: {cs_duration_ms} ms"
+        );
+        let cs_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(cs_duration_ms);
+        assert!(
+            app.capture_studio_clip_note()
+                .starts_with(&format!("last clip {cs_expected_span} (req 60 s,")),
+            "Capture Studio footer mismatch: {}",
+            app.capture_studio_clip_note()
+        );
+        assert!(
+            app.macro_pad_clip_note()
+                .starts_with(&format!("Saved {cs_expected_span} (req 60 s,")),
+            "Macro Pad footer mismatch: {}",
+            app.macro_pad_clip_note()
+        );
+
+        // Render the real Capture page (both Standard capture workspace with
+        // Capture Studio + Macro Pad and Professional Macros layout) at
+        // 1200x750 and 1920x1080 without panic or clipping.
+        app.action("capmode:standard").unwrap();
+        let mut canvas_std = Canvas::new(1200, 750);
+        app.draw(&mut canvas_std);
+        let mut canvas_hd = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_hd);
+        if let Ok(png_path) = std::env::var("DISC_TEST_REPLAY_GUI_PNG") {
+            canvas_hd.save_snapshot(&png_path, "capture-replay-duration");
+        }
+        app.action("capmode:professional").unwrap();
+        app.action("pro:layout:macros").unwrap();
+        let mut canvas_pro = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_pro);
+
+        // Scoped local refusal: saving a 0-second window fails locally without
+        // disturbing live capture or overwriting the last valid clip receipt.
+        app.save_real_replay_clip(0);
+        assert!(
+            app.status.contains("Replay save failed"),
+            "zero-second request must report scoped failure: {}",
+            app.status
+        );
+        assert!(app.capture.is_some(), "scoped refusal must not stop live capture");
+        assert_eq!(
+            app.stream_deck.last_clip().and_then(|r| r.duration_ms),
+            Some(cs_duration_ms),
+            "scoped refusal must preserve previous measured clip receipt"
+        );
+
+        // Stop real capture cleanly.
+        app.action("cs_record").unwrap();
+        assert!(app.capture.is_none());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {

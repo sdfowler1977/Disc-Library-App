@@ -1760,3 +1760,67 @@ fn public_mkv_replay_save_preserves_existing_clip_and_leaves_no_staging_artifact
 
     drop(server);
 }
+
+#[test]
+fn operations_widget_declaration_preserves_replay_and_master_controls_with_valid_digest() {
+    use sha2::{Digest, Sha256};
+
+    let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    assert!(
+        !raw.contains("<<<<<<<") && !raw.contains("=======") && !raw.contains(">>>>>>>"),
+        "operations.dzv3 must not contain merge conflict markers"
+    );
+    let mut doc: Value = serde_json::from_str(raw).expect("operations.dzv3 must parse cleanly");
+    let controls = doc["controls"]
+        .as_object()
+        .expect("operations.dzv3 must carry controls");
+
+    // Preserve replay_save additive fields from the replay buffer branch.
+    let replay_fields: Vec<&str> = controls["replay_save"]["fields"]
+        .as_array()
+        .expect("replay_save fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        "duration_seconds:uint",
+        "width:uint",
+        "height:uint",
+        "name:text",
+        "source_wav:path",
+        "container:choice:mp4|mkv|mov",
+        "output_dir:path",
+        "name_pattern:text",
+    ] {
+        assert!(
+            replay_fields.contains(&expected),
+            "replay_save missing field {expected}: {replay_fields:?}"
+        );
+    }
+
+    // Preserve master controls merged additively alongside replay_save.
+    for master_control in ["jpeg2000", "premiere_ingest", "alpha_channel_export"] {
+        assert!(
+            controls.contains_key(master_control),
+            "operations.dzv3 lost master control {master_control}"
+        );
+    }
+
+    let declared = doc["content_digest"]
+        .as_str()
+        .expect("operations.dzv3 content_digest")
+        .to_owned();
+    doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&doc).unwrap();
+    let computed = format!(
+        "sha256:{}",
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest must match canonical merged document"
+    );
+}
