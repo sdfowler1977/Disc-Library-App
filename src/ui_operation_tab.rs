@@ -1471,6 +1471,124 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a JPEG 2000 / Motion JPEG 2000 result into readable lines for the Operations panel.
+fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    match action {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Mode: {} ({})  ·  container: {}  ·  order: {}  ·  levels: {}  ·  layers: {}",
+                    response["mode"].as_str().unwrap_or("lossless"),
+                    response["wavelet"].as_str().unwrap_or("5-3-reversible"),
+                    response["container"].as_str().unwrap_or("jp2"),
+                    response["progression_order"].as_str().unwrap_or("lrcp"),
+                    response["decomposition_levels"].as_u64().unwrap_or(5),
+                    response["quality_layers"].as_u64().unwrap_or(1)
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Code-block: {}x{}  ·  tile: {}x{}  ·  step: {}  ·  ratio: {}  ·  workers: {}  ·  yolo: {}",
+                    response["codeblock_width"].as_u64().unwrap_or(64),
+                    response["codeblock_height"].as_u64().unwrap_or(64),
+                    response["tile_width"].as_u64().unwrap_or(0),
+                    response["tile_height"].as_u64().unwrap_or(0),
+                    response["quantization_step"].as_f64().unwrap_or(0.25),
+                    response["compression_ratio"].as_f64().unwrap_or(0.0),
+                    response["workers"].as_u64().unwrap_or(1),
+                    response["yolo"].as_bool().unwrap_or(false)
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Video rate: {}/{}  ·  bit depth: {}  ·  color transform: {}  ·  output: {}",
+                    response["fps_num"].as_u64().unwrap_or(24),
+                    response["fps_den"].as_u64().unwrap_or(1),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["color_transform"].as_str().unwrap_or("auto"),
+                    response["output_format"].as_str().unwrap_or("pam")
+                ),
+            );
+        }
+        "probe" => {
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_probe_json(response);
+            push_wrapped(&mut lines, format!("State: {}", view.state));
+            for row in view.rows {
+                push_wrapped(&mut lines, format!("  {}: {}", row.field, row.value));
+            }
+        }
+        "encode_image" | "decode_image" | "encode_video" | "decode_video" | "transcode" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Action: {action}  ·  {}x{}  ·  {} components  ·  {}-bit  ·  {} bytes",
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["components"].as_u64().unwrap_or(0),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["bytes"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(frames) = response["frames"]
+                .as_u64()
+                .or_else(|| response["frames_decoded"].as_u64())
+            {
+                push_wrapped(&mut lines, format!("Frames: {frames}"));
+            }
+            if let Some(out) = response["output"]
+                .as_str()
+                .or_else(|| response["output_dir"].as_str())
+            {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(clean) = response["metadata_clean"].as_bool() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Metadata: {}",
+                        if clean {
+                            "clean playback-only"
+                        } else {
+                            "provenance detected"
+                        }
+                    ),
+                );
+            }
+        }
+        "verify" => {
+            let clean = response
+                .pointer("/metadata/clean")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Metadata clean: {}",
+                    if clean { "yes" } else { "no" }
+                ),
+            );
+            if let Some(fid) = response.get("fidelity").filter(|v| v.is_object()) {
+                let exact = fid["bit_exact"].as_bool().unwrap_or(false);
+                let max_err = fid["max_abs_error"].as_i64().unwrap_or(0);
+                let psnr = &fid["psnr_db"];
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Fidelity: bit_exact={exact}  ·  max_abs_error={max_err}  ·  PSNR={psnr}"
+                    ),
+                );
+            }
+        }
+        other => push_wrapped(&mut lines, format!("Wavelet codec: {other}")),
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -4781,6 +4899,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "jpeg2000" {
+            let lines = format_jpeg2000_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -4862,6 +4986,7 @@ fn operation_result_lines(
                 | "color_scopes"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
                 | "audio_loudness"
@@ -5323,6 +5448,99 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "jpeg2000" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                            | "output_format"
+                    ),
+                    "probe" => key == "source",
+                    "encode_image" | "transcode" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_image" => matches!(key, "source" | "output" | "workers" | "yolo"),
+                    "encode_video" => matches!(
+                        key,
+                        "source"
+                            | "sources"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_video" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "output"
+                            | "frame_start"
+                            | "frame_count"
+                            | "output_format"
+                            | "workers"
+                            | "yolo"
+                    ),
+                    "verify" => matches!(key, "source" | "reference" | "workers" | "yolo"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "live_chapter_markers" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -5520,6 +5738,7 @@ impl OperationPanel {
                 | "captions"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
@@ -6332,6 +6551,7 @@ impl App {
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
                 || value == "stream_health"
+                || value == "jpeg2000"
             {
                 "status"
             } else if value == "dvd_remote" {
@@ -7128,6 +7348,8 @@ impl App {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
+                        } else if self.operation.kind == "jpeg2000" {
+                            format_jpeg2000_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }

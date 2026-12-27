@@ -1,0 +1,882 @@
+//! Precision-preserving pure-Rust image I/O for JPEG 2000 workflows.
+//!
+//! Supports:
+//! - PGM (`P5`): 1-component grayscale, 1..=16 bit precision.
+//! - PPM (`P6`): 3-component RGB, 1..=16 bit precision.
+//! - PAM (`P7`): arbitrary component counts (1, 2, 3, 4, N), alpha, 1..=16 bit precision.
+//! - PNG: 8-bit & 16-bit Grayscale, Grayscale+Alpha, RGB, RGBA (metadata-free
+//!   write via stored-zlib; full RFC 1951 inflate + scanline unfiltering on read).
+
+use std::fs;
+use std::path::Path;
+
+use super::codestream::{ChannelRole, ColorSpace, Component, J2kImage};
+
+/// Reads an image from disk (detecting J2K, JP2, PAM, PPM, PGM, or PNG by magic bytes).
+pub fn read_image_file(path: &Path, workers: usize) -> Result<J2kImage, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    read_image_bytes(&bytes, workers)
+}
+
+/// Reads an image from bytes (J2K, JP2, PAM, PPM, PGM, or PNG).
+pub fn read_image_bytes(data: &[u8], workers: usize) -> Result<J2kImage, String> {
+    if super::jp2::is_j2k_codestream(data) || super::jp2::is_jp2(data) {
+        return super::jp2::decode_jp2_or_j2k(data, workers);
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png(data);
+    }
+    if data.starts_with(b"P7") {
+        return decode_pam(data);
+    }
+    if data.starts_with(b"P6") || data.starts_with(b"P5") {
+        return decode_pnm(data);
+    }
+    Err("unsupported image format (expected J2K, JP2, PNG, PAM, PPM, or PGM)".into())
+}
+
+/// Writes a `J2kImage` to disk, choosing format by file extension (`.pam`, `.ppm`, `.pgm`, `.png`),
+/// preserving bit depth up to 16-bit and alpha channels with zero provenance metadata.
+pub fn write_image_file(path: &Path, image: &J2kImage) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create output directory: {e}"))?;
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let bytes = match ext.as_str() {
+        "png" => encode_png(image)?,
+        "ppm" => encode_ppm(image)?,
+        "pgm" => encode_pgm(image)?,
+        "pam" => encode_pam(image)?,
+        _ => {
+            if image.components.len() == 1 {
+                encode_pgm(image)?
+            } else if image.components.len() == 3 {
+                encode_ppm(image)?
+            } else {
+                encode_pam(image)?
+            }
+        }
+    };
+    fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Upsampling helper for subsampled components when exporting to raster formats
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sample_at(comp: &Component, x: usize, y: usize) -> i32 {
+    let cx = (x / comp.xrsiz).min(comp.width.saturating_sub(1));
+    let cy = (y / comp.yrsiz).min(comp.height.saturating_sub(1));
+    comp.samples[cy * comp.width + cx]
+}
+
+#[inline]
+fn to_unsigned_u16(val: i32, bit_depth: u8, signed: bool) -> u16 {
+    let shifted = if signed {
+        val + (1i32 << (bit_depth.saturating_sub(1)))
+    } else {
+        val
+    };
+    let max_v = ((1u32 << bit_depth) - 1) as i32;
+    shifted.clamp(0, max_v) as u16
+}
+
+// ---------------------------------------------------------------------------
+// PPM (P6) and PGM (P5)
+// ---------------------------------------------------------------------------
+
+fn skip_pnm_ws_and_comments(data: &[u8], pos: &mut usize) {
+    while *pos < data.len() {
+        let b = data[*pos];
+        if b == b'#' {
+            while *pos < data.len() && data[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else if b.is_ascii_whitespace() {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_pnm_token(data: &[u8], pos: &mut usize) -> Result<String, String> {
+    skip_pnm_ws_and_comments(data, pos);
+    let start = *pos;
+    while *pos < data.len() && !data[*pos].is_ascii_whitespace() && data[*pos] != b'#' {
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err("unexpected end of PNM header".into());
+    }
+    Ok(String::from_utf8_lossy(&data[start..*pos]).into_owned())
+}
+
+fn decode_pnm(data: &[u8]) -> Result<J2kImage, String> {
+    let mut pos = 0usize;
+    let magic = read_pnm_token(data, &mut pos)?;
+    let nc = match magic.as_str() {
+        "P5" => 1usize,
+        "P6" => 3usize,
+        _ => return Err(format!("unsupported PNM magic '{magic}'")),
+    };
+    let w: usize = read_pnm_token(data, &mut pos)?
+        .parse()
+        .map_err(|_| "invalid PNM width")?;
+    let h: usize = read_pnm_token(data, &mut pos)?
+        .parse()
+        .map_err(|_| "invalid PNM height")?;
+    let maxval: u32 = read_pnm_token(data, &mut pos)?
+        .parse()
+        .map_err(|_| "invalid PNM maxval")?;
+    if w == 0 || h == 0 || maxval == 0 || maxval > 65535 {
+        return Err("invalid PNM header parameters".into());
+    }
+    // Exactly one whitespace byte separates header from binary payload.
+    if pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let bit_depth = (32 - maxval.leading_zeros()) as u8;
+    let bytes_per_sample = if maxval > 255 { 2usize } else { 1usize };
+    let expected = w * h * nc * bytes_per_sample;
+    if data.len() < pos + expected {
+        return Err(format!(
+            "truncated PNM payload: need {expected} bytes, have {}",
+            data.len().saturating_sub(pos)
+        ));
+    }
+    let payload = &data[pos..pos + expected];
+    let mut planes = vec![vec![0i32; w * h]; nc];
+    for i in 0..(w * h) {
+        for c in 0..nc {
+            let off = (i * nc + c) * bytes_per_sample;
+            let v = if bytes_per_sample == 1 {
+                payload[off] as i32
+            } else {
+                u16::from_be_bytes([payload[off], payload[off + 1]]) as i32
+            };
+            planes[c][i] = v;
+        }
+    }
+    let components = planes
+        .into_iter()
+        .enumerate()
+        .map(|(i, samples)| Component {
+            width: w,
+            height: h,
+            bit_depth,
+            signed: false,
+            xrsiz: 1,
+            yrsiz: 1,
+            role: ChannelRole::Color((i + 1) as u16),
+            samples,
+        })
+        .collect();
+    Ok(J2kImage {
+        width: w,
+        height: h,
+        components,
+        color_space: if nc == 1 {
+            ColorSpace::Grayscale
+        } else {
+            ColorSpace::Srgb
+        },
+    })
+}
+
+pub fn encode_ppm(image: &J2kImage) -> Result<Vec<u8>, String> {
+    if image.components.len() < 3 {
+        return Err("PPM requires at least 3 components (use PGM or PAM for grayscale/alpha)".into());
+    }
+    let bd = image.components[..3]
+        .iter()
+        .map(|c| c.bit_depth)
+        .max()
+        .unwrap_or(8);
+    let maxval = (1u32 << bd) - 1;
+    let two_bytes = maxval > 255;
+    let mut out = format!("P6\n{} {}\n{}\n", image.width, image.height, maxval).into_bytes();
+    out.reserve(image.width * image.height * 3 * if two_bytes { 2 } else { 1 });
+    for y in 0..image.height {
+        for x in 0..image.width {
+            for c in 0..3 {
+                let comp = &image.components[c];
+                let v = to_unsigned_u16(sample_at(comp, x, y), comp.bit_depth, comp.signed);
+                if two_bytes {
+                    out.extend_from_slice(&v.to_be_bytes());
+                } else {
+                    out.push(v as u8);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_pgm(image: &J2kImage) -> Result<Vec<u8>, String> {
+    if image.components.is_empty() {
+        return Err("image has no components".into());
+    }
+    let comp = &image.components[0];
+    let maxval = (1u32 << comp.bit_depth) - 1;
+    let two_bytes = maxval > 255;
+    let mut out = format!("P5\n{} {}\n{}\n", image.width, image.height, maxval).into_bytes();
+    out.reserve(image.width * image.height * if two_bytes { 2 } else { 1 });
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let v = to_unsigned_u16(sample_at(comp, x, y), comp.bit_depth, comp.signed);
+            if two_bytes {
+                out.extend_from_slice(&v.to_be_bytes());
+            } else {
+                out.push(v as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// PAM (P7): full multi-channel & high-bit-depth (up to 16-bit) with alpha
+// ---------------------------------------------------------------------------
+
+fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
+    let mut pos = 0usize;
+    let mut w = 0usize;
+    let mut h = 0usize;
+    let mut depth = 0usize;
+    let mut maxval = 0u32;
+    let mut tupltype = String::new();
+
+    // Read line by line until ENDHDR
+    let mut found_end = false;
+    while pos < data.len() {
+        let line_start = pos;
+        while pos < data.len() && data[pos] != b'\n' {
+            pos += 1;
+        }
+        let line = String::from_utf8_lossy(&data[line_start..pos])
+            .trim()
+            .to_owned();
+        if pos < data.len() && data[pos] == b'\n' {
+            pos += 1;
+        }
+        if line == "ENDHDR" {
+            found_end = true;
+            break;
+        }
+        if line.is_empty() || line.starts_with('#') || line == "P7" {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("");
+        match key {
+            "WIDTH" => w = val.parse().map_err(|_| "invalid PAM WIDTH")?,
+            "HEIGHT" => h = val.parse().map_err(|_| "invalid PAM HEIGHT")?,
+            "DEPTH" => depth = val.parse().map_err(|_| "invalid PAM DEPTH")?,
+            "MAXVAL" => maxval = val.parse().map_err(|_| "invalid PAM MAXVAL")?,
+            "TUPLTYPE" => tupltype = val.to_owned(),
+            _ => {}
+        }
+    }
+    if !found_end || w == 0 || h == 0 || depth == 0 || maxval == 0 || maxval > 65535 {
+        return Err("invalid PAM header".into());
+    }
+    let bit_depth = (32 - maxval.leading_zeros()) as u8;
+    let bps = if maxval > 255 { 2usize } else { 1usize };
+    let expected = w * h * depth * bps;
+    if data.len() < pos + expected {
+        return Err("truncated PAM payload".into());
+    }
+    let payload = &data[pos..pos + expected];
+    let mut planes = vec![vec![0i32; w * h]; depth];
+    for i in 0..(w * h) {
+        for c in 0..depth {
+            let off = (i * depth + c) * bps;
+            planes[c][i] = if bps == 1 {
+                payload[off] as i32
+            } else {
+                u16::from_be_bytes([payload[off], payload[off + 1]]) as i32
+            };
+        }
+    }
+    let has_alpha = tupltype.contains("ALPHA") || depth == 2 || depth == 4;
+    let color_space = if depth <= 2 {
+        ColorSpace::Grayscale
+    } else if depth <= 4 {
+        ColorSpace::Srgb
+    } else {
+        ColorSpace::Unspecified
+    };
+    let components = planes
+        .into_iter()
+        .enumerate()
+        .map(|(i, samples)| {
+            let role = if has_alpha && i + 1 == depth {
+                ChannelRole::Alpha
+            } else {
+                ChannelRole::Color((i + 1) as u16)
+            };
+            Component {
+                width: w,
+                height: h,
+                bit_depth,
+                signed: false,
+                xrsiz: 1,
+                yrsiz: 1,
+                role,
+                samples,
+            }
+        })
+        .collect();
+    Ok(J2kImage {
+        width: w,
+        height: h,
+        components,
+        color_space,
+    })
+}
+
+pub fn encode_pam(image: &J2kImage) -> Result<Vec<u8>, String> {
+    let nc = image.components.len();
+    if nc == 0 {
+        return Err("image has no components".into());
+    }
+    let bd = image.max_bit_depth();
+    let maxval = (1u32 << bd) - 1;
+    let bps = if maxval > 255 { 2usize } else { 1usize };
+    let tupltype = match (nc, image.has_alpha()) {
+        (1, _) => "GRAYSCALE",
+        (2, true) => "GRAYSCALE_ALPHA",
+        (3, _) => "RGB",
+        (4, true) => "RGB_ALPHA",
+        _ => "MULTICHANNEL",
+    };
+    let mut out = format!(
+        "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL {}\nTUPLTYPE {}\nENDHDR\n",
+        image.width, image.height, nc, maxval, tupltype
+    )
+    .into_bytes();
+    out.reserve(image.width * image.height * nc * bps);
+    for y in 0..image.height {
+        for x in 0..image.width {
+            for comp in &image.components {
+                let v = to_unsigned_u16(sample_at(comp, x, y), comp.bit_depth, comp.signed);
+                if bps == 2 {
+                    out.extend_from_slice(&v.to_be_bytes());
+                } else {
+                    out.push(v as u8);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// PNG: clean metadata-free 8-bit & 16-bit encoder + RFC 1951 inflate decoder
+// ---------------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(kind);
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    if raw.is_empty() {
+        z.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    z.extend_from_slice(&adler32(raw).to_be_bytes());
+    z
+}
+
+/// Encodes a `J2kImage` (1, 2, 3, or 4 components, 1..=16 bit) as a clean PNG
+/// with ZERO `tEXt`/`iTXt`/`zTXt`/`tIME` metadata chunks.
+/// Note: bit depths 9..=16 are stored in 16-bit PNG (left-aligned with sBIT chunk
+/// if bit depth < 16 so precision is preserved cleanly!).
+pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
+    let nc = image.components.len();
+    let color_type: u8 = match nc {
+        1 => 0, // Grayscale
+        2 => 4, // Grayscale + Alpha
+        3 => 2, // RGB
+        4 => 6, // RGBA
+        _ => {
+            return Err(format!(
+                "PNG supports 1-4 channels (image has {nc}; use PAM for multi-spectral output)"
+            ))
+        }
+    };
+    let max_bd = image.max_bit_depth();
+    let png_depth: u8 = if max_bd > 8 { 16 } else { 8 };
+    let bps = (png_depth / 8) as usize;
+    let mut raw = Vec::with_capacity(image.height * (1 + image.width * nc * bps));
+    for y in 0..image.height {
+        raw.push(0); // filter type 0 (None)
+        for x in 0..image.width {
+            for comp in &image.components {
+                let v = to_unsigned_u16(sample_at(comp, x, y), comp.bit_depth, comp.signed);
+                if png_depth == 8 {
+                    let scaled = if comp.bit_depth < 8 {
+                        ((v as u32 * 255) / ((1u32 << comp.bit_depth) - 1)) as u8
+                    } else {
+                        v as u8
+                    };
+                    raw.push(scaled);
+                } else {
+                    // Store exact value in 16-bit big-endian (left-shifted if < 16 with sBIT)
+                    let shift = 16 - comp.bit_depth;
+                    let scaled = v << shift;
+                    raw.extend_from_slice(&scaled.to_be_bytes());
+                }
+            }
+        }
+    }
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(image.width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(image.height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[png_depth, color_type, 0, 0, 0]);
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    if image.components.iter().any(|c| c.bit_depth != png_depth) {
+        let sbit: Vec<u8> = image.components.iter().map(|c| c.bit_depth).collect();
+        push_png_chunk(&mut out, b"sBIT", &sbit);
+    }
+    push_png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Decodes a non-interlaced 8-bit or 16-bit PNG (Gray, GrayAlpha, RGB, RGBA).
+pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
+    if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut w = 0usize;
+    let mut h = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut sbit: Vec<u8> = Vec::new();
+    let mut idat = Vec::new();
+
+    while pos + 12 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+            as usize;
+        let kind = &data[pos + 4..pos + 8];
+        if pos + 12 + len > data.len() {
+            return Err("truncated PNG chunk".into());
+        }
+        let body = &data[pos + 8..pos + 8 + len];
+        match kind {
+            b"IHDR" => {
+                if body.len() < 13 {
+                    return Err("truncated PNG IHDR".into());
+                }
+                w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+                h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                bit_depth = body[8];
+                color_type = body[9];
+                if body[12] != 0 {
+                    return Err("interlaced PNG input is not supported".into());
+                }
+            }
+            b"sBIT" => sbit = body.to_vec(),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+
+    if w == 0 || h == 0 || (bit_depth != 8 && bit_depth != 16) {
+        return Err(format!("unsupported PNG dimensions or bit depth {bit_depth}"));
+    }
+    let nc = match color_type {
+        0 => 1usize,
+        2 => 3usize,
+        4 => 2usize,
+        6 => 4usize,
+        _ => return Err(format!("unsupported PNG color type {color_type}")),
+    };
+    let raw = inflate_zlib(&idat)?;
+    let bps = (bit_depth / 8) as usize;
+    let bpp = nc * bps;
+    let row_bytes = w * bpp;
+    if raw.len() < h * (1 + row_bytes) {
+        return Err("truncated decompressed PNG scanlines".into());
+    }
+
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut planes = vec![vec![0i32; w * h]; nc];
+
+    for y in 0..h {
+        let ftype = raw[y * (1 + row_bytes)];
+        let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
+        for i in 0..row_bytes {
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            cur[i] = match ftype {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add((((a as u16) + (b as u16)) / 2) as u8),
+                4 => src[i].wrapping_add(paeth(a, b, c)),
+                _ => return Err(format!("invalid PNG filter type {ftype}")),
+            };
+        }
+        for x in 0..w {
+            for c in 0..nc {
+                let off = x * bpp + c * bps;
+                let mut v = if bps == 1 {
+                    cur[off] as i32
+                } else {
+                    u16::from_be_bytes([cur[off], cur[off + 1]]) as i32
+                };
+                if let Some(&sb) = sbit.get(c) {
+                    if sb > 0 && sb < bit_depth {
+                        v >>= bit_depth - sb;
+                    }
+                }
+                planes[c][y * w + x] = v;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    let has_alpha = color_type == 4 || color_type == 6;
+    let color_space = if nc <= 2 {
+        ColorSpace::Grayscale
+    } else {
+        ColorSpace::Srgb
+    };
+    let components = planes
+        .into_iter()
+        .enumerate()
+        .map(|(i, samples)| {
+            let bd = sbit
+                .get(i)
+                .copied()
+                .filter(|&b| b > 0 && b <= bit_depth)
+                .unwrap_or(bit_depth);
+            let role = if has_alpha && i + 1 == nc {
+                ChannelRole::Alpha
+            } else {
+                ChannelRole::Color((i + 1) as u16)
+            };
+            Component {
+                width: w,
+                height: h,
+                bit_depth: bd,
+                signed: false,
+                xrsiz: 1,
+                yrsiz: 1,
+                role,
+                samples,
+            }
+        })
+        .collect();
+
+    Ok(J2kImage {
+        width: w,
+        height: h,
+        components,
+        color_space,
+    })
+}
+
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 1950 / RFC 1951 inflate for reading arbitrary PNG inputs
+// ---------------------------------------------------------------------------
+
+struct DeflateBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u32,
+}
+
+impl<'a> DeflateBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        while self.bits < n {
+            if self.pos >= self.data.len() {
+                return Err("unexpected EOF in deflate stream".into());
+            }
+            self.buf |= (self.data[self.pos] as u32) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        let v = self.buf & ((1u32 << n) - 1);
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(v)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.bits & 7;
+        self.buf >>= drop;
+        self.bits -= drop;
+    }
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        self.align_byte();
+        let lo = self.read_bits(8)?;
+        let hi = self.read_bits(8)?;
+        Ok((lo | (hi << 8)) as u16)
+    }
+}
+
+struct HuffTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            if (l as usize) >= 16 {
+                return Err("invalid Huffman code length".into());
+            }
+            if l > 0 {
+                counts[l as usize] += 1;
+            }
+        }
+        let mut offs = [0u16; 16];
+        for i in 1..15 {
+            offs[i + 1] = offs[i] + counts[i];
+        }
+        let total: usize = counts.iter().map(|&c| c as usize).sum();
+        let mut symbols = vec![0u16; total];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let idx = offs[l as usize] as usize;
+                offs[l as usize] += 1;
+                symbols[idx] = sym as u16;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, r: &mut DeflateBits<'_>) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=15 {
+            code |= r.read_bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid Huffman symbol in PNG deflate stream".into())
+    }
+}
+
+fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("truncated zlib stream".into());
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8) | (flg as u16)) % 31 != 0 {
+        return Err("invalid zlib header".into());
+    }
+    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    let mut r = DeflateBits::new(&data[start..]);
+    let mut out = Vec::new();
+
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    loop {
+        let bfinal = r.read_bits(1)?;
+        let btype = r.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = r.read_u16_le()? as usize;
+                let nlen = r.read_u16_le()?;
+                if (len as u16) != !nlen {
+                    return Err("corrupt stored deflate block".into());
+                }
+                for _ in 0..len {
+                    out.push(r.read_bits(8)? as u8);
+                }
+            }
+            1 | 2 => {
+                let (lit_tab, dist_tab) = if btype == 1 {
+                    let mut ll = [0u8; 288];
+                    for i in 0..=143 {
+                        ll[i] = 8;
+                    }
+                    for i in 144..=255 {
+                        ll[i] = 9;
+                    }
+                    for i in 256..=279 {
+                        ll[i] = 7;
+                    }
+                    for i in 280..=287 {
+                        ll[i] = 8;
+                    }
+                    let dl = [5u8; 32];
+                    (HuffTable::from_lengths(&ll)?, HuffTable::from_lengths(&dl)?)
+                } else {
+                    let hlit = r.read_bits(5)? as usize + 257;
+                    let hdist = r.read_bits(5)? as usize + 1;
+                    let hclen = r.read_bits(4)? as usize + 4;
+                    let mut cl = [0u8; 19];
+                    for i in 0..hclen {
+                        cl[CL_ORDER[i]] = r.read_bits(3)? as u8;
+                    }
+                    let cl_tab = HuffTable::from_lengths(&cl)?;
+                    let mut lengths = Vec::with_capacity(hlit + hdist);
+                    while lengths.len() < hlit + hdist {
+                        let sym = cl_tab.decode(&mut r)?;
+                        match sym {
+                            0..=15 => lengths.push(sym as u8),
+                            16 => {
+                                let prev = *lengths.last().ok_or("invalid RLE code length")?;
+                                let rep = r.read_bits(2)? as usize + 3;
+                                lengths.resize(lengths.len() + rep, prev);
+                            }
+                            17 => {
+                                let rep = r.read_bits(3)? as usize + 3;
+                                lengths.resize(lengths.len() + rep, 0);
+                            }
+                            18 => {
+                                let rep = r.read_bits(7)? as usize + 11;
+                                lengths.resize(lengths.len() + rep, 0);
+                            }
+                            _ => return Err("invalid dynamic code-length symbol".into()),
+                        }
+                    }
+                    (
+                        HuffTable::from_lengths(&lengths[..hlit])?,
+                        HuffTable::from_lengths(&lengths[hlit..hlit + hdist])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_tab.decode(&mut r)? as usize;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let li = sym - 257;
+                        let length =
+                            LEN_BASE[li] as usize + r.read_bits(LEN_EXTRA[li] as u32)? as usize;
+                        let di = dist_tab.decode(&mut r)? as usize;
+                        if di >= 30 {
+                            return Err("invalid deflate distance symbol".into());
+                        }
+                        let dist =
+                            DIST_BASE[di] as usize + r.read_bits(DIST_EXTRA[di] as u32)? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("invalid deflate back-reference distance".into());
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    } else {
+                        return Err("invalid deflate literal/length symbol".into());
+                    }
+                }
+            }
+            _ => return Err("invalid deflate block type".into()),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    Ok(out)
+}

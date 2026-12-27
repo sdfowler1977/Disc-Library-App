@@ -6622,6 +6622,60 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
                 });
+            } else if name == "jpeg2000" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::jpeg2000::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "oneOf": [
+                                {"type": "string", "minLength": 1},
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["source"],
+                                    "properties": {
+                                        "source": {"type": "string", "minLength": 1}
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "reference": {"type": "string", "minLength": 1},
+                    "mode": {"type": "string", "enum": ["lossless", "lossy"]},
+                    "container": {"type": "string", "enum": ["j2k", "jp2", "mp4", "mov", "mj2"]},
+                    "decomposition_levels": {"type": "integer", "minimum": 0, "maximum": 32},
+                    "codeblock_width": {"type": "integer", "minimum": 4, "maximum": 1024},
+                    "codeblock_height": {"type": "integer", "minimum": 4, "maximum": 1024},
+                    "tile_width": {"type": "integer", "minimum": 0},
+                    "tile_height": {"type": "integer", "minimum": 0},
+                    "progression_order": {"type": "string", "enum": ["lrcp", "rlcp", "rpcl", "pcrl", "cprl"]},
+                    "quality_layers": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "quantization_step": {"type": "number", "exclusiveMinimum": 0},
+                    "compression_ratio": {"type": "number", "minimum": 0},
+                    "color_transform": {"type": "string", "enum": ["auto", "rct", "ict", "none"]},
+                    "guard_bits": {"type": "integer", "minimum": 0, "maximum": 7},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "bit_depth": {"type": "integer", "minimum": 0, "maximum": 16},
+                    "signed_components": {"type": "boolean"},
+                    "frame_start": {"type": "integer", "minimum": 0},
+                    "frame_count": {"type": "integer", "minimum": 1},
+                    "output_format": {"type": "string", "enum": ["pam", "png", "ppm", "pgm"]}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
