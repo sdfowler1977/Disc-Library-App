@@ -1561,6 +1561,17 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a JPEG 2000 / Motion JPEG 2000 result into contract-bound lines for
+/// the Operations panel via `widget.disc-library.jpeg2000-codec` (`jpeg2000_widgets`).
+fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
+    let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_operation_json(response);
+    let mut lines = Vec::new();
+    for line in view.render_lines() {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -5545,6 +5556,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "jpeg2000" {
+            let lines = format_jpeg2000_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Readout"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -5594,6 +5611,14 @@ fn operation_result_lines(
         }
     }
     if let Some(err) = raw_result.strip_prefix("Error: ") {
+        if kind == "jpeg2000" {
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_error(err);
+            let mut lines = Vec::new();
+            for line in view.render_lines() {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Readout"));
+        }
         if kind == "drive_health" {
             let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
                 ("unavailable", rest)
@@ -5637,6 +5662,7 @@ fn operation_result_lines(
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
                 | "audio_loudness"
@@ -5648,6 +5674,16 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
         }
+    }
+    if kind == "jpeg2000" && response.is_none() && raw_result.is_empty() {
+        let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+            &crate::jpeg2000::Jpeg2000Config::default(),
+        );
+        let mut lines = Vec::new();
+        for line in view.render_lines() {
+            push_wrapped(&mut lines, line);
+        }
+        return Some((lines, "Readout"));
     }
     None
 }
@@ -6157,6 +6193,99 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "jpeg2000" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                            | "output_format"
+                    ),
+                    "probe" => key == "source",
+                    "encode_image" | "transcode" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_image" => matches!(key, "source" | "output" | "workers" | "yolo"),
+                    "encode_video" => matches!(
+                        key,
+                        "source"
+                            | "sources"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_video" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "output"
+                            | "frame_start"
+                            | "frame_count"
+                            | "output_format"
+                            | "workers"
+                            | "yolo"
+                    ),
+                    "verify" => matches!(key, "source" | "reference" | "workers" | "yolo"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "live_chapter_markers" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -6371,6 +6500,7 @@ impl OperationPanel {
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
@@ -7306,6 +7436,7 @@ impl App {
                 || value == "live_chapter_markers"
                 || value == "radio_podcast"
                 || value == "stream_health"
+                || value == "jpeg2000"
             {
                 "status"
             } else if value == "preview_viewport" || value == "dvd_remote" {
@@ -7859,6 +7990,25 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            return Ok(());
+        }
+        if let Some(cmd) = key.strip_prefix("op:jpeg2000:") {
+            let op_action = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                .ok_or_else(|| format!("Unknown jpeg2000 widget command '{cmd}'"))?;
+            self.operation.kind = "jpeg2000";
+            self.operation.action = op_action;
+            self.operation.action_explicit = true;
+            self.operation.field_page = 0;
+            if !self.operation.source.trim().is_empty() {
+                return self.action("op:execute");
+            }
+            self.operation.editing = "source";
+            self.operation.dynamic_editing.clear();
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+                &crate::jpeg2000::Jpeg2000Config::default(),
+            );
+            self.operation.last_response = None;
+            self.operation.result = view.render_lines().join("\n");
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -8445,6 +8595,8 @@ impl App {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
+                        } else if self.operation.kind == "jpeg2000" {
+                            format_jpeg2000_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -9115,6 +9267,13 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("jpeg2000", "probe") => "Probe",
+                ("jpeg2000", "encode_image") => "Encode img",
+                ("jpeg2000", "decode_image") => "Decode img",
+                ("jpeg2000", "encode_video") => "Encode vid",
+                ("jpeg2000", "decode_video") => "Decode vid",
+                ("jpeg2000", "transcode") => "Transcode",
+                ("jpeg2000", "verify") => "Verify",
                 _ => *a,
             };
             self.btn(
@@ -9643,6 +9802,27 @@ impl App {
                 "Preview output",
                 0,
             );
+        }
+        if self.operation.kind == "jpeg2000" {
+            for (idx, cmd) in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS
+                .iter()
+                .enumerate()
+            {
+                let label = crate::jpeg2000_widgets::command_label(cmd).unwrap_or(cmd);
+                let action_key = format!("op:jpeg2000:{cmd}");
+                let selected = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                    .is_some_and(|a| self.operation.action == a);
+                self.btn(
+                    c,
+                    x + 198 + idx as i32 * 168,
+                    submit_y,
+                    160,
+                    40,
+                    if self.operation.running { "" } else { &action_key },
+                    label,
+                    if selected { 2 } else { 0 },
+                );
+            }
         }
         if self.operation.kind == "dvd_remote" {
             let win_label = if self.remote_window.is_some() {
@@ -18106,6 +18286,121 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn jpeg2000_operations_panel_wires_widget_declaration_and_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpeg2000-widget-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 820);
+
+        // 1. Validate shipped .dzv3 widget declaration & switch to jpeg2000 in Operations.
+        crate::jpeg2000_widgets::validate_shipped_declaration().unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg2000").unwrap();
+        assert_eq!(app.operation.kind, "jpeg2000");
+
+        // 2. Initial unprobed readout comes directly from jpeg2000_widgets::from_config.
+        let (init_lines, init_title) = operation_result_lines("jpeg2000", None, "")
+            .expect("jpeg2000 must render initial unprobed widget readout");
+        assert_eq!(init_title, "Readout");
+        let init_joined = init_lines.join("\n");
+        assert!(init_joined.contains("State: unprobed"), "{init_joined}");
+        assert!(init_joined.contains("[Structure]"), "{init_joined}");
+        assert!(init_joined.contains("[Precision]"), "{init_joined}");
+        assert!(init_joined.contains("[Cleanliness]"), "{init_joined}");
+
+        // 3. Painting the Operations panel exposes both declared widget buttons as hit targets.
+        app.draw(&mut canvas);
+        for cmd in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS {
+            let expected = format!("op:jpeg2000:{cmd}");
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "Operations panel missing declared jpeg2000 widget button {expected}"
+            );
+        }
+
+        // 4. Write a real 12-bit RGBA lossless JP2 file and trigger both declared widget commands.
+        let img = crate::jpeg2000::J2kImage {
+            width: 32,
+            height: 24,
+            components: (0..4)
+                .map(|c| crate::jpeg2000::Component {
+                    width: 32,
+                    height: 24,
+                    bit_depth: 12,
+                    signed: false,
+                    xrsiz: 1,
+                    yrsiz: 1,
+                    role: if c == 3 {
+                        crate::jpeg2000::ChannelRole::Alpha
+                    } else {
+                        crate::jpeg2000::ChannelRole::Color((c + 1) as u16)
+                    },
+                    samples: (0..32 * 24)
+                        .map(|i| ((i * (c + 3) * 17) % 4096) as i64)
+                        .collect(),
+                })
+                .collect(),
+            color_space: crate::jpeg2000::ColorSpace::Srgb,
+        };
+        let jp2_bytes =
+            crate::jpeg2000::encode_jp2(&img, &crate::jpeg2000::CodestreamEncodeParams::default())
+                .unwrap();
+        let jp2_path = data.path.join("sample_12bit_rgba.jp2");
+        std::fs::write(&jp2_path, &jp2_bytes).unwrap();
+
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "probe");
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "probe_media should bind lossless state: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("[Structure]")
+                && app.operation.result.contains("[Precision]")
+                && app.operation.result.contains("[Cleanliness]"),
+            "probe_media should bind all 3 contracts: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("12u/12u/12u/12u"),
+            "probe_media must report exact 12-bit RGBA precision: {}",
+            app.operation.result
+        );
+
+        app.action("op:jpeg2000:verify_roundtrip").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "verify");
+        assert!(
+            app.operation.result.contains("clean playback-only"),
+            "verify_roundtrip must report clean playback-only metadata: {}",
+            app.operation.result
+        );
+
+        // 5. Scoped failure (missing source) reports State: unavailable locally without
+        // breaking subsequent valid operations.
+        app.operation.source = data.path.join("does-not-exist.jp2").to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        let (err_lines, _) = operation_result_lines("jpeg2000", None, &app.operation.result)
+            .expect("error readout must format via jpeg2000_widgets");
+        let err_joined = err_lines.join("\n");
+        assert!(err_joined.contains("State: unavailable"), "{err_joined}");
+
+        // Recovery on valid source works immediately after scoped failure.
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "recovery after scoped failure failed: {}",
+            app.operation.result
+        );
     }
 
     #[test]
