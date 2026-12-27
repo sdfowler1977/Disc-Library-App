@@ -2003,7 +2003,7 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
 
     // 7. Verify both .dzv3 widget declarations include yolo and self-verify content_digest.
     for rel in [
-        "design/widgets/widget.disc-library.operations.json",
+        "design/widgets/widget.disc-library.operations.dzv3",
         "design/widgets/widget.disc-library.memory-budget.dzv3",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);

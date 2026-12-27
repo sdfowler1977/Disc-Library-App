@@ -1698,17 +1698,12 @@ impl App {
         .into();
         Ok(())
     }
-    #[cfg(target_os="linux")]
-    fn open(&self,p:PathBuf)->R<()>{
-        if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let canonical = p.canonicalize().msg()?;
-        disc_os_ffi::wayland_pipewire::open_folder_via_dbus(&canonical)
-    }
-    #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
+        #[cfg(target_os="linux")]
+        let p = p.canonicalize().msg()?;
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {

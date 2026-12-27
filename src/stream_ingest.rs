@@ -19,16 +19,227 @@
 //!   `Movies/` or `TV/<Show>/Season XX/` library folders via `media_organizer`.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::media_organizer::{self, MediaKind};
 
 pub type R<T> = Result<T, String>;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn validate_no_traversal_or_control(path: &Path, role: &str) -> R<()> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{role} path must be valid UTF-8"))?;
+    if raw.trim().is_empty() {
+        return Err(format!("{role} path must not be empty"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{role} path must not contain control characters"));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "{role} path must not contain '..' parent directory traversal: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn reject_symlink_ancestors(path: &Path, role: &str) -> R<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if ancestor.components().count() == 1
+            && matches!(ancestor.components().next(), Some(Component::Prefix(_)))
+        {
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/var") || ancestor == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to write {role} through symbolic link directory {}",
+                        ancestor.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "{role} parent {} is not a directory",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect {role} ancestor {}: {e}",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_directory_root(dir: &Path, role: &str) -> R<()> {
+    validate_no_traversal_or_control(dir, role)?;
+    reject_symlink_ancestors(dir, role)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symbolic link {role} directory: {}",
+                    dir.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("{role} {} is not a directory", dir.display()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect {role} {}: {e}", dir.display())),
+    }
+}
+
+fn ensure_safe_output_dir(dir: &Path, role: &str) -> R<()> {
+    validate_safe_directory_root(dir, role)?;
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    }
+    validate_safe_directory_root(dir, role)
+}
+
+fn validate_safe_new_output_path(path: &Path, role: &str) -> R<()> {
+    validate_no_traversal_or_control(path, role)?;
+    let raw = path.to_string_lossy();
+    if raw.ends_with(['/', '\\']) || path.file_name().is_none() {
+        return Err(format!("{role} path must name a file: {}", path.display()));
+    }
+    reject_symlink_ancestors(path, role)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write {role} through symbolic link: {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(format!(
+                        "Refusing to overwrite existing hardlink for {role}: {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(format!(
+                "Refusing to overwrite existing {role} file or hardlink: {}",
+                path.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect {role} {}: {e}", path.display())),
+    }
+}
+
+fn open_exclusive_new_file(path: &Path, role: &str) -> R<File> {
+    validate_safe_new_output_path(path, role)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_safe_output_dir(parent, role)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        opts.custom_flags(0o100000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+    }
+    opts.open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "Refusing to overwrite existing {role} file: {}",
+            path.display()
+        ),
+        _ => format!("Create {}: {e}", path.display()),
+    })
+}
+
+fn write_bytes_exclusive(path: &Path, bytes: &[u8], role: &str) -> R<()> {
+    let mut file = open_exclusive_new_file(path, role)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(format!("Write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_json_state_atomic(path: &Path, text: &str, role: &str) -> R<()> {
+    validate_no_traversal_or_control(path, role)?;
+    reject_symlink_ancestors(path, role)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write {role} through symbolic link: {}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_safe_output_dir(parent, role)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+    write_bytes_exclusive(&tmp, format!("{text}\n").as_bytes(), role)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Commit {}: {e}", path.display()));
+    }
+    Ok(())
+}
 
 /// Supported direct network stream ingest protocols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,18 +1236,14 @@ fn ingest_hls(
                 episode_secs = 0.0;
             }
             if current_file.is_none() {
+                validate_safe_directory_root(&config.library_root, "library_root")?;
                 let path = plan_organized_output(
                     &config.library_root,
                     &config.title,
                     episode_index,
                     ext,
                 );
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Create output folder {}: {e}", parent.display()))?;
-                }
-                let f = File::create(&path)
-                    .map_err(|e| format!("Create {}: {e}", path.display()))?;
+                let f = open_exclusive_new_file(&path, "HLS capture")?;
                 output_files.push(path);
                 current_file = Some(f);
             }
@@ -1400,12 +1607,9 @@ fn ingest_dash(
         .or_else(|| reps.iter().max_by_key(|r| r.bandwidth))
         .ok_or("MPEG-DASH manifest contains no video representations")?;
 
+    validate_safe_directory_root(&config.library_root, "library_root")?;
     let path = plan_organized_output(&config.library_root, &config.title, 0, "mp4");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Create output folder {}: {e}", parent.display()))?;
-    }
-    let mut out = File::create(&path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+    let mut out = open_exclusive_new_file(&path, "DASH capture")?;
     let mut bytes_written = 0u64;
     if let Some(ref init_u) = chosen.init_url {
         let init_bytes = fetch_url(init_u, &config.headers, config.timeout)?;
@@ -1511,11 +1715,9 @@ fn ingest_mpegts_http(
     } else {
         &bytes[..]
     };
+    validate_safe_directory_root(&config.library_root, "library_root")?;
     let path = plan_organized_output(&config.library_root, &config.title, 0, "ts");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Create {}: {e}", parent.display()))?;
-    }
-    fs::write(&path, payload).map_err(|e| format!("Write {}: {e}", path.display()))?;
+    write_bytes_exclusive(&path, payload, "MPEG-TS capture")?;
     Ok(StreamIngestSummary {
         protocol: StreamProtocol::MpegTsHttp,
         selected_variant: Some("MPEG-TS".into()),
@@ -1538,11 +1740,9 @@ fn ingest_mpegts_udp(
         .map_err(|e| format!("Bind UDP MPEG-TS receiver {bind_addr}: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
+    validate_safe_directory_root(&config.library_root, "library_root")?;
     let path = plan_organized_output(&config.library_root, &config.title, 0, "ts");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Create {}: {e}", parent.display()))?;
-    }
-    let mut file = File::create(&path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+    let mut file = open_exclusive_new_file(&path, "UDP MPEG-TS capture")?;
     let mut buf = [0u8; 2048];
     let mut bytes_written = 0u64;
     let mut packets = 0usize;
@@ -1812,12 +2012,10 @@ fn ingest_rtsp(
         &mut cseq,
     )?;
 
+    validate_safe_directory_root(&config.library_root, "library_root")?;
     let ext = if is_mp2t { "ts" } else { "h264" };
     let path = plan_organized_output(&config.library_root, &config.title, 0, ext);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Create {}: {e}", parent.display()))?;
-    }
-    let mut file = File::create(&path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+    let mut file = open_exclusive_new_file(&path, "RTSP capture")?;
     let mut bytes_written = 0u64;
     for nalu in &sprop_nalus {
         file.write_all(&[0, 0, 0, 1])
@@ -1911,6 +2109,7 @@ pub fn capture_stream(
     config: &StreamIngestConfig,
     stop: &AtomicBool,
 ) -> R<StreamIngestSummary> {
+    validate_safe_directory_root(&config.library_root, "library_root")?;
     match StreamProtocol::detect(url)? {
         StreamProtocol::Hls => ingest_hls(url, config, stop),
         StreamProtocol::Dash => ingest_dash(url, config, stop),
@@ -2061,6 +2260,7 @@ pub fn capture_radio_stream(
     headers: &[(String, String)],
     stop: &AtomicBool,
 ) -> R<RadioCaptureSummary> {
+    validate_safe_directory_root(library_root, "library_root")?;
     let parsed = ParsedUrl::parse(url)?;
     if parsed.scheme == "https" {
         return Err(
@@ -2151,8 +2351,7 @@ pub fn capture_radio_stream(
     let station_dir = library_root
         .join("Radio")
         .join(sanitize_path_component(&station_name, "Internet Radio"));
-    fs::create_dir_all(&station_dir)
-        .map_err(|e| format!("Create {}: {e}", station_dir.display()))?;
+    ensure_safe_output_dir(&station_dir, "radio output directory")?;
 
     let open_track = |idx: usize,
                       artist: Option<&str>,
@@ -2168,7 +2367,7 @@ pub fn capture_radio_stream(
             None => format!("{idx:02} - {}", sanitize_path_component(title, "Live Broadcast")),
         };
         let path = station_dir.join(format!("{base}.{ext}"));
-        let file = File::create(&path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+        let file = open_exclusive_new_file(&path, "radio track")?;
         Ok((
             file,
             RadioTrackReceipt {
@@ -2506,6 +2705,7 @@ pub fn capture_podcast_feed(
     headers: &[(String, String)],
     stop: &AtomicBool,
 ) -> R<PodcastCaptureSummary> {
+    validate_safe_directory_root(library_root, "library_root")?;
     let xml_bytes = fetch_url(feed_url, headers, timeout)?;
     let xml_text = String::from_utf8_lossy(&xml_bytes);
     let feed = parse_podcast_feed(&xml_text)?;
@@ -2513,7 +2713,7 @@ pub fn capture_podcast_feed(
     let show_dir = library_root
         .join("Podcasts")
         .join(sanitize_path_component(&feed.title, "Podcast"));
-    fs::create_dir_all(&show_dir).map_err(|e| format!("Create {}: {e}", show_dir.display()))?;
+    ensure_safe_output_dir(&show_dir, "podcast output directory")?;
 
     let limit = max_episodes.unwrap_or(feed.episodes.len());
     let mut output_files = Vec::new();
@@ -2524,7 +2724,6 @@ pub fn capture_podcast_feed(
             break;
         }
         let ep_url = resolve_url(feed_url, &ep.enclosure_url)?;
-        let data = fetch_url(&ep_url, headers, timeout)?;
         let ext = podcast_extension(ep.mime_type.as_deref(), &ep_url);
         let file_name = format!(
             "{:02} - {}.{}",
@@ -2533,7 +2732,9 @@ pub fn capture_podcast_feed(
             ext
         );
         let out_path = show_dir.join(file_name);
-        fs::write(&out_path, &data).map_err(|e| format!("Write {}: {e}", out_path.display()))?;
+        validate_safe_new_output_path(&out_path, "podcast episode")?;
+        let data = fetch_url(&ep_url, headers, timeout)?;
+        write_bytes_exclusive(&out_path, &data, "podcast episode")?;
         bytes_written = bytes_written.saturating_add(data.len() as u64);
         output_files.push(out_path);
     }
@@ -2600,14 +2801,8 @@ impl RecordingSchedule {
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+        write_json_state_atomic(path, &text, "stream state")
     }
 
     /// Add a scheduled recording entry after validating duration, URL, and
@@ -3198,14 +3393,8 @@ impl RadioCatalog {
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+        write_json_state_atomic(path, &text, "stream state")
     }
 
     pub fn add_station(&mut self, station: RadioStation) -> R<()> {
@@ -3323,14 +3512,8 @@ impl CaptureWishlist {
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+        write_json_state_atomic(path, &text, "stream state")
     }
 
     pub fn add(&mut self, item: WishlistItem) -> R<()> {
@@ -3445,14 +3628,8 @@ impl PodcastSubscriptions {
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Create {}: {e}", parent.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text + "\n").map_err(|e| format!("Write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Commit {}: {e}", path.display()))
+        write_json_state_atomic(path, &text, "stream state")
     }
 
     pub fn subscribe(&mut self, sub: PodcastSubscription) -> R<()> {
@@ -3486,13 +3663,14 @@ impl PodcastSubscriptions {
             .iter_mut()
             .find(|s| s.id == id)
             .ok_or_else(|| format!("Unknown podcast subscription {id:?}"))?;
+        validate_safe_directory_root(&sub.library_root, "library_root")?;
         let xml_bytes = fetch_url(&sub.feed_url, &[], timeout)?;
         let feed = parse_podcast_feed(&String::from_utf8_lossy(&xml_bytes))?;
         let show_dir = sub
             .library_root
             .join("Podcasts")
             .join(sanitize_path_component(&feed.title, "Podcast"));
-        fs::create_dir_all(&show_dir).map_err(|e| format!("Create {}: {e}", show_dir.display()))?;
+        ensure_safe_output_dir(&show_dir, "podcast output directory")?;
 
         let limit = sub.max_episodes_per_sync.max(1);
         let mut output_files = Vec::new();
@@ -3506,7 +3684,6 @@ impl PodcastSubscriptions {
             if sub.seen_enclosures.iter().any(|u| u == &ep_url) {
                 continue;
             }
-            let data = fetch_url(&ep_url, &[], timeout)?;
             let ext = podcast_extension(ep.mime_type.as_deref(), &ep_url);
             let file_name = format!(
                 "{:02} - {}.{}",
@@ -3515,8 +3692,9 @@ impl PodcastSubscriptions {
                 ext
             );
             let out_path = show_dir.join(file_name);
-            fs::write(&out_path, &data)
-                .map_err(|e| format!("Write {}: {e}", out_path.display()))?;
+            validate_safe_new_output_path(&out_path, "podcast episode")?;
+            let data = fetch_url(&ep_url, &[], timeout)?;
+            write_bytes_exclusive(&out_path, &data, "podcast episode")?;
             bytes_written = bytes_written.saturating_add(data.len() as u64);
             sub.seen_enclosures.push(ep_url);
             captured_titles.push((ep.title.clone(), out_path.clone()));

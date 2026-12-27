@@ -1518,7 +1518,7 @@ fn wait_udp_bound(address: std::net::SocketAddr) {
 #[test]
 fn operations_and_pad_declarations_are_clean_and_uncapped() {
     // Operations widget includes capture_studio_widgets with valid digest.
-    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.json");
+    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(ops_source).expect("operations.dzv3 parses");
     assert!(
         ops["controls"].get("capture_studio_widgets").is_some(),

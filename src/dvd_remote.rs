@@ -31,7 +31,10 @@ pub use playback_engine::{
 pub(crate) use playback_engine::active_player_count;
 
 use disc_io::DiscMedium;
-use playback_engine::{sync_live_playback, write_frame_png, PlaybackRequest, PlaybackSnapshot};
+use playback_engine::{
+    sync_live_playback, validate_frame_output_path, write_frame_png, PlaybackRequest,
+    PlaybackSnapshot,
+};
 use vm::{BlurayMovieObjects, DvdVm, HdmvEffect, MenuDirection, MenuDomain, PciMenu, VmEffect};
 
 /// Public contract identifier for the virtual remote operation.
@@ -161,6 +164,15 @@ pub fn operation_with_frame(
     }
     if !matches!(action, "inspect" | "status" | "press" | "jump" | "frame") {
         return Err(format!("Unknown dvd_remote action \"{action}\""));
+    }
+    if action == "frame" {
+        if let Some(out) = input
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            validate_frame_output_path(Path::new(out))?;
+        }
     }
     let settings: Settings = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
     let source = input["source"]

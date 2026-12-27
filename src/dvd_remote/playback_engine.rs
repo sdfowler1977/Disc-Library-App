@@ -3605,28 +3605,163 @@ fn refresh_frame_metrics(frame: &mut DecodedFrame) {
 // Self-contained lossless RGBA PNG writer for `action: "frame"` export
 // ---------------------------------------------------------------------------
 
-pub(crate) fn write_frame_png(frame: &DecodedFrame, output: &Path) -> Result<(), String> {
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    for ancestor in parent.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if ancestor.components().count() == 1
+            && matches!(
+                ancestor.components().next(),
+                Some(std::path::Component::Prefix(_))
+            )
+        {
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/var") || ancestor == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to write frame through symbolic link directory {}",
+                        ancestor.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Frame output parent {} is not a directory",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect frame output ancestor {}: {e}",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_frame_output_path(output: &Path) -> Result<(), String> {
+    let raw = output
+        .to_str()
+        .ok_or_else(|| "Frame output path must be valid UTF-8".to_owned())?;
+    if raw.trim().is_empty() {
+        return Err("Frame output path must not be empty".into());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("Frame output path must not contain control characters".into());
+    }
+    if output
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "Frame output path must not contain '..' parent directory traversal: {}",
+            output.display()
+        ));
+    }
+    if raw.ends_with(['/', '\\']) || output.file_name().is_none() {
+        return Err(format!(
+            "Frame output path must name a PNG file: {}",
+            output.display()
+        ));
+    }
     if !output
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
     {
         return Err("Frame output must be a PNG path".into());
     }
-    if output
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err("Refusing to write frame through a symbolic link".into());
+    reject_symlink_ancestors(output)?;
+    match fs::symlink_metadata(output) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write frame through a symbolic link: {}",
+                    output.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(format!(
+                        "Refusing to overwrite existing hardlink at {}",
+                        output.display()
+                    ));
+                }
+            }
+            Err(format!(
+                "Refusing to overwrite existing frame output file or hardlink: {}",
+                output.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Cannot inspect frame output {}: {e}",
+            output.display()
+        )),
     }
+}
+
+fn open_exclusive_new_frame_file(output: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        opts.custom_flags(0o100000);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+    }
+    opts.open(output).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
+            "Refusing to overwrite existing frame output file: {}",
+            output.display()
+        ),
+        _ => format!("{}: {e}", output.display()),
+    })
+}
+
+pub(crate) fn write_frame_png(frame: &DecodedFrame, output: &Path) -> Result<(), String> {
+    validate_frame_output_path(output)?;
     let png = encode_rgba_png(frame.width as u32, frame.height as u32, &frame.rgba)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let mut file = fs::File::create(output).map_err(|e| format!("{}: {e}", output.display()))?;
-    file.write_all(&png)
-        .map_err(|e| format!("{}: {e}", output.display()))?;
-    file.flush()
-        .map_err(|e| format!("{}: {e}", output.display()))?;
+    reject_symlink_ancestors(output)?;
+    let mut file = open_exclusive_new_frame_file(output)?;
+    if let Err(e) = file.write_all(&png).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(format!("{}: {e}", output.display()));
+    }
     Ok(())
 }
 

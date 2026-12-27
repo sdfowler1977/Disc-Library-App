@@ -8,7 +8,7 @@
 //!
 //! The module carries its own reading of the declaration format so it binds
 //! the widget on its own: the document is parsed, checked slot by slot and
-//! node by node. The declaration audit also verifies its digest.
+//! node by node. Design validation also checks its declared digest.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -875,44 +875,10 @@ pub fn validate() -> Result<Declaration, BindingError> {
     validate_source(DECLARATION)
 }
 
-/// Validate the shipped declaration on disk when found beside the executable,
-/// current working directory, or repository root, falling back to the embedded
-/// declaration when running as a standalone relocated binary.
+/// Bind the production widget to its compiled declaration. Nearby design files
+/// are editable source material and do not control a running application.
 pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
-    load_declaration(validate_source)
-}
-
-/// Keep the embedded controls available if a local layout is unusable.
-pub fn runtime_declaration() -> Result<Declaration, BindingError> {
-    load_declaration(bind_source).or_else(|_| bind_source(DECLARATION))
-}
-
-fn load_declaration(
-    bind: fn(&str) -> Result<Declaration, BindingError>,
-) -> Result<Declaration, BindingError> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
-            if let Some(parent) = dir.parent() {
-                roots.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    for root in roots {
-        let candidate = root.join(DOCUMENT_PATH);
-        if candidate.is_file() {
-            let text = std::fs::read_to_string(&candidate).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
-            })?;
-            return bind(&text);
-        }
-    }
-    bind(DECLARATION)
+    validate_source_runtime(DECLARATION)
 }
 
 /// Load the embedded capture monitor picker declaration for live runtime UI
@@ -953,6 +919,7 @@ fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaratio
     Ok(declaration)
 }
 
+#[cfg(test)]
 fn bind_source(source: &str) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     bind_document(&value)

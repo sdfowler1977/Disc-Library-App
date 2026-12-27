@@ -981,7 +981,7 @@ fn refuses_bad_input_identically_on_cli_and_rpc() {
 #[test]
 fn widget_registry_and_catalog_carry_the_operation() {
     let source = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/widgets/widget.disc-library.operations.json"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/widgets/widget.disc-library.operations.dzv3"),
     )
     .expect("the operations widget declaration");
     let document: Value = serde_json::from_str(&source).expect("the widget is JSON");
@@ -1545,4 +1545,208 @@ fn progressive_playback_reaches_eos_without_looping_unloads_on_demand_and_report
         json!({"source": audio_disc, "action": "status"}),
     );
     assert_eq!(still_ok["playback"]["media_backed"], true);
+}
+
+#[test]
+fn frame_export_rejects_existing_files_hardlinks_symlinks_and_parent_traversal_over_cli_and_mcp() {
+    let root = workspace("frame-safe-write");
+    let data = root.join("data");
+    let disc = disc_fixture(&root);
+    let server = Serve::start(&data);
+
+    // Move into title playback so a real decoded video frame is ready for export.
+    let _ = remote_cli(&data, json!({"source": disc, "action": "press", "button": "enter"}));
+
+    // 1. Fresh non-existent PNG paths succeed cleanly via both CLI and MCP.
+    let fresh_cli_png = root.join("fresh-cli.png");
+    let cli_ok = remote_cli(
+        &data,
+        json!({"source": disc, "action": "frame", "output": fresh_cli_png}),
+    );
+    assert_eq!(cli_ok["frame"]["width"], 64, "{cli_ok}");
+    assert_eq!(cli_ok["frame"]["height"], 48, "{cli_ok}");
+    let png_bytes = fs::read(&fresh_cli_png).expect("fresh CLI PNG exists");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let fresh_mcp_png = root.join("fresh-mcp.png");
+    let mcp_ok = server.structured(
+        "dvd_remote",
+        json!({"source": disc, "action": "frame", "output": fresh_mcp_png}),
+    );
+    assert_eq!(mcp_ok["frame"]["width"], 64, "{mcp_ok}");
+    assert_eq!(mcp_ok["frame"]["height"], 48, "{mcp_ok}");
+    assert!(fs::read(&fresh_mcp_png)
+        .expect("fresh MCP PNG exists")
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 2. Existing target file MUST be refused over both CLI and MCP without clobbering bytes.
+    let sentinel = b"SENTINEL_EXISTING_FRAME_DO_NOT_OVERWRITE";
+    let existing_png = root.join("existing.png");
+    fs::write(&existing_png, sentinel).expect("write existing sentinel");
+
+    let cli_exist_err = cli_error(
+        &data,
+        &[
+            "--dvd-remote".to_owned(),
+            json!({"source": disc, "action": "frame", "output": existing_png}).to_string(),
+        ],
+    );
+    assert!(
+        cli_exist_err.to_ascii_lowercase().contains("exist")
+            || cli_exist_err.to_ascii_lowercase().contains("overwrite"),
+        "CLI must refuse existing frame target: {cli_exist_err}"
+    );
+    assert_eq!(
+        fs::read(&existing_png).unwrap(),
+        sentinel,
+        "CLI refusal must leave existing file untouched"
+    );
+
+    let mcp_exist = server.call(
+        "dvd_remote",
+        json!({"source": disc, "action": "frame", "output": existing_png}),
+    );
+    assert_eq!(mcp_exist["isError"], true, "MCP must refuse existing frame target: {mcp_exist}");
+    assert_eq!(
+        fs::read(&existing_png).unwrap(),
+        sentinel,
+        "MCP refusal must leave existing file untouched"
+    );
+
+    // 3. Hardlink target MUST be refused over both CLI and MCP without clobbering linked bytes.
+    let hardlink_origin = root.join("hardlink-origin.png");
+    let hardlink_target = root.join("hardlink-target.png");
+    let hardlink_sentinel = b"SENTINEL_HARDLINK_TARGET";
+    fs::write(&hardlink_origin, hardlink_sentinel).expect("write hardlink origin");
+    fs::hard_link(&hardlink_origin, &hardlink_target).expect("create hardlink");
+
+    let cli_hl_err = cli_error(
+        &data,
+        &[
+            "--dvd-remote".to_owned(),
+            json!({"source": disc, "action": "frame", "output": hardlink_target}).to_string(),
+        ],
+    );
+    assert!(
+        cli_hl_err.to_ascii_lowercase().contains("exist")
+            || cli_hl_err.to_ascii_lowercase().contains("hardlink")
+            || cli_hl_err.to_ascii_lowercase().contains("overwrite"),
+        "CLI must refuse hardlink target: {cli_hl_err}"
+    );
+    assert_eq!(fs::read(&hardlink_origin).unwrap(), hardlink_sentinel);
+
+    let mcp_hl = server.call(
+        "dvd_remote",
+        json!({"source": disc, "action": "frame", "output": hardlink_target}),
+    );
+    assert_eq!(mcp_hl["isError"], true, "MCP must refuse hardlink target: {mcp_hl}");
+    assert_eq!(fs::read(&hardlink_origin).unwrap(), hardlink_sentinel);
+
+    // 4. Parent-directory traversal ('..') MUST be refused over both CLI and MCP.
+    let traversal_path = root.join("nested").join("..").join("escaped.png");
+    let escaped_real = root.join("escaped.png");
+    let cli_trav_err = cli_error(
+        &data,
+        &[
+            "--dvd-remote".to_owned(),
+            json!({"source": disc, "action": "frame", "output": traversal_path}).to_string(),
+        ],
+    );
+    assert!(
+        cli_trav_err.contains(".."),
+        "CLI must reject '..' traversal: {cli_trav_err}"
+    );
+    assert!(!escaped_real.exists(), "CLI traversal must not create escaped file");
+
+    let mcp_trav = server.call(
+        "dvd_remote",
+        json!({"source": disc, "action": "frame", "output": traversal_path}),
+    );
+    assert_eq!(mcp_trav["isError"], true, "MCP must reject '..' traversal: {mcp_trav}");
+    assert!(
+        mcp_trav["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".."),
+        "MCP traversal error must mention '..': {mcp_trav}"
+    );
+    assert!(!escaped_real.exists(), "MCP traversal must not create escaped file");
+
+    // 5. Symbolic link target (valid + dangling) and symlinked parent directory MUST be refused
+    //    over both CLI and MCP whenever the OS environment permits creating symlinks.
+    let sym_target = root.join("symlink-victim.png");
+    let sym_sentinel = b"SENTINEL_SYMLINK_VICTIM";
+    fs::write(&sym_target, sym_sentinel).expect("write symlink victim");
+    let sym_link = root.join("symlink-out.png");
+    let dangling_target = root.join("dangling-victim.png");
+    let dangling_link = root.join("dangling-out.png");
+    let real_dir = root.join("real-dir");
+    fs::create_dir_all(&real_dir).expect("create real dir");
+    let sym_dir = root.join("sym-dir");
+
+    #[cfg(unix)]
+    let (file_sym_ok, dir_sym_ok) = (
+        std::os::unix::fs::symlink(&sym_target, &sym_link).is_ok()
+            && std::os::unix::fs::symlink(&dangling_target, &dangling_link).is_ok(),
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).is_ok(),
+    );
+    #[cfg(windows)]
+    let (file_sym_ok, dir_sym_ok) = (
+        std::os::windows::fs::symlink_file(&sym_target, &sym_link).is_ok()
+            && std::os::windows::fs::symlink_file(&dangling_target, &dangling_link).is_ok(),
+        std::os::windows::fs::symlink_dir(&real_dir, &sym_dir).is_ok(),
+    );
+
+    if file_sym_ok {
+        let _ = cli_error(
+            &data,
+            &[
+                "--dvd-remote".to_owned(),
+                json!({"source": disc, "action": "frame", "output": sym_link}).to_string(),
+            ],
+        );
+        let mcp_sym = server.call(
+            "dvd_remote",
+            json!({"source": disc, "action": "frame", "output": sym_link}),
+        );
+        assert_eq!(mcp_sym["isError"], true, "MCP must refuse symlink target: {mcp_sym}");
+        assert_eq!(fs::read(&sym_target).unwrap(), sym_sentinel);
+
+        let _ = cli_error(
+            &data,
+            &[
+                "--dvd-remote".to_owned(),
+                json!({"source": disc, "action": "frame", "output": dangling_link}).to_string(),
+            ],
+        );
+        let mcp_dangling = server.call(
+            "dvd_remote",
+            json!({"source": disc, "action": "frame", "output": dangling_link}),
+        );
+        assert_eq!(
+            mcp_dangling["isError"], true,
+            "MCP must refuse dangling symlink target: {mcp_dangling}"
+        );
+        assert!(!dangling_target.exists(), "dangling symlink target must never be created");
+    }
+
+    if dir_sym_ok {
+        let via_sym_dir = sym_dir.join("inside.png");
+        let _ = cli_error(
+            &data,
+            &[
+                "--dvd-remote".to_owned(),
+                json!({"source": disc, "action": "frame", "output": via_sym_dir}).to_string(),
+            ],
+        );
+        let mcp_sym_dir = server.call(
+            "dvd_remote",
+            json!({"source": disc, "action": "frame", "output": via_sym_dir}),
+        );
+        assert_eq!(
+            mcp_sym_dir["isError"], true,
+            "MCP must refuse symlink parent dir: {mcp_sym_dir}"
+        );
+        assert!(!real_dir.join("inside.png").exists());
+    }
 }
