@@ -1004,8 +1004,18 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
 
 /// Refuses a request the operation cannot answer.
 pub fn validate_request(input: &Value) -> R<String> {
+    let object = input
+        .as_object()
+        .ok_or("The clip colour match request must be an object")?;
     let action = match input.get("action") {
-        None => return Err("The clip colour match request carries no action".into()),
+        // A request that names no action reads nothing, so the keys outside
+        // the whole operation are refused before the missing action is
+        // reported.
+        None => {
+            let allowed = all_fields();
+            refuse_unknown(object, &allowed, "no action reads")?;
+            return Err("The clip colour match request carries no action".into());
+        }
         Some(Value::String(text)) => text.clone(),
         Some(value) => {
             return Err(format!(
@@ -1020,24 +1030,42 @@ pub fn validate_request(input: &Value) -> R<String> {
         ));
     }
     let allowed = allowed_fields_for_action(&action)?;
-    let object = input
-        .as_object()
-        .ok_or("The clip colour match request must be an object")?;
+    refuse_unknown(object, allowed, &format!("the {action} action does not read"))?;
+    Ok(action)
+}
+
+/// Refuses the keys the operation does not read.
+fn refuse_unknown(object: &Map<String, Value>, allowed: &[&str], refusal: &str) -> R<()> {
     let mut unknown = object
         .keys()
         .map(String::as_str)
         .filter(|key| !allowed.contains(key))
         .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        unknown.sort_unstable();
-        return Err(format!(
-            "The clip colour match request carries {}, which the {action} action does not read. \
-             It reads {}.",
-            unknown.join(", "),
-            allowed.join(", ")
-        ));
+    if unknown.is_empty() {
+        return Ok(());
     }
-    Ok(action)
+    unknown.sort_unstable();
+    Err(format!(
+        "The clip colour match request carries {}, which {refusal}. It reads {}.",
+        unknown.join(", "),
+        allowed.join(", ")
+    ))
+}
+
+/// The fields the operation reads across every action.
+fn all_fields() -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    for action in ACTIONS {
+        let allowed = allowed_fields_for_action(action)
+            .expect("every clip colour match action names its own fields");
+        for field in allowed {
+            if !fields.contains(field) {
+                fields.push(field);
+            }
+        }
+    }
+    fields.sort_unstable();
+    fields
 }
 
 /// The fields a saved default may carry: the runtime controls only.

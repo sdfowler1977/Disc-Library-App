@@ -529,17 +529,16 @@ fn the_operation_refuses_what_it_cannot_do() {
     let dir = scratch("clip-color-match-refusals");
     let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
     let target = write_picture(&dir, "target.ppm", &TARGET);
-    let path = |name: &str| reference.to_str().unwrap().to_string();
 
     for (request, needle) in [
         (
-            json!({"action": "no_such_action", "reference": path("reference")}),
+            json!({"action": "no_such_action", "reference": reference.to_str().unwrap()}),
             "no_such_action",
         ),
         (
             json!({
                 "action": "analyze",
-                "reference": path("reference"),
+                "reference": reference.to_str().unwrap(),
                 "attributes": ["no_such_attribute"],
             }),
             "no_such_attribute",
@@ -547,10 +546,16 @@ fn the_operation_refuses_what_it_cannot_do() {
         (
             json!({
                 "action": "analyze",
-                "reference": path("reference"),
+                "reference": reference.to_str().unwrap(),
                 "no_such_setting": 1,
             }),
             "no_such_setting",
+        ),
+        (
+            // A request that names no action still refuses the keys it does
+            // not read before it reports the missing action.
+            json!({"zzz_bogus": true}),
+            "zzz_bogus",
         ),
         (
             json!({"action": "analyze"}),
@@ -559,7 +564,7 @@ fn the_operation_refuses_what_it_cannot_do() {
         (
             json!({
                 "action": "match",
-                "reference": path("reference"),
+                "reference": reference.to_str().unwrap(),
                 "targets": [target.to_str().unwrap()],
                 "match_strength": 2.0,
             }),
@@ -568,7 +573,7 @@ fn the_operation_refuses_what_it_cannot_do() {
         (
             json!({
                 "action": "match",
-                "reference": path("reference"),
+                "reference": reference.to_str().unwrap(),
                 "targets": [target.to_str().unwrap()],
                 "output": dir.join("both.ppm").to_str().unwrap(),
                 "output_dir": dir.to_str().unwrap(),
