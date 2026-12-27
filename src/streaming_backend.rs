@@ -30,7 +30,7 @@
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::streaming_outputs::{
@@ -45,7 +45,6 @@ use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
-use crate::media_pipeline::types::MemoryPolicy;
 use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
@@ -57,76 +56,16 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
-// ---------------------------------------------------------------------------
-
-struct LiveVcamState {
-    camera: disc_library::streaming_outputs::VirtualCamera,
-    config: CameraConfig,
-    #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
-}
-
-static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
-    LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
-}
+mod camera;
+pub(crate) use camera::publish_live_recorder_vcam_frame;
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Publish a live compositor BGRA frame from `capture::studio::recorder` into
-/// the shared persistent virtual camera ring so both recorder and
-/// `streaming_outputs` share one live ring.
-pub(crate) fn publish_live_recorder_vcam_frame(
-    sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) {
-    let Ok(config) = CameraConfig::new(
-        width,
-        height,
-        fps.max(1),
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    ) else {
-        return;
-    };
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
-    let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reinit = guard
-        .as_ref()
-        .is_none_or(|st| st.config.width != width || st.config.height != height);
-    if needs_reinit {
-        if let Ok(mut cam) = disc_library::streaming_outputs::VirtualCamera::new(config.clone()) {
-            let _ = cam.start();
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config,
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(width, height).ok(),
-            });
-        }
-    }
-    if let Some(st) = guard.as_mut() {
-        let _ = st.camera.publish(&frame, pts_ms);
-    }
 }
 
 /// Shared handles to the live studio audio mixer ring and replay buffer so
@@ -219,26 +158,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         } else {
             "test_pattern"
         };
-        let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
-        if needs_reinit {
-            let mut cam = disc_library::streaming_outputs::VirtualCamera::new(config.clone())?;
-            cam.start()?;
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config: config.clone(),
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                    config.width,
-                    config.height,
-                )
-                .ok(),
-            });
-        }
-        let st = guard
-            .as_mut()
-            .ok_or("virtual camera ring failed to initialize")?;
-        let seq = st.camera.published_frames();
+        let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+            .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
         let bgra_bytes = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
@@ -274,92 +195,28 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_nv12(&i420, config.width, config.height)
             }
         };
-        let frame = Frame::new(seq, config.width, config.height, format, frame_pixels);
         let at_ms = now_ms();
-        let outcome = st.camera.publish(&frame, at_ms)?;
-        let frames_published = st.camera.published_frames();
-        let ring_depth = st.camera.queued_frames();
-
-        #[cfg(windows)]
-        let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-            Some(wvc) => match wvc.publish_bgra(
-                config.width,
-                config.height,
-                config.fps,
-                at_ms,
-                &bgra_bytes,
-            ) {
-                Ok(()) => (
-                    "windows_virtual_camera".to_string(),
-                    Some("Windows Virtual Camera".to_string()),
-                    true,
-                    wvc.status_label(),
-                ),
-                Err(err) => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
-                ),
-            },
-            None => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                    .to_string(),
-            ),
-        };
-
-        #[cfg(not(windows))]
-        let (sink_kind, os_device, os_sink_active, sink_status) =
-            match crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback() {
-                Some(dev_path) => {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&dev_path)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, &bgra_bytes))
-                    {
-                        Ok(()) => (
-                            "v4l2loopback".to_string(),
-                            Some(dev_path.display().to_string()),
-                            true,
-                            format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-                        ),
-                        Err(err) => (
-                            "studio_ring".to_string(),
-                            Some(dev_path.display().to_string()),
-                            false,
-                            format!(
-                                "Internal virtual camera ring active (OS device {} write refused: {err})",
-                                dev_path.display()
-                            ),
-                        ),
-                    }
-                }
-                None => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                        .to_string(),
-                ),
-            };
+        let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
+            config,
+            at_ms,
+            frame_pixels,
+            &bgra_bytes,
+        )?;
 
         if let Some(studio) = self.live_studio {
-            studio.record_vcam_publish(sink_status.clone());
+            studio.record_vcam_publish(receipt.sink_status.clone());
         }
 
         Ok(VcamPublishReport {
-            accepted: outcome.accepted,
-            overwrote: outcome.overwrote,
-            dropped_frames: outcome.dropped_frames,
-            frames_published,
-            ring_depth,
-            sink_kind,
-            os_device,
-            os_sink_active,
-            sink_status,
+            accepted: receipt.accepted,
+            overwrote: receipt.overwrote,
+            dropped_frames: receipt.dropped_frames,
+            frames_published: receipt.frames_published,
+            ring_depth: receipt.ring_depth,
+            sink_kind: receipt.sink_kind,
+            os_device: receipt.os_device,
+            os_sink_active: receipt.os_sink_active,
+            sink_status: receipt.sink_status,
             source: source.to_string(),
         })
     }
@@ -558,6 +415,17 @@ impl ProductTransport {
         }
     }
 
+    fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        match self {
+            Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
+        }
+    }
+
     fn finish(&mut self) {
         match self {
             Self::Rtmp(rtmp) => {
@@ -583,6 +451,10 @@ enum HwEncoderMsg {
         pts_ms: u64,
         force_key: bool,
         reply: std::sync::mpsc::SyncSender<R<Vec<EncodedVideoFrame>>>,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
+        reply: std::sync::mpsc::SyncSender<bool>,
     },
     Flush {
         reply: std::sync::mpsc::SyncSender<Vec<EncodedVideoFrame>>,
@@ -699,6 +571,12 @@ impl SendLiveEncoder {
                                     );
                                     let _ = reply.send(res);
                                 }
+                                HwEncoderMsg::SetBitrate {
+                                    bitrate_kbps,
+                                    reply,
+                                } => {
+                                    let _ = reply.send(hw.set_hardware_bitrate_kbps(bitrate_kbps));
+                                }
                                 HwEncoderMsg::Flush { reply } => {
                                     let _ = reply.send(hw.flush_frames());
                                     break;
@@ -770,7 +648,8 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+                let (compressed, _receipt) =
+                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -841,6 +720,45 @@ impl SendLiveEncoder {
         sw.mv_track_threads = cpu_mv_threads.max(1);
         *self = Self::Software(Box::new(sw));
     }
+
+    fn set_bitrate_kbps(
+        &mut self,
+        bitrate_kbps: u32,
+        width: usize,
+        height: usize,
+        fps: u32,
+        gop: u32,
+        cpu_mv_threads: usize,
+    ) -> R<()> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        match self {
+            Self::Software(_) => {
+                self.fallback_to_software_h264(
+                    width,
+                    height,
+                    fps,
+                    safe_bitrate,
+                    gop,
+                    cpu_mv_threads,
+                );
+                Ok(())
+            }
+            Self::Hardware { tx, .. } => {
+                let sender = tx
+                    .as_ref()
+                    .ok_or_else(|| "hardware live encoder worker stopped".to_string())?;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .send(HwEncoderMsg::SetBitrate {
+                        bitrate_kbps: safe_bitrate,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| "hardware live encoder channel closed".to_string())?;
+                let _ = reply_rx.recv();
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Drop for SendLiveEncoder {
@@ -870,6 +788,8 @@ struct ProductDestinationSink {
     audio_source: String,
     cached_config_record: Option<Vec<u8>>,
     config_sent: bool,
+    force_next_keyframe: bool,
+    frames_submitted: u64,
     last_pts_ms: u64,
     last_wire_bytes: usize,
 }
@@ -906,12 +826,7 @@ fn accelerators_enabled_by_policy() -> bool {
             }
         }
     }
-    if crate::queue::home().join("settings").is_file()
-        && crate::queue::Config::load()
-            .device
-            .trim()
-            .eq_ignore_ascii_case("cpu")
-    {
+    if crate::queue_device::saved_device_is_cpu(&crate::queue::home()) {
         return false;
     }
     true
@@ -1046,6 +961,8 @@ impl ProductDestinationSink {
             audio_source: initial_audio_source,
             cached_config_record: None,
             config_sent: false,
+            force_next_keyframe: false,
+            frames_submitted: 0,
             last_pts_ms: 0,
             last_wire_bytes: 0,
         })
@@ -1302,7 +1219,8 @@ impl FrameSink for ProductDestinationSink {
 
         let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
         self.last_pts_ms = pts_ms;
-        let force_key = frame.sequence == 0;
+        let force_key = frame.sequence == 0 || self.force_next_keyframe;
+        self.force_next_keyframe = false;
         let active_codec = self.encoder.codec();
         let encoded_frames = match self.encoder.encode_i420(
             &self.topo,
@@ -1403,8 +1321,12 @@ impl FrameSink for ProductDestinationSink {
             }
         }
 
+        if let ProductTransport::Whip(whip) = &mut self.transport {
+            whip.poll_rtcp_feedback();
+        }
         let after_wire = self.transport.wire_bytes_total();
         self.last_wire_bytes = after_wire.saturating_sub(before_wire) as usize;
+        self.frames_submitted = self.frames_submitted.saturating_add(1);
         Ok(())
     }
 
@@ -1428,6 +1350,44 @@ impl FrameSink for ProductDestinationSink {
             audio_tracks_configured: self.audio_tracks,
             audio_tracks_transmitted: self.transport.audio_tracks_transmitted(self.audio_tracks),
         })
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        let fps = f64::from(self.fps.max(1));
+        let total_wire = self.transport.wire_bytes_total();
+        // Local wire transmit-rate estimate from locally written wire bytes
+        // over submitted-frame media duration (not confirmed receiver
+        // throughput; tagged `LocalEstimate` inside `ProtocolCounters`).
+        let local_tx_kbps = if self.frames_submitted > 0 && total_wire > 0 {
+            let media_secs = self.frames_submitted as f64 / fps;
+            let rate = (total_wire as f64 * 8.0) / (media_secs * 1_000.0);
+            (rate.is_finite() && rate >= 0.0).then_some(rate)
+        } else {
+            None
+        };
+        Some(self.transport.telemetry_counters(local_tx_kbps))
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        if safe_bitrate == self.bitrate_kbps {
+            return Ok(());
+        }
+        self.encoder.set_bitrate_kbps(
+            safe_bitrate,
+            self.target_width as usize,
+            self.target_height as usize,
+            self.fps,
+            self.gop,
+            self.cpu_mv_threads,
+        )?;
+        self.bitrate_kbps = safe_bitrate;
+        self.force_next_keyframe = true;
+        if !self.encoder.is_hardware() {
+            self.config_sent = false;
+            self.cached_config_record = None;
+        }
+        Ok(())
     }
 }
 
@@ -1653,12 +1613,7 @@ fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Fra
 }
 
 fn active_compute_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_config().mode {
-        disc_library::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        disc_library::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        disc_library::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, accelerators_enabled_by_policy())
+    crate::media_pipeline::active_topology(accelerators_enabled_by_policy())
 }
 
 fn rescale_i420_bytes(

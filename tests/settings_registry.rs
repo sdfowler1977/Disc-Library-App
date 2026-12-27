@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::media_hub;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -1512,4 +1513,198 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
             "malformed restore_presets.default_preset must fail load: {bad_persisted}"
         );
     }
+}
+
+#[test]
+fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_in_both_modes() {
+    let required_both_mode_keys = [
+        // Streaming / Broadcast Studio floor
+        "studio.studio_mode",
+        "studio.auto_record_when_streaming",
+        "studio.snapping_enabled",
+        "stream.protocol",
+        "stream.service",
+        "stream.server",
+        "stream.extra_endpoints",
+        "stream.whip_bearer_token",
+        "stream.auto_reconnect",
+        "stream.dynamic_bitrate",
+        "stream.vod_track_enabled",
+        "output.container",
+        "output.video_encoder",
+        "output.rate_control",
+        "output.video_bitrate_kbps",
+        "output.video_max_bitrate_kbps",
+        "output.qp_crf",
+        "output.multipass",
+        "output.keyframe_interval_sec",
+        "output.bframes",
+        "output.replay_buffer_enabled",
+        "output.virtual_camera_enabled",
+        "output.record_audio_tracks",
+        "recording.pause_enabled",
+        "recording.chapter_markers_enabled",
+        "audio.sample_rate_hz",
+        "audio.bit_depth",
+        "audio.sync_offset_ms",
+        "audio.auto_sync_enabled",
+        "audio.sync_reference_path",
+        "audio.noise_gate_enabled",
+        "audio.compressor_enabled",
+        "audio.limiter_enabled",
+        "audio.eq_enabled",
+        "video.canvas_width",
+        "video.canvas_height",
+        "video.fps_num",
+        "video.fps_den",
+        "video.transition_duration_ms",
+        "nle.write_nclx_colr_atom",
+        "nle.gop_aligned_render",
+        // Stream capture / Scheduler / Radio & Podcast discovery floor
+        "stream.scheduler_enabled",
+        "stream.scheduler_poll_secs",
+        "stream.podcast_auto_sync",
+        "stream.wishlist_auto_match",
+        "capture.auto_skip_ads",
+        "capture.auto_chapter_markers",
+        // Optical & legacy tape preservation floor
+        "disc.multi_language_audio",
+        "disc.keep_subtitles",
+        "vhs.tbc_enabled",
+        "vhs.dropout_concealment",
+    ];
+
+    for mode in [Mode::Basic, Mode::Professional] {
+        let mut reg = SettingsRegistry::new();
+        reg.set_mode(mode);
+        let visible: std::collections::HashSet<&str> = reg
+            .descriptors()
+            .iter()
+            .filter(|d| d.visible_modes.contains(&mode))
+            .map(|d| d.key)
+            .collect();
+        for key in required_both_mode_keys {
+            assert!(
+                visible.contains(key),
+                "setting {key} must be accessible in {mode:?} mode"
+            );
+            // Verify the key is genuinely tunable in this mode by writing back its own default.
+            let default_val = reg.get(key).unwrap().clone();
+            reg.set_user(key, default_val).unwrap_or_else(|e| {
+                panic!("setting {key} must be tunable in {mode:?} mode: {e}")
+            });
+        }
+        assert!(
+            reg.audit().is_empty(),
+            "registry must remain audit-clean in {mode:?}: {:?}",
+            reg.audit()
+        );
+    }
+}
+
+#[test]
+fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
+    let mut registry = SettingsRegistry::new();
+
+    for bad_eq in [
+        "not-json",
+        "{}",
+        "[]",
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"bogus":true}]"#,
+        r#"[{"filter_type":"unknown","freq_hz":1000.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":-10.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"gain_db":40.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"q":-1.0}]"#,
+    ] {
+        assert!(
+            registry
+                .set_user("audio.eq_bands_json", SettingValue::Text(bad_eq.into()))
+                .is_err(),
+            "audio.eq_bands_json must reject {bad_eq:?}"
+        );
+    }
+
+    for bad_filters in [
+        "not-json",
+        "[]",
+        r#"{"": {"gain_db": 0.0}}"#,
+        r#"{"desktop": {"unknown": 1}}"#,
+        r#"{"desktop": {"gain_db": 99.0}}"#,
+        r#"{"mic": {"noise_suppression_method": "invalid"}}"#,
+        r#"{"mic": {"expander_preset": "invalid"}}"#,
+        r#"{"mic": {"expander_detector": "invalid"}}"#,
+        r#"{"mic": {"eq_bands": [{"filter_type": "peaking", "freq_hz": 0.0}]}}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.source_filters_json",
+                    SettingValue::Text(bad_filters.into())
+                )
+                .is_err(),
+            "audio.source_filters_json must reject {bad_filters:?}"
+        );
+    }
+
+    for bad_whip in ["0", "7", "foo", "1,foo", "1,", ",2", "1,,3", "3,3"] {
+        assert!(
+            registry
+                .set_user(
+                    "stream.whip_audio_tracks",
+                    SettingValue::Text(bad_whip.into())
+                )
+                .is_err(),
+            "stream.whip_audio_tracks must reject {bad_whip:?}"
+        );
+    }
+
+    for bad_langs in ["123", "english", "7:eng", "2:zz", "1:eng,1:fra", "1:eng,fra", "eng,"] {
+        assert!(
+            registry
+                .set_user(
+                    "output.audio_track_languages",
+                    SettingValue::Text(bad_langs.into())
+                )
+                .is_err(),
+            "output.audio_track_languages must reject {bad_langs:?}"
+        );
+    }
+
+    // Valid values must be accepted.
+    registry
+        .set_user(
+            "audio.eq_bands_json",
+            SettingValue::Text(
+                r#"[{"enabled":true,"filter_type":"high_pass","freq_hz":90.0,"gain_db":0.0,"q":0.707}]"#
+                    .into(),
+            ),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio.source_filters_json",
+            SettingValue::Text(r#"{"desktop":{"gain_db":-3.0,"limiter_enabled":true}}"#.into()),
+        )
+        .unwrap();
+    registry
+        .set_user("stream.whip_audio_tracks", SettingValue::Text("1, 2, 4".into()))
+        .unwrap();
+    registry
+        .set_user(
+            "output.audio_track_languages",
+            SettingValue::Text("1:eng,2:ja,3:fra".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 1, *b"und"),
+        *b"eng"
+    );
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 2, *b"und"),
+        *b"jpn"
+    );
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
+        *b"fra"
+    );
 }

@@ -1,20 +1,28 @@
-//! HEVC parameter parsing and a bounded PCM picture decoder.
+//! HEVC parameter parsing, Main/Main 10 decoder, and a bounded PCM compatibility decoder.
 //!
-//! This subset decodes layer-zero IDR pictures with one intra slice whose
+//! The compatibility subset decodes layer-zero IDR pictures with one intra slice whose
 //! whole picture is coded as an integer grid of 8 by 8, 8-bit 4:2:0 PCM
 //! coding units. It reads the samples from the coded picture. Cropped
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
+#[path = "hevc/dec.rs"]
 pub mod dec;
+#[path = "hevc/dsp.rs"]
 mod dsp;
+#[path = "hevc/syntax.rs"]
 mod syntax;
+#[path = "hevc/tables.rs"]
 mod tables;
 
 // The in-process software HEVC encoder in `media_pipeline::hevc` is authored
 // against this decoder's own DSP and tables so the encoder's reconstruction is
-// bit-identical to the decoder's. These re-exports are that seam.
-pub use dsp::{intra_predict_block, inverse_transform_2d};
+// bit-identical to the decoder's. These re-exports are that seam. The binary
+// roots compile this module for its decoder alone and reach the encoder through
+// the library crate, so the seam has no consumer in those roots.
+#[allow(unused_imports)]
+pub use dsp::{intra_predict_block, inverse_transform_2d, set_sample_depth};
+#[allow(unused_imports)]
 pub use tables::{
     ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y,
     DIAG_SCAN_4X4_X, DIAG_SCAN_4X4_Y, HORIZ_SCAN_2X2_X, HORIZ_SCAN_2X2_Y, HORIZ_SCAN_4X4_X,
@@ -27,6 +35,30 @@ use crate::hevc_av1::{
 };
 
 type R<T> = Result<T, String>;
+
+#[derive(Clone)]
+pub(crate) struct SignalPicture {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
+    pub depth: u8,
+    #[allow(dead_code)]
+    pub color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+}
+
+fn legacy_pcm_sequence(seq: &Sequence) -> bool {
+    seq.pcm_enabled
+        && seq.pcm_bit_depth_luma == 8
+        && seq.pcm_bit_depth_chroma == 8
+        && seq.min_cb_log2 == 3
+        && seq.max_cb_log2 == 3
+        && seq.min_pcm_log2 == 3
+        && seq.max_pcm_log2 == 3
+        && seq.pcm_loop_filter_disabled
+        && !seq.sao_enabled
+}
 
 const PCM_FLAG_INIT_VALUE: u8 = 0;
 
@@ -354,7 +386,9 @@ fn skip_short_term_sets(bits: &mut BitReader<'_>, count: usize) -> R<()> {
         } else {
             let negative = bits.ue()? as usize;
             let positive = bits.ue()? as usize;
-            let total = negative.checked_add(positive).ok_or("HEVC reference count overflow")?;
+            let total = negative
+                .checked_add(positive)
+                .ok_or("HEVC reference count overflow")?;
             if total > 64 {
                 return Err("HEVC reference set exceeds 64 entries".into());
             }
@@ -398,8 +432,10 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     if bits.ue()? != 0 || bits.ue()? != 0 {
         return Err("HEVC PCM decoding supports 8-bit luma and chroma only".into());
     }
-    let log2_max_pic_order_cnt_lsb = bits.ue()?.checked_add(4)
-        .ok_or("HEVC picture-order field width overflow")? as usize;
+    let log2_max_pic_order_cnt_lsb =
+        bits.ue()?
+            .checked_add(4)
+            .ok_or("HEVC picture-order field width overflow")? as usize;
     if log2_max_pic_order_cnt_lsb > 32 {
         return Err("HEVC picture-order field exceeds 32 bits".into());
     }
@@ -423,17 +459,25 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     bits.bit()?;
     let sao_enabled = bits.bit()?;
     let pcm_enabled = bits.bit()?;
-    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, min_pcm_log2, max_pcm_log2, pcm_loop_filter_disabled) =
-        if pcm_enabled {
-            let luma = (bits.bits(4)? + 1) as u8;
-            let chroma = (bits.bits(4)? + 1) as u8;
-            let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
-            let max = min.checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?)
-                .ok_or("HEVC PCM block size overflow")?;
-            (luma, chroma, min, max, bits.bit()?)
-        } else {
-            (0, 0, 0, 0, false)
-        };
+    let (
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        min_pcm_log2,
+        max_pcm_log2,
+        pcm_loop_filter_disabled,
+    ) = if pcm_enabled {
+        let luma = (bits.bits(4)? + 1) as u8;
+        let chroma = (bits.bits(4)? + 1) as u8;
+        let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
+        let max = min
+            .checked_add(
+                u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?,
+            )
+            .ok_or("HEVC PCM block size overflow")?;
+        (luma, chroma, min, max, bits.bit()?)
+    } else {
+        (0, 0, 0, 0, false)
+    };
     let short_term_count = bits.ue()? as usize;
     skip_short_term_sets(&mut bits, short_term_count)?;
     if bits.bit()? {
@@ -955,7 +999,7 @@ fn decode_nals(
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
 ///
 /// The returned picture bytes are packed RGB24 in display order. Supports both
-/// the legacy 8x8 PCM IDR subset and full HEVC Main Profile 8-bit 4:2:0 streams.
+/// the legacy 8x8 PCM IDR subset and HEVC Main/Main 10 4:2:0 streams.
 pub fn decode_hvcc_samples(
     configuration: &[u8],
     samples: &[Vec<u8>],
@@ -992,7 +1036,7 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
+            .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| legacy_pcm_sequence(&seq)));
         if sps_is_legacy_pcm {
             return decode_nals(&parameter_sets, &access_units);
         }
@@ -1001,7 +1045,13 @@ pub fn decode_hvcc_samples(
     let (width, height, yuv_frames) = decode_hvcc_samples_yuv420p(configuration, samples)?;
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+        rgb_frames.push(yuv420p_to_rgb24(
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.width,
+            frame.height,
+        )?);
     }
     Ok((width, height, rgb_frames))
 }
@@ -1034,7 +1084,7 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
+        .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| legacy_pcm_sequence(&seq)));
 
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();
@@ -1049,7 +1099,9 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .ok_or_else(|| "HEVC elementary stream carries no sequence parameter set".to_string())?;
+            .ok_or_else(|| {
+                "HEVC elementary stream carries no sequence parameter set".to_string()
+            })?;
         let frame_rate = parse_sequence(sps)?.frame_rate;
         let (width, height, pictures) = decode_nals(&parameter_sets, &access_units)?;
         return Ok((width, height, frame_rate, pictures));
@@ -1058,7 +1110,13 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
     let (width, height, frame_rate, yuv_frames) = dec::decode_annexb_yuv420p(data)?;
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+        rgb_frames.push(yuv420p_to_rgb24(
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.width,
+            frame.height,
+        )?);
     }
     Ok((width, height, frame_rate, rgb_frames))
 }

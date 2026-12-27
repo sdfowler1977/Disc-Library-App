@@ -98,8 +98,7 @@ impl Config {
                 }
             },
             auto: next() == "true",
-            // 0.4.41 default: Eject after reading / saving is Off until saved On
-            // (settings inventory row 5; 017b249 src/queue.rs line 78).
+            // Baseline default: Eject after reading / saving is Off until saved On.
             eject: next() == "true",
             hw: next() != "false",
             detail: next() == "true",
@@ -114,11 +113,7 @@ impl Config {
             // that rewrites a saved device.
             device: {
                 let raw = next();
-                if raw.trim().is_empty() {
-                    "cpu".to_owned()
-                } else {
-                    raw.trim().to_owned()
-                }
+                crate::queue_device::saved_device(&raw).to_owned()
             },
             queen: next() == "true",
             quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
@@ -801,9 +796,14 @@ impl Job {
         self.check_destination(tx,cfg)?;
         self.persist()?;
         let dir = self.local();
-        let steps = crate::planner::pipeline_steps(None)?;
+        let guided = self.trigger == "guided_digitize";
+        let steps = if guided {
+            serde_json::Value::Null
+        } else {
+            crate::planner::pipeline_steps(None)?
+        };
         let editing = steps.as_array().is_some_and(|s| !s.is_empty());
-        if !editing && self.preserve_source(tx,cfg,&dir)? {
+        if !guided && !editing && self.preserve_source(tx,cfg,&dir)? {
             self.clean_recovery();
             if self.source!=self.ready && self.ready.parent()==Some(&dir) &&
                 self.ready.file_name().is_some_and(|n|n.to_string_lossy().starts_with("source-")){
@@ -900,7 +900,7 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
-            let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
+            let in_process = guided || cfg!(not(windows)) || cfg.quality.cleanup();
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -920,7 +920,12 @@ impl Job {
                     }
                     Ok(())
                 };
-                let result = if !cfg.remote && cfg.quality.cleanup() {
+                let result = if guided {
+                    crate::quality::encode_using(
+                        &input, &local, &info, effective_height, cfg.quality, cfg.detail,
+                        None, &mut notify, crate::guided::encode_dvd,
+                    )
+                } else if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
                         &input,
                         &local,
@@ -1833,7 +1838,7 @@ fn parallel_encode_slots() -> usize {
     if resolved.source == crate::overrides::OverrideSource::Default
         && crate::memory_budget::shared_config().mode.is_yolo()
     {
-        return crate::memory_budget::shared_policy()
+        return crate::memory_budget::shared_system_policy()
             .runtime_limits()
             .parallel_encodes
             .max(1);
@@ -2039,11 +2044,11 @@ mod eject_path_tests {
     }
 
     #[test]
-    fn missing_settings_keep_0_4_41_eject_default_off() {
+    fn missing_settings_keep_eject_default_off() {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("eject-default");
         assert!(!dir.path.join("settings").exists());
-        assert!(!Config::load().eject, "0.4.41 default for a missing settings file is eject Off");
+        assert!(!Config::load().eject, "default for a missing settings file is eject Off");
         settings_with_eject(&dir.path, "false");
         assert!(!Config::load().eject, "an explicit saved choice is kept");
         settings_with_eject(&dir.path, "true");
@@ -2125,14 +2130,14 @@ mod eject_path_tests {
 mod settings_default_tests {
     use super::*;
 
-    /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
+    /// Every persisted setting of the inventory (the 67-row baseline plus the
     /// upscaling and capture rows), with the default the GUI shows when the
     /// settings file or the line is missing.
-    fn assert_0_4_41_defaults(c: &Config, case: &str) {
+    fn assert_baseline_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
             ($n:expr, $ok:expr) => {{
-                assert!($ok, "{case}: inventory row {} differs from the 0.4.41 default", $n);
+                assert!($ok, "{case}: inventory row {} differs from the baseline default", $n);
                 checked.push($n);
             }};
         }
@@ -2203,7 +2208,7 @@ mod settings_default_tests {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("defaults-missing-file");
         assert!(!dir.path.join("settings").exists());
-        assert_0_4_41_defaults(&Config::load(), "missing settings file");
+        assert_baseline_defaults(&Config::load(), "missing settings file");
     }
 
     #[test]
@@ -2216,10 +2221,10 @@ mod settings_default_tests {
         assert_eq!(c.dest, "movies");
         let mut c2 = c.clone();
         c2.dest.clear();
-        assert_0_4_41_defaults(&c2, "missing settings lines");
+        assert_baseline_defaults(&c2, "missing settings lines");
         // Blank lines are missing values too.
         fs::write(dir.path.join("settings"), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n").unwrap();
-        assert_0_4_41_defaults(&Config::load(), "blank settings lines");
+        assert_baseline_defaults(&Config::load(), "blank settings lines");
     }
 
     #[test]

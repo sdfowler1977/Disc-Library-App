@@ -451,9 +451,9 @@ struct Wavefront<'a> {
     src_y: &'a [u8],
     src_u: &'a [u8],
     src_v: &'a [u8],
-    rec_y: SyncPtr<u8>,
-    rec_u: SyncPtr<u8>,
-    rec_v: SyncPtr<u8>,
+    rec_y: SyncPtr<u16>,
+    rec_u: SyncPtr<u16>,
+    rec_v: SyncPtr<u16>,
     coded_w: usize,
     coded_h: usize,
     coded_cw: usize,
@@ -468,6 +468,10 @@ struct Wavefront<'a> {
 /// modes, quantize its residual and write its reconstruction, waiting on the
 /// row above so the intra prediction references are the decoder's.
 fn encode_row(row: usize, wf: &Wavefront) -> Vec<CtuDecision> {
+    // Pooled workers may carry a stale sample-depth thread-local from an
+    // earlier higher-bit-depth decode; this encoder codes 8-bit pictures, so
+    // pin the depth before any intra prediction reads it.
+    set_sample_depth(8);
     let mut decisions = Vec::with_capacity(wf.ctb_w);
     let mut prev_mode: u8 = 1;
     for cx in 0..wf.ctb_w {
@@ -520,7 +524,7 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
     let mut best_levels = vec![0i16; 256];
     let mut best_rec = [0u8; 256];
 
-    let rec_y: &mut [u8] =
+    let rec_y: &mut [u16] =
         unsafe { std::slice::from_raw_parts_mut(wf.rec_y.0, coded_w * coded_h) };
 
     for mode in 0u8..=34 {
@@ -542,7 +546,7 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
             levels[k] = level as i16;
             deq[k] = dequant_coeff(level, wf.qp_luma, 4);
         }
-        inverse_transform_2d(&mut deq, 4, false, false);
+        inverse_transform_2d(&mut deq, 4, false, false, 8);
         let mut sad = 0u32;
         let mut rec = [0u8; 256];
         for j in 0..16 {
@@ -562,7 +566,7 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
     }
     for j in 0..16 {
         for i in 0..16 {
-            rec_y[(y0 + j) * coded_w + x0 + i] = best_rec[j * 16 + i];
+            rec_y[(y0 + j) * coded_w + x0 + i] = best_rec[j * 16 + i] as u16;
         }
     }
 
@@ -584,9 +588,9 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
         }
         (uy >> 3 < row) || (uy >> 3 == row && ux >> 3 < cx)
     };
-    let rec_u: &mut [u8] =
+    let rec_u: &mut [u16] =
         unsafe { std::slice::from_raw_parts_mut(wf.rec_u.0, coded_cw * coded_ch) };
-    let rec_v: &mut [u8] =
+    let rec_v: &mut [u16] =
         unsafe { std::slice::from_raw_parts_mut(wf.rec_v.0, coded_cw * coded_ch) };
 
     let mut best_chroma_sad = u32::MAX;
@@ -637,8 +641,8 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
             cr_levels[k] = lv as i16;
             dv[k] = dequant_coeff(lv, wf.qp_chroma, 3);
         }
-        inverse_transform_2d(&mut du, 3, false, false);
-        inverse_transform_2d(&mut dv, 3, false, false);
+        inverse_transform_2d(&mut du, 3, false, false, 8);
+        inverse_transform_2d(&mut dv, 3, false, false, 8);
         let mut sad = 0u32;
         let mut u_rec = [0u8; 64];
         let mut v_rec = [0u8; 64];
@@ -665,8 +669,8 @@ fn encode_ctu(cx: usize, row: usize, prev_mode: u8, wf: &Wavefront) -> CtuDecisi
     }
     for j in 0..8 {
         for i in 0..8 {
-            rec_u[(cy0 + j) * coded_cw + cx0 + i] = best_u_rec[j * 8 + i];
-            rec_v[(cy0 + j) * coded_cw + cx0 + i] = best_v_rec[j * 8 + i];
+            rec_u[(cy0 + j) * coded_cw + cx0 + i] = best_u_rec[j * 8 + i] as u16;
+            rec_v[(cy0 + j) * coded_cw + cx0 + i] = best_v_rec[j * 8 + i] as u16;
         }
     }
 
@@ -1147,9 +1151,9 @@ impl RealHevcEncoder {
             }
         }
 
-        let mut rec_y = vec![0u8; coded_w * coded_h];
-        let mut rec_u = vec![128u8; coded_cw * coded_ch];
-        let mut rec_v = vec![128u8; coded_cw * coded_ch];
+        let mut rec_y = vec![0u16; coded_w * coded_h];
+        let mut rec_u = vec![128u16; coded_cw * coded_ch];
+        let mut rec_v = vec![128u16; coded_cw * coded_ch];
         let row_progress: Vec<AtomicUsize> =
             (0..ctb_h).map(|_| AtomicUsize::new(0)).collect();
         let wf = Wavefront {
@@ -1198,7 +1202,11 @@ impl RealHevcEncoder {
         sample.extend_from_slice(&nal);
 
         self.last_frame = Some(sample.clone());
-        self.last_rec = Some((rec_y, rec_u, rec_v));
+        self.last_rec = Some((
+            rec_y.iter().map(|&v| v as u8).collect(),
+            rec_u.iter().map(|&v| v as u8).collect(),
+            rec_v.iter().map(|&v| v as u8).collect(),
+        ));
         sample
     }
 }

@@ -11,12 +11,13 @@ pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
-pub mod dazzle_capture_studio_widgets;
-pub mod dazzle_hdr_replay_widgets;
-pub mod dazzle_monitor_picker;
-pub mod dazzle_scaling_widgets;
-pub mod dazzle_studio_mixer_widgets;
-pub mod dazzle_studio_shell;
+pub mod stream_health;
+pub mod capture_studio_widgets;
+pub mod hdr_replay_widgets;
+pub mod monitor_picker;
+pub mod scaling_widgets;
+pub mod studio_mixer_widgets;
+pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
 pub mod multicam_sync;
@@ -29,9 +30,11 @@ pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod live_chapter_markers;
 pub mod media_organizer;
+pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod captions_engine;
 pub mod disc_mastering;
@@ -66,6 +69,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "ffv1.rs"]
+    pub mod ffv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
@@ -94,6 +99,8 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
+    #[path = "prores.rs"]
+    pub mod prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]
@@ -135,6 +142,9 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod dvd_remote;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
@@ -150,6 +160,15 @@ pub fn dispatch_shortcut(
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
+    } else if input["profile"].is_object() {
+        Engine::new(Profile::from_json(&input["profile"])?)?
+    } else if input["bindings"].is_array() {
+        let mut document = Profile::default().to_json();
+        document["bindings"] = input["bindings"].clone();
+        if let Some(macros) = input.get("macros") {
+            document["macros"] = macros.clone();
+        }
+        Engine::new(Profile::from_json(&document)?)?
     } else {
         let mut profile = Profile::default();
         for (key, operation) in input["bindings"].as_object().ok_or("Provide bindings or a profile")? {

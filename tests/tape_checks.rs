@@ -17,7 +17,7 @@ mod comb;
 mod line_refine;
 
 use comb::Settings as CombSettings;
-use line_refine::Settings as RefineSettings;
+use line_refine::{FieldOrder, Settings as RefineSettings};
 
 // ---------------------------------------------------------------- helpers
 
@@ -161,6 +161,14 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
     assert!(
         separated.luma_metrics.combed_pixels > 0,
         "the comb must touch the crosstalk pixels"
+    );
+    assert!(
+        separated.chroma_metrics.backed_off,
+        "the static chroma carries no crosstalk and must be carried through"
+    );
+    assert_eq!(
+        separated.chroma_metrics.combed_pixels, 0,
+        "the comb must take no detail from the clean chroma planes"
     );
 
     let before = comb::dot_crawl_energy(&tape, width, height, settings.subcarrier_period, &settings);
@@ -549,6 +557,49 @@ fn line_jitter_std_dev_drops_strictly_on_jittered_lines() {
     );
 }
 
+/// An interlaced capture is corrected field by field. Both field orders must
+/// drop the line-jitter std-dev strictly on a jittered capture, and every
+/// layout must answer the enum's documented interlaced question.
+#[test]
+fn interlaced_captures_are_corrected_field_by_field() {
+    let width = 128usize;
+    let height = 96usize;
+    let clean = striped(width, height, 220, 40, Some((20, 4, 200)));
+    let tape = jittered(width, height, &clean, 3.0);
+    let cw = width / 2;
+    let ch = height / 2;
+    let cb = downsample(&clean, width, height);
+    let cr = downsample(&clean, width, height);
+
+    assert!(FieldOrder::TopFieldFirst.interlaced());
+    assert!(FieldOrder::BottomFieldFirst.interlaced());
+    assert!(!FieldOrder::Progressive.interlaced());
+    assert!(!FieldOrder::Unknown.interlaced());
+
+    for order in [FieldOrder::TopFieldFirst, FieldOrder::BottomFieldFirst] {
+        let settings = RefineSettings {
+            field_order: order,
+            ..Default::default()
+        };
+        let measurement = line_refine::measure(&tape, width, height, &settings);
+        let before_std = std_dev(&measurement.line_offsets);
+        let refined = line_refine::refine(&tape, width, height, &cb, &cr, cw, ch, &settings);
+        let residual = line_refine::measure(&refined.luma, width, height, &settings);
+        let after_std = std_dev(&residual.line_offsets);
+        assert!(
+            before_std > 0.5,
+            "{order:?}: the measurement must see the jitter: {}",
+            before_std
+        );
+        assert!(
+            after_std < before_std,
+            "{order:?}: the line-jitter std-dev must drop strictly: {} -> {}",
+            after_std,
+            before_std
+        );
+    }
+}
+
 /// A clean optical-disc pattern must pass through the comb unchanged, with
 /// zero detail combed away and the crosstalk plane filled with the centre.
 #[test]
@@ -693,9 +744,18 @@ fn chroma_edges_lock_onto_luma_detail() {
     let ch = height / 2;
     let reference = downsample(&clean, width, height);
     // The chroma sits 1.5 samples to the left of the luma detail: a positive
-    // shift moves the picture left.
+    // shift moves the picture left. Every row carries it — one resample_line
+    // over the whole plane would fill only the first row, and the metric
+    // averages the reading over every row of the picture.
     let mut cb = vec![0u8; cw * ch];
-    line_refine::resample_line(&reference, cw, 384, &mut cb);
+    for r in 0..ch {
+        line_refine::resample_line(
+            &reference[r * cw..(r + 1) * cw],
+            cw,
+            384,
+            &mut cb[r * cw..(r + 1) * cw],
+        );
+    }
     let cr = cb.clone();
 
     let settings = RefineSettings::default();
