@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ef1b8ae4ba4ec8789009f3093b1bea652ebd8e7cf2754b747145128a410b599a",
+  "content_digest": "sha256:6dc593578c2dd1126711ace19a21c0c8ac84b4f72d073ab10d06d417d8bf95fc",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -741,7 +741,10 @@
         "width:uint",
         "height:uint",
         "name:text",
-        "source_wav:path"
+        "source_wav:path",
+        "container:choice:mp4|mkv|mov",
+        "output_dir:path",
+        "name_pattern:text"
       ]
     },
     "crash_safe_recover": {

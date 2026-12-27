@@ -124,7 +124,6 @@ fn cs(s: &str) -> std::ffi::CString {
 pub fn init_threads() {
     ffi::init_threads();
 }
-
 // GTK works over either window system, so the dialogs and their event pump
 // live here rather than in a backend. The init flag is thread-local: the
 // message pump only spins GTK once a dialog has been opened on this thread.
@@ -271,6 +270,12 @@ pub fn GetClientRect(w: H, r: &mut Rect) {
     match backend() {
         Backend::X11 => x11::GetClientRect(w, r),
         Backend::Wayland => wayland::GetClientRect(w, r),
+    }
+}
+pub fn focus_window(w: H) {
+    match backend() {
+        Backend::X11 => x11::focus_window(w),
+        Backend::Wayland => wayland::focus_window(w),
     }
 }
 pub fn cursor(hand: bool) {
