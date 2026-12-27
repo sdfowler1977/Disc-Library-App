@@ -3828,6 +3828,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "stream_health",
+        "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
+        r#"{"ring_capacity":240}"#,
+    ),
+    (
         "disc_mastering",
         "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, author_mp3_cd, verify, burn_disc, burn_audio_cd)",
         r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
@@ -5024,6 +5029,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("stream_health.ring_capacity", "Telemetry samples kept per destination (zero keeps every sample)", 240, Unit::Count, Rule::NonNegative),
+        ("stream_health.rungs_per_step", "Bitrate ladder rungs moved in one step", 1, Unit::Count, Rule::Positive),
+        ("stream_health.stable_samples_before_step_up", "Clean samples before the ladder steps up", 5, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_down", "Dropped frames that step the ladder down", 30, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_up", "Dropped frames that hold the ladder up", 5, Unit::Count, Rule::NonNegative),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5075,6 +5085,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+        ("stream_health.rtt_step_down_ms", "Round-trip time that steps the ladder down (zero does not watch it)", 250.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.rtt_step_up_ms", "Round-trip time that holds the ladder up", 120.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_down_ms", "Jitter that steps the ladder down (zero does not watch it)", 60.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_up_ms", "Jitter that holds the ladder up", 25.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.packet_loss_step_down_percent", "Packet loss percent that steps the ladder down (zero does not watch it)", 3.0, Unit::None, Rule::NonNegative),
+        ("stream_health.packet_loss_step_up_percent", "Packet loss percent that holds the ladder up", 1.0, Unit::None, Rule::NonNegative),
+        ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::NonNegative),
+        ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -5096,6 +5114,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("stream_health.ladder_rungs", "Bitrate ladder rungs in kilobits per second, comma-separated", "400,800,1500,3000,6000"),
+        ("stream_health.watch", "Destinations watched for health, name=protocol;name=protocol", ""),
         ("output.directory", "Recording output folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
@@ -5267,6 +5287,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
+        || key.starts_with("stream_health.")
         || key.starts_with("output.")
         || key.starts_with("srt.")
         || key.starts_with("captions.")

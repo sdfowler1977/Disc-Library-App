@@ -1650,6 +1650,16 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
         }
+        "stream_health" => {
+            // The stream health operation carries its own per-action field
+            // set, so the command line and the served tool refuse the same
+            // request for the same reason.
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The stream_health action must be text")?;
+            crate::stream_health::validate_request(action, fields)?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -4975,6 +4985,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "captions"
             | "streaming_outputs"
+            | "stream_health"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
@@ -5691,6 +5702,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "color_scopes"
             | "captions"
             | "streaming_outputs"
+            | "stream_health"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -5783,10 +5795,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     // Actions and paths are request-specific. Persisted preferences must
     // never redirect a GUI run to another file or turn a query into a write.
-    // The streaming_outputs setting stores the operation's own state document
-    // rather than request fields, so the state is loaded where the action runs.
+    // The streaming_outputs and stream_health settings each store the
+    // operation's own state document rather than request fields, so the
+    // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
-    if origin != Origin::BuiltInDefault && name != "streaming_outputs" {
+    if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
         let mut saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
@@ -6373,6 +6386,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
+        "stream_health" => stream_health_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
@@ -7117,6 +7131,167 @@ fn persist_streaming_outputs_state_unlocked(
 
 fn streaming_outputs_secrets_dir() -> PathBuf {
     crate::queue::home().join("secrets")
+}
+
+/// Run one stream health operation against the persisted health record.
+///
+/// The record is read, mutated and written back under `studio.lock`, so the
+/// CLI, the `--serve` RPC surface and the operations panel cannot clobber
+/// each other. Every level the ladder moves against and the ring depth come
+/// from the settings registry unless the request carries its own, so an
+/// operator can change any of them from the CLI, the RPC surface, the
+/// settings file or the panel without rebuilding.
+fn stream_health_operation(input: &Value) -> R<Value> {
+    let _lock = lock_studio_settings()?;
+    let mut state = load_stream_health_state_unlocked()?;
+    apply_stream_health_settings(&mut state)?;
+    let output = crate::stream_health::operation_with_state(input, &mut state)
+        .map_err(|e| e.to_string())?;
+    persist_stream_health_state_unlocked(&output.state)?;
+    Ok(output.response)
+}
+
+/// Read the persisted health record (caller holds `studio.lock`).
+fn load_stream_health_state_unlocked() -> R<crate::stream_health::StreamHealthState> {
+    use crate::settings_registry::Origin;
+    let studio_path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&studio_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("stream_health")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: stream_health: expected text".to_owned())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok(crate::stream_health::StreamHealthState::default());
+    }
+    crate::stream_health::StreamHealthState::from_text(raw)
+        .map_err(|e| format!("studio.json: stream_health: {e}"))
+}
+
+/// Persist the secret-free health record into `studio.json`
+/// (caller holds `studio.lock`).
+fn persist_stream_health_state_unlocked(state: &crate::stream_health::StreamHealthState) -> R<()> {
+    let text = state.to_text();
+    // Verify the serialized document parses back cleanly before it lands.
+    crate::stream_health::StreamHealthState::from_text(&text)?;
+    let dir = crate::queue::home();
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "stream_health",
+            crate::settings_registry::SettingValue::Text(text),
+        )
+        .map_err(|e| e.to_string())?;
+    save_studio_settings_unlocked(&settings, &dir)
+}
+
+/// Carry the settings-registry levels into the health record before an
+/// operation runs, so a level an operator changed in the settings file, the
+/// RPC surface or the panel reaches the ladder that uses it.
+fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthState) -> R<()> {
+    let settings = runtime_settings()?;
+    // A level the operator set is a number the settings store holds as an
+    // Int, a Float or a Text depending on the field it was entered in, so
+    // the reader takes whichever form it arrives in and refuses one it
+    // cannot read rather than silently falling back to a default.
+    let read = |key: &str| -> R<Option<f64>> {
+        let (value, _) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+        let number = match value.to_json() {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                Some(
+                    trimmed
+                        .parse::<f64>()
+                        .map_err(|_| format!("{key} must be a number"))?,
+                )
+            }
+            Value::Null => return Ok(None),
+            other => {
+                return Err(format!(
+                    "{key} must be a number, got {other}"
+                ))
+            }
+        };
+        Ok(number)
+    };
+    if let Some(capacity) = read("stream_health.ring_capacity")? {
+        if capacity.is_finite() && capacity >= 0.0 {
+            state.ring_capacity = capacity as usize;
+        }
+    }
+    let thresholds = crate::stream_health::AbrThresholds::new(
+        read("stream_health.rtt_step_down_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_RTT_STEP_DOWN_MS),
+        read("stream_health.rtt_step_up_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_RTT_STEP_UP_MS),
+        read("stream_health.jitter_step_down_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_JITTER_STEP_DOWN_MS),
+        read("stream_health.jitter_step_up_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_JITTER_STEP_UP_MS),
+        read("stream_health.packet_loss_step_down_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT),
+        read("stream_health.packet_loss_step_up_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_PACKET_LOSS_STEP_UP_PERCENT),
+        read("stream_health.dropped_frames_step_down")?
+            .map(|value| value as u64)
+            .unwrap_or(crate::stream_health::DEFAULT_DROPPED_FRAMES_STEP_DOWN),
+        read("stream_health.dropped_frames_step_up")?
+            .map(|value| value as u64)
+            .unwrap_or(crate::stream_health::DEFAULT_DROPPED_FRAMES_STEP_UP),
+        read("stream_health.send_buffer_step_down_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_SEND_BUFFER_STEP_DOWN_PERCENT),
+        read("stream_health.send_buffer_step_up_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_SEND_BUFFER_STEP_UP_PERCENT),
+        read("stream_health.stable_samples_before_step_up")?
+            .map(|value| value as u32)
+            .unwrap_or(crate::stream_health::DEFAULT_STABLE_SAMPLES_BEFORE_STEP_UP),
+    )?;
+    state.thresholds = thresholds;
+
+    // The destinations an operator listed in the settings file are watched
+    // before any action runs, so the settings registry decides what the
+    // program reports on and not only the CLI.
+    let (watch_value, _) = settings
+        .get_with_origin("stream_health.watch")
+        .map_err(|e| e.to_string())?;
+    if let Some(text) = watch_value.as_text() {
+        for entry in text.split([';', ',']) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (name, protocol) = entry
+                .split_once('=')
+                .ok_or_else(|| {
+                    format!(
+                        "stream_health.watch entry '{entry}' must read name=protocol"
+                    )
+                })?;
+            let name = name.trim();
+            let protocol = crate::streaming_outputs::StreamProtocol::parse(protocol.trim())
+                .ok_or_else(|| {
+                    format!(
+                        "stream_health.watch names the unknown protocol '{}'",
+                        protocol.trim()
+                    )
+                })?;
+            if name.is_empty() {
+                return Err("stream_health.watch carries an empty destination name".into());
+            }
+            state.watch(name, protocol, "", None, None)?;
+        }
+    }
+    Ok(())
 }
 
 fn streaming_outputs_secrets_path() -> PathBuf {
