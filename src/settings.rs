@@ -201,6 +201,7 @@ pub fn apply_studio(
     }
     for (key, value) in [
         ("cap.basic.auto_start", &mut engine.basic.auto_start),
+        ("cap.basic.auto_stop", &mut engine.basic.auto_stop),
         ("cap.basic.auto_crop", &mut engine.basic.auto_crop),
     ] {
         if let Ok((SettingValue::Bool(v), Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession)) =

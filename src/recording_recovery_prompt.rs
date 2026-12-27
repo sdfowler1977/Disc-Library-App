@@ -409,9 +409,44 @@ fn clear_journal(remove: impl Fn(&JournalEntry) -> bool) -> Result<bool, String>
 
 fn note_recording_stop(path: &Path) -> bool {
     let recorded = absolute_path(path);
-    clear_journal(|entry| absolute_path(Path::new(&entry.path)) == recorded && !active(entry))
-        .map_err(warn)
-        .unwrap_or(false)
+    let target_id = identity(path);
+    clear_journal(|entry| {
+        let entry_path = Path::new(&entry.path);
+        (identity(entry_path) == target_id || absolute_path(entry_path) == recorded)
+            && !active(entry)
+    })
+    .map_err(warn)
+    .unwrap_or(false)
+}
+
+pub(crate) fn is_active_recording(path: &Path) -> bool {
+    let requested = identity(path);
+    live_paths().contains(&requested)
+        || read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| active(entry) && identity(Path::new(&entry.path)) == requested)
+}
+
+/// Verify that an ISO BMFF (`mp4`/`mov`) recording recovered through any
+/// product path (`crash_safe_recover`, MCP `recover_recording`,
+/// `live_chapter_markers`, or `recording_recovery_prompt`) is a genuinely
+/// finalized playable container, and reconcile its inactive journal entry
+/// only when verification succeeds.
+pub(crate) fn verify_and_reconcile_iso_recovery(path: &Path) -> Result<(bool, bool), String> {
+    let _decision = state_lock("decisions.lock")?;
+    let state = match inspect_iso(path) {
+        Ok(state) => state,
+        Err(_) => return Ok((false, false)),
+    };
+    if !state.finalized {
+        return Ok((false, false));
+    }
+    if verify_recovered(path, &state.container).is_err() {
+        return Ok((false, false));
+    }
+    let cleared = note_recording_stop(path);
+    Ok((true, cleared))
 }
 
 /// Whether the launch prompt is enabled. The setting is read at every use;
@@ -1789,13 +1824,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         }
     };
     let _decision = state_lock("decisions.lock")?;
-    let requested = identity(Path::new(path));
-    if live_paths().contains(&requested)
-        || read_entries(JOURNAL_FILE, JournalEntry::from_json)
-            .unwrap_or_default()
-            .iter()
-            .any(|entry| active(entry) && identity(Path::new(&entry.path)) == requested)
-    {
+    if is_active_recording(Path::new(path)) {
         return Err(format!("{path}: recording is still active"));
     }
     match action {

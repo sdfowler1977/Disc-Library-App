@@ -5716,6 +5716,17 @@ fn open_recording(
     opts.audio_sync_offset_ms = 0;
     opts.container = parsed_container;
     opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    };
     opts.rate_control = settings.studio.rate_control.clone();
     opts.video_codec =
         crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
@@ -5823,6 +5834,17 @@ fn open_recording(
     // Applied uniformly in the live Studio mixer timeline aligner.
     opts.audio_sync_offset_ms = 0;
     opts.container = container;
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    };
     opts.rate_control = settings.studio.rate_control.clone();
     opts.video_codec =
         crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;

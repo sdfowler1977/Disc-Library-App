@@ -346,6 +346,25 @@ pub struct PassthroughSubtitleConfig {
     pub cues: Vec<SubtitleCue>,
 }
 
+/// User selection between hardware acceleration and pure-Rust software encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContainerEncoderPreference {
+    #[default]
+    Auto,
+    Software,
+    Hardware,
+}
+
+impl ContainerEncoderPreference {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "software" => Self::Software,
+            "hardware" => Self::Hardware,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Runtime encoding options resolved from `EngineSettings` and `SettingsRegistry`.
 #[derive(Clone, Debug)]
 pub struct ContainerEncodeOptions {
@@ -401,6 +420,7 @@ pub struct ContainerEncodeOptions {
     pub full_range: bool,
     pub par: (u32, u32),
     pub memory_budget_mb: u64,
+    pub encoder_preference: ContainerEncoderPreference,
 }
 
 impl ContainerEncodeOptions {
@@ -468,6 +488,7 @@ impl ContainerEncodeOptions {
             full_range: false,
             par: (1, 1),
             memory_budget_mb: 0,
+            encoder_preference: ContainerEncoderPreference::Auto,
         }
     }
 
@@ -626,6 +647,17 @@ impl ContainerEncodeOptions {
                 } else {
                     RecordingVideoCodec::parse(trimmed)?
                 };
+            }
+        }
+        if is_explicit("cap.pro.encoder") {
+            if let Ok(pref) = reg.get_text("cap.pro.encoder") {
+                self.encoder_preference = ContainerEncoderPreference::parse(&pref);
+            }
+        } else if is_explicit("enc.device") {
+            if let Ok(dev) = reg.get_text("enc.device") {
+                if dev.trim().eq_ignore_ascii_case("cpu") {
+                    self.encoder_preference = ContainerEncoderPreference::Software;
+                }
             }
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
@@ -3389,6 +3421,583 @@ impl ContainerAv1Encoder {
     }
 }
 
+fn parse_avcc_sps_pps(avcc: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
+    if avcc.len() < 7 {
+        return (sps, pps);
+    }
+    let num_sps = usize::from(avcc[5] & 0x1F);
+    let mut pos = 6usize;
+    for _ in 0..num_sps {
+        if pos + 2 > avcc.len() {
+            return (sps, pps);
+        }
+        let len = usize::from(u16::from_be_bytes([avcc[pos], avcc[pos + 1]]));
+        pos += 2;
+        if pos + len > avcc.len() {
+            return (sps, pps);
+        }
+        if sps.is_empty() {
+            sps.extend_from_slice(&avcc[pos..pos + len]);
+        }
+        pos += len;
+    }
+    if pos >= avcc.len() {
+        return (sps, pps);
+    }
+    let num_pps = usize::from(avcc[pos]);
+    pos += 1;
+    for _ in 0..num_pps {
+        if pos + 2 > avcc.len() {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([avcc[pos], avcc[pos + 1]]));
+        pos += 2;
+        if pos + len > avcc.len() {
+            break;
+        }
+        if pps.is_empty() {
+            pps.extend_from_slice(&avcc[pos..pos + len]);
+        }
+        pos += len;
+    }
+    (sps, pps)
+}
+
+#[cfg(windows)]
+enum PlatformH264Backend {
+    Mf(disc_os_ffi::media_mf::MfLiveVideoEncoder),
+}
+
+#[cfg(target_os = "linux")]
+enum PlatformH264Backend {
+    Nvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
+    Vulkan(disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder),
+    Vaapi(disc_os_ffi::media_linux::VaapiLiveVideoEncoder),
+}
+
+struct ContainerPlatformH264Encoder {
+    #[cfg(any(windows, target_os = "linux"))]
+    cmd_tx: Option<std::sync::mpsc::SyncSender<Av1WorkerCmd>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    worker: Option<std::thread::JoinHandle<()>>,
+    width: usize,
+    height: usize,
+    fps: u32,
+    avcc: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    hardware: bool,
+    backend_name: String,
+    last_nv12: Option<Vec<u8>>,
+    pending_timing: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Drop for ContainerPlatformH264Encoder {
+    fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.cmd_tx.take();
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl ContainerPlatformH264Encoder {
+    fn open(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+        hardware_only: bool,
+    ) -> R<Self> {
+        let f = fps.max(1);
+        let gop = gop_frames.max(1);
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let (cmd_tx, worker, avcc, hardware, backend_name) = {
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<(Vec<u8>, bool, String)>>(1);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Av1WorkerCmd>(1);
+            let w_u32 = width as u32;
+            let h_u32 = height as u32;
+            let br = bitrate_kbps.max(128);
+            let worker = std::thread::Builder::new()
+                .name("dl-h264-hw-encoder".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let opened: R<(PlatformH264Backend, Vec<u8>, bool, String)> = (|| {
+                        use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+                        let open_one = || {
+                            MfLiveVideoEncoder::open_codec(
+                                VideoCodec::H264,
+                                PixelFormat::Nv12,
+                                w_u32,
+                                h_u32,
+                                f,
+                                br,
+                                gop,
+                                hardware_only,
+                            )
+                        };
+                        let mut enc = open_one()?;
+                        if hardware_only && !enc.is_hardware() {
+                            return Err("No hardware H.264 Media Foundation MFT available".into());
+                        }
+                        let is_hw = enc.is_hardware();
+                        let name = enc.friendly_name().to_owned();
+                        let avcc = if let Some(cfg) = enc.avcc_record().filter(|c| c.len() >= 11) {
+                            cfg
+                        } else {
+                            // Some hardware drivers defer SPS/PPS until the first IDR frame.
+                            // Probe on the initial instance to capture the exact real avcC,
+                            // then reopen a clean encoder so zero probe frames remain queued.
+                            let y_len = (w_u32 as usize) * (h_u32 as usize);
+                            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+                            probe_nv12[y_len..].fill(128);
+                            let dur_hns = (10_000_000i64 / i64::from(f)).max(1);
+                            let mut found = None;
+                            for i in 0..4i64 {
+                                if let Ok(frames) =
+                                    enc.encode_frame(&probe_nv12, i * dur_hns, dur_hns, i == 0)
+                                {
+                                    if let Some(cfg) = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .or_else(|| enc.avcc_record())
+                                        .filter(|c| c.len() >= 11)
+                                    {
+                                        found = Some(cfg);
+                                        break;
+                                    }
+                                }
+                            }
+                            if found.is_none() {
+                                if let Ok(frames) = enc.flush_frames() {
+                                    found = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .or_else(|| enc.avcc_record())
+                                        .filter(|c| c.len() >= 11);
+                                }
+                            }
+                            let cfg = found.ok_or_else(|| {
+                                "Hardware H.264 encoder did not emit an avcC header".to_string()
+                            })?;
+                            drop(enc);
+                            enc = open_one()?;
+                            cfg
+                        };
+                        Ok((PlatformH264Backend::Mf(enc), avcc, is_hw, name))
+                    })();
+
+                    #[cfg(target_os = "linux")]
+                    let opened: R<(PlatformH264Backend, Vec<u8>, bool, String)> = (|| {
+                        use disc_os_ffi::media_linux::{
+                            NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+                        };
+                        let probe_cfg = |initial: Option<Vec<u8>>,
+                                         encode_fn: &mut dyn FnMut(
+                            &[u8],
+                            u64,
+                            u64,
+                            bool,
+                        )
+                            -> R<
+                            Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+                        >,
+                                         flush_fn: &mut dyn FnMut()
+                            -> R<
+                            Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+                        >|
+                         -> Option<Vec<u8>> {
+                            if let Some(cfg) = initial.filter(|c| c.len() >= 11) {
+                                return Some(cfg);
+                            }
+                            let y_len = (w_u32 as usize) * (h_u32 as usize);
+                            let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+                            probe_nv12[y_len..].fill(128);
+                            let dur_us = (1_000_000u64 / u64::from(f)).max(1);
+                            for i in 0..4u64 {
+                                if let Ok(frames) =
+                                    encode_fn(&probe_nv12, i * dur_us, dur_us, i == 0)
+                                {
+                                    if let Some(cfg) = frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .filter(|c| c.len() >= 11)
+                                    {
+                                        return Some(cfg);
+                                    }
+                                }
+                            }
+                            flush_fn()
+                                .ok()
+                                .and_then(|frames| {
+                                    frames
+                                        .into_iter()
+                                        .find_map(|fr| fr.config_record)
+                                        .filter(|c| c.len() >= 11)
+                                })
+                        };
+                        if let Ok(mut enc) = NvencLiveVideoEncoder::open_codec(
+                            VideoCodec::H264,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            let initial = enc.config_record();
+                            if let Some(cfg) = probe_cfg(
+                                initial,
+                                &mut |nv, pts, dur, k| enc.encode_frame(nv, pts, dur, k),
+                                &mut || enc.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
+                                    VideoCodec::H264,
+                                    PixelFormat::Nv12,
+                                    w_u32,
+                                    h_u32,
+                                    f,
+                                    br,
+                                    gop,
+                                ) {
+                                    return Ok((
+                                        PlatformH264Backend::Nvenc(fresh),
+                                        cfg,
+                                        true,
+                                        "NVENC H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok(mut enc) =
+                            disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                                VideoCodec::H264,
+                                PixelFormat::Nv12,
+                                w_u32,
+                                h_u32,
+                                f,
+                                br,
+                                gop,
+                            )
+                        {
+                            if let Some(cfg) = probe_cfg(
+                                None,
+                                &mut |nv, pts, dur, k| enc.encode_frame(nv, pts, dur, k),
+                                &mut || enc.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) =
+                                    disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                                        VideoCodec::H264,
+                                        PixelFormat::Nv12,
+                                        w_u32,
+                                        h_u32,
+                                        f,
+                                        br,
+                                        gop,
+                                    )
+                                {
+                                    return Ok((
+                                        PlatformH264Backend::Vulkan(fresh),
+                                        cfg,
+                                        true,
+                                        "Vulkan Video H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok(mut enc) = VaapiLiveVideoEncoder::open_codec(
+                            VideoCodec::H264,
+                            PixelFormat::Nv12,
+                            w_u32,
+                            h_u32,
+                            f,
+                            br,
+                            gop,
+                        ) {
+                            if let Some(cfg) = probe_cfg(
+                                None,
+                                &mut |nv, pts, dur, k| enc.encode_frame(nv, pts, dur, k),
+                                &mut || enc.flush_frames(),
+                            ) {
+                                drop(enc);
+                                if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
+                                    VideoCodec::H264,
+                                    PixelFormat::Nv12,
+                                    w_u32,
+                                    h_u32,
+                                    f,
+                                    br,
+                                    gop,
+                                ) {
+                                    return Ok((
+                                        PlatformH264Backend::Vaapi(fresh),
+                                        cfg,
+                                        true,
+                                        "VA-API H.264".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let _ = hardware_only;
+                        Err("No hardware H.264 encoder available on Linux".into())
+                    })();
+
+                    let mut backend = match opened {
+                        Ok((b, avcc, is_hw, name)) => {
+                            let _ = init_tx.send(Ok((avcc, is_hw, name)));
+                            b
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            Av1WorkerCmd::Encode {
+                                nv12,
+                                pts_us,
+                                dur_us,
+                                force_keyframe,
+                                reply,
+                            } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Mf(enc) => enc.encode_frame(
+                                        &nv12,
+                                        (pts_us as i64).saturating_mul(10),
+                                        (dur_us as i64).saturating_mul(10),
+                                        force_keyframe,
+                                    ),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Nvenc(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                    PlatformH264Backend::Vulkan(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                    PlatformH264Backend::Vaapi(enc) => {
+                                        enc.encode_frame(&nv12, pts_us, dur_us, force_keyframe)
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                            Av1WorkerCmd::Flush { reply } => {
+                                #[cfg(windows)]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Mf(enc) => enc.flush_frames(),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let res = match &mut backend {
+                                    PlatformH264Backend::Nvenc(enc) => enc.flush_frames(),
+                                    PlatformH264Backend::Vulkan(enc) => enc.flush_frames(),
+                                    PlatformH264Backend::Vaapi(enc) => enc.flush_frames(),
+                                };
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn hardware H.264 encoder thread: {e}"))?;
+
+            let (avcc, hardware, backend_name) = match init_rx.recv() {
+                Ok(Ok(info)) => info,
+                Ok(Err(e)) => {
+                    let _ = worker.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    return Err("Hardware H.264 encoder worker terminated during initialization".into());
+                }
+            };
+            (cmd_tx, worker, avcc, hardware, backend_name)
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (bitrate_kbps, gop, hardware_only, f);
+            return Err("No platform hardware H.264 encoder is available on this target".into());
+        }
+
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let (sps, pps) = parse_avcc_sps_pps(&avcc);
+            Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                worker: Some(worker),
+                width,
+                height,
+                fps: f,
+                avcc,
+                sps,
+                pps,
+                hardware,
+                backend_name,
+                last_nv12: None,
+                pending_timing: std::collections::VecDeque::new(),
+            })
+        }
+    }
+
+    fn avcc_record(&self) -> Vec<u8> {
+        self.avcc.clone()
+    }
+
+    fn sps_nal(&self) -> &[u8] {
+        &self.sps
+    }
+
+    fn pps_nal(&self) -> &[u8] {
+        &self.pps
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn encode_nv12(
+        &mut self,
+        nv12: Vec<u8>,
+        pts_us: u64,
+        duration_ticks: u32,
+        force_keyframe: bool,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        self.last_nv12 = Some(nv12.clone());
+        self.pending_timing.push_back((pts_us, duration_ticks));
+        let dur_us = (1_000_000u64 / u64::from(self.fps.max(1))).max(1);
+
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "Hardware H.264 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Encode {
+                nv12,
+                pts_us,
+                dur_us,
+                force_keyframe,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Hardware H.264 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "Hardware H.264 encoder thread dropped reply".to_string())??
+        };
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = {
+            let _ = (nv12, dur_us, force_keyframe);
+            Vec::new()
+        };
+
+        Ok(self.collect_emitted(raw_frames, pts_us, duration_ticks))
+    }
+
+    fn encode_yuv420p(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        duration_ticks: u32,
+        force_keyframe: bool,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        let y_len = self.width * self.height;
+        let uv_len = (self.width / 2) * (self.height / 2);
+        let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
+        nv12.extend_from_slice(&y[..y_len]);
+        for i in 0..uv_len {
+            nv12.push(u[i]);
+            nv12.push(v[i]);
+        }
+        self.encode_nv12(nv12, pts_us, duration_ticks, force_keyframe)
+    }
+
+    fn encode_duplicate(
+        &mut self,
+        pts_us: u64,
+        duration_ticks: u32,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        let nv12 = self
+            .last_nv12
+            .clone()
+            .ok_or_else(|| "No reference picture available to hold".to_string())?;
+        self.encode_nv12(nv12, pts_us, duration_ticks, false)
+    }
+
+    fn flush(
+        &mut self,
+        fallback_duration: u32,
+    ) -> R<Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)>> {
+        #[cfg(any(windows, target_os = "linux"))]
+        let raw_frames = {
+            let tx = self
+                .cmd_tx
+                .as_ref()
+                .ok_or_else(|| "Hardware H.264 encoder channel closed".to_string())?;
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(Av1WorkerCmd::Flush { reply: reply_tx })
+                .map_err(|_| "Hardware H.264 encoder thread stopped unexpectedly".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "Hardware H.264 encoder thread dropped reply".to_string())??
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let raw_frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame> = Vec::new();
+
+        Ok(self.collect_emitted(raw_frames, 0, fallback_duration))
+    }
+
+    fn collect_emitted(
+        &mut self,
+        frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
+        fallback_pts: u64,
+        fallback_dur: u32,
+    ) -> Vec<(Vec<u8>, bool, Option<Vec<u8>>, u64, u32)> {
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            let updated_cfg = if let Some(cfg) = f.config_record.filter(|c| c.len() >= 11) {
+                let (sps, pps) = parse_avcc_sps_pps(&cfg);
+                if !sps.is_empty() {
+                    self.sps = sps;
+                }
+                if !pps.is_empty() {
+                    self.pps = pps;
+                }
+                self.avcc = cfg.clone();
+                Some(cfg)
+            } else {
+                None
+            };
+            let (pts, dur) = self
+                .pending_timing
+                .pop_front()
+                .unwrap_or((fallback_pts, fallback_dur));
+            out.push((f.sample, f.keyframe, updated_cfg, pts, dur));
+        }
+        out
+    }
+}
+
 static TWO_PASS_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Summary produced when `ContainerMediaSink` completes a genuine two-pass VBR encode.
@@ -3827,6 +4436,7 @@ fn flac_crc16(data: &[u8]) -> u16 {
 
 enum VideoCoder {
     H264(RealH264Encoder),
+    PlatformH264(Box<ContainerPlatformH264Encoder>),
     Hevc(HevcIntraEncoder),
     Av1(Av1IntraEncoder),
     PlatformAv1(Box<ContainerAv1Encoder>),
@@ -4138,7 +4748,12 @@ impl ContainerMediaSink {
                         Some(options.matrix_coefficients.min(255) as u8);
                     hcfg.full_range = options.full_range;
                 }
-                hcfg.encoder_preference = H264Pref::PreferHardware;
+                hcfg.encoder_preference = match options.encoder_preference {
+                    ContainerEncoderPreference::Software => H264Pref::ForceSoftware,
+                    ContainerEncoderPreference::Auto | ContainerEncoderPreference::Hardware => {
+                        H264Pref::PreferHardware
+                    }
+                };
                 if use_two_pass_h264 {
                     pass2_h264_config = Some(hcfg.clone());
                     // Measure unconstrained source complexity before applying the
@@ -4146,7 +4761,45 @@ impl ContainerMediaSink {
                     hcfg.max_bitrate_kbps = None;
                     hcfg.rate_control = RateControlMode::Vbr;
                 }
-                VideoCoder::H264(RealH264Encoder::with_config(hcfg))
+                let standard_sdr_live_h264 = options.video_codec == RecordingVideoCodec::H264
+                    && !is_intra
+                    && !use_two_pass_h264
+                    && options.bframes == 0
+                    && options.max_bitrate_kbps.is_none()
+                    && options.buffer_size_kbps.is_none()
+                    && !matches!(
+                        options.rate_control.trim().to_ascii_lowercase().as_str(),
+                        "lossless" | "crf" | "cqp"
+                    )
+                    && options.color_primaries == 1
+                    && options.transfer_characteristics == 1
+                    && options.matrix_coefficients == 1
+                    && !options.full_range;
+                let probe_hw_h264 = standard_sdr_live_h264
+                    && match options.encoder_preference {
+                        ContainerEncoderPreference::Software => false,
+                        ContainerEncoderPreference::Hardware => true,
+                        ContainerEncoderPreference::Auto => {
+                            crate::overrides::accelerators_enabled()
+                                && options.width >= 128
+                                && options.height >= 128
+                        }
+                    };
+                if probe_hw_h264 {
+                    match ContainerPlatformH264Encoder::open(
+                        options.width,
+                        options.height,
+                        rounded_fps,
+                        options.video_bitrate_kbps,
+                        hcfg.keyframe_interval.max(1),
+                        true,
+                    ) {
+                        Ok(hw) => VideoCoder::PlatformH264(Box::new(hw)),
+                        Err(_) => VideoCoder::H264(RealH264Encoder::with_config(hcfg)),
+                    }
+                } else {
+                    VideoCoder::H264(RealH264Encoder::with_config(hcfg))
+                }
             }
             RecordingVideoCodec::Hevc => {
                 VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
@@ -4155,6 +4808,7 @@ impl ContainerMediaSink {
                 // A fast live preset can use the OS encoder. The intra path also
                 // handles hosts without hardware and bit-exact recording requests.
                 let platform = if crate::overrides::accelerators_enabled()
+                    && options.encoder_preference != ContainerEncoderPreference::Software
                     && matches!(options.preset.as_str(), "low_latency" | "ultrafast")
                     && !options.rate_control.eq_ignore_ascii_case("lossless")
                     && options.container != RecordingContainer::MpegTs
@@ -4562,6 +5216,44 @@ impl ContainerMediaSink {
         &self.topology
     }
 
+    /// Configured hardware/software encoder preference carried by this sink.
+    pub fn encoder_preference(&self) -> ContainerEncoderPreference {
+        self.options.encoder_preference
+    }
+
+    /// Resolved H.264 encoder preference for the active H.264 coder.
+    pub fn h264_encoder_preference(&self) -> Option<H264Pref> {
+        match &self.video_coder {
+            VideoCoder::H264(enc) => Some(enc.config.encoder_preference),
+            VideoCoder::PlatformH264(_) => Some(H264Pref::PreferHardware),
+            _ => None,
+        }
+    }
+
+    /// True when a platform hardware video encoder is actively encoding frames.
+    pub fn video_encoder_is_hardware(&self) -> bool {
+        match &self.video_coder {
+            VideoCoder::PlatformH264(enc) => enc.is_hardware(),
+            VideoCoder::PlatformAv1(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Truthful human-readable label for the active video encoder backend.
+    pub fn video_encoder_label(&self) -> String {
+        match &self.video_coder {
+            VideoCoder::PlatformH264(enc) => format!("Hardware H.264 ({})", enc.backend_name()),
+            VideoCoder::H264(_) => "Software H.264 (CPU)".into(),
+            VideoCoder::Hevc(_) => "Software HEVC (CPU)".into(),
+            VideoCoder::PlatformAv1(_) => "Hardware AV1".into(),
+            VideoCoder::Av1(_) => "Software AV1 (CPU)".into(),
+            VideoCoder::ProRes422(_) | VideoCoder::ProRes(_) => "ProRes".into(),
+            VideoCoder::Ffv1Intra(_) | VideoCoder::Ffv1(_) => "FFV1".into(),
+            VideoCoder::Mjpeg(_) => "MJPEG".into(),
+            VideoCoder::Vp8(_) => "VP8".into(),
+        }
+    }
+
     pub fn multipass_stats(&self) -> Option<MultipassStats> {
         match &self.video_coder {
             VideoCoder::H264(_) if self.pass_stats.pass2_frames > 0 => Some(self.pass_stats.clone()),
@@ -4582,17 +5274,18 @@ impl ContainerMediaSink {
         self.execute_two_pass()
     }
 
-    /// Drain any pipelined AV1 frames from the hardware/OS AV1 encoder.
+    /// Drain any pipelined frames from platform hardware/OS video encoders.
     fn flush_av1_encoder(&mut self) -> R<()> {
         let fallback_dur = self.options.fps.1.max(1);
-        let flushed = match &mut self.video_coder {
-            VideoCoder::PlatformAv1(enc) => enc.flush(fallback_dur)?,
+        let (flushed, cfg_tag) = match &mut self.video_coder {
+            VideoCoder::PlatformAv1(enc) => (enc.flush(fallback_dur)?, *b"av1C"),
+            VideoCoder::PlatformH264(enc) => (enc.flush(fallback_dur)?, *b"avcC"),
             _ => return Ok(()),
         };
         for (sample_bytes, keyframe, updated_cfg, pts_us, dur_ticks) in flushed {
             if let Some(cfg) = updated_cfg {
                 if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
-                    qt.update_video_config(b"av1C", &cfg);
+                    qt.update_video_config(&cfg_tag, &cfg);
                 }
             }
             self.write_video_sample_to_backend(&sample_bytes, keyframe, pts_us, dur_ticks)?;
@@ -4734,6 +5427,7 @@ impl ContainerMediaSink {
     ) -> R<MuxBackend> {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
+            VideoCoder::PlatformH264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
             VideoCoder::PlatformAv1(enc) => (*b"av01", enc.av1c.clone()),
             VideoCoder::ProRes422(enc) => (enc.fourcc(), Vec::new()),
@@ -4748,7 +5442,10 @@ impl ContainerMediaSink {
         match options.container {
             RecordingContainer::Mp4
                 if (!options.subtitles.is_empty() || !options.chapters.is_empty())
-                    && matches!(video_coder, VideoCoder::H264(_))
+                    && matches!(
+                        video_coder,
+                        VideoCoder::H264(_) | VideoCoder::PlatformH264(_)
+                    )
                     && !matches!(audio_coder, Some(AudioCoder::Flac(_)))
                     && !options.write_clean_aperture
                     && options.par == (1, 1)
@@ -5058,6 +5755,26 @@ impl ContainerMediaSink {
             return self.push_two_pass_pass1_frame(y, u, v, seg_pts_us, self.options.fps.1, force_idr);
         }
 
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(
+                y,
+                u,
+                v,
+                seg_pts_us,
+                self.options.fps.1,
+                force_idr,
+            )?;
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         if let VideoCoder::PlatformAv1(enc) = &mut self.video_coder {
             let emitted = enc.encode_yuv420p(
                 y,
@@ -5084,6 +5801,7 @@ impl ContainerMediaSink {
                     enc.try_encode_yuv420p(&self.topology, y, u, v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(enc) => {
                 let idr = enc.encode_idr_hvcc(y, u, v);
                 self.last_hevc_sample = Some(idr.clone());
@@ -5243,6 +5961,19 @@ impl ContainerMediaSink {
             return self.push_two_pass_pass1_frame(&ly, &lu, &lv, seg_pts_us, self.options.fps.1, false);
         }
 
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_duplicate(seg_pts_us, self.options.fps.1)?;
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) if enc.config.rate_control == RateControlMode::Lossless => {
                 let (ry, ru, rv) = enc.recon_planes();
@@ -5257,6 +5988,7 @@ impl ContainerMediaSink {
                     .ok_or("No reference picture available to hold")?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(_) => {
                 let sample = self
                     .last_hevc_sample
@@ -5394,6 +6126,21 @@ impl ContainerMediaSink {
             return self.push_two_pass_pass1_frame(&y, &u, &v, seg_pts_us, duration_90k, force_idr);
         }
 
+        if let VideoCoder::PlatformH264(enc) = &mut self.video_coder {
+            let emitted = enc.encode_yuv420p(&y, &u, &v, seg_pts_us, duration_90k, force_idr)?;
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            for (sample_bytes, keyframe, updated_cfg, pts, dur) in emitted {
+                if let Some(cfg) = updated_cfg {
+                    if let Some(MuxBackend::QuickTime(qt)) = self.backend.as_mut() {
+                        qt.update_video_config(b"avcC", &cfg);
+                    }
+                }
+                self.write_video_sample_to_backend(&sample_bytes, keyframe, pts, dur)?;
+            }
+            return Ok(());
+        }
+
         if let VideoCoder::PlatformAv1(enc) = &mut self.video_coder {
             let emitted = enc.encode_yuv420p(&y, &u, &v, seg_pts_us, duration_90k, force_idr)?;
             self.vfr_durations.push(duration_90k);
@@ -5415,6 +6162,7 @@ impl ContainerMediaSink {
                     enc.try_encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
+            VideoCoder::PlatformH264(_) => unreachable!(),
             VideoCoder::Hevc(enc) => {
                 let idr = enc.encode_idr_hvcc(&y, &u, &v);
                 self.last_hevc_sample = Some(idr.clone());
@@ -8194,7 +8942,7 @@ impl MpegTsWriter {
         audio_language: [u8; 3],
     ) -> R<Self> {
         let video_stream_type = match video_coder {
-            VideoCoder::H264(_) => 0x1B, // AVC
+            VideoCoder::H264(_) | VideoCoder::PlatformH264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
             VideoCoder::Av1(_) | VideoCoder::PlatformAv1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
             VideoCoder::ProRes(_) | VideoCoder::ProRes422(_) => return Err("MPEG-TS does not carry ProRes video; use MOV or MKV".into()),
@@ -8337,6 +9085,19 @@ impl MpegTsWriter {
                     annex_b.extend_from_slice(enc.sps_nal());
                     annex_b.extend_from_slice(&[0, 0, 0, 1]);
                     annex_b.extend_from_slice(enc.pps_nal());
+                }
+            }
+            VideoCoder::PlatformH264(enc) => {
+                annex_b.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xF0]);
+                if keyframe {
+                    if !enc.sps_nal().is_empty() {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(enc.sps_nal());
+                    }
+                    if !enc.pps_nal().is_empty() {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(enc.pps_nal());
+                    }
                 }
             }
             VideoCoder::Hevc(enc) => {
@@ -11185,6 +11946,87 @@ mod tests {
             "post-sync MP4 must align within +-20 ms of reference (got {:+} ms)",
             post.offset_ms
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoder_preference_propagates_through_registry_and_preserves_crash_safe_mp4() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dl-enc-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Registry `cap.pro.encoder=software` maps to Software + ForceSoftware.
+        let mut reg_sw = SettingsRegistry::new();
+        reg_sw.set_mode(disc_library::settings_registry::Mode::Professional);
+        reg_sw
+            .set_user("cap.pro.encoder", SettingValue::Text("software".into()))
+            .unwrap();
+        let mut opts_sw = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            (30, 1),
+            1_200,
+            Some((48_000, 2)),
+        );
+        opts_sw.apply_registry(&reg_sw).unwrap();
+        assert_eq!(opts_sw.encoder_preference, ContainerEncoderPreference::Software);
+        let sw_path = dir.join("sw.mp4");
+        let mut sw_sink = ContainerMediaSink::create(&sw_path, opts_sw).unwrap();
+        assert_eq!(sw_sink.encoder_preference(), ContainerEncoderPreference::Software);
+        assert!(!sw_sink.video_encoder_is_hardware());
+        assert_eq!(sw_sink.h264_encoder_preference(), Some(H264Pref::ForceSoftware));
+        for i in 0..8 {
+            sw_sink.push_bgra(&test_frame_bgra(160, 128, i)).unwrap();
+            sw_sink.push_audio(&test_tone_f32(1600, 2)).unwrap();
+        }
+        sw_sink.finish().unwrap();
+        let sw_tracks = disc_library::media_pipeline::mp4::read_tracks(&sw_path).unwrap();
+        assert!(sw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 8));
+        assert!(sw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+
+        // Registry `cap.pro.encoder=hardware` maps to Hardware + PreferHardware.
+        let mut reg_hw = SettingsRegistry::new();
+        reg_hw.set_mode(disc_library::settings_registry::Mode::Professional);
+        reg_hw
+            .set_user("cap.pro.encoder", SettingValue::Text("hardware".into()))
+            .unwrap();
+        let mut opts_hw = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            (30, 1),
+            1_200,
+            Some((48_000, 2)),
+        );
+        opts_hw.apply_registry(&reg_hw).unwrap();
+        assert_eq!(opts_hw.encoder_preference, ContainerEncoderPreference::Hardware);
+        let hw_path = dir.join("hw.mp4");
+        let mut hw_sink = ContainerMediaSink::create(&hw_path, opts_hw).unwrap();
+        assert_eq!(hw_sink.encoder_preference(), ContainerEncoderPreference::Hardware);
+        assert_eq!(hw_sink.h264_encoder_preference(), Some(H264Pref::PreferHardware));
+        for i in 0..12 {
+            hw_sink.push_bgra(&test_frame_bgra(160, 128, i)).unwrap();
+            hw_sink.push_audio(&test_tone_f32(1600, 2)).unwrap();
+        }
+        hw_sink.finish().unwrap();
+        let hw_bytes = std::fs::read(&hw_path).unwrap();
+        assert!(
+            !hw_bytes.windows(4).any(|w| w == b"moof"),
+            "cleanly finished MP4 must finalize without moof boxes"
+        );
+        let hw_tracks = disc_library::media_pipeline::mp4::read_tracks(&hw_path).unwrap();
+        assert!(hw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 12));
+        assert!(hw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

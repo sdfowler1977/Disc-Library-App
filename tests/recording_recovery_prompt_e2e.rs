@@ -780,6 +780,335 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 }
 
 #[test]
+fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_retain_unverified() {
+    let dir = scratch("legacy-and-mcp-journal-reconcile");
+    let source = generate_multi_audio_source(&dir, "reconcile_source.mp4", 250);
+
+    // Helper: produce one real journaled interrupted MP4 recording via abrupt server kill.
+    let make_interrupted = |name: &str| -> PathBuf {
+        let server = Serve::start(&dir);
+        let scene_name = format!("Stage_{name}");
+        server.structured(
+            "scene_new",
+            json!({"name": scene_name, "width": 64, "height": 64}),
+        );
+        server.structured(
+            "source_switch",
+            json!({"kind": "media", "id": source, "scene": scene_name}),
+        );
+        server.structured(
+            "capture_start",
+            json!({"name": name, "scene": scene_name}),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let movie = loop {
+            let status = server.structured("studio_status", json!({}));
+            if status["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+                let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+                let path = PathBuf::from(markers["output"].as_str().unwrap());
+                if let Ok(bytes) = fs::read(&path) {
+                    let frags = extract_fragment_samples(&bytes);
+                    if frags.get(&1).is_some_and(|v| v.len() >= 6)
+                        && frags.get(&2).is_some_and(|a| !a.is_empty())
+                    {
+                        break path;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "interrupted recording {name} did not flush fragments: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(server);
+        movie
+    };
+
+    // 1. Legacy CLI `crash_safe_recover` reconciles the journal so the recovered file
+    //    is NOT re-prompted as `uncertain_completion`.
+    let movie_cli = make_interrupted("legacy_cli_recover");
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(1));
+    let cli_rec = cli(
+        &dir,
+        &[
+            "--crash-safe-recover",
+            &json!({"path": movie_cli}).to_string(),
+        ],
+    );
+    assert_eq!(cli_rec["recovered"].as_u64(), Some(1), "{cli_rec}");
+    let cli_file = &cli_rec["files"][0];
+    assert_eq!(cli_file["recovered"].as_bool(), Some(true), "{cli_rec}");
+    assert_eq!(cli_file["verified"].as_bool(), Some(true), "{cli_rec}");
+    assert_eq!(cli_file["journal_cleared"].as_bool(), Some(true), "{cli_rec}");
+    let after_cli_list = prompt_list(&dir);
+    assert_eq!(
+        after_cli_list["count"].as_u64(),
+        Some(0),
+        "legacy crash_safe_recover must not leave a stale journal / uncertain_completion: {after_cli_list}"
+    );
+    let journal_cli = read_json(&dir.join("recording-recovery").join("journal.json"));
+    assert_eq!(journal_cli["entries"].as_array().unwrap().len(), 0, "{journal_cli}");
+    assert!(!top_kinds(&fs::read(&movie_cli).unwrap(), true).contains(&*b"moof"));
+
+    // 2. MCP `recover_recording` retains the journal when `recover=false` (inspect only),
+    //    and reconciles the journal on verified `recover=true`.
+    let movie_mcp = make_interrupted("mcp_recover_recording");
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(1));
+    let server = Serve::start(&dir);
+    let inspected = server.structured(
+        "recover_recording",
+        json!({"path": movie_mcp, "recover": false}),
+    );
+    assert_eq!(inspected["recovered"].as_bool(), Some(false), "{inspected}");
+    assert_eq!(inspected["verified"].as_bool(), Some(false), "{inspected}");
+    assert_eq!(inspected["journal_cleared"].as_bool(), Some(false), "{inspected}");
+    assert!(inspected["fragments"].as_u64().unwrap_or(0) >= 1, "{inspected}");
+    assert_eq!(
+        server.structured("recording_recovery_prompt", json!({"action": "list"}))["count"].as_u64(),
+        Some(1),
+        "inspect-only recover_recording must retain the journal"
+    );
+
+    let mcp_rec = server.structured(
+        "recover_recording",
+        json!({"path": movie_mcp, "recover": true}),
+    );
+    assert_eq!(mcp_rec["recovered"].as_bool(), Some(true), "{mcp_rec}");
+    assert_eq!(mcp_rec["verified"].as_bool(), Some(true), "{mcp_rec}");
+    assert_eq!(mcp_rec["journal_cleared"].as_bool(), Some(true), "{mcp_rec}");
+    let after_mcp_list = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+    assert_eq!(
+        after_mcp_list["count"].as_u64(),
+        Some(0),
+        "MCP recover_recording must reconcile journal so file is not shown as uncertain_completion: {after_mcp_list}"
+    );
+    let journal_mcp = read_json(&dir.join("recording-recovery").join("journal.json"));
+    assert_eq!(journal_mcp["entries"].as_array().unwrap().len(), 0, "{journal_mcp}");
+    assert!(!top_kinds(&fs::read(&movie_mcp).unwrap(), true).contains(&*b"moof"));
+
+    // 3. Unverified / unrecoverable MP4 (ftyp + empty moov with zero fragments) must RETAIN
+    //    its journal entry across both legacy `crash_safe_recover` and MCP `recover_recording`.
+    let unrec = dir.join("captures").join("empty_moov_unverified.mp4");
+    fs::create_dir_all(unrec.parent().unwrap()).unwrap();
+    // Copy only the leading ftyp + empty moov from an interrupted file by creating a valid
+    // zero-fragment ftyp+moov MP4 via an interrupted header-only recording: reuse movie_mcp's ftyp
+    // plus a minimal empty moov? Better: write ftyp-only and also a 0-fragment valid header.
+    let mut ftyp_only = Vec::new();
+    ftyp_only.extend_from_slice(&24u32.to_be_bytes());
+    ftyp_only.extend_from_slice(b"ftyp");
+    ftyp_only.extend_from_slice(b"isom");
+    ftyp_only.extend_from_slice(&0x200u32.to_be_bytes());
+    ftyp_only.extend_from_slice(b"isommp41");
+    fs::write(&unrec, &ftyp_only).unwrap();
+    let journal_path = dir.join("recording-recovery").join("journal.json");
+    fs::write(
+        &journal_path,
+        serde_json::to_string(&json!({
+            "entries": [{
+                "session": "deadbeef0000000000000001",
+                "path": std::path::absolute(&unrec).unwrap().to_string_lossy(),
+                "container": "mp4",
+                "started_unix_ms": 1_700_000_000_000u64,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Legacy CLI crash_safe_recover refuses the headerless file and retains the journal.
+    let _ = cli_fail(
+        &dir,
+        &["--crash-safe-recover", &json!({"path": unrec}).to_string()],
+    );
+    assert_eq!(
+        read_json(&journal_path)["entries"].as_array().unwrap().len(),
+        1,
+        "failed legacy crash_safe_recover must retain journal"
+    );
+
+    // MCP recover_recording reports unrecovered/unverified and retains the journal.
+    let mcp_unrec = server.structured(
+        "recover_recording",
+        json!({"path": unrec, "recover": true}),
+    );
+    assert_eq!(mcp_unrec["recovered"].as_bool(), Some(false), "{mcp_unrec}");
+    assert_eq!(mcp_unrec["verified"].as_bool(), Some(false), "{mcp_unrec}");
+    assert_eq!(mcp_unrec["journal_cleared"].as_bool(), Some(false), "{mcp_unrec}");
+    assert_eq!(
+        read_json(&journal_path)["entries"].as_array().unwrap().len(),
+        1,
+        "unverified MCP recover_recording must retain journal"
+    );
+    let unrec_list = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+    assert_eq!(unrec_list["count"].as_u64(), Some(1), "{unrec_list}");
+    drop(server);
+}
+
+#[test]
+fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
+    let dir = scratch("basic-engine-kill-e2e");
+    let out_dir = dir.join("basic_captures");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
+    assert_eq!(
+        cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
+        Some("basic")
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "output.container"])["value"].as_str(),
+        Some("mp4")
+    );
+
+    // Configure Basic engine for deterministic manual start on a small desktop region and
+    // frequent crash-safe fragment flushes while preserving default capture.mode=basic & mp4.
+    cli(&dir, &["--settings-set", "cap.basic.auto_start=false"]);
+    cli(&dir, &["--settings-set", "cap.basic.auto_stop=false"]);
+    cli(&dir, &["--settings-set", "capture.region=0,0,160,120"]);
+    cli(&dir, &["--settings-set", "output.fragment_frames=3"]);
+
+    // Spawn the real product binary directly into EngineMode::Basic (`--capture-basic`).
+    let mut child = process(&dir)
+        .args([
+            "--capture-basic",
+            out_dir.to_str().unwrap(),
+            "60",
+            "--capture-fps",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --capture-basic");
+
+    let journal_path = dir.join("recording-recovery").join("journal.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    let movie = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stderr.contains("display")
+                || stderr.contains("monitor")
+                || stderr.contains("desktop")
+                || stderr.contains("locked")
+                || stderr.contains("framebuffer")
+            {
+                // Locked/headless host without a live desktop surface.
+                eprintln!("Skipping live Basic desktop kill check on headless host: {stderr}");
+                return;
+            }
+            panic!(
+                "--capture-basic exited early ({status}) before flushing fragments.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+
+        if let Ok(text) = fs::read_to_string(&journal_path) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                if let Some(path_str) = doc["entries"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|e| e["path"].as_str())
+                {
+                    let candidate = PathBuf::from(path_str);
+                    if let Ok(bytes) = fs::read(&candidate) {
+                        let frags = extract_fragment_samples(&bytes);
+                        let v_count = frags.get(&1).map_or(0, Vec::len);
+                        let a_count = frags.get(&2).map_or(0, Vec::len);
+                        if v_count >= 3 && a_count > 0 {
+                            break candidate;
+                        }
+                    }
+                }
+            }
+        }
+
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "Basic engine recording did not flush video + audio fragments before deadline.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Abruptly terminate the Basic engine process (no graceful stop, no writer finalization).
+    child.kill().expect("kill Basic capture process");
+    let status = child.wait().expect("wait killed Basic capture process");
+    assert!(!status.success(), "Basic process must exit due to kill");
+
+    assert_eq!(movie.parent(), Some(out_dir.as_path()));
+
+    // 1. Journal retains the interrupted Basic engine MP4 recording.
+    let journal = read_json(&journal_path);
+    let entries = journal["entries"].as_array().expect("journal entries");
+    assert_eq!(entries.len(), 1, "{journal}");
+    assert_eq!(
+        PathBuf::from(entries[0]["path"].as_str().unwrap()),
+        movie,
+        "{journal}"
+    );
+    assert_eq!(entries[0]["container"].as_str(), Some("mp4"), "{journal}");
+    assert!(entries[0]["session"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 2. The killed file on disk contains durable fragments with BOTH video and audio samples.
+    let interrupted_bytes = fs::read(&movie).unwrap();
+    let interrupted_kinds = top_kinds(&interrupted_bytes, false);
+    assert_eq!(interrupted_kinds[0], *b"ftyp");
+    assert!(interrupted_kinds.contains(&*b"moof"), "{interrupted_kinds:?}");
+    let frag_samples = extract_fragment_samples(&interrupted_bytes);
+    let frag_video = frag_samples.get(&1).map_or(0, Vec::len) as u64;
+    let frag_audio = frag_samples.get(&2).map_or(0, Vec::len) as u64;
+    assert!(frag_video >= 3, "expected retained video samples, got {frag_video}");
+    assert!(frag_audio > 0, "expected retained audio samples, got {frag_audio}");
+
+    // 3. Recovery prompt lists the killed Basic engine recording as partial with video + audio.
+    let listed = prompt_list(&dir);
+    assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
+    let rec = &listed["recordings"][0];
+    assert_eq!(rec["container"].as_str(), Some("mp4"), "{listed}");
+    assert_eq!(rec["state"].as_str(), Some("partial"), "{listed}");
+    assert_eq!(rec["orphan"].as_bool(), Some(false), "{listed}");
+    assert_eq!(rec["video_track"].as_bool(), Some(true), "{listed}");
+    assert_eq!(rec["audio_tracks"].as_u64(), Some(1), "{listed}");
+
+    // 4. Recovery finalizes into a standard faststart MP4 and reconciles the journal.
+    let recovered = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            &json!({"action": "recover", "path": movie}).to_string(),
+        ],
+    );
+    assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+
+    let final_bytes = fs::read(&movie).unwrap();
+    let final_kinds = top_kinds(&final_bytes, true);
+    assert_eq!(final_kinds[0], *b"ftyp");
+    assert!(!final_kinds.contains(&*b"moof"), "{final_kinds:?}");
+    let moov_pos = final_kinds.iter().position(|k| k == b"moov").unwrap();
+    let mdat_pos = final_kinds.iter().position(|k| k == b"mdat").unwrap();
+    assert!(moov_pos < mdat_pos, "recovered Basic MP4 must be faststart");
+
+    let parsed = mp4::read_tracks(&movie).expect("recovered Basic engine MP4 parses cleanly");
+    let v_track = parsed.iter().find(|t| t.is_video()).expect("recovered video track");
+    let a_track = parsed.iter().find(|t| t.is_audio()).expect("recovered audio track");
+    assert_eq!(v_track.sizes.len() as u64, frag_video);
+    assert_eq!(a_track.sizes.len() as u64, frag_audio);
+
+    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
+}
+
+#[test]
 fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
     let dir = scratch("unverified-recovery-keeps-journal");
     let state_dir = dir.join("recording-recovery");

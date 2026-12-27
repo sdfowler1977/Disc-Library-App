@@ -1181,6 +1181,19 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
 /// request about that file. A recording that already holds no fragment is
 /// reported as not recovered: `recover` leaves it exactly as it is.
 pub fn operation(input: &Value) -> Result<Value, String> {
+    operation_with_reconciler(input, |_| false, |path| {
+        let after = inspect(path)?;
+        let verified = after.fragments == 0
+            && after.tracks.iter().any(|track| track.samples > 0);
+        Ok((verified, false))
+    })
+}
+
+pub fn operation_with_reconciler(
+    input: &Value,
+    is_active: impl Fn(&Path) -> bool,
+    reconcile: impl Fn(&Path) -> Result<(bool, bool), String>,
+) -> Result<Value, String> {
     let map = input
         .as_object()
         .ok_or_else(|| "crash_safe_recover: expected a JSON object".to_owned())?;
@@ -1247,13 +1260,33 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         let fragments = found.fragments;
         let dropped = found.dropped_bytes;
         let file_bytes = found.file_bytes;
-        let summary = recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
-        if fragments > 0 {
-            recovered += 1;
+        let had_samples = found.tracks.iter().any(|track| track.samples > 0);
+        if fragments > 0 && is_active(&candidate) {
+            if single {
+                return Err(format!(
+                    "crash_safe_recover: {}: recording is still active",
+                    candidate.display()
+                ));
+            }
+            continue;
         }
+        let (summary, did_recover, verified, journal_cleared) = if fragments > 0 && had_samples {
+            let summary =
+                recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            let (verified, journal_cleared) =
+                reconcile(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            if verified {
+                recovered += 1;
+            }
+            (summary, verified, verified, journal_cleared)
+        } else {
+            (found, false, false, false)
+        };
         reports.push(json!({
             "path": candidate.to_string_lossy(),
-            "recovered": fragments > 0,
+            "recovered": did_recover,
+            "verified": verified,
+            "journal_cleared": journal_cleared,
             "fragments": fragments,
             "dropped_bytes": dropped,
             "file_bytes": file_bytes,

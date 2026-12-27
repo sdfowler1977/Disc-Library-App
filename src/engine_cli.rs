@@ -6645,7 +6645,11 @@ pub(crate) fn run_operation(
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
-        "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "crash_safe_recover" => crash_safe_mp4::operation_with_reconciler(
+            &x,
+            recording_recovery_prompt::is_active_recording,
+            recording_recovery_prompt::verify_and_reconcile_iso_recovery,
+        ),
         "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
         "radio_recorder" => {
             sync_memory_budget_settings()?;
@@ -6685,6 +6689,7 @@ pub(crate) fn run_operation(
                     return Ok(None);
                 }
                 let recovered = crate::crash_safe_mp4::recover(path)?;
+                let _ = crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(path);
                 let duration_ms = recovered
                     .tracks
                     .iter()
