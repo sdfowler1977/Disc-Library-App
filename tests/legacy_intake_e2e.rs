@@ -5232,7 +5232,8 @@ fn mjpeg_exif_gps_stripped_across_remux_convert_and_demux_e2e() {
         }
     }
 
-    // Demux path via CLI also strips EXIF/GPS while preserving exact playable frames.
+    // Demux path via CLI also strips EXIF/GPS while preserving exact playable frames,
+    // and its persisted manifest.json sidecar omits the full source filesystem path.
     let demux_dir = scratch.path().join("demux_gps_clean");
     let demux_res = intake_cli(
         &data,
@@ -5247,4 +5248,18 @@ fn mjpeg_exif_gps_stripped_across_remux_convert_and_demux_e2e() {
         let pkt = fs::read(demux_dir.join(format!("video_{idx:06}.bin"))).unwrap();
         assert_eq!(pkt, expected_clean);
     }
+    let manifest_raw = fs::read_to_string(demux_res["manifest"].as_str().unwrap())
+        .expect("read demux manifest.json");
+    let manifest_json: Value = serde_json::from_str(&manifest_raw).expect("parse manifest.json");
+    assert!(
+        manifest_json.get("source").is_none(),
+        "persisted demux sidecar must not carry a source field: {manifest_raw}"
+    );
+    assert!(
+        !manifest_raw.contains(&avi_path.display().to_string())
+            && !manifest_raw.contains("gps_tagged_mjpeg.avi"),
+        "persisted demux sidecar must not leak source filesystem path: {manifest_raw}"
+    );
+    assert_eq!(manifest_json["family"], json!("avi"));
+    assert_eq!(manifest_json["extracted_video_packets"], json!(2));
 }

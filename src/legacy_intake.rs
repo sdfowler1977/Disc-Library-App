@@ -5488,7 +5488,6 @@ fn demux_operation(
     reader.release_from(&mut budget);
     let report = report(survey);
     let mut manifest = json!({
-        "source": source,
         "family": survey.family.name(),
         "size": survey.size_bytes,
         "video": report.get("video").cloned().unwrap_or(Value::Null),
@@ -6389,120 +6388,250 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
-fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
-    let mut rbsp = Vec::with_capacity(ebsp.len());
-    let mut zeros = 0usize;
-    for &b in ebsp {
-        if zeros >= 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        rbsp.push(b);
-        if b == 0x00 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-    }
-    rbsp
+/// Zero-allocation EBSP -> RBSP streaming reader for H.264/HEVC NAL payloads.
+/// Strips emulation-prevention bytes (`0x00 0x00 0x03`) on the fly without
+/// allocating an intermediate RBSP buffer.
+#[derive(Clone)]
+struct EbspCursor<'a> {
+    ebsp: &'a [u8],
+    pos: usize,
+    zeros: usize,
 }
 
-fn ebsp_from_rbsp(rbsp: &[u8]) -> Vec<u8> {
-    let mut ebsp = Vec::with_capacity(rbsp.len() + 4);
-    let mut zeros = 0usize;
-    for &b in rbsp {
-        if zeros >= 2 && b <= 0x03 {
-            ebsp.push(0x03);
-            zeros = 0;
-        }
-        ebsp.push(b);
-        if b == 0x00 {
-            zeros += 1;
-        } else {
-            zeros = 0;
+impl<'a> EbspCursor<'a> {
+    fn new(ebsp: &'a [u8]) -> Self {
+        Self {
+            ebsp,
+            pos: 0,
+            zeros: 0,
         }
     }
-    ebsp
+
+    #[inline]
+    fn next_rbsp_byte(&mut self) -> Option<u8> {
+        while self.pos < self.ebsp.len() {
+            let b = self.ebsp[self.pos];
+            self.pos += 1;
+            if self.zeros >= 2 && b == 0x03 {
+                self.zeros = 0;
+                continue;
+            }
+            if b == 0x00 {
+                self.zeros += 1;
+            } else {
+                self.zeros = 0;
+            }
+            return Some(b);
+        }
+        None
+    }
+
+    /// True if every remaining RBSP byte is zero (RBSP trailing stop-bit check).
+    fn remaining_all_zero(&self) -> bool {
+        let mut copy = self.clone();
+        while let Some(b) = copy.next_rbsp_byte() {
+            if b != 0 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-fn is_non_playback_sei_payload(payload_type: u32, payload: &[u8]) -> bool {
+/// Zero-allocation RBSP -> EBSP streaming encoder and byte counter.
+/// When `out` is `None`, counts the exact emitted EBSP byte length without
+/// touching the heap; when `out` is `Some(buf)`, writes directly into the
+/// pre-reserved output buffer.
+struct EbspEmitter<'a> {
+    out: Option<&'a mut Vec<u8>>,
+    zeros: usize,
+    written: usize,
+}
+
+impl<'a> EbspEmitter<'a> {
+    fn new(out: Option<&'a mut Vec<u8>>) -> Self {
+        Self {
+            out,
+            zeros: 0,
+            written: 0,
+        }
+    }
+
+    #[inline]
+    fn push_rbsp_byte(&mut self, b: u8) {
+        if self.zeros >= 2 && b <= 0x03 {
+            if let Some(buf) = self.out.as_deref_mut() {
+                buf.push(0x03);
+            }
+            self.written += 1;
+            self.zeros = 0;
+        }
+        if let Some(buf) = self.out.as_deref_mut() {
+            buf.push(b);
+        }
+        self.written += 1;
+        if b == 0x00 {
+            self.zeros += 1;
+        } else {
+            self.zeros = 0;
+        }
+    }
+}
+
+const SEI_EXTRA_NEEDLES: &[&[u8]] = &[b"Exif\0", b"GPSLatitude", b"GPSLongitude"];
+
+/// Fixed-stack sliding-window matcher for forbidden encoder/EXIF/GPS strings
+/// inside decoded SEI RBSP payloads (zero heap allocation).
+struct SeiNeedleMatcher {
+    buf: [u8; 128],
+    len: usize,
+    matched: bool,
+}
+
+impl SeiNeedleMatcher {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+            matched: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        if self.matched {
+            return;
+        }
+        if self.len == self.buf.len() {
+            self.buf.copy_within(64..128, 0);
+            self.len = 64;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        let window = &self.buf[..self.len];
+        if crate::media_pipeline::metadata::FORBIDDEN_STRINGS
+            .iter()
+            .chain(SEI_EXTRA_NEEDLES.iter())
+            .any(|needle| window.ends_with(needle))
+        {
+            self.matched = true;
+        }
+    }
+}
+
+/// Parse one SEI message from `cursor` without heap allocation.
+/// Returns `Ok(None)` at the RBSP trailing stop bit or end of stream,
+/// `Ok(Some((msg_start, msg_rbsp_len, drop_msg)))` for a valid message, or
+/// `Err(())` if the SEI NAL is truncated/malformed.
+fn next_sei_message<'a>(
+    cursor: &mut EbspCursor<'a>,
+) -> Result<Option<(EbspCursor<'a>, usize, bool)>, ()> {
+    let msg_start = cursor.clone();
+    let Some(first) = cursor.next_rbsp_byte() else {
+        return Ok(None);
+    };
+    // RBSP trailing stop bit (0x80 followed only by zero bytes).
+    if first == 0x80 && cursor.remaining_all_zero() {
+        return Ok(None);
+    }
+
+    let mut msg_rbsp_len = 1usize;
+    let mut payload_type = 0u32;
+    let mut b = first;
+    while b == 0xFF {
+        payload_type = payload_type.saturating_add(255);
+        b = cursor.next_rbsp_byte().ok_or(())?;
+        msg_rbsp_len = msg_rbsp_len.saturating_add(1);
+    }
+    payload_type = payload_type.saturating_add(u32::from(b));
+
+    let mut payload_size = 0usize;
+    let mut sb = cursor.next_rbsp_byte().ok_or(())?;
+    msg_rbsp_len = msg_rbsp_len.saturating_add(1);
+    while sb == 0xFF {
+        payload_size = payload_size.saturating_add(255);
+        sb = cursor.next_rbsp_byte().ok_or(())?;
+        msg_rbsp_len = msg_rbsp_len.saturating_add(1);
+    }
+    payload_size = payload_size.saturating_add(usize::from(sb));
+
     // SEI payload type 5 = user_data_unregistered (encoder strings, UUIDs, GPS/EXIF).
-    if payload_type == 5 {
-        return true;
+    let mut matcher = SeiNeedleMatcher::new();
+    for _ in 0..payload_size {
+        let pb = cursor.next_rbsp_byte().ok_or(())?;
+        if payload_type != 5 {
+            matcher.push(pb);
+        }
     }
-    if crate::media_pipeline::metadata::FORBIDDEN_STRINGS
-        .iter()
-        .any(|needle| payload.windows(needle.len()).any(|w| w == *needle))
-    {
-        return true;
-    }
-    payload.windows(5).any(|w| w == b"Exif\0")
-        || payload.windows(11).any(|w| w == b"GPSLatitude")
-        || payload.windows(12).any(|w| w == b"GPSLongitude")
+    msg_rbsp_len = msg_rbsp_len.saturating_add(payload_size);
+    let drop_msg = payload_type == 5 || matcher.matched;
+    Ok(Some((msg_start, msg_rbsp_len, drop_msg)))
 }
 
-/// Filter non-playback SEI messages out of a single H.264/HEVC SEI NAL unit.
-/// Returns `None` if the entire SEI NAL should be dropped, `Some(None)` if
-/// unchanged, or `Some(Some(new_nal))` if rebuilt without stripped messages.
-fn filter_sei_nal(nal: &[u8], hdr_len: usize) -> Option<Option<Vec<u8>>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeiFilterAction {
+    /// Drop the entire SEI NAL unit (every SEI message was non-playback).
+    Drop,
+    /// Keep the original SEI NAL unit verbatim (nothing dropped or malformed).
+    KeepOriginal,
+    /// Emit a rebuilt SEI NAL unit of the given exact byte length (including `hdr_len`).
+    Rebuilt(usize),
+}
+
+/// Zero-allocation scan of a single H.264/HEVC SEI NAL unit.
+fn scan_sei_nal(nal: &[u8], hdr_len: usize) -> SeiFilterAction {
     if nal.len() <= hdr_len {
-        return Some(None);
+        return SeiFilterAction::KeepOriginal;
     }
-    let rbsp = rbsp_from_ebsp(&nal[hdr_len..]);
-    let mut pos = 0usize;
-    let mut kept_rbsp = Vec::new();
+    let mut cursor = EbspCursor::new(&nal[hdr_len..]);
+    let mut emitter = EbspEmitter::new(None);
     let mut dropped_any = false;
     let mut kept_any = false;
-    while pos < rbsp.len() {
-        // RBSP trailing stop bit (0x80 followed only by zero bytes).
-        if rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0) {
-            break;
-        }
-        let msg_start = pos;
-        let mut payload_type = 0u32;
-        while pos < rbsp.len() && rbsp[pos] == 0xFF {
-            payload_type = payload_type.saturating_add(255);
-            pos += 1;
-        }
-        if pos >= rbsp.len() {
-            return Some(None);
-        }
-        payload_type = payload_type.saturating_add(u32::from(rbsp[pos]));
-        pos += 1;
-
-        let mut payload_size = 0usize;
-        while pos < rbsp.len() && rbsp[pos] == 0xFF {
-            payload_size = payload_size.saturating_add(255);
-            pos += 1;
-        }
-        if pos >= rbsp.len() {
-            return Some(None);
-        }
-        payload_size = payload_size.saturating_add(usize::from(rbsp[pos]));
-        pos += 1;
-        if pos.saturating_add(payload_size) > rbsp.len() {
-            return Some(None);
-        }
-        let payload = &rbsp[pos..pos + payload_size];
-        pos += payload_size;
-        if is_non_playback_sei_payload(payload_type, payload) {
-            dropped_any = true;
-        } else {
-            kept_any = true;
-            kept_rbsp.extend_from_slice(&rbsp[msg_start..pos]);
+    loop {
+        match next_sei_message(&mut cursor) {
+            Ok(None) => break,
+            Err(()) => return SeiFilterAction::KeepOriginal,
+            Ok(Some((mut msg_start, msg_rbsp_len, drop_msg))) => {
+                if drop_msg {
+                    dropped_any = true;
+                } else {
+                    kept_any = true;
+                    for _ in 0..msg_rbsp_len {
+                        if let Some(rb) = msg_start.next_rbsp_byte() {
+                            emitter.push_rbsp_byte(rb);
+                        }
+                    }
+                }
+            }
         }
     }
     if !dropped_any {
-        return Some(None);
+        return SeiFilterAction::KeepOriginal;
     }
     if !kept_any {
-        return None;
+        return SeiFilterAction::Drop;
     }
-    kept_rbsp.push(0x80);
-    let mut rebuilt = Vec::with_capacity(hdr_len + kept_rbsp.len() + 4);
-    rebuilt.extend_from_slice(&nal[..hdr_len]);
-    rebuilt.extend_from_slice(&ebsp_from_rbsp(&kept_rbsp));
-    Some(Some(rebuilt))
+    emitter.push_rbsp_byte(0x80);
+    SeiFilterAction::Rebuilt(hdr_len + emitter.written)
+}
+
+/// Stream a rebuilt H.264/HEVC SEI NAL unit directly into a pre-reserved output
+/// buffer without allocating temporary RBSP or EBSP vectors.
+/// Caller must invoke only when `scan_sei_nal(nal, hdr_len)` returned `Rebuilt(_)`.
+fn write_rebuilt_sei_nal(nal: &[u8], hdr_len: usize, out: &mut Vec<u8>) {
+    out.extend_from_slice(&nal[..hdr_len]);
+    let mut cursor = EbspCursor::new(&nal[hdr_len..]);
+    let mut emitter = EbspEmitter::new(Some(out));
+    while let Ok(Some((mut msg_start, msg_rbsp_len, drop_msg))) = next_sei_message(&mut cursor) {
+        if !drop_msg {
+            for _ in 0..msg_rbsp_len {
+                if let Some(rb) = msg_start.next_rbsp_byte() {
+                    emitter.push_rbsp_byte(rb);
+                }
+            }
+        }
+    }
+    emitter.push_rbsp_byte(0x80);
 }
 
 fn is_valid_length_prefixed_nal_stream(data: &[u8]) -> bool {
@@ -6587,24 +6716,24 @@ fn process_nal_non_playback_sei(
             let nal = &data[pos + 4..pos + 4 + len];
             pos += 4 + len;
             if is_sei(nal) {
-                match filter_sei_nal(nal, hdr_len) {
-                    None => {
+                match scan_sei_nal(nal, hdr_len) {
+                    SeiFilterAction::Drop => {
                         changed = true;
                     }
-                    Some(None) => {
+                    SeiFilterAction::KeepOriginal => {
                         if let Some(buf) = out.as_deref_mut() {
                             buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                             buf.extend_from_slice(nal);
                         }
                         out_len += 4 + nal.len();
                     }
-                    Some(Some(rebuilt)) => {
+                    SeiFilterAction::Rebuilt(rebuilt_len) => {
                         changed = true;
                         if let Some(buf) = out.as_deref_mut() {
-                            buf.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
-                            buf.extend_from_slice(&rebuilt);
+                            buf.extend_from_slice(&(rebuilt_len as u32).to_be_bytes());
+                            write_rebuilt_sei_nal(nal, hdr_len, buf);
                         }
-                        out_len += 4 + rebuilt.len();
+                        out_len += 4 + rebuilt_len;
                     }
                 }
             } else {
@@ -6628,23 +6757,23 @@ fn process_nal_non_playback_sei(
         for_each_annexb_nal(data, |sc, hdr, end| {
             let nal = &data[hdr..end];
             if is_sei(nal) {
-                match filter_sei_nal(nal, hdr_len) {
-                    None => {
+                match scan_sei_nal(nal, hdr_len) {
+                    SeiFilterAction::Drop => {
                         changed = true;
                     }
-                    Some(None) => {
+                    SeiFilterAction::KeepOriginal => {
                         if let Some(buf) = out.as_deref_mut() {
                             buf.extend_from_slice(&data[sc..end]);
                         }
                         out_len += end - sc;
                     }
-                    Some(Some(rebuilt)) => {
+                    SeiFilterAction::Rebuilt(rebuilt_len) => {
                         changed = true;
                         if let Some(buf) = out.as_deref_mut() {
                             buf.extend_from_slice(&data[sc..hdr]);
-                            buf.extend_from_slice(&rebuilt);
+                            write_rebuilt_sei_nal(nal, hdr_len, buf);
                         }
-                        out_len += (hdr - sc) + rebuilt.len();
+                        out_len += (hdr - sc) + rebuilt_len;
                     }
                 }
             } else {
@@ -6889,21 +7018,21 @@ fn process_annexb_to_sanitized_avcc(data: &[u8], mut out: Option<&mut Vec<u8>>) 
             return;
         }
         if (nal[0] & 0x1F) == 6 && nal.len() > 1 {
-            match filter_sei_nal(nal, 1) {
-                None => {}
-                Some(None) => {
+            match scan_sei_nal(nal, 1) {
+                SeiFilterAction::Drop => {}
+                SeiFilterAction::KeepOriginal => {
                     if let Some(buf) = out.as_deref_mut() {
                         buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                         buf.extend_from_slice(nal);
                     }
                     total += 4 + nal.len();
                 }
-                Some(Some(rebuilt)) => {
+                SeiFilterAction::Rebuilt(rebuilt_len) => {
                     if let Some(buf) = out.as_deref_mut() {
-                        buf.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
-                        buf.extend_from_slice(&rebuilt);
+                        buf.extend_from_slice(&(rebuilt_len as u32).to_be_bytes());
+                        write_rebuilt_sei_nal(nal, 1, buf);
                     }
-                    total += 4 + rebuilt.len();
+                    total += 4 + rebuilt_len;
                 }
             }
         } else {
@@ -15026,6 +15155,373 @@ mod tests {
                 "failed growing-source read must release its reservation cleanly"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h264_and_hevc_sei_sanitization_reserves_before_allocation_and_strips_non_playback_sei() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+
+        fn push_sei_msg(rbsp: &mut Vec<u8>, payload_type: u32, payload: &[u8]) {
+            let mut pt = payload_type;
+            while pt >= 255 {
+                rbsp.push(0xFF);
+                pt -= 255;
+            }
+            rbsp.push(pt as u8);
+            let mut sz = payload.len();
+            while sz >= 255 {
+                rbsp.push(0xFF);
+                sz -= 255;
+            }
+            rbsp.push(sz as u8);
+            rbsp.extend_from_slice(payload);
+        }
+
+        fn encode_ebsp(rbsp: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(rbsp.len() + rbsp.len() / 64 + 8);
+            let mut zeros = 0usize;
+            for &b in rbsp {
+                if zeros >= 2 && b <= 0x03 {
+                    out.push(0x03);
+                    zeros = 0;
+                }
+                out.push(b);
+                if b == 0x00 {
+                    zeros += 1;
+                } else {
+                    zeros = 0;
+                }
+            }
+            out
+        }
+
+        fn build_sei_nal(hdr: &[u8], msgs: &[(u32, &[u8])]) -> Vec<u8> {
+            let mut rbsp = Vec::new();
+            for &(pt, payload) in msgs {
+                push_sei_msg(&mut rbsp, pt, payload);
+            }
+            rbsp.push(0x80);
+            let mut nal = Vec::with_capacity(hdr.len() + rbsp.len() + 16);
+            nal.extend_from_slice(hdr);
+            nal.extend_from_slice(&encode_ebsp(&rbsp));
+            nal
+        }
+
+        fn wrap_length_prefixed(nals: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+            out
+        }
+
+        fn wrap_annexb(nals: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for nal in nals {
+                out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                out.extend_from_slice(nal);
+            }
+            out
+        }
+
+        // Build ~2 MiB playback SEI payload containing real 0x00 0x00 0x00..0x03 sequences
+        // so EBSP emulation-prevention decoding and re-encoding are exercised at scale.
+        let mut playback_payload = vec![0x42u8; 2 * 1024 * 1024];
+        playback_payload[0..6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x02]);
+        playback_payload[1024..1030].copy_from_slice(&[0x00, 0x00, 0x03, 0xAA, 0x00, 0x00]);
+        let unreg_payload = b"0123456789abcdefLavf59.27.100-secret-encoder";
+        let gps_payload = b"hdr-tag-GPSLatitude=37.7749-Exif\0leak";
+        // Large ~2 MiB IDR slice so clean + dirty packets are ~4 MiB total.
+        let mut h264_idr = vec![0x65u8];
+        h264_idr.resize(2 * 1024 * 1024 + 1, 0x5Au8);
+        let mut hevc_idr = vec![0x26u8, 0x01u8]; // NAL type 19 (IDR_W_RADL)
+        hevc_idr.resize(2 * 1024 * 1024 + 2, 0x5Bu8);
+
+        let h264_clean_sei = build_sei_nal(&[0x06], &[(1, &playback_payload)]);
+        let h264_mixed_sei = build_sei_nal(
+            &[0x06],
+            &[
+                (1, &playback_payload),
+                (5, unreg_payload),
+                (137, gps_payload),
+            ],
+        );
+        let hevc_clean_sei = build_sei_nal(&[0x4E, 0x01], &[(137, &playback_payload)]);
+        let hevc_mixed_sei = build_sei_nal(
+            &[0x4E, 0x01],
+            &[
+                (137, &playback_payload),
+                (5, unreg_payload),
+                (144, gps_payload),
+            ],
+        );
+
+        let cases = [
+            (
+                "H264 AVCC",
+                LegacyCodec::H264,
+                wrap_length_prefixed(&[&h264_clean_sei, &h264_idr]),
+                wrap_length_prefixed(&[&h264_mixed_sei, &h264_idr]),
+            ),
+            (
+                "H264 AnnexB",
+                LegacyCodec::H264,
+                wrap_annexb(&[&h264_clean_sei, &h264_idr]),
+                wrap_annexb(&[&h264_mixed_sei, &h264_idr]),
+            ),
+            (
+                "HEVC HVCC",
+                LegacyCodec::Hevc,
+                wrap_length_prefixed(&[&hevc_clean_sei, &hevc_idr]),
+                wrap_length_prefixed(&[&hevc_mixed_sei, &hevc_idr]),
+            ),
+            (
+                "HEVC AnnexB",
+                LegacyCodec::Hevc,
+                wrap_annexb(&[&hevc_clean_sei, &hevc_idr]),
+                wrap_annexb(&[&hevc_mixed_sei, &hevc_idr]),
+            ),
+        ];
+
+        for (label, codec, clean_pkt, dirty_pkt) in &cases {
+            // 1. Clean large playback SEI borrows with zero allocation and zero extra reservation.
+            let mut clean_budget = IntakeBudgetTracker::isolated_for_test(
+                Some(clean_pkt.len() as u64),
+                "Standard",
+            );
+            clean_budget
+                .reserve(clean_pkt.len() as u64, "raw clean SEI packet")
+                .unwrap();
+            let (borrowed, extra) = sanitize_video_packet_budgeted(
+                *codec,
+                clean_pkt,
+                &[],
+                &mut clean_budget,
+                label,
+            )
+            .unwrap_or_else(|e| panic!("{label}: clean playback SEI must borrow without extra reservation: {e}"));
+            assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)), "{label}");
+            assert_eq!(extra, 0, "{label}");
+            assert_eq!(clean_budget.peak_bytes(), clean_pkt.len() as u64, "{label}");
+
+            // 2. Dirty large mixed SEI under 1x ceiling must refuse BEFORE allocating.
+            let mut tight_budget = IntakeBudgetTracker::isolated_for_test(
+                Some(dirty_pkt.len() as u64 + 1024),
+                "Standard",
+            );
+            tight_budget
+                .reserve(dirty_pkt.len() as u64, "raw dirty SEI packet")
+                .unwrap();
+            let err = sanitize_video_packet_budgeted(
+                *codec,
+                dirty_pkt,
+                &[],
+                &mut tight_budget,
+                label,
+            )
+            .err();
+            assert!(
+                err.as_deref()
+                    .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+                "{label}: dirty SEI must reserve and refuse under tight ceiling, got: {err:?}"
+            );
+            assert_eq!(
+                tight_budget.resident_bytes,
+                dirty_pkt.len() as u64,
+                "{label}: refused SEI reservation must not leak"
+            );
+
+            // 3. Under 2x ceiling, sanitization succeeds, strips non-playback SEI,
+            //    and reproduces the exact clean packet bytes (including EBSP emulation prevention).
+            let mut ok_budget = IntakeBudgetTracker::isolated_for_test(
+                Some((dirty_pkt.len() as u64) * 2 + 4096),
+                "Standard",
+            );
+            ok_budget
+                .reserve(dirty_pkt.len() as u64, "raw dirty SEI packet")
+                .unwrap();
+            let (cleaned, reserved) = sanitize_video_packet_budgeted(
+                *codec,
+                dirty_pkt,
+                &[],
+                &mut ok_budget,
+                label,
+            )
+            .unwrap_or_else(|e| panic!("{label}: dirty SEI under 2x budget failed: {e}"));
+            assert_eq!(reserved, clean_pkt.len() as u64, "{label}");
+            match &cleaned {
+                std::borrow::Cow::Owned(v) => {
+                    assert_eq!(v.len(), v.capacity(), "{label}: must allocate exact pre-reserved buffer");
+                }
+                std::borrow::Cow::Borrowed(_) => panic!("{label}: dirty SEI must produce owned sanitized buffer"),
+            }
+            assert_eq!(
+                cleaned.as_ref(),
+                clean_pkt.as_slice(),
+                "{label}: sanitized SEI + slice must match clean playback SEI + slice byte-for-byte"
+            );
+            assert!(!cleaned.windows(4).any(|w| w == b"Lavf"), "{label}");
+            assert!(!cleaned.windows(11).any(|w| w == b"GPSLatitude"), "{label}");
+            assert!(!cleaned.windows(5).any(|w| w == b"Exif\0"), "{label}");
+        }
+
+        // 4. Annex B -> AVCC budgeted path also refuses under 1x ceiling and matches clean AVCC under 2x.
+        let dirty_annexb = &cases[1].3;
+        let clean_avcc = &cases[0].2;
+        let mut tight_avcc = IntakeBudgetTracker::isolated_for_test(
+            Some(dirty_annexb.len() as u64 + 1024),
+            "Standard",
+        );
+        tight_avcc
+            .reserve(dirty_annexb.len() as u64, "raw annexb")
+            .unwrap();
+        let avcc_err =
+            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut tight_avcc, "TS H264 SEI").err();
+        assert!(
+            avcc_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "annexb_to_sanitized_avcc_budgeted must refuse under 1x ceiling, got: {avcc_err:?}"
+        );
+        let mut ok_avcc = IntakeBudgetTracker::isolated_for_test(
+            Some((dirty_annexb.len() as u64) * 2 + 4096),
+            "Standard",
+        );
+        ok_avcc
+            .reserve(dirty_annexb.len() as u64, "raw annexb")
+            .unwrap();
+        let (avcc_out, avcc_res) =
+            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut ok_avcc, "TS H264 SEI")
+                .expect("annexb_to_sanitized_avcc_budgeted succeeds under 2x ceiling");
+        assert_eq!(avcc_res, clean_avcc.len() as u64);
+        assert_eq!(avcc_out, *clean_avcc);
+
+        // 5. End-to-end real H.264 FLV demux under tight vs sufficient shared R16 ceiling.
+        let dir = scratch("sei-budget-flv");
+        let avcc_rec =
+            crate::media_pipeline::h264::RealH264Encoder::new(64, 64, 25, 800).avcc_record();
+        let mut flv = Vec::new();
+        flv.extend_from_slice(b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00");
+        let mut seq_tag = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        seq_tag.extend_from_slice(&avcc_rec);
+        let push_flv_video_tag = |out: &mut Vec<u8>, ts: u32, body: &[u8]| {
+            let sz = body.len() as u32;
+            out.push(9);
+            out.extend_from_slice(&[(sz >> 16) as u8, (sz >> 8) as u8, sz as u8]);
+            out.extend_from_slice(&[(ts >> 16) as u8, (ts >> 8) as u8, ts as u8, (ts >> 24) as u8]);
+            out.extend_from_slice(&[0, 0, 0]);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&(sz + 11).to_be_bytes());
+        };
+        push_flv_video_tag(&mut flv, 0, &seq_tag);
+        let mut nalu_tag = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+        nalu_tag.extend_from_slice(&cases[0].3);
+        push_flv_video_tag(&mut flv, 40, &nalu_tag);
+        let flv_path = put(&dir, "mixed_sei_4m.flv", &flv);
+
+        let ledger_used = {
+            let l = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let base = if l.capacity().unified {
+                l.resident_total()
+            } else {
+                l.resident_system()
+            };
+            base.saturating_add(l.dispatch_host_bytes())
+        };
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(
+                ledger_used.saturating_add(5 * 1024 * 1024),
+            ),
+            reserve: None,
+        });
+        let tight_dir = dir.join("flv_sei_tight");
+        let flv_err = operation(&json!({
+            "action": "demux",
+            "source": flv_path.display().to_string(),
+            "output_dir": tight_dir.display().to_string(),
+        }))
+        .err();
+        assert!(
+            flv_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "4 MiB H.264 FLV mixed SEI demux must refuse under 5 MiB ceiling, got: {flv_err:?}"
+        );
+
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(
+                ledger_used.saturating_add(9 * 1024 * 1024),
+            ),
+            reserve: None,
+        });
+        let ok_dir = dir.join("flv_sei_ok");
+        let flv_ok = operation(&json!({
+            "action": "demux",
+            "source": flv_path.display().to_string(),
+            "output_dir": ok_dir.display().to_string(),
+        }))
+        .expect("4 MiB H.264 FLV mixed SEI demux succeeds under 9 MiB ceiling");
+        assert_eq!(flv_ok["video_packets"], 2);
+        let demuxed_frame = std::fs::read(ok_dir.join("video_000001.bin")).unwrap();
+        assert_eq!(&demuxed_frame[..5], &[0x17, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(&demuxed_frame[5..], clean_avcc.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demux_sidecar_omits_full_source_filesystem_path() {
+        let dir = scratch("demux-sidecar-no-source-path");
+        let nested = dir.join("private_host_owner").join("secret_reel_vault");
+        std::fs::create_dir_all(&nested).unwrap();
+        let dv_bytes = build_dv(false, 2, None);
+        let source_path = put(&nested, "archive_tape.dv", &dv_bytes);
+        let out_dir = dir.join("demux_out");
+
+        let res = operation(&json!({
+            "action": "demux",
+            "source": source_path.display().to_string(),
+            "output_dir": out_dir.display().to_string(),
+        }))
+        .expect("demux real DV fixture");
+        assert_eq!(res["video_packets"], 2);
+
+        let manifest_path = res["manifest"].as_str().expect("manifest path in response");
+        let raw_manifest = std::fs::read_to_string(manifest_path).expect("read demux sidecar");
+        let parsed: Value = serde_json::from_str(&raw_manifest).expect("valid JSON sidecar");
+
+        assert!(
+            parsed.get("source").is_none(),
+            "persisted demux sidecar must not contain a source field: {raw_manifest}"
+        );
+        assert!(
+            !raw_manifest.contains(&source_path.display().to_string()),
+            "persisted demux sidecar leaked full source path"
+        );
+        assert!(
+            !raw_manifest.contains("private_host_owner")
+                && !raw_manifest.contains("secret_reel_vault")
+                && !raw_manifest.contains("archive_tape.dv"),
+            "persisted demux sidecar leaked source filesystem path components: {raw_manifest}"
+        );
+        assert_eq!(parsed["family"], "dv");
+        assert_eq!(parsed["extracted_video_packets"], 2);
+        assert_eq!(parsed["packets"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["packets"][0]["file"], "video_000000.bin");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
