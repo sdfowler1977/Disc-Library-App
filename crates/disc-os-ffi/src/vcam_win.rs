@@ -8,8 +8,12 @@ pub const VCAM_MAX_WIDTH: u32 = 3_840;
 pub const VCAM_MAX_HEIGHT: u32 = 2_160;
 pub const VCAM_MAX_FRAME_BYTES: usize = (VCAM_MAX_WIDTH as usize) * (VCAM_MAX_HEIGHT as usize) * 4;
 pub const VCAM_DEFAULT_MAPPING: &str = "Local\\DiscLibraryVirtualCamera_v1";
-/// The camera service runs outside the interactive logon session.
-pub const VCAM_SERVICE_MAPPING: &str = "Global\\DiscLibraryProgramCamera";
+/// Cross-session feed identifier used when the camera provider is registered
+/// under HKLM for Windows Camera Frame Server (Session 0, Local Service).
+/// Uses a session-global named pipe rendezvous plus a delete-on-close
+/// file-backed shared-memory buffer so an ordinary non-admin Studio process
+/// can publish frames without `SeCreateGlobalPrivilege`.
+pub const VCAM_SERVICE_MAPPING: &str = "\\\\.\\pipe\\DiscLibraryProgramCamera";
 
 /// Fixed 64-byte shared-memory header preceding the two double-buffered BGRA
 /// frame slots (`slot[0]`, `slot[1]`) inside the Win32 file mapping.
@@ -52,10 +56,62 @@ mod win_impl {
 
     type P = *mut c_void;
 
+    const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     const FILE_MAP_READ: u32 = 0x0004;
     const INVALID_HANDLE: P = (-1isize) as P;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_FILE_EXISTS: u32 = 80;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    /// Owner writes. Only Local Service (Frame Server) and System also get read access.
+    const SERVICE_FEED_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GR;;;LS)(A;;GR;;;SY)";
+    /// Staging directory under ProgramData: System/Admins full, Local Service read/traverse,
+    /// Creator Owner full on own files, Authenticated Users add-file + traverse only.
+    const SERVICE_STAGING_DIR_SDDL: &str =
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;LS)(A;OICIIO;GA;;;CO)(A;;0x00100022;;;AU)";
+
+    const PIPE_PREFIX: &str = "\\\\.\\pipe\\";
+    const PIPE_HEADER: &str = "DLVC1\n";
+
+    static FILE_NONCE: AtomicU64 = AtomicU64::new(1);
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -64,16 +120,94 @@ mod win_impl {
         inherit: i32,
     }
 
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: P,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             text: *const u16, revision: u32, descriptor: *mut P, size: *mut u32,
         ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: P, present: *mut i32, dacl: *mut P, defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: P,
+            group: P,
+            dacl: P,
+            sacl: P,
+        ) -> u32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(p: P) -> P;
+        fn GetLastError() -> u32;
+        fn CreateDirectoryW(path: *const u16, attrs: P) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share_mode: u32,
+            attrs: P,
+            creation: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn GetFileType(file: P) -> u32;
+        #[allow(clashing_extern_declarations)]
+        #[link_name = "GetFileInformationByHandle"]
+        fn get_file_information_by_handle(file: isize, info: *mut ByHandleFileInformation) -> i32;
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buf: u32,
+            in_buf: u32,
+            default_timeout: u32,
+            attrs: P,
+        ) -> P;
+        fn ConnectNamedPipe(pipe: P, overlapped: *mut Overlapped) -> i32;
+        fn DisconnectNamedPipe(pipe: P) -> i32;
+        fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
+        fn WriteFile(
+            file: P,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn ReadFile(
+            file: isize,
+            buf: *mut u8,
+            len: u32,
+            read: *mut u32,
+            overlapped: P,
+        ) -> i32;
         fn CreateFileMappingW(
             file: P,
             attrs: P,
@@ -93,10 +227,428 @@ mod win_impl {
         fn UnmapViewOfFile(base: P) -> i32;
         fn CreateEventW(attrs: P, manual_reset: i32, init_state: i32, name: *const u16) -> P;
         fn SetEvent(handle: P) -> i32;
+        fn ResetEvent(handle: P) -> i32;
+        fn WaitForSingleObject(handle: P, millis: u32) -> u32;
+        fn WaitForMultipleObjects(
+            count: u32, handles: *const P, wait_all: i32, millis: u32,
+        ) -> u32;
+        fn GetOverlappedResult(
+            file: P, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32,
+        ) -> i32;
+        fn CancelIoEx(file: P, overlapped: *mut Overlapped) -> i32;
         fn CloseHandle(handle: P) -> i32;
         fn LoadLibraryW(name: *const u16) -> P;
         fn GetProcAddress(module: P, proc_name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
+    }
+
+    struct OwnedSecurityDescriptor {
+        attrs: SecurityAttributes,
+    }
+
+    impl OwnedSecurityDescriptor {
+        fn from_sddl(sddl: &str) -> Result<Self, String> {
+            let sddl_w = wide(sddl);
+            let mut attrs = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor: null_mut(),
+                inherit: 0,
+            };
+            // SAFETY: `descriptor` is freed in `Drop` via `LocalFree`.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    1,
+                    &mut attrs.descriptor,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "Camera access control failed. {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self { attrs })
+        }
+
+        fn as_mut_ptr(&mut self) -> P {
+            std::ptr::addr_of_mut!(self.attrs).cast()
+        }
+    }
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.attrs.descriptor.is_null() {
+                unsafe { LocalFree(self.attrs.descriptor) };
+            }
+        }
+    }
+
+    fn machine_staging_dir() -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("ProgramData")
+            .or_else(|| std::env::var_os("ALLUSERSPROFILE"))?;
+        Some(std::path::PathBuf::from(base).join("DiscLibrary").join("ProgramCamera"))
+    }
+
+    fn is_usable_staging_dir(dir: &std::path::Path) -> bool {
+        let path_w = wide(&dir.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+        attrs != u32::MAX
+            && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+
+    /// Provision the `%ProgramData%\DiscLibrary\ProgramCamera` staging directory
+    /// with a protected ACL allowing non-admin users to create uniquely named
+    /// delete-on-close camera feed buffers readable by Local Service (Frame Server).
+    pub(crate) fn provision_machine_staging_dir() -> Result<(), String> {
+        let Some(dir) = machine_staging_dir() else {
+            return Ok(());
+        };
+        if let Some(parent) = dir.parent() {
+            let parent_w = wide(&parent.to_string_lossy());
+            let _ = unsafe { CreateDirectoryW(parent_w.as_ptr(), null_mut()) };
+        }
+        let dir_w = wide(&dir.to_string_lossy());
+        let created = unsafe { CreateDirectoryW(dir_w.as_ptr(), null_mut()) };
+        if created == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_ALREADY_EXISTS {
+                return Err(format!("Camera staging directory creation failed (win32={err})"));
+            }
+        }
+        if !is_usable_staging_dir(&dir) {
+            return Err("Camera staging directory is invalid or a reparse point".into());
+        }
+        let sd = OwnedSecurityDescriptor::from_sddl(SERVICE_STAGING_DIR_SDDL)?;
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl: P = null_mut();
+        if unsafe { GetSecurityDescriptorDacl(sd.attrs.descriptor, &mut present, &mut dacl, &mut defaulted) } == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err("Camera staging directory DACL unavailable".into());
+        }
+        let st = unsafe {
+            SetNamedSecurityInfoW(
+                dir_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if st != 0 {
+            return Err(format!("Camera staging directory ACL failed (win32={st})"));
+        }
+        Ok(())
+    }
+
+    fn pipe_name_for_global(name: &str) -> Option<String> {
+        let leaf = name.strip_prefix("Global\\")?;
+        if leaf.is_empty() || leaf.contains('\\') || leaf.contains('/') {
+            return None;
+        }
+        Some(format!("{PIPE_PREFIX}{leaf}"))
+    }
+
+    fn is_valid_local_backing_path(path: &str) -> bool {
+        if path.is_empty() || path.contains('\0') || path.contains('\r') || path.contains('\n') {
+            return false;
+        }
+        let rest = path.strip_prefix("\\\\?\\").unwrap_or(path);
+        if rest.starts_with("\\\\") {
+            return false;
+        }
+        let bytes = rest.as_bytes();
+        bytes.len() >= 4
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+    }
+
+    fn create_backing_file(total_bytes: usize) -> Result<(P, P, std::path::PathBuf), String> {
+        let mut sd = OwnedSecurityDescriptor::from_sddl(SERVICE_FEED_SDDL)?;
+        let mut candidates = Vec::new();
+        if let Some(dir) = machine_staging_dir() {
+            if is_usable_staging_dir(&dir) {
+                candidates.push(dir);
+            }
+        }
+        candidates.push(std::env::temp_dir());
+
+        let pid = std::process::id();
+        let mut last_err = String::from("No writable camera backing directory");
+        for dir in candidates {
+            for _ in 0..8 {
+                let seq = FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = dir.join(format!("disc_vcam_{pid}_{seq}_{nanos:x}.shm"));
+                let path_w = wide(&path.to_string_lossy());
+                // SAFETY: `path_w` is NUL-terminated UTF-16 and `sd` remains live during the call.
+                let file = unsafe {
+                    CreateFileW(
+                        path_w.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_DELETE,
+                        sd.as_mut_ptr(),
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_TEMPORARY
+                            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+                            | FILE_FLAG_DELETE_ON_CLOSE,
+                        0,
+                    )
+                } as P;
+                if file == INVALID_HANDLE {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+                        continue;
+                    }
+                    last_err = format!("CreateFileW({}) failed (win32={err})", path.display());
+                    break;
+                }
+                // Unnamed file-backed section requires zero `SeCreateGlobalPrivilege`.
+                let mapping = unsafe {
+                    CreateFileMappingW(
+                        file,
+                        null_mut(),
+                        PAGE_READWRITE,
+                        (total_bytes >> 32) as u32,
+                        (total_bytes & 0xFFFF_FFFF) as u32,
+                        null(),
+                    )
+                };
+                if mapping.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { CloseHandle(file) };
+                    return Err(format!("CreateFileMappingW(backing file) failed. {err}"));
+                }
+                return Ok((file, mapping, path));
+            }
+        }
+        Err(last_err)
+    }
+
+    fn wait_overlapped(
+        pipe: P,
+        ov: &mut Overlapped,
+        stop_event: P,
+        io_event: P,
+        timeout_ms: u32,
+    ) -> Result<u32, u32> {
+        let handles = [stop_event, io_event];
+        let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+        if waited == WAIT_OBJECT_0 + 1 {
+            let mut transferred = 0u32;
+            if unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) } != 0 {
+                return Ok(transferred);
+            }
+            return Err(unsafe { GetLastError() });
+        }
+        // Always cancel and wait for completion before `ov` leaves the stack.
+        unsafe {
+            let _ = CancelIoEx(pipe, ov);
+            let mut transferred = 0u32;
+            let _ = GetOverlappedResult(pipe, ov, &mut transferred, 1);
+        }
+        Err(if waited == WAIT_OBJECT_0 { 0 } else { 1460 })
+    }
+
+    struct PipeRendezvous {
+        stop_event: P,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    // SAFETY: `stop_event` is an owned Win32 event handle synchronized across Drop and the listener thread.
+    unsafe impl Send for PipeRendezvous {}
+
+    impl PipeRendezvous {
+        fn start(pipe_name: &str, backing_path: &std::path::Path) -> Result<Self, String> {
+            let mut sd = OwnedSecurityDescriptor::from_sddl(SERVICE_FEED_SDDL)?;
+            let pipe_w = wide(pipe_name);
+            // MaxInstances = 1 + FILE_FLAG_FIRST_PIPE_INSTANCE enforces strict single-producer
+            // ownership and blocks second-server pipe squatting across all sessions.
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    1024,
+                    64,
+                    0,
+                    sd.as_mut_ptr(),
+                )
+            };
+            if pipe == INVALID_HANDLE {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_BUSY {
+                    return Err("Camera feed is already in use".into());
+                }
+                if err == ERROR_ACCESS_DENIED {
+                    // `FILE_FLAG_FIRST_PIPE_INSTANCE` reports ERROR_ACCESS_DENIED when
+                    // another producer already owns this pipe name.
+                    let busy = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 0) } != 0
+                        || unsafe { GetLastError() } != ERROR_FILE_NOT_FOUND;
+                    if busy {
+                        return Err("Camera feed is already in use".into());
+                    }
+                }
+                return Err(format!("Camera rendezvous pipe {pipe_name} failed (win32={err})"));
+            }
+
+            let stop_event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+            let io_event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+            if stop_event.is_null() || io_event.is_null() {
+                if !stop_event.is_null() {
+                    unsafe { CloseHandle(stop_event) };
+                }
+                if !io_event.is_null() {
+                    unsafe { CloseHandle(io_event) };
+                }
+                unsafe { CloseHandle(pipe) };
+                return Err("Camera rendezvous event creation failed".into());
+            }
+
+            let payload = format!("{PIPE_HEADER}{}\n", backing_path.to_string_lossy()).into_bytes();
+            let pipe_raw = pipe as usize;
+            let stop_raw = stop_event as usize;
+            let io_raw = io_event as usize;
+
+            let thread = std::thread::Builder::new()
+                .name("vcam-pipe".into())
+                .spawn(move || {
+                    let pipe = pipe_raw as P;
+                    let stop = stop_raw as P;
+                    let io = io_raw as P;
+                    loop {
+                        if unsafe { WaitForSingleObject(stop, 0) } == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        unsafe { ResetEvent(io) };
+                        let mut ov = Overlapped {
+                            internal: 0,
+                            internal_high: 0,
+                            offset: 0,
+                            offset_high: 0,
+                            h_event: io,
+                        };
+                        let connected = if unsafe { ConnectNamedPipe(pipe, &mut ov) } != 0 {
+                            true
+                        } else {
+                            match unsafe { GetLastError() } {
+                                ERROR_PIPE_CONNECTED => true,
+                                ERROR_IO_PENDING => {
+                                    wait_overlapped(pipe, &mut ov, stop, io, INFINITE).is_ok()
+                                }
+                                _ => break,
+                            }
+                        };
+                        if !connected {
+                            if unsafe { WaitForSingleObject(stop, 0) } == WAIT_OBJECT_0 {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        // Deliver the backing file path to the connecting read-only client.
+                        unsafe { ResetEvent(io) };
+                        let mut wov = Overlapped {
+                            internal: 0,
+                            internal_high: 0,
+                            offset: 0,
+                            offset_high: 0,
+                            h_event: io,
+                        };
+                        let mut written = 0u32;
+                        let wok = unsafe {
+                            WriteFile(
+                                pipe,
+                                payload.as_ptr(),
+                                payload.len() as u32,
+                                &mut written,
+                                &mut wov,
+                            )
+                        };
+                        let write_ok = if wok != 0 {
+                            true
+                        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+                            wait_overlapped(pipe, &mut wov, stop, io, 500).is_ok()
+                        } else {
+                            false
+                        };
+
+                        // Wait briefly for the client to finish reading and close its pipe handle
+                        // (which completes our overlapped read with ERROR_BROKEN_PIPE) so
+                        // `DisconnectNamedPipe` never discards unread bytes.
+                        if write_ok {
+                            unsafe { ResetEvent(io) };
+                            let mut rov = Overlapped {
+                                internal: 0,
+                                internal_high: 0,
+                                offset: 0,
+                                offset_high: 0,
+                                h_event: io,
+                            };
+                            let mut ack = [0u8; 1];
+                            let mut got = 0u32;
+                            let rok = unsafe {
+                                ReadFile(
+                                    pipe as isize,
+                                    ack.as_mut_ptr(),
+                                    1,
+                                    &mut got,
+                                    std::ptr::addr_of_mut!(rov).cast(),
+                                )
+                            };
+                            if rok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+                                let _ = wait_overlapped(pipe, &mut rov, stop, io, 500);
+                            }
+                        }
+
+                        unsafe { DisconnectNamedPipe(pipe) };
+                    }
+                    unsafe {
+                        CloseHandle(pipe);
+                        CloseHandle(io);
+                    }
+                })
+                .map_err(|e| {
+                    unsafe {
+                        CloseHandle(pipe);
+                        CloseHandle(io_event);
+                        CloseHandle(stop_event);
+                    }
+                    format!("Camera rendezvous thread failed. {e}")
+                })?;
+
+            Ok(Self {
+                stop_event,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    impl Drop for PipeRendezvous {
+        fn drop(&mut self) {
+            if !self.stop_event.is_null() {
+                unsafe { SetEvent(self.stop_event) };
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            if !self.stop_event.is_null() {
+                unsafe { CloseHandle(self.stop_event) };
+                self.stop_event = null_mut();
+            }
+        }
     }
 
     type MfIsVirtualCameraTypeSupportedFn = unsafe extern "system" fn(i32, *mut i32) -> i32;
@@ -262,11 +814,14 @@ mod win_impl {
     }
 
     /// Live Windows Virtual Camera producer publishing double-buffered BGRA frames
-    /// to named Win32 shared memory and optionally driving Windows 11 `IMFVirtualCamera`.
+    /// to named Win32 shared memory (or cross-session file-backed shared memory with
+    /// a named-pipe rendezvous) and optionally driving Windows 11 `IMFVirtualCamera`.
     pub struct WindowsVirtualCamera {
+        backing_file: P,
         mapping: P,
         event: P,
         view: P,
+        pipe_rendezvous: Option<PipeRendezvous>,
         slot_capacity: usize,
         seq: u64,
         mapping_name: String,
@@ -275,11 +830,12 @@ mod win_impl {
         activation_error: Option<String>,
     }
 
-    // SAFETY: Win32 mapping handle, event handle, and mapped view are exclusively owned by `Self`.
+    // SAFETY: Win32 handles, mapped view, and rendezvous thread are exclusively owned by `Self`.
     unsafe impl Send for WindowsVirtualCamera {}
 
     impl WindowsVirtualCamera {
-        /// Open the default Windows Virtual Camera IPC sink (`Local\DiscLibraryVirtualCamera_v1`).
+        /// Open the active Windows Virtual Camera IPC sink (`VCAM_SERVICE_MAPPING` when
+        /// installed machine-wide for Frame Server, otherwise `Local\DiscLibraryVirtualCamera_v1`).
         pub fn open(max_width: u32, max_height: u32) -> Result<Self, String> {
             let name = probe_windows_virtual_camera().shared_mapping_name;
             Self::open_named(&name, max_width, max_height)
@@ -296,27 +852,20 @@ mod win_impl {
             let total_bytes = slot_capacity.checked_mul(2)
                 .and_then(|n| n.checked_add(std::mem::size_of::<VcamSharedHeader>()))
                 .ok_or("Camera mapping exceeds address space")?;
+
+            if mapping_name.starts_with(PIPE_PREFIX) {
+                return Self::open_pipe_backed(mapping_name, slot_capacity, total_bytes);
+            }
+
             let map_w = wide(mapping_name);
             let evt_w = wide(&format!("{mapping_name}_Event"));
 
-            let mut attrs = SecurityAttributes {
-                length: std::mem::size_of::<SecurityAttributes>() as u32,
-                descriptor: null_mut(),
-                inherit: 0,
-            };
-            let security = if mapping_name == VCAM_SERVICE_MAPPING {
-                // Owner writes. Only Local Service and System also get read access.
-                let acl = wide("D:P(A;;GA;;;OW)(A;;GR;;;LS)(A;;GR;;;SY)");
-                // SAFETY: the returned descriptor is released after CreateFileMappingW.
-                if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    acl.as_ptr(), 1, &mut attrs.descriptor, null_mut(),
-                ) } == 0 {
-                    return Err(format!("Camera access control failed. {}", std::io::Error::last_os_error()));
-                }
-                std::ptr::addr_of_mut!(attrs).cast()
+            let mut sd = if mapping_name.starts_with("Global\\") {
+                Some(OwnedSecurityDescriptor::from_sddl(SERVICE_FEED_SDDL)?)
             } else {
-                null_mut()
+                None
             };
+            let security = sd.as_mut().map_or(null_mut(), |s| s.as_mut_ptr());
             // SAFETY: INVALID_HANDLE allocates pagefile-backed named shared memory.
             let mapping = unsafe {
                 CreateFileMappingW(
@@ -329,13 +878,16 @@ mod win_impl {
                 )
             };
             let error = std::io::Error::last_os_error();
-            if !attrs.descriptor.is_null() {
-                unsafe { LocalFree(attrs.descriptor) };
-            }
+            drop(sd);
             if mapping.is_null() {
+                if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    if let Some(pipe_name) = pipe_name_for_global(mapping_name) {
+                        return Self::open_pipe_backed(&pipe_name, slot_capacity, total_bytes);
+                    }
+                }
                 return Err(format!("Camera mapping {mapping_name} failed. {error}"));
             }
-            if error.raw_os_error() == Some(183) {
+            if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
                 unsafe { CloseHandle(mapping) };
                 return Err("Camera feed is already in use".into());
             }
@@ -345,8 +897,60 @@ mod win_impl {
                 return Err(format!("MapViewOfFile({mapping_name}) failed"));
             }
             let event = unsafe { CreateEventW(null_mut(), 0, 0, evt_w.as_ptr()) };
+            Self::init_shared_header(view, slot_capacity);
 
-            // Initialize shared header atomically.
+            Self::finish_open(
+                null_mut(),
+                mapping,
+                event,
+                view,
+                None,
+                slot_capacity,
+                mapping_name,
+            )
+        }
+
+        fn open_pipe_backed(
+            pipe_name: &str,
+            slot_capacity: usize,
+            total_bytes: usize,
+        ) -> Result<Self, String> {
+            let (backing_file, mapping, backing_path) = create_backing_file(total_bytes)?;
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
+            if view.is_null() {
+                unsafe {
+                    CloseHandle(mapping);
+                    CloseHandle(backing_file);
+                }
+                return Err(format!("MapViewOfFile({pipe_name}) failed"));
+            }
+            // Initialize header once before advertising the backing file on the pipe.
+            Self::init_shared_header(view, slot_capacity);
+
+            let rendezvous = match PipeRendezvous::start(pipe_name, &backing_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    unsafe {
+                        UnmapViewOfFile(view);
+                        CloseHandle(mapping);
+                        CloseHandle(backing_file);
+                    }
+                    return Err(e);
+                }
+            };
+
+            Self::finish_open(
+                backing_file,
+                mapping,
+                null_mut(),
+                view,
+                Some(rendezvous),
+                slot_capacity,
+                pipe_name,
+            )
+        }
+
+        fn init_shared_header(view: P, slot_capacity: usize) {
             let hdr = VcamSharedHeader {
                 magic: VCAM_MAGIC,
                 version: VCAM_VERSION,
@@ -366,16 +970,28 @@ mod win_impl {
             unsafe {
                 std::ptr::write(view as *mut VcamSharedHeader, hdr);
             }
+        }
 
+        fn finish_open(
+            backing_file: P,
+            mapping: P,
+            event: P,
+            view: P,
+            pipe_rendezvous: Option<PipeRendezvous>,
+            slot_capacity: usize,
+            mapping_name: &str,
+        ) -> Result<Self, String> {
             // The media source negotiates dimensions from the first published
             // header. Starting before then would pin the fallback dimensions.
             let caps = probe_windows_virtual_camera();
             let mf_vcam = None;
 
             Ok(Self {
+                backing_file,
                 mapping,
                 event,
                 view,
+                pipe_rendezvous,
                 slot_capacity,
                 seq: 0,
                 mapping_name: mapping_name.to_owned(),
@@ -470,6 +1086,7 @@ mod win_impl {
     impl Drop for WindowsVirtualCamera {
         fn drop(&mut self) {
             self.mf_vcam = None;
+            self.pipe_rendezvous = None;
             if !self.view.is_null() {
                 unsafe { UnmapViewOfFile(self.view) };
             }
@@ -478,6 +1095,9 @@ mod win_impl {
             }
             if !self.mapping.is_null() {
                 unsafe { CloseHandle(self.mapping) };
+            }
+            if !self.backing_file.is_null() {
+                unsafe { CloseHandle(self.backing_file) };
             }
         }
     }
@@ -491,11 +1111,148 @@ mod win_impl {
 
     impl WindowsVirtualCameraReader {
         pub fn open_named(mapping_name: &str) -> Result<Self, String> {
+            if mapping_name.starts_with(PIPE_PREFIX) {
+                return Self::open_pipe_backed(mapping_name);
+            }
             let map_w = wide(mapping_name);
             let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, map_w.as_ptr()) };
             if mapping.is_null() {
+                if let Some(pipe_name) = pipe_name_for_global(mapping_name) {
+                    if let Ok(reader) = Self::open_pipe_backed(&pipe_name) {
+                        return Ok(reader);
+                    }
+                }
                 return Err(format!("OpenFileMappingW({mapping_name}) failed"));
             }
+            Self::map_readonly_section(mapping, None)
+        }
+
+        fn open_pipe_backed(pipe_name: &str) -> Result<Self, String> {
+            let pipe_w = wide(pipe_name);
+            let mut pipe = INVALID_HANDLE;
+            for _ in 0..5 {
+                pipe = unsafe {
+                    CreateFileW(
+                        pipe_w.as_ptr(),
+                        GENERIC_READ,
+                        0,
+                        null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        0,
+                    )
+                } as P;
+                if pipe != INVALID_HANDLE {
+                    break;
+                }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_BUSY {
+                    let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 500) };
+                    continue;
+                }
+                return Err(format!("Open camera rendezvous pipe({pipe_name}) failed (win32={err})"));
+            }
+            if pipe == INVALID_HANDLE {
+                return Err(format!("Camera rendezvous pipe({pipe_name}) busy"));
+            }
+
+            let mut buf = Vec::with_capacity(512);
+            let mut chunk = [0u8; 512];
+            while buf.len() < 4096 {
+                let mut got = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        pipe as isize,
+                        chunk.as_mut_ptr(),
+                        chunk.len() as u32,
+                        &mut got,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_BROKEN_PIPE {
+                        break;
+                    }
+                    unsafe { CloseHandle(pipe) };
+                    return Err(format!("Read camera rendezvous pipe({pipe_name}) failed (win32={err})"));
+                }
+                if got == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..got as usize]);
+                if let Some(rest) = buf.strip_prefix(PIPE_HEADER.as_bytes()) {
+                    if rest.contains(&b'\n') {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(pipe) };
+
+            let text = std::str::from_utf8(&buf)
+                .map_err(|_| "Invalid camera rendezvous payload".to_owned())?;
+            let path = text
+                .strip_prefix(PIPE_HEADER)
+                .and_then(|rest| rest.split('\n').next())
+                .ok_or_else(|| "Malformed camera rendezvous payload".to_owned())?;
+            if !is_valid_local_backing_path(path) {
+                return Err("Rejected non-local camera backing path".into());
+            }
+
+            let path_w = wide(path);
+            let file = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    0,
+                )
+            } as P;
+            if file == INVALID_HANDLE {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Open camera backing file failed (win32={err})"));
+            }
+            if unsafe { GetFileType(file) } != FILE_TYPE_DISK {
+                unsafe { CloseHandle(file) };
+                return Err("Camera backing handle is not a disk file".into());
+            }
+            let mut info = ByHandleFileInformation {
+                file_attributes: 0,
+                creation_time: [0; 2],
+                last_access_time: [0; 2],
+                last_write_time: [0; 2],
+                volume_serial_number: 0,
+                file_size_high: 0,
+                file_size_low: 0,
+                number_of_links: 0,
+                file_index_high: 0,
+                file_index_low: 0,
+            };
+            if unsafe { get_file_information_by_handle(file as isize, &mut info) } == 0
+                || (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+            {
+                unsafe { CloseHandle(file) };
+                return Err("Camera backing file failed safety validation".into());
+            }
+            let file_size = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+            if file_size < std::mem::size_of::<VcamSharedHeader>() as u64 {
+                unsafe { CloseHandle(file) };
+                return Err("Camera backing file is smaller than header".into());
+            }
+            let mapping = unsafe {
+                CreateFileMappingW(file, null_mut(), PAGE_READONLY, 0, 0, null())
+            };
+            unsafe { CloseHandle(file) };
+            if mapping.is_null() {
+                return Err("CreateFileMappingW(readonly backing file) failed".into());
+            }
+            Self::map_readonly_section(mapping, Some(file_size))
+        }
+
+        fn map_readonly_section(mapping: P, max_file_size: Option<u64>) -> Result<Self, String> {
             let hdr_view = unsafe {
                 MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, std::mem::size_of::<VcamSharedHeader>())
             };
@@ -509,7 +1266,19 @@ mod win_impl {
                 unsafe { CloseHandle(mapping) };
                 return Err("Invalid Windows Virtual Camera shared header".into());
             }
-            let total = std::mem::size_of::<VcamSharedHeader>() + (hdr.slot_capacity as usize) * 2;
+            let total = (hdr.slot_capacity as usize)
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(std::mem::size_of::<VcamSharedHeader>()))
+                .ok_or_else(|| {
+                    unsafe { CloseHandle(mapping) };
+                    "Windows Virtual Camera shared header size overflow".to_owned()
+                })?;
+            if let Some(limit) = max_file_size {
+                if (total as u64) > limit {
+                    unsafe { CloseHandle(mapping) };
+                    return Err("Camera backing file is smaller than declared ring".into());
+                }
+            }
             let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, total) };
             if view.is_null() {
                 unsafe { CloseHandle(mapping) };
@@ -561,6 +1330,11 @@ mod win_impl {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn check_local_backing_path(path: &str) -> bool {
+        is_valid_local_backing_path(path)
+    }
+
     impl Drop for WindowsVirtualCameraReader {
         fn drop(&mut self) {
             if !self.view.is_null() {
@@ -577,6 +1351,9 @@ mod win_impl {
 pub use win_impl::{
     probe_windows_virtual_camera, WindowsVirtualCamera, WindowsVirtualCameraReader,
 };
+
+#[cfg(windows)]
+pub(crate) use win_impl::provision_machine_staging_dir;
 
 #[cfg(not(windows))]
 pub fn probe_windows_virtual_camera() -> WindowsVirtualCameraCapabilities {
@@ -621,5 +1398,84 @@ mod tests {
         assert_eq!((w, h, pts), (320, 180, 1_234));
         assert_eq!(got, frame);
         assert!(producer.status_label().contains("Windows Virtual Camera"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_virtual_camera_service_pipe_works_without_global_privilege() {
+        assert!(VCAM_SERVICE_MAPPING.starts_with("\\\\.\\pipe\\"));
+        let pipe = format!("\\\\.\\pipe\\DiscLibVcamServiceTest_{}", std::process::id());
+        let mut producer = WindowsVirtualCamera::open_named(&pipe, 320, 180)
+            .expect("ordinary desktop process must open cross-session service feed");
+
+        // Second producer on the same pipe must fail cleanly as already in use.
+        let dup = WindowsVirtualCamera::open_named(&pipe, 320, 180);
+        assert!(dup.is_err(), "second producer must not acquire an in-use service pipe");
+        assert!(
+            dup.err().unwrap().contains("already in use"),
+            "duplicate producer must report feed already in use"
+        );
+
+        // Multiple readers (e.g. Frame Server probe + stream reader) must connect cleanly.
+        let reader1 = WindowsVirtualCameraReader::open_named(&pipe).unwrap();
+        let reader2 = WindowsVirtualCameraReader::open_named(&pipe).unwrap();
+        assert!(reader1.read_latest().is_none());
+        assert!(reader2.read_latest().is_none());
+
+        let frame1 = vec![0x3Au8; 320 * 180 * 4];
+        producer.publish_bgra(320, 180, 60, 100, &frame1).unwrap();
+        assert_eq!(reader1.read_latest().unwrap(), (320, 180, 100, frame1.clone()));
+        assert_eq!(reader2.read_latest().unwrap(), (320, 180, 100, frame1));
+
+        let frame2 = vec![0xC5u8; 320 * 180 * 4];
+        producer.publish_bgra(320, 180, 60, 200, &frame2).unwrap();
+        assert_eq!(reader1.read_latest().unwrap(), (320, 180, 200, frame2.clone()));
+        assert_eq!(reader2.read_latest().unwrap(), (320, 180, 200, frame2));
+
+        // Dropping the producer closes the rendezvous pipe even while an old reader
+        // keeps its mapping alive, and an immediate resize/reopen must succeed with
+        // no STATUS_DELETE_PENDING collision.
+        drop(producer);
+        assert!(WindowsVirtualCameraReader::open_named(&pipe).is_err());
+
+        let mut resized = WindowsVirtualCamera::open_named(&pipe, 160, 120)
+            .expect("reopen after resize must succeed while old reader is still open");
+        let reader3 = WindowsVirtualCameraReader::open_named(&pipe).unwrap();
+        let frame3 = vec![0x77u8; 160 * 120 * 4];
+        resized.publish_bgra(160, 120, 30, 300, &frame3).unwrap();
+        assert_eq!(reader3.read_latest().unwrap(), (160, 120, 300, frame3));
+
+        drop(reader1);
+        drop(reader2);
+        drop(reader3);
+        drop(resized);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_virtual_camera_global_name_bridges_for_non_admin_process() {
+        let name = format!("Global\\DiscLibVcamGlobalBridge_{}", std::process::id());
+        let mut producer = WindowsVirtualCamera::open_named(&name, 128, 96)
+            .expect("Global\\ feed name must bridge cleanly without SeCreateGlobalPrivilege");
+        let reader = WindowsVirtualCameraReader::open_named(&name)
+            .expect("reader must open bridged Global\\ feed");
+        let frame = vec![0x99u8; 128 * 96 * 4];
+        producer.publish_bgra(128, 96, 30, 42, &frame).unwrap();
+        assert_eq!(reader.read_latest().unwrap(), (128, 96, 42, frame));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_virtual_camera_rejects_non_local_backing_paths() {
+        assert!(win_impl::check_local_backing_path(
+            "C:\\ProgramData\\DiscLibrary\\ProgramCamera\\disc_vcam_1.shm"
+        ));
+        assert!(win_impl::check_local_backing_path(
+            "\\\\?\\C:\\Users\\demo\\AppData\\Local\\Temp\\disc_vcam_1.shm"
+        ));
+        assert!(!win_impl::check_local_backing_path("\\\\attacker\\share\\feed.shm"));
+        assert!(!win_impl::check_local_backing_path("\\\\.\\pipe\\other"));
+        assert!(!win_impl::check_local_backing_path("relative\\feed.shm"));
+        assert!(!win_impl::check_local_backing_path("C:\\temp\\bad\npath.shm"));
     }
 }

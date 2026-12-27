@@ -178,11 +178,11 @@ mod win_com {
         d3: 0x4714,
         d4: [0xB7, 0x4B, 0xCB, 0x29, 0xD7, 0x2C, 0x35, 0xE5],
     };
-    const MF_MT_INTERLACE_MODE: ComGuid = ComGuid {
+    pub(super) const MF_MT_INTERLACE_MODE: ComGuid = ComGuid {
         d1: 0xE272_4BB8,
         d2: 0xE676,
         d3: 0x4806,
-        d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xA4, 0x4C, 0xCD],
+        d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xB4, 0x4C, 0xCD],
     };
     const MF_MT_FRAME_SIZE: ComGuid = ComGuid {
         d1: 0x1652_C33D,
@@ -495,7 +495,8 @@ mod win_com {
     /// Machine installation is an explicit installer operation only.
     pub fn register_camera_service(path: &Path) -> Result<(), String> {
         if !path.is_file() { return Err("Camera provider DLL not found".into()); }
-        register_clsid(HKEY_LOCAL_MACHINE, VCAM_PROVIDER_CLSID_STR, "Studio Program", path)
+        register_clsid(HKEY_LOCAL_MACHINE, VCAM_PROVIDER_CLSID_STR, "Studio Program", path)?;
+        crate::vcam_win::provision_machine_staging_dir()
     }
 
     pub fn unregister_camera_service() -> Result<(), String> {
@@ -1454,6 +1455,10 @@ mod win_com {
             refs: AtomicU32::new(1),
             mapping_name: if WindowsVirtualCameraReader::open_named(VCAM_SERVICE_MAPPING).is_ok() {
                 VCAM_SERVICE_MAPPING
+            } else if WindowsVirtualCameraReader::open_named(VCAM_DEFAULT_MAPPING).is_ok() {
+                VCAM_DEFAULT_MAPPING
+            } else if service_provider().is_some() {
+                VCAM_SERVICE_MAPPING
             } else {
                 VCAM_DEFAULT_MAPPING
             }.to_owned(),
@@ -1525,7 +1530,35 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn mf_mt_interlace_mode_guid_matches_windows_sdk() {
+        // Windows SDK mfapi.h:
+        // DEFINE_GUID(MF_MT_INTERLACE_MODE, 0xe2724bb8, 0xe676, 0x4806,
+        //             0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd);
+        assert_eq!(
+            win_com::MF_MT_INTERLACE_MODE,
+            ComGuid {
+                d1: 0xE272_4BB8,
+                d2: 0xE676,
+                d3: 0x4806,
+                d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xB4, 0x4C, 0xCD],
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn live_windows_vcam_com_media_source_delivers_nv12_samples_from_ipc_ring() {
+        verify_live_vcam_com_pipeline(&format!("Local\\DiscLibVcamComTest_{}", std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_vcam_com_media_source_delivers_nv12_samples_from_service_pipe() {
+        verify_live_vcam_com_pipeline(&format!("\\\\.\\pipe\\DiscLibVcamComSvc_{}", std::process::id()));
+    }
+
+    #[cfg(windows)]
+    fn verify_live_vcam_com_pipeline(map_name: &str) {
         use crate::vcam_win::WindowsVirtualCamera;
         use std::ffi::c_void;
         use std::ptr::{null, null_mut};
@@ -1537,9 +1570,8 @@ mod tests {
             fn MFGetSystemTime() -> i64;
         }
 
-        let map_name = format!("Local\\DiscLibVcamComTest_{}", std::process::id());
         let (w, h) = (64u32, 64u32);
-        let mut producer = WindowsVirtualCamera::open_named(&map_name, w, h).unwrap();
+        let mut producer = WindowsVirtualCamera::open_named(map_name, w, h).unwrap();
         // Publish solid bright cyan-white BGRA frame (B=255, G=255, R=255, A=255).
         let frame = vec![255u8; (w * h * 4) as usize];
         producer.publish_bgra(w, h, 30, 120, &frame).unwrap();
@@ -1557,7 +1589,7 @@ mod tests {
             f_rel(factory);
 
             // Drive full IMFMediaSource -> MENewStream -> IMFMediaStream -> RequestSample -> MEMediaSample!
-            let src = win_com::create_test_media_source(&map_name, w, h, 30)
+            let src = win_com::create_test_media_source(map_name, w, h, 30)
                 .expect("DiscVcamMediaSource creation must succeed");
             let stbl = *src.cast::<*const *mut c_void>();
             let get_event: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
@@ -1594,6 +1626,48 @@ mod tests {
             let mut pd: *mut c_void = null_mut();
             assert_eq!(create_pd(src, &mut pd), 0);
             assert!(!pd.is_null());
+
+            // Verify the negotiated stream media type sets MF_MT_INTERLACE_MODE using the
+            // exact Windows SDK GUID {E2724BB8-E676-4806-B4B2-A8D6EFB44CCD} to Progressive (2).
+            let pd_tbl_chk = *pd.cast::<*const *mut c_void>();
+            // IMFPresentationDescriptor::GetStreamDescriptorByIndex = slot 34
+            let get_sd: unsafe extern "system" fn(*mut c_void, u32, *mut i32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*pd_tbl_chk.add(34));
+            let mut selected = 0i32;
+            let mut sd: *mut c_void = null_mut();
+            assert_eq!(get_sd(pd, 0, &mut selected, &mut sd), 0);
+            assert_ne!(selected, 0);
+            let sd_tbl = *sd.cast::<*const *mut c_void>();
+            let get_handler: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*sd_tbl.add(34));
+            let mut handler: *mut c_void = null_mut();
+            assert_eq!(get_handler(sd, &mut handler), 0);
+            let h_tbl = *handler.cast::<*const *mut c_void>();
+            // IMFMediaTypeHandler::GetCurrentMediaType = slot 7
+            let get_mt: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*h_tbl.add(7));
+            let mut mt: *mut c_void = null_mut();
+            assert_eq!(get_mt(handler, &mut mt), 0);
+            let mt_tbl = *mt.cast::<*const *mut c_void>();
+            // IMFAttributes::GetUINT32 = slot 7
+            let get_u32: unsafe extern "system" fn(*mut c_void, *const ComGuid, *mut u32) -> i32 =
+                std::mem::transmute(*mt_tbl.add(7));
+            let sdk_interlace_guid = ComGuid {
+                d1: 0xE272_4BB8,
+                d2: 0xE676,
+                d3: 0x4806,
+                d4: [0xB4, 0xB2, 0xA8, 0xD6, 0xEF, 0xB4, 0x4C, 0xCD],
+            };
+            let mut interlace_mode = 0u32;
+            assert_eq!(get_u32(mt, &sdk_interlace_guid, &mut interlace_mode), 0);
+            assert_eq!(interlace_mode, 2, "expected MFVideoInterlace_Progressive (2)");
+            let rel_mt: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*mt_tbl.add(2));
+            let rel_h: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*h_tbl.add(2));
+            let rel_sd: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*sd_tbl.add(2));
+            rel_mt(mt);
+            rel_h(handler);
+            rel_sd(sd);
+
             assert_eq!(start(src, pd, null(), null()), 0);
 
             // First event on source queue must be MENewStream (205) carrying our IMFMediaStream!
