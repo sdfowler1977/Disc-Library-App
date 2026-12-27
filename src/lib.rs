@@ -136,6 +136,7 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod watch_folder_convert;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

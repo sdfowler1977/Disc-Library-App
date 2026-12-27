@@ -4950,6 +4950,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "watch_folder_auto_convert"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5820,6 +5821,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -6320,6 +6322,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
+        "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
