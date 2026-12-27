@@ -1,4 +1,4 @@
-//! Thin safe wrappers for Windows optical drive enumeration and MCI eject.
+//! Thin safe wrappers for optical drive enumeration and native OS tray eject.
 
 #[cfg(windows)]
 pub struct OpticalDriveInfo {
