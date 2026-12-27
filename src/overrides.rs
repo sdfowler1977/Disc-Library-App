@@ -1030,7 +1030,7 @@ fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
 
 /// The data directory that holds the unified settings file, resolved the way
 /// queue::home resolves it, so the folded cap.* rows sit beside the base rows.
-fn unified_data_dir() -> PathBuf {
+pub(crate) fn unified_data_dir() -> PathBuf {
     let mut seed = ExtraSettings::default();
     if env::var_os("DISC_LIBRARY_DATA").is_none() {
         if let Ok(text) = fs::read_to_string(default_data_dir().join("settings")) {
