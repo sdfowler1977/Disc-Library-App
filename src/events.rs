@@ -1,3 +1,20 @@
+/// Return the activated control, or move the focus ring without activating it.
+fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
+    match key {
+        9 => {
+            let len = app.hits.len().max(1);
+            app.focus = if shift {
+                app.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+            } else {
+                app.focus.wrapping_add(1) % len
+            };
+            None
+        }
+        13 | 32 if app.focus < app.hits.len() => Some(app.focus),
+        _ => None,
+    }
+}
+
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
@@ -291,16 +308,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                     if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                                 }
-                                9 => {
-                                    let len = a.hits.len().max(1);
-                                    a.focus = if shift {
-                                        a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                    } else {
-                                        a.focus.wrapping_add(1) % len
-                                    }
-                                }
-                                13 | 32 if a.focus < a.hits.len() => {
-                                    hit = Some(a.focus);
+                                9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
+                                    hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
                                 65 if ctrl => a.all = true,
                                 86 if ctrl => a.input(&clip(win, None)),
