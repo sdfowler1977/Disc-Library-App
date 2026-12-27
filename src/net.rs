@@ -376,6 +376,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "color_scopes"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
@@ -385,6 +386,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "premiere_ingest"
                 | "per_app_audio"
         ) {
             return;
@@ -949,8 +951,29 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
 
 fn operation_payload(name: &str, args: &V) -> R<V> {
     let object = args.as_object().ok_or("Expected an argument object")?;
+    if name == "premiere_ingest" {
+        if let Some(req) = object.get("request") {
+            if object.len() != 1 {
+                return Err("Use either request or direct operation arguments".into());
+            }
+            let inner = match req {
+                V::Object(_) => req.clone(),
+                V::String(text) => {
+                    check_no_duplicate_keys(text.as_bytes())?;
+                    serde_json::from_str::<serde_json::Map<String, V>>(text)
+                        .map(V::Object)
+                        .map_err(|e| format!("Invalid {name} request: {e}"))?
+                }
+                _ => return Err("Operation request must be a JSON object or JSON text".into()),
+            };
+            if inner.get("request").is_some() {
+                return Err("Nested request wrappers are not supported".into());
+            }
+            return Ok(inner);
+        }
+    }
     let Some(input) = object.get("input") else { return Ok(args.clone()) };
-    if matches!(name, "audio_track_splitter" | "audiobook_hub")
+    if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest")
         && input.as_str().is_some_and(|s| !s.trim_start().starts_with('{'))
     {
         return Ok(args.clone());
