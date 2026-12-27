@@ -625,7 +625,7 @@ pub fn build_whep_client_offer(
     let mut sdp = String::with_capacity(1280);
     sdp.push_str("v=0\r\n");
     sdp.push_str("o=- 0 0 IN IP4 127.0.0.1\r\n");
-    sdp.push_str("s=Disc Library WHEP Viewer\r\n");
+    sdp.push_str("s=-\r\n");
     sdp.push_str("t=0 0\r\n");
     sdp.push_str("a=group:BUNDLE 0 1\r\n");
     sdp.push_str(&format!("a=ice-ufrag:{local_ufrag}\r\n"));
@@ -673,7 +673,6 @@ pub fn build_whep_server_offer(
     host: &str,
 ) -> String {
     build_whep_client_offer(local_ufrag, local_pwd, fingerprint, udp_port, host)
-        .replace("s=Disc Library WHEP Viewer", "s=Disc Library WHEP Egress")
         .replace("a=recvonly", "a=sendonly")
 }
 
