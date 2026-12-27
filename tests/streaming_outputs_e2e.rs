@@ -675,6 +675,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     for setting in [
         "stream_health.rtt_step_down_ms=60000",
         "stream_health.jitter_step_down_ms=60000",
+        "stream_health.packet_loss_step_down_percent=100",
+        "stream_health.send_buffer_step_down_percent=100",
     ] {
         let out = command(&data)
             .args(["--settings-set", setting])
@@ -1486,6 +1488,26 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     assert_eq!(vc2["published"], json!(true));
     assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
     assert_eq!(vc2["frames_published"], json!(2));
+
+    // Avoid debug-build CPU encoding latency/jitter under parallel test load
+    // triggering mid-stream ABR SPS/avcC refreshes during this fixed-packet-count
+    // loopback check (ABR step-down is tested in stream_health_e2e).
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.rtt_step_down_ms", "value": 60000.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.jitter_step_down_ms", "value": 60000.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.packet_loss_step_down_percent", "value": 100.0}),
+    );
+    server.call(
+        "settings_set",
+        json!({"key": "stream_health.send_buffer_step_down_percent", "value": 100.0}),
+    );
 
     // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
     let direct_fanout = server.rpc(
