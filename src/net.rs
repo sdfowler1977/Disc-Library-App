@@ -256,6 +256,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "color_scopes"
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
