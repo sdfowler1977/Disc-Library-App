@@ -71,6 +71,7 @@ pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const VIDEO_VP8: u32 = 0x3038_5056; // 'VP80'
 pub const VIDEO_VP9: u32 = 0x3039_5056; // 'VP90'
 pub const VIDEO_AV1: u32 = 0x3130_5641; // 'AV01'
+pub const VIDEO_JPEG2000: u32 = 0x3270_6A6D; // 'mjp2'
 pub const AUDIO_MP2: u32 = 0x0000_0050;
 pub const AUDIO_MP3: u32 = 0x0000_0055;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
@@ -111,6 +112,7 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_VP8 => "vp8",
         VIDEO_VP9 => "vp9",
         VIDEO_AV1 => "av1",
+        VIDEO_JPEG2000 => "jpeg2000",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
