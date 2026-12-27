@@ -2202,4 +2202,208 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
     if cores > 1 {
         assert!(rpc_workers > 1 && rpc_workers <= cores);
     }
+
+    // 5. 16-bit PPM streaming chunk size is runtime-configurable via CLI, settings, and RPC/MCP,
+    //    and YOLO mode lifts the 256 KiB chunk cap and saturates ALL available CPU cores.
+    let payload16_bytes = pixels * 6; // 399,378 bytes (> 256 KiB)
+    let default_chunk_get = Command::new(binary())
+        .current_dir(&root)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-get", "preview_viewport.decode_chunk_bytes"])
+        .output()
+        .expect("settings-get decode_chunk_bytes");
+    assert!(default_chunk_get.status.success());
+    let default_chunk_json: Value = serde_json::from_slice(&default_chunk_get.stdout).expect("JSON");
+    assert_eq!(default_chunk_json["value"].as_i64(), Some(262_144));
+
+    // Configure 65,532 bytes via CLI settings and verify Standard 16-bit inspect honors it.
+    let set_small = Command::new(binary())
+        .current_dir(&root)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "preview_viewport.decode_chunk_bytes=65532"])
+        .output()
+        .expect("settings-set small chunk");
+    assert!(set_small.status.success());
+    let std16_small = run_inspect(&ppm16, "standard", 2_000_000);
+    assert!(
+        std16_small.status.success(),
+        "Standard 16-bit inspect with 65532-byte chunk failed: {}",
+        String::from_utf8_lossy(&std16_small.stderr)
+    );
+    let std16_small_json: Value = serde_json::from_slice(&std16_small.stdout).expect("JSON");
+    assert_eq!(
+        std16_small_json["settings"]["decode_chunk_bytes"].as_i64(),
+        Some(65_532)
+    );
+    assert_eq!(
+        std16_small_json["execution"]["decode_chunk_bytes"].as_u64(),
+        Some(65_532)
+    );
+
+    // Configure 524,288 bytes (> 256 KiB!) via CLI settings -> proves no artificial 256 KiB cap.
+    let set_large = Command::new(binary())
+        .current_dir(&root)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "preview_viewport.decode_chunk_bytes=524288"])
+        .output()
+        .expect("settings-set large chunk");
+    assert!(set_large.status.success());
+    let std16_large = run_inspect(&ppm16, "standard", 2_000_000);
+    assert!(std16_large.status.success());
+    let std16_large_json: Value = serde_json::from_slice(&std16_large.stdout).expect("JSON");
+    assert_eq!(
+        std16_large_json["execution"]["decode_chunk_bytes"].as_u64(),
+        Some(payload16_bytes)
+    );
+
+    // Per-request CLI override takes precedence over persisted setting.
+    let override_payload = json!({
+        "action": "inspect",
+        "source": ppm16,
+        "decode_chunk_bytes": 16_380
+    })
+    .to_string();
+    let std16_override = Command::new(binary())
+        .current_dir(&root)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
+        .args(["--memory-budget-mode", "standard", "--preview-viewport", &override_payload])
+        .output()
+        .expect("run inspect with override");
+    assert!(std16_override.status.success());
+    let std16_override_json: Value = serde_json::from_slice(&std16_override.stdout).expect("JSON");
+    assert_eq!(
+        std16_override_json["execution"]["decode_chunk_bytes"].as_u64(),
+        Some(16_380)
+    );
+
+    // YOLO mode lifts BOTH the configured ceiling (1024 B) AND the 256 KiB / 16 KiB chunk cap,
+    // reads the full 399,378-byte 16-bit payload in one pass, and executes across ALL CPU cores!
+    let yolo16_out = Command::new(binary())
+        .current_dir(&root)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024")
+        .args(["--memory-budget-mode", "yolo", "--preview-viewport", &override_payload])
+        .output()
+        .expect("run 16-bit YOLO inspect");
+    assert!(
+        yolo16_out.status.success(),
+        "YOLO 16-bit inspect must succeed uncapped: {}",
+        String::from_utf8_lossy(&yolo16_out.stderr)
+    );
+    let yolo16_json: Value = serde_json::from_slice(&yolo16_out.stdout).expect("JSON");
+    assert_eq!(yolo16_json["execution"]["memory_mode"], "yolo");
+    assert_eq!(
+        yolo16_json["execution"]["decode_chunk_bytes"].as_u64(),
+        Some(payload16_bytes),
+        "YOLO must lift software chunk cap and decode full 16-bit payload ({payload16_bytes} B)"
+    );
+    assert_eq!(
+        yolo16_json["execution"]["workers"].as_u64(),
+        Some(cores as u64),
+        "YOLO 16-bit PPM inspect must saturate all {cores} logical CPU cores, got {}",
+        yolo16_json["execution"]
+    );
+    assert_eq!(
+        yolo_json["execution"]["workers"].as_u64(),
+        Some(cores as u64),
+        "YOLO 8-bit PPM inspect must saturate all {cores} logical CPU cores, got {}",
+        yolo_json["execution"]
+    );
+
+    // RPC/MCP exposes and honors decode_chunk_bytes via settings and direct request fields.
+    let rpc_chunk_res = server.structured(
+        "preview_viewport",
+        json!({"input": {"action": "inspect", "source": ppm16, "decode_chunk_bytes": 32_766}}),
+    );
+    assert_eq!(
+        rpc_chunk_res["execution"]["decode_chunk_bytes"].as_u64(),
+        Some(32_766)
+    );
+}
+
+#[test]
+fn concurrent_preview_inspect_enforces_shared_memory_budget_across_threads() {
+    use disc_library::memory_budget::{apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode};
+    use std::sync::{Arc, Barrier};
+
+    struct BudgetRestore(BudgetConfig);
+    impl Drop for BudgetRestore {
+        fn drop(&mut self) {
+            let _ = apply_shared_config(self.0);
+        }
+    }
+    let _restore = BudgetRestore(shared_config());
+
+    let root = workspace("concurrent-inspect-budget");
+    // 512 x 512 8-bit PPM -> FrameData retained = 2,883,584 bytes (~2.75 MiB).
+    let w = 512u32;
+    let h = 512u32;
+    let frame_bytes = (w as usize) * (h as usize) * 11;
+    let ppm_path = root.join("concurrent_inspect.ppm");
+    ppm(&ppm_path, w, h, [32, 160, 224]);
+
+    // Standard ceiling allows 1 live inspect frame (2.75 MiB), NOT 2 simultaneously (5.5 MiB).
+    let ceiling = (frame_bytes + frame_bytes / 3) as u64;
+    let _ = apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(ceiling),
+        reserve: None,
+    });
+
+    let threads = 4usize;
+    let launch = Arc::new(Barrier::new(threads));
+    let hold = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let req = json!({"action": "inspect", "source": ppm_path});
+        let b_launch = Arc::clone(&launch);
+        let b_hold = Arc::clone(&hold);
+        handles.push(std::thread::spawn(move || {
+            b_launch.wait();
+            let result = disc_library::preview_viewport::operation_with_views(&req);
+            // Keep the returned PreviewOperationOutput (and its live FrameData RAII lease)
+            // alive across the barrier so all concurrent operations overlap.
+            b_hold.wait();
+            let summary = match &result {
+                Ok(out) => Ok(out.receipt["execution"]["resident_bytes"].as_u64().unwrap_or(0)),
+                Err(err) => Err(err.clone()),
+            };
+            drop(result);
+            summary
+        }));
+    }
+
+    let mut succeeded = 0usize;
+    let mut refused = 0usize;
+    for handle in handles {
+        match handle.join().expect("thread finished") {
+            Ok(bytes) => {
+                assert_eq!(bytes, frame_bytes as u64);
+                succeeded += 1;
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("memory budget"),
+                    "concurrent refusal must cite memory budget, got: {err}"
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(
+        succeeded, 1,
+        "only one concurrent inspect may hold {frame_bytes} bytes inside {ceiling}-byte ceiling"
+    );
+    assert_eq!(refused, threads - 1);
+
+    // After all concurrent outputs drop, headroom is released and a new inspect succeeds.
+    let recovery = disc_library::preview_viewport::operation_with_views(
+        &json!({"action": "inspect", "source": ppm_path}),
+    )
+    .expect("inspect must succeed once prior RAII reservations drop");
+    assert_eq!(
+        recovery.receipt["execution"]["resident_bytes"].as_u64(),
+        Some(frame_bytes as u64)
+    );
 }

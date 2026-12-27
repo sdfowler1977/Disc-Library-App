@@ -30,7 +30,29 @@ const PREVIEW_CHECKERBOARD_DARK16: u16 = 64 * 257;
 const PREVIEW_CHECKERBOARD_LIGHT16: u16 = 128 * 257;
 const PREVIEW_BACKDROP_XRGB: u32 = 0x03070c;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Default streaming I/O chunk size in bytes for 16-bit PPM decoding in
+/// Standard and Performance modes (`256 KiB`). Runtime-configurable via
+/// `preview_viewport.decode_chunk_bytes` (0 = automatic headroom sizing);
+/// YOLO mode lifts this software chunk cap.
+pub const DEFAULT_PREVIEW_DECODE_CHUNK_BYTES: usize = 256 * 1024;
+
+static PREVIEW_DECODE_CHUNK_BYTES: AtomicUsize =
+    AtomicUsize::new(DEFAULT_PREVIEW_DECODE_CHUNK_BYTES);
+
+/// Active process-wide default streaming decode chunk size in bytes
+/// (`0` means automatic headroom-bounded sizing).
+pub fn preview_decode_chunk_bytes() -> usize {
+    PREVIEW_DECODE_CHUNK_BYTES.load(Ordering::Acquire)
+}
+
+/// Update the process-wide default streaming decode chunk size in bytes.
+pub fn set_preview_decode_chunk_bytes(bytes: usize) {
+    PREVIEW_DECODE_CHUNK_BYTES.store(bytes, Ordering::Release);
+}
 
 /// Color space, transfer curve, range, and HDR peak metadata preserved across preview stages.
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +320,8 @@ pub struct DecodeTelemetry {
     pub workers: usize,
     /// Peak simultaneously live heap buffer bytes observed during decode or construction.
     pub peak_bytes: usize,
+    /// Actual streaming I/O chunk size in bytes when chunked streaming decode was used.
+    pub chunk_bytes: Option<usize>,
 }
 
 impl Default for DecodeTelemetry {
@@ -305,13 +329,14 @@ impl Default for DecodeTelemetry {
         Self {
             workers: 1,
             peak_bytes: 0,
+            chunk_bytes: None,
         }
     }
 }
 
 /// One picture held at full 16-bit RGBA precision alongside an 8-bit RGB view
 /// and its native format, colour, and timing metadata.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FrameData {
     /// The picture width in pixels.
     pub width: u32,
@@ -331,6 +356,32 @@ pub struct FrameData {
     pub media: MediaMetadata,
     /// Measured CPU workers and peak memory recorded while decoding or building this frame.
     pub decode: DecodeTelemetry,
+    /// RAII reservation held against the process-wide R16 memory ledger for the
+    /// lifetime of this frame's retained pixel buffers.
+    memory_lease: Option<crate::memory_budget::HostMemoryLease>,
+}
+
+impl Clone for FrameData {
+    fn clone(&self) -> Self {
+        let bytes = self.retained_bytes() as u64;
+        let memory_lease = if self.memory_lease.is_some() && bytes > 0 {
+            Some(crate::memory_budget::record_host_memory(bytes))
+        } else {
+            None
+        };
+        Self {
+            width: self.width,
+            height: self.height,
+            rgb: self.rgb.clone(),
+            rgba16: self.rgba16.clone(),
+            bit_depth: self.bit_depth,
+            has_alpha: self.has_alpha,
+            color: self.color.clone(),
+            media: self.media.clone(),
+            decode: self.decode,
+            memory_lease,
+        }
+    }
 }
 
 impl FrameData {
@@ -342,6 +393,16 @@ impl FrameData {
             .saturating_add(self.rgb.len())
     }
 
+    /// Bytes retained by this frame that are NOT already reserved in the shared
+    /// R16 ledger (`0` whenever this frame owns a live RAII memory lease).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        if self.memory_lease.is_some() {
+            0
+        } else {
+            self.retained_bytes()
+        }
+    }
+
     /// Peak simultaneously live bytes recorded while decoding or building this frame
     /// (always at least [`Self::retained_bytes`]).
     pub fn peak_resident_bytes(&self) -> usize {
@@ -351,6 +412,11 @@ impl FrameData {
     /// Actual distinct CPU worker count recorded while decoding or building this frame.
     pub fn decode_workers(&self) -> usize {
         self.decode.workers.max(1)
+    }
+
+    /// Actual streaming I/O chunk size in bytes used during decode, when applicable.
+    pub fn decode_chunk_bytes(&self) -> Option<usize> {
+        self.decode.chunk_bytes
     }
 
     /// Construct a [`FrameData`] from authoritative 16-bit RGBA samples, deriving
@@ -378,8 +444,8 @@ impl FrameData {
     }
 
     /// Construct a [`FrameData`] from authoritative 16-bit RGBA samples while
-    /// accounting for `resident_bytes` already live in memory alongside `rgba16`
-    /// and the newly allocated 8-bit `rgb` display buffer.
+    /// reserving the combined retained buffers (`rgba16` + `rgb`) against the
+    /// process-wide R16 memory ledger.
     #[allow(clippy::too_many_arguments)]
     pub fn from_rgba16_within_budget(
         width: u32,
@@ -401,11 +467,16 @@ impl FrameData {
             .len()
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or("Picture buffer overflow")?;
-        let live_before_rgb = resident_bytes
-            .checked_add(rgba16_bytes)
+        let rgb_len = pixels.checked_mul(3).ok_or("Picture buffer overflow")?;
+        let total_frame_bytes = rgba16_bytes
+            .checked_add(rgb_len)
             .ok_or("Picture buffer overflow")?;
-        let (rgb, workers) = rgba16_to_rgb8_within_budget(&rgba16, live_before_rgb)?;
-        let peak_bytes = rgba16_bytes.saturating_add(rgb.len());
+        let lease = reserve_preview_memory(total_frame_bytes, resident_bytes)?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(rgb_len)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgb.resize(rgb_len, 0);
+        let workers = rgba16_to_rgb8_into(&rgba16, &mut rgb);
         Ok(Self {
             width,
             height,
@@ -417,13 +488,65 @@ impl FrameData {
             media,
             decode: DecodeTelemetry {
                 workers,
-                peak_bytes,
+                peak_bytes: total_frame_bytes,
+                chunk_bytes: None,
             },
+            memory_lease: Some(lease),
+        })
+    }
+
+    /// Construct a [`FrameData`] from an already-leased 16-bit RGBA buffer by
+    /// atomically expanding its live reservation to cover the 8-bit RGB view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_leased_rgba16(
+        width: u32,
+        height: u32,
+        rgba16: LeasedU16,
+        bit_depth: u8,
+        has_alpha: bool,
+        color: ColorMetadata,
+        media: MediaMetadata,
+        unreserved_resident: usize,
+    ) -> Result<Self, String> {
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.data.len() != pixels.checked_mul(4).ok_or("Picture buffer overflow")? {
+            return Err("RGBA16 sample count does not match picture dimensions".into());
+        }
+        let rgb_len = pixels.checked_mul(3).ok_or("Picture buffer overflow")?;
+        let (rgba16_vec, mut lease) = rgba16.into_parts();
+        lease.expand(rgb_len as u64, unreserved_resident as u64)?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(rgb_len)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgb.resize(rgb_len, 0);
+        let workers = rgba16_to_rgb8_into(&rgba16_vec, &mut rgb);
+        let retained = rgba16_vec
+            .len()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(rgb.len());
+        Ok(Self {
+            width,
+            height,
+            rgb,
+            rgba16: rgba16_vec,
+            bit_depth,
+            has_alpha,
+            color,
+            media,
+            decode: DecodeTelemetry {
+                workers,
+                peak_bytes: retained,
+                chunk_bytes: None,
+            },
+            memory_lease: Some(lease),
         })
     }
 
     /// Construct a [`FrameData`] directly from already-validated `rgba16` and `rgb`
-    /// buffers produced together without allocating a second RGB copy.
+    /// buffers produced together without allocating a second RGB copy, reserving
+    /// their bytes against the process-wide R16 memory ledger.
     #[allow(clippy::too_many_arguments)]
     pub fn from_rgba16_and_rgb(
         width: u32,
@@ -435,6 +558,31 @@ impl FrameData {
         color: ColorMetadata,
         media: MediaMetadata,
         decode: DecodeTelemetry,
+    ) -> Result<Self, String> {
+        let retained = rgba16
+            .len()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(rgb.len());
+        let lease = reserve_preview_memory(retained, 0)?;
+        Self::from_rgba16_and_rgb_leased(
+            width, height, rgba16, rgb, bit_depth, has_alpha, color, media, decode, lease,
+        )
+    }
+
+    /// Construct a [`FrameData`] directly from already-validated `rgba16` and `rgb`
+    /// buffers while transferring ownership of their existing [`HostMemoryLease`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_rgba16_and_rgb_leased(
+        width: u32,
+        height: u32,
+        rgba16: Vec<u16>,
+        rgb: Vec<u8>,
+        bit_depth: u8,
+        has_alpha: bool,
+        color: ColorMetadata,
+        media: MediaMetadata,
+        decode: DecodeTelemetry,
+        memory_lease: crate::memory_budget::HostMemoryLease,
     ) -> Result<Self, String> {
         let pixels = (width as usize)
             .checked_mul(height as usize)
@@ -461,7 +609,9 @@ impl FrameData {
             decode: DecodeTelemetry {
                 workers: decode.workers.max(1),
                 peak_bytes: decode.peak_bytes.max(retained),
+                chunk_bytes: decode.chunk_bytes,
             },
+            memory_lease: Some(memory_lease),
         })
     }
 
@@ -510,9 +660,9 @@ impl FrameData {
             0
         };
         let live = resident_bytes
-            .checked_add(self.retained_bytes())
+            .checked_add(self.unreserved_resident_bytes())
             .ok_or("Picture buffer overflow")?;
-        check_preview_allocation(
+        let _xrgb_lease = reserve_preview_memory(
             out_bytes
                 .checked_add(scratch_bytes)
                 .ok_or("Picture buffer overflow")?,
@@ -633,8 +783,11 @@ impl FrameData {
     }
 
     /// Lift into a 16-bit planar [`crate::color_scopes::Frame`] without narrowing,
-    /// enforcing the active R16 memory budget across this frame and the planar copy.
-    pub fn to_scopes_frame(&self) -> Result<crate::color_scopes::Frame, String> {
+    /// holding an RAII R16 reservation for the planar buffers until the returned
+    /// lease is dropped.
+    pub fn to_scopes_frame_leased(
+        &self,
+    ) -> Result<(crate::color_scopes::Frame, crate::memory_budget::HostMemoryLease), String> {
         let count = (self.width as usize)
             .checked_mul(self.height as usize)
             .ok_or("Picture dimensions overflow")?;
@@ -643,7 +796,7 @@ impl FrameData {
             .checked_mul(planes)
             .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
             .ok_or("Scopes buffer overflow")?;
-        check_preview_allocation(scope_bytes, self.retained_bytes())?;
+        let scope_lease = reserve_preview_memory(scope_bytes, self.unreserved_resident_bytes())?;
         let mut red = Vec::new();
         let mut green = Vec::new();
         let mut blue = Vec::new();
@@ -693,18 +846,27 @@ impl FrameData {
             "bt709" => Some(1),
             _ => None,
         };
-        Ok(crate::color_scopes::Frame {
-            width: self.width as usize,
-            height: self.height as usize,
-            red,
-            green,
-            blue,
-            depth: self.bit_depth.max(8),
-            alpha,
-            primaries,
-            transfer,
-            matrix,
-        })
+        Ok((
+            crate::color_scopes::Frame {
+                width: self.width as usize,
+                height: self.height as usize,
+                red,
+                green,
+                blue,
+                depth: self.bit_depth.max(8),
+                alpha,
+                primaries,
+                transfer,
+                matrix,
+            },
+            scope_lease,
+        ))
+    }
+
+    /// Lift into a 16-bit planar [`crate::color_scopes::Frame`] without narrowing,
+    /// enforcing the active R16 memory budget across this frame and the planar copy.
+    pub fn to_scopes_frame(&self) -> Result<crate::color_scopes::Frame, String> {
+        self.to_scopes_frame_leased().map(|(frame, _lease)| frame)
     }
 }
 
@@ -968,6 +1130,116 @@ pub fn active_preview_headroom(resident_bytes: usize) -> Result<Option<u64>, Str
     Ok(Some(budget.headroom_system - res))
 }
 
+/// Atomically verify and reserve `bytes` in the process-wide shared R16 memory
+/// ledger, accounting for `unreserved_resident` caller-held bytes plus every
+/// concurrent live reservation. The reservation is released automatically when
+/// the returned [`crate::memory_budget::HostMemoryLease`] is dropped.
+pub fn reserve_preview_memory(
+    bytes: usize,
+    unreserved_resident: usize,
+) -> Result<crate::memory_budget::HostMemoryLease, String> {
+    crate::memory_budget::reserve_host_memory(bytes as u64, unreserved_resident as u64)
+}
+
+/// Owned byte buffer paired with its live RAII R16 memory reservation.
+#[derive(Debug)]
+pub struct LeasedBytes {
+    pub data: Vec<u8>,
+    lease: crate::memory_budget::HostMemoryLease,
+}
+
+impl LeasedBytes {
+    pub fn into_parts(self) -> (Vec<u8>, crate::memory_budget::HostMemoryLease) {
+        (self.data, self.lease)
+    }
+}
+
+impl Deref for LeasedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DerefMut for LeasedBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+/// Owned `u16` buffer paired with its live RAII R16 memory reservation.
+#[derive(Debug)]
+pub struct LeasedU16 {
+    pub data: Vec<u16>,
+    lease: crate::memory_budget::HostMemoryLease,
+}
+
+impl LeasedU16 {
+    pub fn into_parts(self) -> (Vec<u16>, crate::memory_budget::HostMemoryLease) {
+        (self.data, self.lease)
+    }
+}
+
+impl Deref for LeasedU16 {
+    type Target = [u16];
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DerefMut for LeasedU16 {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+/// Reserve `len` bytes in the shared R16 ledger and allocate a zeroed byte buffer
+/// backed by an RAII lease.
+pub fn reserve_byte_buffer(
+    len: usize,
+    unreserved_resident: usize,
+) -> Result<LeasedBytes, String> {
+    let lease = reserve_preview_memory(len, unreserved_resident)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    data.resize(len, 0);
+    Ok(LeasedBytes { data, lease })
+}
+
+/// Reserve `samples * 2` bytes in the shared R16 ledger and allocate a zeroed
+/// `u16` buffer backed by an RAII lease.
+pub fn reserve_u16_buffer(
+    samples: usize,
+    unreserved_resident: usize,
+) -> Result<LeasedU16, String> {
+    let byte_len = samples
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or("Picture size overflow")?;
+    let lease = reserve_preview_memory(byte_len, unreserved_resident)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(samples)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    data.resize(samples, 0);
+    Ok(LeasedU16 { data, lease })
+}
+
+/// Read an entire file into a [`LeasedBytes`] buffer backed by an RAII R16
+/// reservation so concurrent previews cannot exceed the configured ceiling.
+pub fn reserve_file_within_budget(
+    path: &Path,
+    unreserved_resident: usize,
+) -> Result<LeasedBytes, String> {
+    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    let len = usize::try_from(meta.len())
+        .map_err(|_| format!("{}: file is too large for memory", path.display()))?;
+    let mut bytes = reserve_byte_buffer(len, unreserved_resident)?;
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    Ok(bytes)
+}
+
 /// Check that `bytes` plus `resident` fits inside the active R16 headroom without allocating.
 pub fn check_preview_allocation(bytes: usize, resident: usize) -> Result<(), String> {
     let needed = (bytes as u64)
@@ -1059,6 +1331,18 @@ pub fn read_source_frame(
     selector: &FrameSelector,
     resident_bytes: usize,
 ) -> Result<FrameData, String> {
+    read_source_frame_with_chunk(path, selector, resident_bytes, None)
+}
+
+/// Read any supported preview source frame with an optional per-request
+/// streaming decode I/O chunk size override in bytes (`0` = automatic headroom
+/// sizing; YOLO mode lifts software chunk caps).
+pub fn read_source_frame_with_chunk(
+    path: &Path,
+    selector: &FrameSelector,
+    resident_bytes: usize,
+    decode_chunk_bytes: Option<usize>,
+) -> Result<FrameData, String> {
     let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut file = std::fs::File::open(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
@@ -1077,7 +1361,7 @@ pub fn read_source_frame(
         return read_pam(path, resident_bytes);
     }
     if head_len >= 2 && &magic[..2] == b"P6" {
-        return read_ppm(path, resident_bytes);
+        return read_ppm(path, resident_bytes, decode_chunk_bytes);
     }
     if head_len >= 2
         && matches!(
@@ -1085,10 +1369,9 @@ pub fn read_source_frame(
             b"P1" | b"P2" | b"P3" | b"P4" | b"P5" | b"PF" | b"Pf"
         )
     {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1100,10 +1383,9 @@ pub fn read_source_frame(
         return read_bmp(path, resident_bytes);
     }
     if head_len >= 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_jpeg_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_jpeg_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1115,10 +1397,9 @@ pub fn read_source_frame(
         && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
             || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
     {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_tiff_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_tiff_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1127,10 +1408,9 @@ pub fn read_source_frame(
         return Ok(frame);
     }
     if head_len >= 4 && &magic[0..4] == b"qoif" {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_qoi_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_qoi_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1139,10 +1419,9 @@ pub fn read_source_frame(
         return Ok(frame);
     }
     if head_len >= 6 && (&magic[0..6] == b"GIF87a" || &magic[0..6] == b"GIF89a") {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_gif_bytes(&bytes, selector, res)?;
+        let mut frame = crate::preview_stills::decode_gif_bytes(&bytes, selector, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1151,10 +1430,9 @@ pub fn read_source_frame(
         return Ok(frame);
     }
     if head_len >= 4 && (&magic[0..4] == b"SDPX" || &magic[0..4] == b"XPDS") {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_dpx_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_dpx_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1163,10 +1441,9 @@ pub fn read_source_frame(
         return Ok(frame);
     }
     if head_len >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_webp_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_webp_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -1193,10 +1470,9 @@ pub fn read_source_frame(
     }
     // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
     if head_len >= 8 && &magic[4..8] == b"icpf" {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, res)?;
+        let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, resident_bytes)?;
         let peak_with_file = dec.rgba16.len().saturating_mul(2).saturating_add(file_len);
         drop(bytes);
         let mut frame = mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0, resident_bytes)?;
@@ -1204,10 +1480,9 @@ pub fn read_source_frame(
         return Ok(frame);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&bytes, res)?;
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&bytes, resident_bytes)?;
         let peak_with_file = dec.rgba16.len().saturating_mul(2).saturating_add(file_len);
         drop(bytes);
         let mut frame = mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0, resident_bytes)?;
@@ -1228,10 +1503,9 @@ pub fn read_source_frame(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
     {
-        let bytes = read_file_within_budget(path, resident_bytes)?;
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let res = resident_bytes.saturating_add(file_len);
-        let mut frame = crate::preview_stills::decode_tga_bytes(&bytes, res)?;
+        let mut frame = crate::preview_stills::decode_tga_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -2976,8 +3250,11 @@ fn scale_maxval_to_u16(value: u32, maxval: u32) -> u16 {
     }
 }
 
-fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
-    const PPM_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+fn read_ppm(
+    path: &Path,
+    resident: usize,
+    decode_chunk_override: Option<usize>,
+) -> Result<FrameData, String> {
     let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut file = std::fs::File::open(path).map_err(io_error)?;
     let file_len = file.metadata().map_err(io_error)?.len();
@@ -3057,13 +3334,24 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
         .checked_add(rgb_bytes)
         .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
 
-    let (rgba16, rgb, workers, peak_bytes) = if bytes_per_sample == 1 {
+    // Atomically reserve the retained pixel buffers (`rgba16` + `rgb`) against
+    // the shared process-wide R16 memory ledger BEFORE allocating so concurrent
+    // previews cannot race past the active memory ceiling.
+    let frame_lease = reserve_preview_memory(frame_bytes, resident)?;
+
+    let (rgba16, rgb, workers, peak_bytes, used_chunk_bytes) = if bytes_per_sample == 1 {
         // Stream 8-bit payload directly into the retained RGB display buffer so
         // no separate full-file copy is ever live alongside `rgb` + `rgba16`.
-        check_preview_allocation(frame_bytes, resident)?;
-        let mut rgb = checked_byte_buffer(rgb_bytes, resident)?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(rgb_bytes)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgb.resize(rgb_bytes, 0);
         file.read_exact(&mut rgb).map_err(io_error)?;
-        let mut rgba16 = checked_u16_buffer(rgba16_samples, resident.saturating_add(rgb.len()))?;
+        let mut rgba16 = Vec::new();
+        rgba16
+            .try_reserve_exact(rgba16_samples)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgba16.resize(rgba16_samples, 0);
         let workers = if maxval == 255 {
             let rgb_ref = &rgb;
             parallel_chunks_1(&mut rgba16, 4, |start_px, dst_band| {
@@ -3092,29 +3380,63 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
                 }
             })
         };
-        (rgba16, rgb, workers, frame_bytes)
+        (rgba16, rgb, workers, frame_bytes, None)
     } else {
-        // Stream 16-bit payload in bounded chunks accounted against R16 headroom
-        // alongside both retained buffers (`rgba16` + `rgb`).
-        let chunk_pixels = match active_preview_headroom(resident.saturating_add(frame_bytes))? {
-            None => pixels.min(PPM_STREAM_CHUNK_BYTES / 6).max(1),
-            Some(rem) => {
-                if rem < 6 {
-                    check_preview_allocation(frame_bytes.saturating_add(6), resident)?;
+        // Stream 16-bit payload with runtime-configurable chunk sizing in
+        // Standard/Performance (atomically reserved against remaining R16
+        // headroom alongside `frame_lease`) and uncapped chunking in YOLO mode
+        // (reading the full payload in one pass when OS memory allows, with
+        // truthful allocation-failure recovery if physical RAM is tight).
+        let is_yolo = crate::memory_budget::shared_mode().is_yolo();
+        let (chunk_lease, mut chunk_buf) = if is_yolo {
+            let mut desired = payload_len.max(6);
+            let mut buf = Vec::new();
+            loop {
+                let aligned = (desired / 6).max(1).saturating_mul(6);
+                if buf.try_reserve_exact(aligned).is_ok() {
+                    buf.resize(aligned, 0);
+                    let lease = crate::memory_budget::record_host_memory(aligned as u64);
+                    break (lease, buf);
                 }
-                let max_bytes = usize::try_from(rem)
-                    .unwrap_or(usize::MAX)
-                    .min(payload_len)
-                    .min(PPM_STREAM_CHUNK_BYTES);
-                (max_bytes / 6).max(1)
+                if aligned <= 6 {
+                    return Err("Cannot allocate preview: out of memory".into());
+                }
+                desired = (aligned / 2).max(6);
             }
+        } else {
+            let configured = decode_chunk_override.unwrap_or_else(preview_decode_chunk_bytes);
+            let preferred = if configured == 0 {
+                payload_len
+            } else {
+                payload_len.min(configured)
+            };
+            let (lease, granted) = crate::memory_budget::reserve_host_chunk(
+                preferred as u64,
+                6,
+                6,
+                resident as u64,
+            )?;
+            let granted_len = usize::try_from(granted)
+                .map_err(|_| format!("{}: chunk size overflow", path.display()))?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(granted_len)
+                .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+            buf.resize(granted_len, 0);
+            (lease, buf)
         };
-        let chunk_bytes = chunk_pixels.saturating_mul(6);
-        check_preview_allocation(frame_bytes.saturating_add(chunk_bytes), resident)?;
-        let mut rgba16 = checked_u16_buffer(rgba16_samples, resident)?;
-        let mut rgb = checked_byte_buffer(rgb_bytes, resident.saturating_add(rgba16_bytes))?;
-        let mut chunk_buf =
-            checked_byte_buffer(chunk_bytes, resident.saturating_add(frame_bytes))?;
+        let chunk_bytes = chunk_buf.len();
+        let chunk_pixels = (chunk_bytes / 6).max(1);
+
+        let mut rgba16 = Vec::new();
+        rgba16
+            .try_reserve_exact(rgba16_samples)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgba16.resize(rgba16_samples, 0);
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(rgb_bytes)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgb.resize(rgb_bytes, 0);
+
         let mut max_workers = 1usize;
         let mut offset = 0usize;
         while offset < pixels {
@@ -3157,9 +3479,10 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
             max_workers = max_workers.max(chunk_workers);
             offset += take;
         }
-        let peak_bytes = frame_bytes.saturating_add(chunk_buf.len());
+        let peak_bytes = frame_bytes.saturating_add(chunk_bytes);
         drop(chunk_buf);
-        (rgba16, rgb, max_workers, peak_bytes)
+        drop(chunk_lease);
+        (rgba16, rgb, max_workers, peak_bytes, Some(chunk_bytes))
     };
     drop(file);
 
@@ -3172,7 +3495,7 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16_and_rgb(
+    FrameData::from_rgba16_and_rgb_leased(
         width,
         height,
         rgba16,
@@ -3184,23 +3507,15 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
         DecodeTelemetry {
             workers,
             peak_bytes,
+            chunk_bytes: used_chunk_bytes,
         },
+        frame_lease,
     )
 }
 
 /// Read binary P7 PAM (8-bit or 16-bit RGB, RGBA, Grayscale, Grayscale+Alpha).
 fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
-    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    let bytes = {
-        let mut buf = checked_byte_buffer(
-            usize::try_from(metadata.len()).map_err(|_| "Picture file is too large")?,
-            resident,
-        )?;
-        file.read_exact(&mut buf).map_err(io_error)?;
-        buf
-    };
+    let bytes = reserve_file_within_budget(path, resident)?;
     let mut pos = 0usize;
     let mut read_line = || -> Option<&str> {
         if pos >= bytes.len() {
@@ -3265,8 +3580,7 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         .filter(|s| s.len() == expected)
         .ok_or_else(|| format!("{}: PAM pixel count mismatch", path.display()))?;
 
-    let live_with_file = resident.saturating_add(bytes.len());
-    let mut rgba16 = checked_u16_buffer(pixels * 4, live_with_file)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = matches!(depth, 2 | 4) || tupltype.contains("ALPHA");
     let read_sample = |slice: &[u8], idx: usize| -> u16 {
         let v = if bps == 1 {
@@ -3334,7 +3648,7 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    let mut frame = FrameData::from_rgba16_within_budget(
+    let mut frame = FrameData::from_leased_rgba16(
         width,
         height,
         rgba16,
@@ -3351,12 +3665,7 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
 
 /// Read uncompressed 24-bit BGR or 32-bit BGRA BMP into 16-bit RGBA.
 fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
-    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
-    let len = usize::try_from(file.metadata().map_err(io_error)?.len())
-        .map_err(|_| "BMP file is too large")?;
-    let mut data = checked_byte_buffer(len, resident)?;
-    file.read_exact(&mut data).map_err(io_error)?;
+    let data = reserve_file_within_budget(path, resident)?;
     if data.len() < 54 || &data[0..2] != b"BM" {
         return Err(format!("{}: invalid BMP header", path.display()));
     }
@@ -3390,11 +3699,11 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("BMP dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident.saturating_add(data.len()))?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = bpp == 32;
     let w = width as usize;
     let h = height as usize;
-    let data_ref = &data;
+    let data_ref: &[u8] = &data;
     let conv_workers = parallel_chunks_1(&mut rgba16, w * 4, |start_row, band| {
         let rows = band.len() / (w * 4);
         for r in 0..rows {
@@ -3430,7 +3739,7 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    let mut frame = FrameData::from_rgba16_within_budget(
+    let mut frame = FrameData::from_leased_rgba16(
         width,
         height,
         rgba16,
@@ -3798,12 +4107,7 @@ fn png_defilter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> Result<(
 /// Read an 8-bit or 16-bit PNG (RGB, RGBA, Gray, Gray+Alpha, Indexed+tRNS, Adam7)
 /// preserving native 16-bit samples, real alpha, and `cICP`/`sRGB`/`gAMA`/`mDCv`/`cLLi` metadata.
 fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
-    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
-    let len = usize::try_from(file.metadata().map_err(io_error)?.len())
-        .map_err(|_| "PNG file is too large")?;
-    let mut data = checked_byte_buffer(len, resident)?;
-    file.read_exact(&mut data).map_err(io_error)?;
+    let data = reserve_file_within_budget(path, resident)?;
     if data.len() < 8 || data[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err(format!("{}: invalid PNG signature", path.display()));
     }
@@ -3941,6 +4245,7 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     }
 
     let file_len = data.len();
+    let compressed_lease = reserve_preview_memory(compressed.len(), resident)?;
     drop(data);
     let mut peak_bytes = file_len.saturating_add(compressed.len());
 
@@ -3970,14 +4275,16 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("PNG dimensions overflow")?;
-    let max_inflate = match active_preview_headroom(resident.saturating_add(compressed.len()))? {
+    let max_inflate = match active_preview_headroom(resident)? {
         None => usize::MAX,
         Some(rem) => usize::try_from(rem).unwrap_or(usize::MAX),
     };
     let raw = inflate_zlib(&compressed, max_inflate)?;
+    let raw_lease = reserve_preview_memory(raw.len(), resident)?;
     peak_bytes = peak_bytes.max(compressed.len().saturating_add(raw.len()));
     drop(compressed);
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident.saturating_add(raw.len()))?;
+    drop(compressed_lease);
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     peak_bytes = peak_bytes.max(
         raw.len()
             .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>())),
@@ -4130,6 +4437,7 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     }
 
     drop(raw);
+    drop(raw_lease);
     let bit_depth = if depth == 16 { 16 } else { 8 };
     let media = MediaMetadata {
         kind: "image".to_owned(),
@@ -4146,7 +4454,7 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    let mut frame = FrameData::from_rgba16_within_budget(
+    let mut frame = FrameData::from_leased_rgba16(
         width,
         height,
         rgba16,
@@ -4908,6 +5216,10 @@ mod tests {
             .expect("8-bit streaming PPM fits in exact RGBA16+RGB ceiling");
         assert_eq!(f8.retained_bytes(), frame_bytes);
         assert_eq!(f8.peak_resident_bytes(), frame_bytes);
+        assert!(
+            crate::memory_budget::shared_reserved_host_bytes() >= frame_bytes as u64,
+            "live FrameData must hold an RAII reservation in the shared ledger"
+        );
         assert_eq!(f8.rgb[0], 0);
         assert_eq!(f8.rgb[3], 1);
         assert_eq!(f8.rgba16[4], 257);
@@ -4922,14 +5234,25 @@ mod tests {
             );
         }
 
+        // While `f8` is still alive at exact ceiling, a second preview MUST refuse!
+        let err_while_live = read_source_frame(&ppm15_path, &FrameSelector::default(), 0)
+            .expect_err("second live preview must refuse while first RAII lease fills ceiling");
+        assert!(
+            err_while_live.contains("memory budget"),
+            "unexpected error: {err_while_live}"
+        );
+        // Dropping `f8` releases its RAII reservation immediately so `f15` succeeds.
+        drop(f8);
+
         // Custom maxval=15 + whitespace first pixel byte must preserve exact scaled values.
         let f15 = read_source_frame(&ppm15_path, &FrameSelector::default(), 0)
-            .expect("maxval=15 PPM decodes");
+            .expect("maxval=15 PPM decodes after prior frame drops");
         assert_eq!(f15.rgba16[0], scale_maxval_to_u16(10, 15));
         assert_eq!(f15.rgba16[1], scale_maxval_to_u16(5, 15));
         assert_eq!(f15.rgba16[2], 65_535);
         assert_eq!(f15.rgb[0], narrow_u16_to_u8(f15.rgba16[0]));
         assert_eq!(f15.rgb[2], 255);
+        drop(f15);
 
         // 16-bit PPM streaming: exact frame_bytes has 0 headroom for chunk buffer -> refuses.
         let err16 = read_source_frame(&ppm16_path, &FrameSelector::default(), 0)
@@ -4948,6 +5271,7 @@ mod tests {
         assert_eq!(f16.bit_depth, 16);
         assert!(f16.peak_resident_bytes() as u64 <= tight16_ceiling);
         assert!(f16.peak_resident_bytes() > frame_bytes);
+        assert!(f16.decode_chunk_bytes().unwrap_or(0) <= 12 * 1024);
         assert_eq!(f16.rgba16[4], 5);
         assert_eq!(f16.rgba16[5], 11);
         assert_eq!(f16.rgba16[6], 17);
@@ -4958,8 +5282,52 @@ mod tests {
                 f16.decode_workers()
             );
         }
+        drop(f16);
 
-        // YOLO mode lifts the ceiling completely (even with 1024-byte configured ceiling).
+        // 4. Larger 16-bit PPM (> 256 KiB payload) verifies runtime-configurable chunking
+        //    in Standard mode and uncapped full-payload + all-core execution in YOLO mode.
+        let lw = 256u32;
+        let lh = 256u32;
+        let lpixels = (lw * lh) as usize;
+        let lpayload = lpixels * 6; // 393,216 bytes (> 256 KiB)
+        let lframe_bytes = lpixels * 11; // 720,896 bytes
+        let large16_path = tmp.join("large16.ppm");
+        {
+            let mut bytes = format!("P6\n{lw} {lh}\n65535\n").into_bytes();
+            for i in 0..lpixels {
+                let r = ((i * 5) % 65_536) as u16;
+                let g = ((i * 9) % 65_536) as u16;
+                let b = ((i * 13) % 65_536) as u16;
+                bytes.extend_from_slice(&r.to_be_bytes());
+                bytes.extend_from_slice(&g.to_be_bytes());
+                bytes.extend_from_slice(&b.to_be_bytes());
+            }
+            std::fs::write(&large16_path, &bytes).unwrap();
+        }
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes((lframe_bytes + lpayload + 65_536) as u64),
+            reserve: None,
+        });
+        let f_small_chunk =
+            read_source_frame_with_chunk(&large16_path, &FrameSelector::default(), 0, Some(65_532))
+                .expect("explicit 64 KiB chunk");
+        assert_eq!(f_small_chunk.decode_chunk_bytes(), Some(65_532));
+        drop(f_small_chunk);
+
+        let f_big_chunk =
+            read_source_frame_with_chunk(&large16_path, &FrameSelector::default(), 0, Some(512 * 1024))
+                .expect("explicit 512 KiB chunk exceeds 256 KiB default");
+        assert_eq!(f_big_chunk.decode_chunk_bytes(), Some(lpayload));
+        drop(f_big_chunk);
+
+        let f_auto_chunk =
+            read_source_frame_with_chunk(&large16_path, &FrameSelector::default(), 0, Some(0))
+                .expect("0 chunk uses automatic headroom");
+        assert_eq!(f_auto_chunk.decode_chunk_bytes(), Some(lpayload));
+        drop(f_auto_chunk);
+
+        // YOLO mode lifts the ceiling and the 256 KiB chunk cap completely, and uses ALL CPU cores.
         let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Yolo,
             ceiling: Ceiling::Bytes(1024),
@@ -4968,9 +5336,123 @@ mod tests {
         let f8_yolo = read_source_frame(&ppm8_path, &FrameSelector::default(), 0)
             .expect("YOLO must lift Standard memory cap for 8-bit PPM");
         assert_eq!(f8_yolo.retained_bytes(), frame_bytes);
-        let f16_yolo = read_source_frame(&ppm16_path, &FrameSelector::default(), 0)
-            .expect("YOLO must lift Standard memory cap for 16-bit PPM");
-        assert_eq!(f16_yolo.retained_bytes(), frame_bytes);
+        let cores = crate::memory_budget::host_cpu_cores();
+        assert_eq!(
+            f8_yolo.decode_workers(),
+            cores,
+            "YOLO 8-bit PPM decode must use all {cores} logical CPU cores"
+        );
+        drop(f8_yolo);
+
+        let f16_yolo = read_source_frame_with_chunk(
+            &large16_path,
+            &FrameSelector::default(),
+            0,
+            Some(65_532),
+        )
+        .expect("YOLO must lift Standard memory and chunk caps for 16-bit PPM");
+        assert_eq!(f16_yolo.retained_bytes(), lframe_bytes);
+        assert_eq!(
+            f16_yolo.decode_chunk_bytes(),
+            Some(lpayload),
+            "YOLO 16-bit PPM must lift the chunk cap and read the full {lpayload}-byte payload"
+        );
+        assert_eq!(
+            f16_yolo.decode_workers(),
+            cores,
+            "YOLO 16-bit PPM decode must use all {cores} logical CPU cores"
+        );
+        drop(f16_yolo);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_preview_reservations_enforce_shared_budget_and_release_on_drop() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        use std::sync::{Arc, Barrier};
+        struct BudgetGuard(BudgetConfig);
+        impl Drop for BudgetGuard {
+            fn drop(&mut self) {
+                let _ = crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _guard = BudgetGuard(crate::memory_budget::shared_config());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "disc_ppm_concurrent_budget_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        // 256 x 256 8-bit PPM -> FrameData retained = 720,896 bytes.
+        let w = 256u32;
+        let h = 256u32;
+        let pixels = (w * h) as usize;
+        let frame_bytes = pixels * 11; // 720,896 bytes
+        let ppm_path = tmp.join("concurrent.ppm");
+        let mut raw = format!("P6\n{w} {h}\n255\n").into_bytes();
+        raw.resize(raw.len() + pixels * 3, 128);
+        std::fs::write(&ppm_path, &raw).unwrap();
+
+        // Ceiling allows 1 live frame (720,896 bytes) + small slack, NEVER 2 concurrent frames (1,441,792 bytes).
+        let ceiling = (frame_bytes + frame_bytes / 4) as u64;
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling),
+            reserve: None,
+        });
+
+        let workers = 4usize;
+        let start_barrier = Arc::new(Barrier::new(workers));
+        let hold_barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let p = ppm_path.clone();
+            let sb = Arc::clone(&start_barrier);
+            let hb = Arc::clone(&hold_barrier);
+            handles.push(std::thread::spawn(move || {
+                sb.wait();
+                let res = read_source_frame(&p, &FrameSelector::default(), 0);
+                // Hold the decoded FrameData (and its RAII lease) across the barrier so
+                // every thread overlaps with all others.
+                hb.wait();
+                let outcome = match &res {
+                    Ok(frame) => Ok(frame.retained_bytes()),
+                    Err(e) => Err(e.clone()),
+                };
+                drop(res);
+                outcome
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut budget_err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(bytes) => {
+                    assert_eq!(bytes, frame_bytes);
+                    ok_count += 1;
+                }
+                Err(err) => {
+                    assert!(
+                        err.contains("memory budget"),
+                        "unexpected concurrent error: {err}"
+                    );
+                    budget_err_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            ok_count, 1,
+            "exactly 1 concurrent preview may hold {frame_bytes} bytes under {ceiling}-byte ceiling"
+        );
+        assert_eq!(budget_err_count, workers - 1);
+
+        // Once all threads have dropped their FrameData, reservations are freed and a fresh decode succeeds.
+        let after = read_source_frame(&ppm_path, &FrameSelector::default(), 0)
+            .expect("headroom must recover after RAII leases drop");
+        assert_eq!(after.retained_bytes(), frame_bytes);
+        drop(after);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1200,6 +1200,22 @@ impl App {
             .max(0) as u64
     }
 
+    fn preview_decode_chunk_bytes(&self) -> usize {
+        if let Ok(Some((_, raw))) =
+            crate::overrides::studio_environment("preview_viewport.decode_chunk_bytes")
+        {
+            if let Ok(v) = raw.trim().parse::<i64>() {
+                if v >= 0 {
+                    return v as usize;
+                }
+            }
+        }
+        self.studio_settings
+            .get_int("preview_viewport.decode_chunk_bytes")
+            .unwrap_or(disc_library::preview_media_io::DEFAULT_PREVIEW_DECODE_CHUNK_BYTES as i64)
+            .max(0) as usize
+    }
+
     fn enforce_preview_cache_budget(&mut self) {
         let policy = crate::memory_budget::shared_system_policy();
         let headroom = crate::memory_budget::shared_status().headroom_system;
@@ -1267,6 +1283,7 @@ impl App {
                 time_ms: None,
                 timecode: None,
             };
+            let decode_chunk = Some(self.preview_decode_chunk_bytes());
             let decoded_res = loop {
                 let current_bytes = self
                     .preview_current
@@ -1276,7 +1293,12 @@ impl App {
                     .preview_frames
                     .retained_bytes()
                     .saturating_add(current_bytes);
-                match crate::preview_viewport::read_source_frame(&path, &sel, resident) {
+                match disc_library::preview_media_io::read_source_frame_with_chunk(
+                    &path,
+                    &sel,
+                    resident,
+                    decode_chunk,
+                ) {
                     Ok(decoded) => break Ok(decoded),
                     Err(e) if e.contains("memory budget") && self.preview_current.is_some() => {
                         self.preview_current = None;
@@ -1402,8 +1424,8 @@ impl App {
                         frame.media.frame_count.max(1),
                         frame.media.timecode
                     );
-                    let mut live = before.as_ref().map_or(0, |f| f.retained_bytes())
-                        .saturating_add(after.as_ref().map_or(0, |f| f.retained_bytes()));
+                    let mut live = before.as_ref().map_or(0, |f| f.unreserved_resident_bytes())
+                        .saturating_add(after.as_ref().map_or(0, |f| f.unreserved_resident_bytes()));
                     if let Ok(rendered_xrgb) =
                         frame.to_xrgb_with_checkerboard_within_budget(checkerboard, live)
                     {
@@ -1412,7 +1434,7 @@ impl App {
                             rendered_xrgb.len().saturating_mul(std::mem::size_of::<u32>()),
                         );
                         let before_xrgb = before.and_then(|f| {
-                            let other = live.saturating_sub(f.retained_bytes());
+                            let other = live.saturating_sub(f.unreserved_resident_bytes());
                             f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
                                 .ok()
                         });
@@ -1422,16 +1444,13 @@ impl App {
                             );
                         }
                         let after_xrgb = after.and_then(|f| {
-                            let other = live.saturating_sub(f.retained_bytes());
+                            let other = live.saturating_sub(f.unreserved_resident_bytes());
                             f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
                                 .ok()
                         });
                         let rgb_bytes = rendered_xrgb.len().saturating_mul(3);
-                        self.operation.picture_frame = if disc_library::preview_media_io::check_preview_allocation(
-                            rgb_bytes,
-                            live,
-                        )
-                        .is_ok()
+                        self.operation.picture_frame = if let Ok(_rgb_lease) =
+                            disc_library::preview_media_io::reserve_preview_memory(rgb_bytes, live)
                         {
                             let mut rgb_composited = Vec::with_capacity(rgb_bytes);
                             for &px in &rendered_xrgb {
@@ -1473,7 +1492,13 @@ impl App {
             time_ms: None,
             timecode: None,
         };
-        if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
+        let decode_chunk = Some(self.preview_decode_chunk_bytes());
+        if let Ok(decoded) = disc_library::preview_media_io::read_source_frame_with_chunk(
+            &path,
+            &sel,
+            0,
+            decode_chunk,
+        ) {
             let dec_w = decoded.width;
             let dec_h = decoded.height;
             let meta = format!(

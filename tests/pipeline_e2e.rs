@@ -3451,8 +3451,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]
@@ -3591,10 +3592,6 @@ mod queue_device;
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
-
-#[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]

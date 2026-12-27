@@ -4542,6 +4542,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "preview_viewport.decode_chunk_bytes",
+        "Streaming decode I/O chunk size in bytes in Standard and Performance modes (0 for automatic headroom; lifted in YOLO)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(262_144),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "dvd_remote.auto_skip_warnings",

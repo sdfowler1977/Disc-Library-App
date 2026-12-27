@@ -19,7 +19,10 @@ pub use crate::preview_media_io::{
     parse_smpte_timecode, read_source_frame, validate_smpte_timecode_syntax, ColorMetadata,
     FrameData, FrameSelector, MediaMetadata, OutputFormat,
 };
-use crate::preview_media_io::{checked_u16_buffer, rgba16_to_rgb8_into, write_output_frame};
+use crate::preview_media_io::{
+    read_source_frame_with_chunk, reserve_preview_memory, reserve_u16_buffer, rgba16_to_rgb8_into,
+    write_output_frame, LeasedU16, DEFAULT_PREVIEW_DECODE_CHUNK_BYTES,
+};
 use disc_os_ffi::simd_kernels::{
     active_vector_backend, composite_over_opaque_bg_rgba16, detected_cpu_isa, diff_metrics_rgba16,
     resample_horizontal_rgba_f32, resample_vertical_rgba_f32, RowDiffAccum,
@@ -1414,6 +1417,8 @@ struct RunSettings {
     cache_max_frames: i64,
     /// Maximum retained bytes for the preview frame cache (`0` = automatic R16 budget).
     cache_max_bytes: i64,
+    /// Streaming decode I/O chunk size in bytes in Standard/Performance (`0` = automatic headroom; lifted in YOLO).
+    decode_chunk_bytes: i64,
 }
 
 /// The framing modes the viewport offers.
@@ -1457,6 +1462,7 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         | "accelerator"
         | "cache_max_frames"
         | "cache_max_bytes"
+        | "decode_chunk_bytes"
         | "include_scopes" => true,
         "source" | "width" | "height" | "frame" | "time_ms" | "timecode" => {
             matches!(action, "inspect" | "transform" | "guides" | "scopes")
@@ -1478,6 +1484,29 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         "output" => matches!(action, "transform" | "compare"),
         _ => false,
     }
+}
+
+/// Validate a preview viewport request's action, field names, and parameter
+/// domains without executing any media I/O.
+pub fn validate_request_fields(input: &Value) -> Result<(), String> {
+    let action = field_text(input, "action", "inspect")?;
+    let action = action.trim();
+    if !matches!(action, "inspect" | "transform" | "compare" | "guides" | "scopes") {
+        return Err(format!(
+            "Unknown preview viewport action {action:?}: expected inspect, transform, compare, guides or scopes"
+        ));
+    }
+    let fields = input
+        .as_object()
+        .ok_or("Expected a preview viewport object")?;
+    for key in fields.keys() {
+        if !accepts_field(action, key) {
+            return Err(format!(
+                "Unknown preview_viewport field {key:?} for {action}"
+            ));
+        }
+    }
+    validate_parameters(input).map(|_| ())
 }
 
 /// Only reusable parameters belong in saved defaults. File names and the
@@ -1518,6 +1547,11 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
         accelerator: field_text(input, "accelerator", "auto")?,
         cache_max_frames: field_int(input, "cache_max_frames", DEFAULT_PREVIEW_CACHE_MAX_FRAMES as i64)?,
         cache_max_bytes: field_int(input, "cache_max_bytes", 0)?,
+        decode_chunk_bytes: field_int(
+            input,
+            "decode_chunk_bytes",
+            DEFAULT_PREVIEW_DECODE_CHUNK_BYTES as i64,
+        )?,
     };
     for key in ["fit", "default_fit_mode"] {
         let fit = field_text(input, key, "fit")?;
@@ -1569,6 +1603,9 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
     if settings.cache_max_bytes < 0 {
         return Err("The cache_max_bytes must not be negative".into());
     }
+    if settings.decode_chunk_bytes < 0 {
+        return Err("The decode_chunk_bytes must not be negative".into());
+    }
     let zoom = field_float(input, "zoom", 100.0)?;
     if !zoom.is_finite() || zoom <= 0.0 {
         return Err("The zoom must be finite and positive".into());
@@ -1618,6 +1655,7 @@ struct ExecutionReceipt {
     memory_mode: String,
     precision: String,
     elapsed_us: Option<u64>,
+    decode_chunk_bytes: Option<usize>,
     fallback: Option<(String, String)>,
     discovered: Vec<Value>,
 }
@@ -1644,6 +1682,9 @@ impl ExecutionReceipt {
         });
         if let Some(us) = self.elapsed_us {
             obj["elapsed_us"] = json!(us);
+        }
+        if let Some(chunk) = self.decode_chunk_bytes {
+            obj["decode_chunk_bytes"] = json!(chunk);
         }
         obj
     }
@@ -1787,6 +1828,7 @@ fn make_cpu_receipt(
         memory_mode: memory_mode_label(),
         precision: "rgba16_f64".to_owned(),
         elapsed_us,
+        decode_chunk_bytes: None,
         fallback,
         discovered,
     }
@@ -1978,8 +2020,8 @@ fn apply_color_management(
         ),
     };
 
-    let src_bytes = picture.retained_bytes();
-    let mut out_rgba16 = checked_u16_buffer(picture.rgba16.len(), src_bytes)?;
+    let src_unreserved = picture.unreserved_resident_bytes();
+    let mut out_rgba16 = reserve_u16_buffer(picture.rgba16.len(), src_unreserved)?;
     let stride = (picture.width as usize) * 4;
     let src_ref = &picture.rgba16;
     let (results, _) = row_bands_generic(&mut out_rgba16, stride, |start_row, band| {
@@ -2024,7 +2066,7 @@ fn apply_color_management(
     color.display_peak_nits = display_peak_nits;
     color.target_space = target_space_name.to_owned();
     color.target_transfer = target_transfer_name.to_owned();
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         picture.width,
         picture.height,
         out_rgba16,
@@ -2032,7 +2074,7 @@ fn apply_color_management(
         picture.has_alpha,
         color,
         picture.media.clone(),
-        src_bytes,
+        src_unreserved,
     )
 }
 
@@ -2152,18 +2194,19 @@ fn resample_rgba16(
     dst_h: u32,
     resampler: &str,
     requested_accel: &str,
-    resident_bytes: usize,
-) -> Result<(Vec<u16>, ExecutionReceipt), String> {
+    unreserved_resident: usize,
+) -> Result<(LeasedU16, ExecutionReceipt), String> {
     let started = Instant::now();
     let (accels, discovered) = discover_accelerators_snapshot();
     let sw = picture.width as usize;
     let sh = picture.height as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
+    let reported_pic_bytes = picture.retained_bytes();
 
     // 1:1 identity fast path: exact copy preserves every bit without ringing.
     if sw == dw && sh == dh {
-        let mut out = checked_u16_buffer(picture.rgba16.len(), resident_bytes)?;
+        let mut out = reserve_u16_buffer(picture.rgba16.len(), unreserved_resident)?;
         out.copy_from_slice(&picture.rgba16);
         let bytes = (out.len() * std::mem::size_of::<u16>()) as u64;
         let id_fallback = if matches!(requested_accel, "gpu" | "npu") {
@@ -2178,7 +2221,7 @@ fn resample_rgba16(
         let receipt = make_cpu_receipt(
             requested_accel,
             1,
-            bytes + resident_bytes as u64,
+            bytes + reported_pic_bytes as u64,
             Some(started.elapsed().as_micros() as u64),
             id_fallback,
             &accels,
@@ -2288,9 +2331,11 @@ fn resample_rgba16(
                 let stage_h = sh * scale;
                 let plane_pixels = sw * sh;
                 let stage_pixels = stage_w * stage_h;
-                let hw_resident = (plane_pixels * 4 + stage_pixels * 4) * 4 + resident_bytes;
-                let budget = crate::memory_budget::shared_status();
-                if budget.mode.is_yolo() || (hw_resident as u64) <= budget.headroom_system {
+                let hw_working_bytes = (plane_pixels * 4 + stage_pixels * 4) * 4;
+                let hw_resident = hw_working_bytes + reported_pic_bytes;
+                if let Ok(_hw_lease) =
+                    reserve_preview_memory(hw_working_bytes, unreserved_resident)
+                {
                     let channels = if picture.has_alpha { 4 } else { 3 };
                     let mut planes_out: Vec<Vec<f32>> = Vec::with_capacity(channels);
                     let mut hw_err: Option<String> = None;
@@ -2330,7 +2375,8 @@ fn resample_rgba16(
                         }
                     }
                     if hw_err.is_none() && planes_out.len() == channels {
-                        let mut stage_out = checked_u16_buffer(stage_pixels * 4, resident_bytes)?;
+                        let mut stage_out =
+                            reserve_u16_buffer(stage_pixels * 4, unreserved_resident)?;
                         for i in 0..stage_pixels {
                             let a_f = if picture.has_alpha {
                                 planes_out[3][i].clamp(0.0, 1.0)
@@ -2358,6 +2404,8 @@ fn resample_rgba16(
                             stage_out[base + 2] = (b_f * 65_535.0).round() as u16;
                             stage_out[base + 3] = (a_f * 65_535.0).round() as u16;
                         }
+                        drop(planes_out);
+                        drop(_hw_lease);
                         let (final_out, selected_tag, extra_resident) = if !is_hybrid_fractional {
                             (
                                 stage_out,
@@ -2365,7 +2413,7 @@ fn resample_rgba16(
                                 0usize,
                             )
                         } else {
-                            let mid_frame = FrameData::from_rgba16(
+                            let mid_frame = FrameData::from_leased_rgba16(
                                 stage_w as u32,
                                 stage_h as u32,
                                 stage_out,
@@ -2373,6 +2421,7 @@ fn resample_rgba16(
                                 picture.has_alpha,
                                 picture.color.clone(),
                                 picture.media.clone(),
+                                unreserved_resident,
                             )?;
                             let (refined, _) = resample_rgba16_cpu(
                                 &mid_frame,
@@ -2380,7 +2429,7 @@ fn resample_rgba16(
                                 dst_h,
                                 resampler,
                                 true,
-                                resident_bytes + stage_pixels * 8,
+                                unreserved_resident,
                             )?;
                             let r_len = refined.len() * 2;
                             (
@@ -2411,6 +2460,7 @@ fn resample_rgba16(
                             memory_mode: memory_mode_label(),
                             precision: "rgba16_f32_hw".to_owned(),
                             elapsed_us: Some(started.elapsed().as_micros() as u64),
+                            decode_chunk_bytes: None,
                             fallback: None,
                             discovered: discovered_live,
                         };
@@ -2445,8 +2495,8 @@ fn resample_rgba16(
     // Runtime-dispatched multicore SIMD/CPU separable premultiplied-alpha resampling.
     let allow_simd = requested_accel != "cpu";
     let (out_rgba16, (workers, extra_bytes)) =
-        resample_rgba16_cpu(picture, dst_w, dst_h, resampler, allow_simd, resident_bytes)?;
-    let total_resident = (resident_bytes + extra_bytes) as u64;
+        resample_rgba16_cpu(picture, dst_w, dst_h, resampler, allow_simd, unreserved_resident)?;
+    let total_resident = (reported_pic_bytes + extra_bytes) as u64;
     let receipt = make_cpu_receipt(
         requested_accel,
         workers,
@@ -2465,8 +2515,8 @@ fn resample_rgba16_cpu(
     dst_h: u32,
     resampler: &str,
     allow_simd: bool,
-    resident_bytes: usize,
-) -> Result<(Vec<u16>, (usize, usize)), String> {
+    unreserved_resident: usize,
+) -> Result<(LeasedU16, (usize, usize)), String> {
     let sw = picture.width as usize;
     let sh = picture.height as usize;
     let dw = dst_w as usize;
@@ -2486,7 +2536,8 @@ fn resample_rgba16_cpu(
         .checked_mul(dh)
         .and_then(|p| p.checked_mul(4))
         .ok_or("Resampler output buffer overflow")?;
-    let mut out_rgba16 = checked_u16_buffer(out_samples, resident_bytes.saturating_add(horiz_bytes))?;
+    let _horiz_lease = reserve_preview_memory(horiz_bytes, unreserved_resident)?;
+    let mut out_rgba16 = reserve_u16_buffer(out_samples, unreserved_resident)?;
     let mut horiz = vec![0.0f32; horiz_samples];
     let src_rgba = &picture.rgba16;
     let has_alpha = picture.has_alpha;
@@ -2581,7 +2632,7 @@ fn render_framed_rgba16(
     checkerboard: bool,
     resampler: &str,
     requested_accel: &str,
-) -> Result<(Vec<u16>, ExecutionReceipt), String> {
+) -> Result<(LeasedU16, ExecutionReceipt), String> {
     let rect = framing.rect;
     let aw = area.width as usize;
     let ah = area.height as usize;
@@ -2590,6 +2641,7 @@ fn render_framed_rgba16(
         .and_then(|p| p.checked_mul(4))
         .ok_or("Viewport size overflow")?;
     let pic_bytes = picture.retained_bytes();
+    let pic_unreserved = picture.unreserved_resident_bytes();
     // Resample picture into its framed pixel dimensions first so intermediate
     // resampler buffers are released before allocating the output viewport buffer.
     let (scaled_rgba, mut receipt) = resample_rgba16(
@@ -2598,10 +2650,10 @@ fn render_framed_rgba16(
         rect.h.max(1) as u32,
         resampler,
         requested_accel,
-        pic_bytes,
+        pic_unreserved,
     )?;
     let scaled_bytes = scaled_rgba.len().saturating_mul(std::mem::size_of::<u16>());
-    let mut out_rgba16 = checked_u16_buffer(out_samples, pic_bytes.saturating_add(scaled_bytes))?;
+    let mut out_rgba16 = reserve_u16_buffer(out_samples, pic_unreserved)?;
     let out_bytes = out_rgba16.len().saturating_mul(std::mem::size_of::<u16>());
     receipt.resident_bytes = receipt
         .resident_bytes
@@ -2727,7 +2779,7 @@ pub fn guides_for(width: u32, height: u32) -> GuideSet {
 /// Compute 16-bit broadcast scopes (RGB parade, luma waveform, vectorscope,
 /// histogram) using [`crate::color_scopes`] across the multicore CPU pool.
 fn scopes_report(picture: &FrameData) -> Result<Value, String> {
-    let frame = picture.to_scopes_frame()?;
+    let (frame, _scope_lease) = picture.to_scopes_frame_leased()?;
     let workers = crate::memory_budget::host_cpu_cores();
     let parade = crate::color_scopes::measure_parade(&frame, workers);
     let waveform = crate::color_scopes::measure_waveform(&frame, workers);
@@ -2919,13 +2971,16 @@ fn compare_and_compose(
     let inputs_bytes = before
         .retained_bytes()
         .saturating_add(after.retained_bytes());
+    let inputs_unreserved = before
+        .unreserved_resident_bytes()
+        .saturating_add(after.unreserved_resident_bytes());
     let (out_w, out_h, split_x, out_rgba) = match mode {
         "side_by_side" => {
             let combined_w = before
                 .width
                 .checked_add(after.width)
                 .ok_or("Side-by-side comparison width overflow")?;
-            let mut out = checked_u16_buffer((combined_w as usize) * h * 4, inputs_bytes)?;
+            let mut out = reserve_u16_buffer((combined_w as usize) * h * 4, inputs_unreserved)?;
             let out_stride = (combined_w as usize) * 4;
             row_bands_generic(&mut out, out_stride, |start_row, band| {
                 let rows = band.len() / out_stride;
@@ -2939,7 +2994,7 @@ fn compare_and_compose(
             (combined_w, before.height, before.width, out)
         }
         "difference" => {
-            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
+            let mut out = reserve_u16_buffer(before_rgba.len(), inputs_unreserved)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -2962,7 +3017,7 @@ fn compare_and_compose(
         "overlay" => {
             let alpha_b = ratio.clamp(0.0, 1.0);
             let alpha_a = 1.0 - alpha_b;
-            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
+            let mut out = reserve_u16_buffer(before_rgba.len(), inputs_unreserved)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -2987,7 +3042,7 @@ fn compare_and_compose(
             let wipe = mode == "wipe";
             let split_x = (ratio * before.width as f64).round() as u32;
             let split = (split_x as usize).min(w) * 4;
-            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
+            let mut out = reserve_u16_buffer(before_rgba.len(), inputs_unreserved)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -3010,7 +3065,7 @@ fn compare_and_compose(
 
     let mut media = before.media.clone();
     media.has_alpha = before.has_alpha || after.has_alpha;
-    let frame = FrameData::from_rgba16_within_budget(
+    let frame = FrameData::from_leased_rgba16(
         out_w,
         out_h,
         out_rgba,
@@ -3018,7 +3073,7 @@ fn compare_and_compose(
         media.has_alpha,
         before.color.clone(),
         media,
-        inputs_bytes,
+        inputs_unreserved,
     )?;
     let metrics = json!({
         "mae": mae_8,
@@ -3249,6 +3304,7 @@ fn settings_json(settings: &RunSettings) -> Value {
         "accelerator": settings.accelerator,
         "cache_max_frames": settings.cache_max_frames,
         "cache_max_bytes": settings.cache_max_bytes,
+        "decode_chunk_bytes": settings.decode_chunk_bytes,
     })
 }
 
@@ -3290,8 +3346,9 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let (accels, discovered) = discover_accelerators_snapshot();
     let source = option_path(input, "source")?;
     let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
+    let decode_chunk = Some(settings.decode_chunk_bytes as usize);
     let picture = match &source {
-        Some(path) => Some(read_source_frame(path, &selector, 0)?),
+        Some(path) => Some(read_source_frame_with_chunk(path, &selector, 0, decode_chunk)?),
         None => None,
     };
     let area = viewport_area(input, picture.as_ref(), "inspect")?;
@@ -3339,7 +3396,7 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     } else {
         None
     };
-    let exec = make_cpu_receipt(
+    let mut exec = make_cpu_receipt(
         &settings.accelerator,
         workers,
         resident,
@@ -3348,6 +3405,7 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
         &accels,
         discovered,
     );
+    exec.decode_chunk_bytes = picture.as_ref().and_then(|p| p.decode_chunk_bytes());
     let mut result = json!({
         "action": "inspect",
         "viewport": {
@@ -3402,7 +3460,12 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
 fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let source = required_path(input, "source")?;
     let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
-    let raw_picture = read_source_frame(&source, &selector, 0)?;
+    let raw_picture = read_source_frame_with_chunk(
+        &source,
+        &selector,
+        0,
+        Some(settings.decode_chunk_bytes as usize),
+    )?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let managed_picture = apply_color_management(
@@ -3436,7 +3499,8 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         draw_safe_guides_rgba16(&mut rgba16, area, &guides);
     }
     let managed_bytes = managed_picture.retained_bytes();
-    let out_frame = FrameData::from_rgba16_within_budget(
+    let managed_unreserved = managed_picture.unreserved_resident_bytes();
+    let out_frame = FrameData::from_leased_rgba16(
         area.width,
         area.height,
         rgba16,
@@ -3444,7 +3508,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         managed_picture.has_alpha && !settings.checkerboard,
         managed_picture.color.clone(),
         managed_picture.media.clone(),
-        managed_bytes,
+        managed_unreserved,
     )?;
     exec.resident_bytes = exec
         .resident_bytes
@@ -3454,6 +3518,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         .workers
         .max(raw_picture.decode_workers())
         .max(out_frame.decode_workers());
+    exec.decode_chunk_bytes = raw_picture.decode_chunk_bytes();
     let include_scopes = field_bool(input, "include_scopes", false)?;
     let mut result = json!({
         "action": "transform",
@@ -3504,7 +3569,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
             &settings.resampler,
             &settings.accelerator,
         )?;
-        FrameData::from_rgba16(
+        FrameData::from_leased_rgba16(
             area.width,
             area.height,
             before_rgba,
@@ -3512,6 +3577,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
             raw_picture.has_alpha && !settings.checkerboard,
             raw_picture.color.clone(),
             raw_picture.media.clone(),
+            raw_picture.unreserved_resident_bytes(),
         )
         .ok()
     };
@@ -3548,7 +3614,7 @@ fn align_frame_for_compare(
         &settings.resampler,
         &settings.accelerator,
     )?;
-    FrameData::from_rgba16(
+    FrameData::from_leased_rgba16(
         target.width,
         target.height,
         rgba16,
@@ -3556,6 +3622,7 @@ fn align_frame_for_compare(
         source.has_alpha && !settings.checkerboard,
         source.color.clone(),
         source.media.clone(),
+        source.unreserved_resident_bytes(),
     )
 }
 
@@ -3566,8 +3633,14 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let sel_b = selector_from_input(input, "frame_b", "time_b_ms", "timecode_b")?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
-    let raw_before = read_source_frame(&before_path, &sel_a, 0)?;
-    let raw_after = read_source_frame(&after_path, &sel_b, raw_before.retained_bytes())?;
+    let decode_chunk = Some(settings.decode_chunk_bytes as usize);
+    let raw_before = read_source_frame_with_chunk(&before_path, &sel_a, 0, decode_chunk)?;
+    let raw_after = read_source_frame_with_chunk(
+        &after_path,
+        &sel_b,
+        raw_before.unreserved_resident_bytes(),
+        decode_chunk,
+    )?;
     let before_managed = apply_color_management(&raw_before, &settings.tone_map, &target_cs, display_peak)?;
     let after_managed = apply_color_management(&raw_after, &settings.tone_map, &target_cs, display_peak)?;
 
@@ -3668,11 +3741,16 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     })
 }
 
-fn guides_action(input: &Value) -> Result<PreviewOperationOutput, String> {
+fn guides_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let source = option_path(input, "source")?;
     let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let picture = match &source {
-        Some(path) => Some(read_source_frame(path, &selector, 0)?),
+        Some(path) => Some(read_source_frame_with_chunk(
+            path,
+            &selector,
+            0,
+            Some(settings.decode_chunk_bytes as usize),
+        )?),
         None => None,
     };
     let area = viewport_area(input, picture.as_ref(), "guides")?;
@@ -3703,7 +3781,12 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     let (accels, discovered) = discover_accelerators_snapshot();
     let source = required_path(input, "source")?;
     let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
-    let raw = read_source_frame(&source, &selector, 0)?;
+    let raw = read_source_frame_with_chunk(
+        &source,
+        &selector,
+        0,
+        Some(settings.decode_chunk_bytes as usize),
+    )?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let picture = apply_color_management(&raw, &settings.tone_map, &target_cs, display_peak)?;
@@ -3726,7 +3809,7 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     } else {
         None
     };
-    let exec = make_cpu_receipt(
+    let mut exec = make_cpu_receipt(
         &settings.accelerator,
         workers,
         resident_bytes,
@@ -3735,6 +3818,7 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
         &accels,
         discovered,
     );
+    exec.decode_chunk_bytes = raw.decode_chunk_bytes();
     let receipt = json!({
         "action": "scopes",
         "picture": {
@@ -3797,7 +3881,7 @@ pub fn operation_with_views(input: &Value) -> Result<PreviewOperationOutput, Str
     let output = output_path(input)?;
     let mut out = match action {
         "inspect" => return inspect(input, &settings),
-        "guides" => return guides_action(input),
+        "guides" => return guides_action(input, &settings),
         "scopes" => return scopes_action(input, &settings),
         "transform" => transform(input, &settings)?,
         "compare" => compare(input, &settings)?,

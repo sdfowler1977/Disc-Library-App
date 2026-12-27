@@ -262,6 +262,11 @@ impl App {
         if key.starts_with("preview_viewport.cache_") {
             self.enforce_preview_cache_budget();
         }
+        if key == "preview_viewport.decode_chunk_bytes" {
+            disc_library::preview_media_io::set_preview_decode_chunk_bytes(
+                self.preview_decode_chunk_bytes(),
+            );
+        }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
         }
