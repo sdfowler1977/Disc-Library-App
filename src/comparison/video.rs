@@ -65,18 +65,414 @@ impl ResolvedVideoColor {
             8 => "ycgco",
             9 => "bt2020_ncl",
             10 => "bt2020_cl",
-            _ => "bt601",
+            11 => "smpte2085",
+            12 => "chromaticity_ncl",
+            13 => "chromaticity_cl",
+            14 => "ictcp",
+            _ => "unsupported",
+        }
+    }
+}
+
+fn invert_3x3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if det.abs() < 1e-15 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    Some([
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ])
+}
+
+/// ITU-T H.273 Table 2 primary CIE 1931 chromaticities `(xr, yr, xg, yg, xb, yb, xw, yw)`.
+fn primaries_xy(code: u8) -> Option<(f64, f64, f64, f64, f64, f64, f64, f64)> {
+    match code {
+        1 => Some((0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290)), // BT.709
+        4 => Some((0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316)),   // BT.470M
+        5 => Some((0.64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.3290)), // BT.470BG
+        6 | 7 => Some((0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290)), // SMPTE 170M/240M
+        8 => Some((0.681, 0.319, 0.243, 0.692, 0.145, 0.049, 0.310, 0.316)), // Generic Film
+        9 => Some((0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290)), // BT.2020
+        10 => Some((1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0)), // SMPTE ST 428 XYZ
+        11 => Some((0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351)), // DCI-P3
+        12 => Some((0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290)), // Display P3
+        22 => Some((0.630, 0.340, 0.295, 0.605, 0.155, 0.077, 0.3127, 0.3290)), // EBU Tech 3213
+        _ => None,
+    }
+}
+
+/// Derive `(Kr, Kb)` directly from ITU-T H.273 `colour_primaries` (matrices 12 and 13).
+fn chromaticity_derived_kr_kb(primaries: Option<u8>) -> R<(f64, f64)> {
+    let code = primaries.unwrap_or(1);
+    if code == 10 {
+        return Ok((0.0, 0.0));
+    }
+    let (xr, yr, xg, yg, xb, yb, xw, yw) = primaries_xy(code).ok_or_else(|| {
+        format!("Unsupported colour_primaries {code} for chromaticity-derived matrix")
+    })?;
+    let m = [
+        [xr / yr, xg / yg, xb / yb],
+        [1.0, 1.0, 1.0],
+        [(1.0 - xr - yr) / yr, (1.0 - xg - yg) / yg, (1.0 - xb - yb) / yb],
+    ];
+    let inv = invert_3x3(m).ok_or("Singular colour primaries matrix")?;
+    let wx = xw / yw;
+    let wy = 1.0;
+    let wz = (1.0 - xw - yw) / yw;
+    let kr = inv[0][0] * wx + inv[0][1] * wy + inv[0][2] * wz;
+    let kb = inv[2][0] * wx + inv[2][1] * wy + inv[2][2] * wz;
+    if !(kr > 0.0 && kb > 0.0 && kr + kb < 1.0) {
+        return Err(format!(
+            "Invalid chromaticity-derived luma weights (Kr={kr}, Kb={kb}) for primaries {code}"
+        ));
+    }
+    Ok((kr, kb))
+}
+
+#[inline]
+fn h273_transfer_decode(value: f64, transfer: u8) -> f64 {
+    let x = value.clamp(0.0, 1.0);
+    match transfer {
+        // Linear
+        8 => x,
+        // SMPTE ST 2084 PQ (normalized to 10,000 cd/m^2)
+        16 => {
+            let p = x.powf(32.0 / 2523.0);
+            let denom = (2413.0 / 128.0 - (2392.0 / 128.0) * p).max(1e-12);
+            ((p - 3424.0 / 4096.0).max(0.0) / denom).powf(16384.0 / 2610.0)
+        }
+        // ARIB STD-B67 HLG inverse OETF (scene-linear)
+        18 => {
+            if x <= 0.5 {
+                x * x / 3.0
+            } else {
+                (((x - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+            }
+        }
+        // BT.2020 12-bit precision OETF inverse
+        15 => {
+            const ALPHA: f64 = 1.09929682680944;
+            const BETA: f64 = 0.018053968510807;
+            if x < 4.5 * BETA {
+                x / 4.5
+            } else {
+                ((x + (ALPHA - 1.0)) / ALPHA).powf(1.0 / 0.45)
+            }
+        }
+        // BT.709 / BT.601 / BT.2020 10-bit OETF inverse
+        _ => {
+            if x < 0.081 {
+                x / 4.5
+            } else {
+                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+            }
+        }
+    }
+}
+
+#[inline]
+fn h273_transfer_encode(value: f64, transfer: u8) -> f64 {
+    let x = value.clamp(0.0, 1.0);
+    match transfer {
+        8 => x,
+        16 => {
+            let p = x.powf(2610.0 / 16384.0);
+            ((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1.0 + (2392.0 / 128.0) * p))
+                .powf(2523.0 / 32.0)
+        }
+        18 => {
+            if x <= 1.0 / 12.0 {
+                (3.0 * x).sqrt()
+            } else {
+                0.17883277 * (12.0 * x - 0.28466892).ln() + 0.55991073
+            }
+        }
+        15 => {
+            const ALPHA: f64 = 1.09929682680944;
+            const BETA: f64 = 0.018053968510807;
+            if x < BETA {
+                4.5 * x
+            } else {
+                ALPHA * x.powf(0.45) - (ALPHA - 1.0)
+            }
+        }
+        _ => {
+            if x < 0.018 {
+                4.5 * x
+            } else {
+                1.099 * x.powf(0.45) - 0.099
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColorMatrixTransform {
+    IdentityGbr {
+        full_range: bool,
+    },
+    Ncl {
+        full_range: bool,
+        r_v: f64,
+        g_u: f64,
+        g_v: f64,
+        b_u: f64,
+    },
+    YCgCo {
+        full_range: bool,
+    },
+    ConstantLuminance {
+        full_range: bool,
+        kr: f64,
+        kb: f64,
+        kg: f64,
+        cb_neg: f64,
+        cb_pos: f64,
+        cr_neg: f64,
+        cr_pos: f64,
+        transfer: u8,
+    },
+    Smpte2085 {
+        full_range: bool,
+    },
+    ICtCp {
+        full_range: bool,
+        transfer: u8,
+        inv_ictcp: [[f64; 3]; 3],
+        inv_lms: [[f64; 3]; 3],
+    },
+}
+
+impl ColorMatrixTransform {
+    fn prepare(color: ResolvedVideoColor) -> R<Self> {
+        let full_range = color.full_range;
+        let make_ncl = |kr: f64, kb: f64| -> Self {
+            let kg = 1.0 - kr - kb;
+            Self::Ncl {
+                full_range,
+                r_v: 2.0 * (1.0 - kr),
+                b_u: 2.0 * (1.0 - kb),
+                g_u: -2.0 * kb * (1.0 - kb) / kg,
+                g_v: -2.0 * kr * (1.0 - kr) / kg,
+            }
+        };
+        match color.matrix {
+            0 => Ok(Self::IdentityGbr { full_range }),
+            1 => Ok(make_ncl(0.2126, 0.0722)),
+            4 => Ok(make_ncl(0.30, 0.11)),
+            5 | 6 => Ok(make_ncl(0.299, 0.114)),
+            7 => Ok(make_ncl(0.212, 0.087)),
+            8 => Ok(Self::YCgCo { full_range }),
+            9 => Ok(make_ncl(0.2627, 0.0593)),
+            10 => {
+                let transfer = color.transfer.unwrap_or(14);
+                if !matches!(transfer, 1 | 6 | 8 | 14 | 15 | 16 | 18) {
+                    return Err(format!(
+                        "Unsupported transfer_characteristics {transfer} for BT.2020 constant luminance"
+                    ));
+                }
+                let kr = 0.2627;
+                let kb = 0.0593;
+                Ok(Self::ConstantLuminance {
+                    full_range,
+                    kr,
+                    kb,
+                    kg: 1.0 - kr - kb,
+                    cb_neg: 1.9404,
+                    cb_pos: 1.5816,
+                    cr_neg: 1.7184,
+                    cr_pos: 0.9936,
+                    transfer,
+                })
+            }
+            11 => Ok(Self::Smpte2085 { full_range }),
+            12 => {
+                let (kr, kb) = chromaticity_derived_kr_kb(color.primaries)?;
+                Ok(make_ncl(kr, kb))
+            }
+            13 => {
+                let transfer = color.transfer.unwrap_or(14);
+                if !matches!(transfer, 1 | 6 | 8 | 14 | 15 | 16 | 18) {
+                    return Err(format!(
+                        "Unsupported transfer_characteristics {transfer} for chromaticity-derived constant luminance"
+                    ));
+                }
+                let (kr, kb) = chromaticity_derived_kr_kb(color.primaries)?;
+                // ITU-T H.273 Section 8.3 constant-luminance Pb/Nb/Pr/Nr bounds
+                let nb = h273_transfer_encode(1.0 - kb, 14);
+                let pb = 1.0 - h273_transfer_encode(kb, 14);
+                let nr = h273_transfer_encode(1.0 - kr, 14);
+                let pr = 1.0 - h273_transfer_encode(kr, 14);
+                Ok(Self::ConstantLuminance {
+                    full_range,
+                    kr,
+                    kb,
+                    kg: 1.0 - kr - kb,
+                    cb_neg: 2.0 * nb,
+                    cb_pos: 2.0 * pb,
+                    cr_neg: 2.0 * nr,
+                    cr_pos: 2.0 * pr,
+                    transfer,
+                })
+            }
+            14 => {
+                let transfer = color.transfer.unwrap_or(16);
+                if !matches!(transfer, 16 | 18) {
+                    return Err(format!(
+                        "Unsupported transfer_characteristics {transfer} for ITU-R BT.2100 ICtCp (expected 16 PQ or 18 HLG)"
+                    ));
+                }
+                let fwd_ictcp = if transfer == 18 {
+                    [
+                        [2048.0 / 4096.0, 2048.0 / 4096.0, 0.0],
+                        [3625.0 / 4096.0, -7465.0 / 4096.0, 3840.0 / 4096.0],
+                        [9500.0 / 4096.0, -9212.0 / 4096.0, -288.0 / 4096.0],
+                    ]
+                } else {
+                    [
+                        [2048.0 / 4096.0, 2048.0 / 4096.0, 0.0],
+                        [6610.0 / 4096.0, -13613.0 / 4096.0, 7003.0 / 4096.0],
+                        [17933.0 / 4096.0, -17390.0 / 4096.0, -543.0 / 4096.0],
+                    ]
+                };
+                let fwd_lms = [
+                    [1688.0 / 4096.0, 2146.0 / 4096.0, 262.0 / 4096.0],
+                    [683.0 / 4096.0, 2951.0 / 4096.0, 462.0 / 4096.0],
+                    [99.0 / 4096.0, 309.0 / 4096.0, 3688.0 / 4096.0],
+                ];
+                let inv_ictcp =
+                    invert_3x3(fwd_ictcp).ok_or("Singular BT.2100 ICtCp matrix")?;
+                let inv_lms = invert_3x3(fwd_lms).ok_or("Singular BT.2100 LMS matrix")?;
+                Ok(Self::ICtCp {
+                    full_range,
+                    transfer,
+                    inv_ictcp,
+                    inv_lms,
+                })
+            }
+            other => Err(format!(
+                "Unsupported ITU-T H.273 matrix_coefficients {other}"
+            )),
         }
     }
 
-    fn kr_kb(self) -> (f64, f64) {
-        match self.matrix {
-            1 => (0.2126, 0.0722),
-            4 => (0.30, 0.11),
-            5 | 6 => (0.299, 0.114),
-            7 => (0.212, 0.087),
-            9 | 10 => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
+    #[inline]
+    fn to_rgb_norm(
+        self,
+        yv: f64,
+        uv: f64,
+        vv: f64,
+        max_val: f64,
+        scale: f64,
+        c_mid: f64,
+    ) -> (f64, f64, f64) {
+        let norm_y = |s: f64, full_range: bool| -> f64 {
+            if full_range {
+                s / max_val
+            } else {
+                (s - 16.0 * scale) / (219.0 * scale)
+            }
+        };
+        let norm_c = |s: f64, full_range: bool| -> f64 {
+            if full_range {
+                (s - c_mid) / max_val
+            } else {
+                (s - c_mid) / (224.0 * scale)
+            }
+        };
+        match self {
+            Self::IdentityGbr { full_range } => (
+                norm_y(vv, full_range),
+                norm_y(yv, full_range),
+                norm_y(uv, full_range),
+            ),
+            Self::Ncl {
+                full_range,
+                r_v,
+                g_u,
+                g_v,
+                b_u,
+            } => {
+                let yn = norm_y(yv, full_range);
+                let un = norm_c(uv, full_range);
+                let vn = norm_c(vv, full_range);
+                (yn + r_v * vn, yn + g_u * un + g_v * vn, yn + b_u * un)
+            }
+            Self::YCgCo { full_range } => {
+                let yn = norm_y(yv, full_range);
+                let cg = norm_c(uv, full_range);
+                let co = norm_c(vv, full_range);
+                let tmp = yn - cg;
+                (tmp + co, yn + cg, tmp - co)
+            }
+            Self::ConstantLuminance {
+                full_range,
+                kr,
+                kb,
+                kg,
+                cb_neg,
+                cb_pos,
+                cr_neg,
+                cr_pos,
+                transfer,
+            } => {
+                let yn = norm_y(yv, full_range);
+                let cb = norm_c(uv, full_range);
+                let cr = norm_c(vv, full_range);
+                let r = yn + cr * if cr <= 0.0 { cr_neg } else { cr_pos };
+                let b = yn + cb * if cb <= 0.0 { cb_neg } else { cb_pos };
+                let g_lin = (h273_transfer_decode(yn, transfer)
+                    - kr * h273_transfer_decode(r, transfer)
+                    - kb * h273_transfer_decode(b, transfer))
+                    / kg;
+                let g = h273_transfer_encode(g_lin, transfer);
+                (r, g, b)
+            }
+            Self::Smpte2085 { full_range } => {
+                let yn = norm_y(yv, full_range);
+                let dz = norm_c(uv, full_range);
+                let dx = norm_c(vv, full_range);
+                let r = 0.991902 * yn + 2.0 * dx;
+                let g = yn;
+                let b = (yn + 2.0 * dz) / 0.986566;
+                (r, g, b)
+            }
+            Self::ICtCp {
+                full_range,
+                transfer,
+                inv_ictcp,
+                inv_lms,
+            } => {
+                let i = norm_y(yv, full_range);
+                let ct = norm_c(uv, full_range);
+                let cp = norm_c(vv, full_range);
+                let lp = inv_ictcp[0][0] * i + inv_ictcp[0][1] * ct + inv_ictcp[0][2] * cp;
+                let mp = inv_ictcp[1][0] * i + inv_ictcp[1][1] * ct + inv_ictcp[1][2] * cp;
+                let sp = inv_ictcp[2][0] * i + inv_ictcp[2][1] * ct + inv_ictcp[2][2] * cp;
+                let l = h273_transfer_decode(lp, transfer);
+                let m = h273_transfer_decode(mp, transfer);
+                let s = h273_transfer_decode(sp, transfer);
+                let r_lin = inv_lms[0][0] * l + inv_lms[0][1] * m + inv_lms[0][2] * s;
+                let g_lin = inv_lms[1][0] * l + inv_lms[1][1] * m + inv_lms[1][2] * s;
+                let b_lin = inv_lms[2][0] * l + inv_lms[2][1] * m + inv_lms[2][2] * s;
+                (
+                    h273_transfer_encode(r_lin, transfer),
+                    h273_transfer_encode(g_lin, transfer),
+                    h273_transfer_encode(b_lin, transfer),
+                )
+            }
         }
     }
 }
@@ -88,64 +484,6 @@ struct DecodedPicture {
     color: ResolvedVideoColor,
     rgb24: Vec<u8>,
     rgba16: Option<Vec<[u16; 4]>>,
-}
-
-#[inline]
-fn yuv_sample_to_rgb_norm(
-    yv: f64,
-    uv: f64,
-    vv: f64,
-    y_max: f64,
-    c_max: f64,
-    y_scale: f64,
-    c_scale: f64,
-    c_mid: f64,
-    color: ResolvedVideoColor,
-    r_v: f64,
-    g_u: f64,
-    g_v: f64,
-    b_u: f64,
-) -> (f64, f64, f64) {
-    match color.matrix {
-        0 => (vv / c_max, yv / y_max, uv / c_max),
-        8 => {
-            let yn = if color.full_range {
-                yv / y_max
-            } else {
-                (yv - 16.0 * y_scale) / (219.0 * y_scale)
-            };
-            let cg = if color.full_range {
-                (uv - c_mid) / c_max
-            } else {
-                (uv - c_mid) / (224.0 * c_scale)
-            };
-            let co = if color.full_range {
-                (vv - c_mid) / c_max
-            } else {
-                (vv - c_mid) / (224.0 * c_scale)
-            };
-            let tmp = yn - cg;
-            (tmp + co, yn + cg, tmp - co)
-        }
-        _ => {
-            let yn = if color.full_range {
-                yv / y_max
-            } else {
-                (yv - 16.0 * y_scale) / (219.0 * y_scale)
-            };
-            let un = if color.full_range {
-                (uv - c_mid) / c_max
-            } else {
-                (uv - c_mid) / (224.0 * c_scale)
-            };
-            let vn = if color.full_range {
-                (vv - c_mid) / c_max
-            } else {
-                (vv - c_mid) / (224.0 * c_scale)
-            };
-            (yn + r_v * vn, yn + g_u * un + g_v * vn, yn + b_u * un)
-        }
-    }
 }
 
 fn video_rgb(
@@ -166,16 +504,11 @@ fn video_rgb(
     if w == 0 || h == 0 || y.len() < pixels || u.len() < chroma_len || v.len() < chroma_len {
         return Err("Invalid planar video picture".into());
     }
+    let transform = ColorMatrixTransform::prepare(color)?;
     let mut rgb = budget.alloc_zeroed(
         pixels.checked_mul(3).ok_or("Video RGB size overflow")?,
         "video RGB picture",
     )?;
-    let (kr, kb) = color.kr_kb();
-    let kg = 1.0 - kr - kb;
-    let r_v = 2.0 * (1.0 - kr);
-    let b_u = 2.0 * (1.0 - kb);
-    let g_u = -2.0 * kb * (1.0 - kb) / kg;
-    let g_v = -2.0 * kr * (1.0 - kr) / kg;
     rows_mut(
         &mut rgb,
         w * 3,
@@ -184,20 +517,13 @@ fn video_rgb(
             let cy = (row / 2) * cw;
             for (x, dst) in line.chunks_exact_mut(3).enumerate() {
                 let chroma = cy + x / 2;
-                let (rn, gn, bn) = yuv_sample_to_rgb_norm(
+                let (rn, gn, bn) = transform.to_rgb_norm(
                     f64::from(y[row * w + x]),
                     f64::from(u[chroma]),
                     f64::from(v[chroma]),
                     255.0,
-                    255.0,
-                    1.0,
                     1.0,
                     128.0,
-                    color,
-                    r_v,
-                    g_u,
-                    g_v,
-                    b_u,
                 );
                 dst[0] = (rn.clamp(0.0, 1.0) * 255.0).round() as u8;
                 dst[1] = (gn.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -237,6 +563,7 @@ fn yuv_u16_to_decoded_picture(
     {
         return Err("Invalid high-depth planar video picture".into());
     }
+    let transform = ColorMatrixTransform::prepare(color)?;
     let bd = bit_depth.clamp(8, 16);
     let high_depth = bd > 8;
     let rgb_len = pixels.checked_mul(3).ok_or("Video RGB size overflow")?;
@@ -255,12 +582,6 @@ fn yuv_u16_to_decoded_picture(
     let scale = f64::from(1u32 << (bd - 8));
     let max_val = f64::from((1u32 << bd) - 1);
     let mid_val = f64::from(1u32 << (bd - 1));
-    let (kr, kb) = color.kr_kb();
-    let kg = 1.0 - kr - kb;
-    let r_v = 2.0 * (1.0 - kr);
-    let b_u = 2.0 * (1.0 - kb);
-    let g_u = -2.0 * kb * (1.0 - kb) / kg;
-    let g_v = -2.0 * kr * (1.0 - kr) / kg;
 
     if let Some(ref mut exact) = rgba16 {
         rows_mut(
@@ -277,10 +598,8 @@ fn yuv_u16_to_decoded_picture(
                         let c = cy + (x >> sx);
                         (f64::from(u[c]), f64::from(v[c]))
                     };
-                    let (rn, gn, bn) = yuv_sample_to_rgb_norm(
-                        yv, uv, vv, max_val, max_val, scale, scale, mid_val, color, r_v, g_u, g_v,
-                        b_u,
-                    );
+                    let (rn, gn, bn) =
+                        transform.to_rgb_norm(yv, uv, vv, max_val, scale, mid_val);
                     *dst = [
                         (rn.clamp(0.0, 1.0) * 65535.0).round() as u16,
                         (gn.clamp(0.0, 1.0) * 65535.0).round() as u16,
@@ -319,10 +638,8 @@ fn yuv_u16_to_decoded_picture(
                         let c = cy + (x >> sx);
                         (f64::from(u[c]), f64::from(v[c]))
                     };
-                    let (rn, gn, bn) = yuv_sample_to_rgb_norm(
-                        yv, uv, vv, max_val, max_val, scale, scale, mid_val, color, r_v, g_u, g_v,
-                        b_u,
-                    );
+                    let (rn, gn, bn) =
+                        transform.to_rgb_norm(yv, uv, vv, max_val, scale, mid_val);
                     dst[0] = (rn.clamp(0.0, 1.0) * 255.0).round() as u8;
                     dst[1] = (gn.clamp(0.0, 1.0) * 255.0).round() as u8;
                     dst[2] = (bn.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -627,7 +944,7 @@ impl VideoDecoder {
                 let pic = DecodedPicture {
                     width: decoded.width,
                     height: decoded.height,
-                    bit_depth: if hdr.chroma_format == 3 { 12 } else { 10 },
+                    bit_depth: decoded.bit_depth,
                     color,
                     rgb24: decoded.rgb24,
                     rgba16: Some(decoded.rgba16),

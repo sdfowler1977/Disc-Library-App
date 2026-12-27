@@ -159,7 +159,7 @@ impl Mp4MediaStream {
                         }
                     } else if !*flushed {
                         *flushed = true;
-                        for frame in decoder.flush()? {
+                        for frame in decoder.flush() {
                             ready.push_back(frame);
                         }
                         if ready.is_empty() {

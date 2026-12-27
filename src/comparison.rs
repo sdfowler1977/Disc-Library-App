@@ -2579,4 +2579,494 @@ mod tests {
         .expect("YOLO mode lifts ProRes memory and disk staging caps");
         assert_eq!(spool.meta.frames, 2);
     }
+
+    fn build_prores_mov(
+        fourcc: [u8; 4],
+        width: u16,
+        height: u16,
+        samples: &[Vec<u8>],
+        colr_nclx: Option<(u16, u16, u16, bool)>,
+    ) -> Vec<u8> {
+        let mp4_box = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        };
+        let mut ftyp = Vec::new();
+        ftyp.extend_from_slice(b"qt  ");
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        ftyp.extend_from_slice(b"qt  ");
+        let ftyp_box = mp4_box(b"ftyp", &ftyp);
+
+        let mut mdat_body = Vec::new();
+        let mut sizes = Vec::with_capacity(samples.len());
+        let mut offsets = Vec::with_capacity(samples.len());
+        let mut base_offset = ftyp_box.len() + 8;
+        for s in samples {
+            offsets.push(base_offset as u32);
+            sizes.push(s.len() as u32);
+            mdat_body.extend_from_slice(s);
+            base_offset += s.len();
+        }
+        let mdat_box = mp4_box(b"mdat", &mdat_body);
+
+        let mut entry = vec![0u8; 78];
+        entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+        entry[24..26].copy_from_slice(&width.to_be_bytes());
+        entry[26..28].copy_from_slice(&height.to_be_bytes());
+        entry[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry[40..42].copy_from_slice(&1u16.to_be_bytes());
+        entry[74..76].copy_from_slice(&0x0018u16.to_be_bytes());
+        entry[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        if let Some((p, t, m, fr)) = colr_nclx {
+            let mut colr = Vec::with_capacity(11);
+            colr.extend_from_slice(b"nclx");
+            colr.extend_from_slice(&p.to_be_bytes());
+            colr.extend_from_slice(&t.to_be_bytes());
+            colr.extend_from_slice(&m.to_be_bytes());
+            colr.push(if fr { 0x80 } else { 0x00 });
+            entry.extend_from_slice(&mp4_box(b"colr", &colr));
+        }
+        let mut stsd = Vec::new();
+        stsd.extend_from_slice(&0u32.to_be_bytes());
+        stsd.extend_from_slice(&1u32.to_be_bytes());
+        stsd.extend_from_slice(&mp4_box(&fourcc, &entry));
+        let stsd_box = mp4_box(b"stsd", &stsd);
+
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&0u32.to_be_bytes());
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stts.extend_from_slice(&1000u32.to_be_bytes());
+        let stts_box = mp4_box(b"stts", &stts);
+
+        let mut stsc = Vec::new();
+        stsc.extend_from_slice(&0u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        let stsc_box = mp4_box(b"stsc", &stsc);
+
+        let mut stsz = Vec::new();
+        stsz.extend_from_slice(&0u32.to_be_bytes());
+        stsz.extend_from_slice(&0u32.to_be_bytes());
+        stsz.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+        for sz in &sizes {
+            stsz.extend_from_slice(&sz.to_be_bytes());
+        }
+        let stsz_box = mp4_box(b"stsz", &stsz);
+
+        let mut stco = Vec::new();
+        stco.extend_from_slice(&0u32.to_be_bytes());
+        stco.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+        for off in &offsets {
+            stco.extend_from_slice(&off.to_be_bytes());
+        }
+        let stco_box = mp4_box(b"stco", &stco);
+
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&stsd_box);
+        stbl.extend_from_slice(&stts_box);
+        stbl.extend_from_slice(&stsc_box);
+        stbl.extend_from_slice(&stsz_box);
+        stbl.extend_from_slice(&stco_box);
+        let minf_box = mp4_box(b"minf", &mp4_box(b"stbl", &stbl));
+
+        let mut mdhd = vec![0u8; 24];
+        mdhd[12..16].copy_from_slice(&24_000u32.to_be_bytes());
+        mdhd[16..20].copy_from_slice(&((samples.len() as u32) * 1000).to_be_bytes());
+        let mut hdlr = vec![0u8; 25];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&mp4_box(b"mdhd", &mdhd));
+        mdia.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+        mdia.extend_from_slice(&minf_box);
+        let mdia_box = mp4_box(b"mdia", &mdia);
+
+        let mut tkhd = vec![0u8; 84];
+        tkhd[3] = 3;
+        tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(u32::from(width) << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(u32::from(height) << 16).to_be_bytes());
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&mp4_box(b"tkhd", &tkhd));
+        trak.extend_from_slice(&mdia_box);
+
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&24_000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&((samples.len() as u32) * 1000).to_be_bytes());
+        mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&mp4_box(b"mvhd", &mvhd));
+        moov.extend_from_slice(&mp4_box(b"trak", &trak));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ftyp_box);
+        out.extend_from_slice(&mdat_box);
+        out.extend_from_slice(&mp4_box(b"moov", &moov));
+        out
+    }
+
+    #[test]
+    fn ab_compare_prores_4444_mov_preserves_12bit_and_alpha() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("prores-4444-ab");
+        let (w, h) = (32usize, 32usize);
+
+        // Two ap4h MOVs with IDENTICAL 12-bit YCbCr planes but DIFFERENT 16-bit alpha!
+        let y12 = vec![2048u16; w * h];
+        let cb12 = vec![2048u16; w * h];
+        let cr12 = vec![2048u16; w * h];
+        let alpha_a = vec![u16::MAX; w * h];
+        let mut alpha_b = vec![u16::MAX; w * h];
+        for row in 0..16 {
+            for col in 0..16 {
+                alpha_b[row * w + col] = 0x4000;
+            }
+        }
+        let mut enc_4444 = crate::media_pipeline::prores::ProResEncoder::new(
+            w,
+            h,
+            crate::media_pipeline::prores::ProResProfile::ProRes4444,
+        );
+        enc_4444.qscale = 1;
+        let sample_a = enc_4444
+            .encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(&alpha_a), 2)
+            .unwrap();
+        let sample_b = enc_4444
+            .encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(&alpha_b), 2)
+            .unwrap();
+
+        let mov_a = dir.path.join("a_ap4h.mov");
+        let mov_b = dir.path.join("b_ap4h.mov");
+        std::fs::write(
+            &mov_a,
+            build_prores_mov(*b"ap4h", w as u16, h as u16, &[sample_a], Some((1, 1, 1, false))),
+        )
+        .unwrap();
+        std::fs::write(
+            &mov_b,
+            build_prores_mov(*b"ap4h", w as u16, h as u16, &[sample_b], Some((1, 1, 1, false))),
+        )
+        .unwrap();
+
+        let out_alpha = dir.path.join("alpha_diff.png");
+        let resp = operation(&json!({
+            "source": mov_a,
+            "second": mov_b,
+            "output": out_alpha,
+            "mode": "difference",
+            "metrics": true,
+        }))
+        .expect("ProRes 4444 ap4h compare must succeed without rejecting format");
+        assert_eq!(resp["first"]["bit_depth"], 12, "{resp}");
+        assert_eq!(resp["second"]["bit_depth"], 12, "{resp}");
+        assert_eq!(resp["output_bit_depth"], 16, "{resp}");
+        assert_eq!(resp["metrics"]["alpha_included"], true, "{resp}");
+        assert_eq!(resp["metrics"]["identical_frames"], 0, "alpha difference must be detected: {resp}");
+        assert_eq!(
+            resp["metrics"]["max_delta_u16"],
+            u64::from(u16::MAX - 0x4000),
+            "exact 16-bit alpha peak delta must survive: {resp}"
+        );
+        let sidecar: Value = serde_json::from_str(
+            &std::fs::read_to_string(resp["metrics_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let ch = &sidecar["frames"][0]["channels"];
+        assert!(
+            ch["alpha"]["mean_delta"].as_f64().unwrap() > 10.0,
+            "alpha channel mean_delta must reflect preserved 16-bit alpha: {sidecar}"
+        );
+        assert_eq!(
+            ch["red"]["mean_delta"].as_f64().unwrap(),
+            0.0,
+            "RGB channels are identical: {sidecar}"
+        );
+
+        // Two ap4x MOVs differing ONLY by a sub-10-bit 12-bit luma LSB (2048 vs 2049)!
+        let mut y12_step = y12.clone();
+        for row in 0..8 {
+            for col in 0..8 {
+                y12_step[row * w + col] = 2049;
+            }
+        }
+        let mut enc_xq = crate::media_pipeline::prores::ProResEncoder::new(
+            w,
+            h,
+            crate::media_pipeline::prores::ProResProfile::ProRes4444Xq,
+        );
+        enc_xq.qscale = 1;
+        let xq_a = enc_xq
+            .encode_yuv444p12_alpha(&y12, &cb12, &cr12, None, 0)
+            .unwrap();
+        let xq_b = enc_xq
+            .encode_yuv444p12_alpha(&y12_step, &cb12, &cr12, None, 0)
+            .unwrap();
+        let mov_xq_a = dir.path.join("a_ap4x.mov");
+        let mov_xq_b = dir.path.join("b_ap4x.mov");
+        std::fs::write(
+            &mov_xq_a,
+            build_prores_mov(*b"ap4x", w as u16, h as u16, &[xq_a], Some((1, 1, 1, false))),
+        )
+        .unwrap();
+        std::fs::write(
+            &mov_xq_b,
+            build_prores_mov(*b"ap4x", w as u16, h as u16, &[xq_b], Some((1, 1, 1, false))),
+        )
+        .unwrap();
+        let resp_xq = operation(&json!({
+            "source": mov_xq_a,
+            "second": mov_xq_b,
+            "output": dir.path.join("xq_12bit_diff.png"),
+            "mode": "difference",
+        }))
+        .expect("ProRes 4444 XQ ap4x compare must succeed");
+        assert_eq!(resp_xq["first"]["bit_depth"], 12);
+        assert_eq!(resp_xq["metrics"]["identical_frames"], 0);
+        assert!(
+            resp_xq["metrics"]["max_delta_u16"].as_u64().unwrap() > 0,
+            "12-bit 1-LSB luma step must survive through ProRes 4444 XQ decode: {resp_xq}"
+        );
+    }
+
+    #[test]
+    fn av1_matrix_transforms_bt2020_cl_smpte2085_chromaticity_ictcp_and_reject_reserved() {
+        use crate::media_pipeline::av1::{encode_av1_stream, write_ivf, Av1EncodeConfig};
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("av1-matrices");
+        let (w, h) = (16usize, 16usize);
+        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 64 << 20);
+
+        // 1. BT.2020 Constant Luminance (matrix=10) vs BT.2020 NCL (matrix=9) on real 10-bit AV1!
+        //    Saturated blue-ish chroma (Y=500, Cb=820, Cr=300) diverges substantially in G between CL and NCL.
+        let y10 = vec![500u16; w * h];
+        let u10 = vec![820u16; w * h];
+        let v10 = vec![300u16; w * h];
+        let make_av1_ivf = |name: &str, matrix: u8, primaries: u8, transfer: u8, full_range: bool, y: &[u16], u: &[u16], v: &[u16]| -> PathBuf {
+            let cfg = Av1EncodeConfig {
+                width: w,
+                height: h,
+                bit_depth: 10,
+                subsampling_x: false,
+                subsampling_y: false,
+                monochrome: false,
+                color_primaries: primaries,
+                transfer_characteristics: transfer,
+                matrix_coefficients: matrix,
+                full_range,
+                base_q_idx: 0,
+                frame_rate: Some((24, 1)),
+            };
+            let (_av1c, samples) =
+                encode_av1_stream(&cfg, &[(y.to_vec(), u.to_vec(), v.to_vec())]).unwrap();
+            let p = dir.path.join(name);
+            std::fs::write(&p, write_ivf(w, h, 24, 1, &samples).unwrap()).unwrap();
+            p
+        };
+
+        let ivf_ncl = make_av1_ivf("bt2020_ncl.ivf", 9, 9, 14, false, &y10, &u10, &v10);
+        let ivf_cl = make_av1_ivf("bt2020_cl.ivf", 10, 9, 14, false, &y10, &u10, &v10);
+        let resp = operation(&json!({
+            "source": ivf_ncl,
+            "second": ivf_cl,
+            "output": dir.path.join("cl_vs_ncl.png"),
+            "mode": "difference",
+            "metrics": true,
+        }))
+        .expect("BT.2020 NCL vs BT.2020 CL comparison succeeds");
+        assert_eq!(resp["first"]["color_matrix"], "bt2020_ncl", "{resp}");
+        assert_eq!(resp["second"]["color_matrix"], "bt2020_cl", "{resp}");
+        assert_eq!(
+            resp["metrics"]["identical_frames"], 0,
+            "BT.2020 CL must NOT produce identical pixels to BT.2020 NCL: {resp}"
+        );
+        let sidecar: Value = serde_json::from_str(
+            &std::fs::read_to_string(resp["metrics_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            sidecar["frames"][0]["channels"]["green"]["mean_delta"].as_f64().unwrap() > 5.0,
+            "BT.2020 CL linear-light green must differ materially from NCL: {sidecar}"
+        );
+
+        // Verify BT.2020 CL matches exact ITU-R BT.2020 Table 4 analytic inverse!
+        let cl_pic = yuv_u16_to_decoded_picture(
+            w,
+            h,
+            &y10,
+            &u10,
+            &v10,
+            10,
+            false,
+            false,
+            false,
+            ResolvedVideoColor {
+                primaries: Some(9),
+                transfer: Some(14),
+                matrix: 10,
+                full_range: false,
+            },
+            &budget,
+        )
+        .unwrap();
+        let yn = (500.0 - 64.0) / 876.0;
+        let cb = (820.0 - 512.0) / 896.0;
+        let cr = (300.0 - 512.0) / 896.0;
+        let expected_r = yn + cr * 1.7184;
+        let expected_b = yn + cb * 1.5816;
+        let expected_g_lin = (h273_transfer_decode(yn, 14)
+            - 0.2627 * h273_transfer_decode(expected_r, 14)
+            - 0.0593 * h273_transfer_decode(expected_b, 14))
+            / (1.0 - 0.2627 - 0.0593);
+        let expected_g16 = (h273_transfer_encode(expected_g_lin, 14).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        assert!(
+            cl_pic.rgba16.as_ref().unwrap()[0][1].abs_diff(expected_g16) <= 1,
+            "BT.2020 CL green {} must match analytic {expected_g16}",
+            cl_pic.rgba16.as_ref().unwrap()[0][1]
+        );
+
+        // 2. SMPTE ST 2085 (matrix=11): exact forward -> inverse round-trip on real 10-bit AV1!
+        let (r_t, g_t, b_t) = (0.72f64, 0.55f64, 0.31f64);
+        let y_2085 = (g_t * 1023.0).round() as u16;
+        let dz = -0.5 * g_t + (0.986566 / 2.0) * b_t;
+        let dx = 0.5 * r_t - (0.991902 / 2.0) * g_t;
+        let u_2085 = (512.0 + dz * 1023.0).round().clamp(0.0, 1023.0) as u16;
+        let v_2085 = (512.0 + dx * 1023.0).round().clamp(0.0, 1023.0) as u16;
+        let ivf_2085 = make_av1_ivf(
+            "smpte2085.ivf",
+            11,
+            10,
+            16,
+            true,
+            &vec![y_2085; w * h],
+            &vec![u_2085; w * h],
+            &vec![v_2085; w * h],
+        );
+        let resp_2085 = operation(&json!({
+            "source": ivf_2085,
+            "second": ivf_2085,
+            "output": dir.path.join("smpte2085_self.png"),
+            "mode": "difference",
+        }))
+        .expect("SMPTE ST 2085 AV1 self-compare succeeds");
+        assert_eq!(resp_2085["first"]["color_matrix"], "smpte2085");
+        assert_eq!(resp_2085["metrics"]["identical_frames"], 1);
+        let pic_2085 = yuv_u16_to_decoded_picture(
+            w, h, &vec![y_2085; w * h], &vec![u_2085; w * h], &vec![v_2085; w * h],
+            10, false, false, false,
+            ResolvedVideoColor { primaries: Some(10), transfer: Some(16), matrix: 11, full_range: true },
+            &budget,
+        ).unwrap();
+        let px_2085 = pic_2085.rgba16.unwrap()[0];
+        assert!(px_2085[0].abs_diff((r_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 R={}", px_2085[0]);
+        assert!(px_2085[1].abs_diff((g_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 G={}", px_2085[1]);
+        assert!(px_2085[2].abs_diff((b_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 B={}", px_2085[2]);
+
+        // 3. Chromaticity-derived NCL (matrix=12) and CL (matrix=13) with BT.2020 primaries (9)
+        //    must agree closely with BT.2020 NCL (9) and BT.2020 CL (10) respectively!
+        let c_ncl = yuv_u16_to_decoded_picture(
+            w, h, &y10, &u10, &v10, 10, false, false, false,
+            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 12, full_range: false },
+            &budget,
+        ).unwrap();
+        let b_ncl = yuv_u16_to_decoded_picture(
+            w, h, &y10, &u10, &v10, 10, false, false, false,
+            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 9, full_range: false },
+            &budget,
+        ).unwrap();
+        for ch in 0..3 {
+            assert!(
+                c_ncl.rgba16.as_ref().unwrap()[0][ch].abs_diff(b_ncl.rgba16.as_ref().unwrap()[0][ch]) <= 4,
+                "chromaticity_ncl(BT.2020) must match bt2020_ncl on ch {ch}"
+            );
+        }
+        let c_cl = yuv_u16_to_decoded_picture(
+            w, h, &y10, &u10, &v10, 10, false, false, false,
+            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 13, full_range: false },
+            &budget,
+        ).unwrap();
+        for ch in 0..3 {
+            assert!(
+                c_cl.rgba16.as_ref().unwrap()[0][ch].abs_diff(cl_pic.rgba16.as_ref().unwrap()[0][ch]) <= 16,
+                "chromaticity_cl(BT.2020) must match bt2020_cl on ch {ch}"
+            );
+        }
+
+        // 4. ITU-R BT.2100 ICtCp (matrix=14) round-trip for BOTH PQ (16) and HLG (18) on real 10-bit AV1!
+        for transfer in [16u8, 18u8] {
+            let (r_nl, g_nl, b_nl) = (0.65f64, 0.48f64, 0.32f64);
+            let r_l = h273_transfer_decode(r_nl, transfer);
+            let g_l = h273_transfer_decode(g_nl, transfer);
+            let b_l = h273_transfer_decode(b_nl, transfer);
+            let l = (1688.0 * r_l + 2146.0 * g_l + 262.0 * b_l) / 4096.0;
+            let m = (683.0 * r_l + 2951.0 * g_l + 462.0 * b_l) / 4096.0;
+            let s = (99.0 * r_l + 309.0 * g_l + 3688.0 * b_l) / 4096.0;
+            let lp = h273_transfer_encode(l, transfer);
+            let mp = h273_transfer_encode(m, transfer);
+            let sp = h273_transfer_encode(s, transfer);
+            let (i_v, ct_v, cp_v) = if transfer == 18 {
+                (
+                    (2048.0 * lp + 2048.0 * mp) / 4096.0,
+                    (3625.0 * lp - 7465.0 * mp + 3840.0 * sp) / 4096.0,
+                    (9500.0 * lp - 9212.0 * mp - 288.0 * sp) / 4096.0,
+                )
+            } else {
+                (
+                    (2048.0 * lp + 2048.0 * mp) / 4096.0,
+                    (6610.0 * lp - 13613.0 * mp + 7003.0 * sp) / 4096.0,
+                    (17933.0 * lp - 17390.0 * mp - 543.0 * sp) / 4096.0,
+                )
+            };
+            let yi = (i_v * 1023.0).round().clamp(0.0, 1023.0) as u16;
+            let uct = (512.0 + ct_v * 1023.0).round().clamp(0.0, 1023.0) as u16;
+            let vcp = (512.0 + cp_v * 1023.0).round().clamp(0.0, 1023.0) as u16;
+            let ivf_ic = make_av1_ivf(
+                &format!("ictcp_t{transfer}.ivf"),
+                14,
+                9,
+                transfer,
+                true,
+                &vec![yi; w * h],
+                &vec![uct; w * h],
+                &vec![vcp; w * h],
+            );
+            let resp_ic = operation(&json!({
+                "source": ivf_ic,
+                "second": ivf_ic,
+                "output": dir.path.join(format!("ictcp_t{transfer}_self.png")),
+                "mode": "difference",
+            }))
+            .expect("ICtCp AV1 self-compare succeeds");
+            assert_eq!(resp_ic["first"]["color_matrix"], "ictcp");
+            assert_eq!(resp_ic["metrics"]["identical_frames"], 1);
+            let pic_ic = yuv_u16_to_decoded_picture(
+                w, h, &vec![yi; w * h], &vec![uct; w * h], &vec![vcp; w * h],
+                10, false, false, false,
+                ResolvedVideoColor { primaries: Some(9), transfer: Some(transfer), matrix: 14, full_range: true },
+                &budget,
+            ).unwrap();
+            let px = pic_ic.rgba16.unwrap()[0];
+            assert!(px[0].abs_diff((r_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) R={}", px[0]);
+            assert!(px[1].abs_diff((g_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) G={}", px[1]);
+            assert!(px[2].abs_diff((b_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) B={}", px[2]);
+        }
+
+        // 5. Reserved / unsupported matrix code (e.g. 3) must be explicitly rejected, NEVER silently BT.601!
+        let ivf_reserved = make_av1_ivf("reserved_m3.ivf", 3, 1, 1, false, &y10, &u10, &v10);
+        let err = operation(&json!({
+            "source": ivf_reserved,
+            "second": ivf_ncl,
+            "output": dir.path.join("reserved_out.png"),
+        }))
+        .expect_err("reserved matrix_coefficients=3 must be rejected instead of falling back to BT.601");
+        assert!(
+            err.contains("Unsupported ITU-T H.273 matrix_coefficients 3"),
+            "unexpected error for reserved matrix: {err}"
+        );
+    }
 }

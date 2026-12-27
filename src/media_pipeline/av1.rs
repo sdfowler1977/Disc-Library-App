@@ -9,6 +9,8 @@
 //! exact 4x4 WHT lossless and 4..64 DCT/ADST/IDTX lossy transforms, in-loop
 //! deblocking, and pre-decode memory admission.
 
+use std::sync::Arc;
+
 type R<T> = Result<T, String>;
 
 // ---------------------------------------------------------------------------
@@ -1059,9 +1061,17 @@ pub fn av1_working_bytes(seq: &Av1SequenceHeader) -> u64 {
         luma.div_ceil(chroma_div).saturating_mul(2)
     };
     let frame_u16_bytes = luma.saturating_add(chroma).saturating_mul(2);
-    // Active picture + tile scratch + RGB/RGBA16 conversion output.
+    // Active padded picture (shared by Arc across all refreshed DPB slots)
+    // + cropped display output + tile MI/CDF scratch + RGB/RGBA16 output.
+    let mi_cols = (w / 4).max(1);
+    let mi_rows = (h / 4).max(1);
+    let tile_scratch = mi_cols
+        .saturating_mul(mi_rows)
+        .saturating_mul(10)
+        .saturating_add((std::mem::size_of::<TileCdfs>() * 2) as u64);
     frame_u16_bytes
-        .saturating_mul(3)
+        .saturating_mul(2)
+        .saturating_add(tile_scratch)
         .saturating_add(luma.saturating_mul(if seq.bit_depth > 8 { 11 } else { 3 }))
         .saturating_add(64 * 1024)
 }
@@ -1719,8 +1729,10 @@ fn parse_frame_header(payload: &[u8], seq: &Av1SequenceHeader) -> R<FrameHeader>
                 false
             };
             if frame_refs_short_signaling {
-                let _ = r.u(3)?;
-                let _ = r.u(3)?;
+                let last_idx = r.u(3)? as usize;
+                let gold_idx = r.u(3)? as usize;
+                ref_frame_idx[0] = last_idx;
+                ref_frame_idx[3] = gold_idx;
             }
             for slot in &mut ref_frame_idx {
                 if !frame_refs_short_signaling {
@@ -2841,7 +2853,7 @@ struct TileDecodeState<'a> {
     tile_mi_col_end: usize,
     tile_mi_row_start: usize,
     tile_mi_row_end: usize,
-    refs: &'a [Option<DecodedAv1Frame>; 8],
+    refs: &'a [Option<Arc<DecodedAv1Frame>>; 8],
 }
 
 impl<'a> TileDecodeState<'a> {
@@ -3558,11 +3570,91 @@ impl<'a> TileDecodeState<'a> {
 // Stateful AV1 Stream Decoder
 // ---------------------------------------------------------------------------
 
+struct PendingAv1Frame {
+    seq: Av1SequenceHeader,
+    hdr: FrameHeader,
+    y_stride: usize,
+    y_h: usize,
+    c_w: usize,
+    c_h: usize,
+    y_plane: Vec<u16>,
+    u_plane: Vec<u16>,
+    v_plane: Vec<u16>,
+    base_cdfs: Box<TileCdfs>,
+    saved_cdfs: Option<Box<TileCdfs>>,
+    next_tile: usize,
+}
+
+impl PendingAv1Frame {
+    fn resident_bytes(&self) -> u64 {
+        let planes = ((self.y_plane.capacity()
+            + self.u_plane.capacity()
+            + self.v_plane.capacity())
+            * 2) as u64;
+        let cdf_count = 1 + usize::from(self.saved_cdfs.is_some());
+        planes.saturating_add((cdf_count * std::mem::size_of::<TileCdfs>()) as u64)
+    }
+}
+
+fn crop_ref_for_display(ref_frame: &DecodedAv1Frame) -> DecodedAv1Frame {
+    let out_w = ref_frame.width;
+    let out_h = ref_frame.height;
+    let sx = usize::from(ref_frame.subsampling_x);
+    let sy = usize::from(ref_frame.subsampling_y);
+    let y_stride = out_w.next_multiple_of(8);
+    let out_cw = out_w.div_ceil(1 << sx);
+    let out_ch = out_h.div_ceil(1 << sy);
+    let c_w = y_stride.div_ceil(1 << sx);
+    let y_out = if ref_frame.y.len() == out_w * out_h {
+        ref_frame.y.clone()
+    } else {
+        let mut yo = Vec::with_capacity(out_w * out_h);
+        for row in 0..out_h {
+            let start = row * y_stride;
+            let end = (start + out_w).min(ref_frame.y.len());
+            yo.extend_from_slice(&ref_frame.y[start..end]);
+        }
+        yo
+    };
+    let (u_out, v_out) = if ref_frame.monochrome {
+        (Vec::new(), Vec::new())
+    } else if ref_frame.u.len() == out_cw * out_ch && ref_frame.v.len() == out_cw * out_ch {
+        (ref_frame.u.clone(), ref_frame.v.clone())
+    } else {
+        let mut uo = Vec::with_capacity(out_cw * out_ch);
+        let mut vo = Vec::with_capacity(out_cw * out_ch);
+        for row in 0..out_ch {
+            let start = row * c_w;
+            let end_u = (start + out_cw).min(ref_frame.u.len());
+            let end_v = (start + out_cw).min(ref_frame.v.len());
+            uo.extend_from_slice(&ref_frame.u[start..end_u]);
+            vo.extend_from_slice(&ref_frame.v[start..end_v]);
+        }
+        (uo, vo)
+    };
+    DecodedAv1Frame {
+        width: out_w,
+        height: out_h,
+        bit_depth: ref_frame.bit_depth,
+        monochrome: ref_frame.monochrome,
+        subsampling_x: ref_frame.subsampling_x,
+        subsampling_y: ref_frame.subsampling_y,
+        color_primaries: ref_frame.color_primaries,
+        transfer_characteristics: ref_frame.transfer_characteristics,
+        matrix_coefficients: ref_frame.matrix_coefficients,
+        full_range: ref_frame.full_range,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+    }
+}
+
 pub struct Av1Decoder {
     seq: Option<Av1SequenceHeader>,
     pending_header: Option<FrameHeader>,
-    refs: [Option<DecodedAv1Frame>; 8],
-    ref_cdfs: [Option<Box<TileCdfs>>; 8],
+    pending_frame: Option<PendingAv1Frame>,
+    refs: [Option<Arc<DecodedAv1Frame>>; 8],
+    ref_cdfs: [Option<Arc<TileCdfs>>; 8],
 }
 
 impl Av1Decoder {
@@ -3570,6 +3662,7 @@ impl Av1Decoder {
         Self {
             seq: None,
             pending_header: None,
+            pending_frame: None,
             refs: std::array::from_fn(|_| None),
             ref_cdfs: std::array::from_fn(|_| None),
         }
@@ -3583,14 +3676,48 @@ impl Av1Decoder {
         self.seq.as_ref().and_then(|s| s.frame_rate)
     }
 
+    /// Number of distinct underlying reference-picture allocations currently
+    /// held across the 8-slot DPB (shared `Arc` slots count once).
+    pub fn unique_ref_buffers(&self) -> usize {
+        let mut seen = [0usize; 8];
+        let mut count = 0usize;
+        for slot in self.refs.iter().flatten() {
+            let ptr = Arc::as_ptr(slot) as usize;
+            if !seen[..count].contains(&ptr) {
+                seen[count] = ptr;
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn resident_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for slot in &self.refs {
-            if let Some(f) = slot {
+        let mut seen_refs = [0usize; 8];
+        let mut seen_ref_len = 0usize;
+        for slot in self.refs.iter().flatten() {
+            let ptr = Arc::as_ptr(slot) as usize;
+            if !seen_refs[..seen_ref_len].contains(&ptr) {
+                seen_refs[seen_ref_len] = ptr;
+                seen_ref_len += 1;
                 total = total.saturating_add(
-                    ((f.y.capacity() + f.u.capacity() + f.v.capacity()) * 2) as u64,
+                    ((slot.y.capacity() + slot.u.capacity() + slot.v.capacity()) * 2
+                        + std::mem::size_of::<DecodedAv1Frame>()) as u64,
                 );
             }
+        }
+        let mut seen_cdfs = [0usize; 8];
+        let mut seen_cdf_len = 0usize;
+        for slot in self.ref_cdfs.iter().flatten() {
+            let ptr = Arc::as_ptr(slot) as usize;
+            if !seen_cdfs[..seen_cdf_len].contains(&ptr) {
+                seen_cdfs[seen_cdf_len] = ptr;
+                seen_cdf_len += 1;
+                total = total.saturating_add(std::mem::size_of::<TileCdfs>() as u64);
+            }
+        }
+        if let Some(ref pf) = self.pending_frame {
+            total = total.saturating_add(pf.resident_bytes());
         }
         total.saturating_add(64 * 1024)
     }
@@ -3624,6 +3751,7 @@ impl Av1Decoder {
                 }
                 OBU_TEMPORAL_DELIMITER => {
                     self.pending_header = None;
+                    self.pending_frame = None;
                 }
                 OBU_FRAME_HEADER => {
                     let seq = self
@@ -3631,14 +3759,16 @@ impl Av1Decoder {
                         .as_ref()
                         .ok_or_else(|| "AV1 frame header arrived before sequence header".to_string())?
                         .clone();
+                    self.pending_frame = None;
                     let hdr = parse_frame_header(obu.payload, &seq)?;
                     if hdr.show_existing_frame {
                         let slot = hdr.frame_to_show_map_idx;
-                        let frame = self.refs[slot]
-                            .clone()
-                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?;
+                        let ref_pic = self.refs[slot]
+                            .as_ref()
+                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?
+                            .clone();
                         admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
-                        emit(frame)?;
+                        emit(crop_ref_for_display(&ref_pic))?;
                         self.pending_header = None;
                     } else {
                         self.pending_header = Some(hdr);
@@ -3650,13 +3780,28 @@ impl Av1Decoder {
                         .as_ref()
                         .ok_or_else(|| "AV1 tile group arrived before sequence header".to_string())?
                         .clone();
-                    let hdr = self
-                        .pending_header
-                        .take()
-                        .ok_or_else(|| "AV1 tile group arrived without a frame header".to_string())?;
-                    admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
-                    if let Some(frame) = self.decode_tile_group(&seq, &hdr, obu.payload)? {
-                        emit(frame)?;
+                    let mut pf = if let Some(in_progress) = self.pending_frame.take() {
+                        admit(self.resident_bytes().saturating_add(in_progress.resident_bytes()))?;
+                        in_progress
+                    } else {
+                        let hdr = self
+                            .pending_header
+                            .take()
+                            .ok_or_else(|| "AV1 tile group arrived without a frame header".to_string())?;
+                        admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
+                        self.start_pending_frame(seq, hdr)?
+                    };
+                    let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
+                    let decode_res = self.decode_tile_group_into(&mut pf, obu.payload);
+                    if let Err(err) = decode_res {
+                        return Err(err);
+                    }
+                    if pf.next_tile == num_tiles {
+                        if let Some(frame) = self.finalize_pending_frame(pf) {
+                            emit(frame)?;
+                        }
+                    } else {
+                        self.pending_frame = Some(pf);
                     }
                 }
                 OBU_FRAME => {
@@ -3665,21 +3810,33 @@ impl Av1Decoder {
                         .as_ref()
                         .ok_or_else(|| "AV1 frame OBU arrived before sequence header".to_string())?
                         .clone();
+                    self.pending_header = None;
+                    self.pending_frame = None;
                     let hdr = parse_frame_header(obu.payload, &seq)?;
                     if hdr.show_existing_frame {
                         let slot = hdr.frame_to_show_map_idx;
-                        let frame = self.refs[slot]
-                            .clone()
-                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?;
+                        let ref_pic = self.refs[slot]
+                            .as_ref()
+                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?
+                            .clone();
                         admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
-                        emit(frame)?;
+                        emit(crop_ref_for_display(&ref_pic))?;
                     } else {
                         admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
                         let tile_data = obu
                             .payload
                             .get(hdr.header_bytes_consumed..)
                             .ok_or_else(|| "AV1 frame OBU truncated before tile data".to_string())?;
-                        if let Some(frame) = self.decode_tile_group(&seq, &hdr, tile_data)? {
+                        let mut pf = self.start_pending_frame(seq, hdr)?;
+                        let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
+                        self.decode_tile_group_into(&mut pf, tile_data)?;
+                        if pf.next_tile != num_tiles {
+                            return Err(format!(
+                                "AV1 OBU_FRAME ended after {} of {} tiles",
+                                pf.next_tile, num_tiles
+                            ));
+                        }
+                        if let Some(frame) = self.finalize_pending_frame(pf) {
                             emit(frame)?;
                         }
                     }
@@ -3693,21 +3850,82 @@ impl Av1Decoder {
         Ok(())
     }
 
-    fn decode_tile_group(
-        &mut self,
-        seq: &Av1SequenceHeader,
-        hdr: &FrameHeader,
-        tile_data: &[u8],
-    ) -> R<Option<DecodedAv1Frame>> {
+    fn start_pending_frame(
+        &self,
+        seq: Av1SequenceHeader,
+        hdr: FrameHeader,
+    ) -> R<PendingAv1Frame> {
         let num_tiles = hdr.tile_cols.saturating_mul(hdr.tile_rows);
         if num_tiles == 0 {
             return Err("AV1 frame declares zero tiles".into());
         }
+        let y_stride = hdr.mi_cols * 4;
+        let y_h = hdr.mi_rows * 4;
+        let sx = usize::from(seq.subsampling_x);
+        let sy = usize::from(seq.subsampling_y);
+        let c_w = y_stride.div_ceil(1 << sx);
+        let c_h = y_h.div_ceil(1 << sy);
+        let mid = 1u16 << (seq.bit_depth - 1);
+
+        let y_plane = vec![mid; y_stride * y_h];
+        let u_plane = if seq.monochrome {
+            Vec::new()
+        } else {
+            vec![mid; c_w * c_h]
+        };
+        let v_plane = if seq.monochrome {
+            Vec::new()
+        } else {
+            vec![mid; c_w * c_h]
+        };
+
+        // Spec Section 6.8.2: primary_ref_frame selects an entry in ref_frame_idx
+        // (0..=6); PRIMARY_REF_NONE (7) initializes default CDFs.
+        let base_cdfs = if hdr.primary_ref_frame == 7 {
+            TileCdfs::new_default_boxed()
+        } else {
+            let primary_idx = usize::from(hdr.primary_ref_frame);
+            let ref_slot = hdr
+                .ref_frame_idx
+                .get(primary_idx)
+                .copied()
+                .ok_or_else(|| format!("AV1 primary_ref_frame {primary_idx} out of range"))?;
+            if ref_slot >= 8 {
+                return Err(format!("AV1 mapped reference slot {ref_slot} out of range"));
+            }
+            self.ref_cdfs[ref_slot]
+                .as_deref()
+                .map(|c| Box::new(c.clone()))
+                .unwrap_or_else(TileCdfs::new_default_boxed)
+        };
+
+        Ok(PendingAv1Frame {
+            seq,
+            hdr,
+            y_stride,
+            y_h,
+            c_w,
+            c_h,
+            y_plane,
+            u_plane,
+            v_plane,
+            base_cdfs,
+            saved_cdfs: None,
+            next_tile: 0,
+        })
+    }
+
+    fn decode_tile_group_into(
+        &self,
+        pf: &mut PendingAv1Frame,
+        tile_data: &[u8],
+    ) -> R<()> {
+        let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
         let mut r = BitReader::new(tile_data);
         let (tg_start, tg_end) = if num_tiles > 1 {
             let start_end_present = r.bool_flag()?;
             if start_end_present {
-                let bits = tile_log2(1, hdr.tile_cols) + tile_log2(1, hdr.tile_rows);
+                let bits = tile_log2(1, pf.hdr.tile_cols) + tile_log2(1, pf.hdr.tile_rows);
                 let s = r.u(bits)? as usize;
                 let e = r.u(bits)? as usize;
                 (s, e)
@@ -3717,44 +3935,26 @@ impl Av1Decoder {
         } else {
             (0, 0)
         };
+        if tg_start > tg_end || tg_end >= num_tiles {
+            return Err(format!(
+                "AV1 tile group range {tg_start}..={tg_end} out of bounds for {num_tiles} tiles"
+            ));
+        }
+        if tg_start != pf.next_tile {
+            return Err(format!(
+                "AV1 tile group starts at tile {tg_start}, expected {}",
+                pf.next_tile
+            ));
+        }
         r.byte_align()?;
         let mut pos = r.byte_offset();
 
-        let y_stride = hdr.mi_cols * 4;
-        let y_h = hdr.mi_rows * 4;
-        let sx = usize::from(seq.subsampling_x);
-        let sy = usize::from(seq.subsampling_y);
-        let c_w = y_stride.div_ceil(1 << sx);
-        let c_h = y_h.div_ceil(1 << sy);
-        let mid = 1u16 << (seq.bit_depth - 1);
-
-        let mut y_plane = vec![mid; y_stride * y_h];
-        let mut u_plane = if seq.monochrome {
-            Vec::new()
-        } else {
-            vec![mid; c_w * c_h]
-        };
-        let mut v_plane = if seq.monochrome {
-            Vec::new()
-        } else {
-            vec![mid; c_w * c_h]
-        };
-
-        let base_cdfs = if hdr.primary_ref_frame == 7 {
-            TileCdfs::new_default_boxed()
-        } else {
-            self.ref_cdfs[usize::from(hdr.primary_ref_frame.min(7))]
-                .clone()
-                .unwrap_or_else(TileCdfs::new_default_boxed)
-        };
-        let mut saved_cdfs: Option<Box<TileCdfs>> = None;
-
-        for tile_num in tg_start..=tg_end.min(num_tiles - 1) {
+        for tile_num in tg_start..=tg_end {
             let is_last = tile_num == tg_end;
             let tile_size = if is_last {
                 tile_data.len().saturating_sub(pos)
             } else {
-                let szb = hdr.tile_size_bytes.clamp(1, 4);
+                let szb = pf.hdr.tile_size_bytes.clamp(1, 4);
                 let slice = tile_data
                     .get(pos..pos + szb)
                     .ok_or_else(|| "Truncated AV1 tile size field".to_string())?;
@@ -3770,59 +3970,68 @@ impl Av1Decoder {
                 .ok_or_else(|| "AV1 tile extends past tile group payload".to_string())?;
             pos += tile_size;
 
-            let tile_row = tile_num / hdr.tile_cols;
-            let tile_col = tile_num % hdr.tile_cols;
+            let tile_row = tile_num / pf.hdr.tile_cols;
+            let tile_col = tile_num % pf.hdr.tile_cols;
             let mut state = TileDecodeState {
-                seq,
-                hdr,
-                ec: EcDecoder::new(tile_bytes, hdr.disable_cdf_update),
-                cdfs: base_cdfs.clone(),
-                y_plane: &mut y_plane,
-                u_plane: &mut u_plane,
-                v_plane: &mut v_plane,
-                y_stride,
-                c_stride: c_w,
-                c_w,
-                c_h,
-                mi_modes: vec![DC_PRED; hdr.mi_cols * hdr.mi_rows],
-                mi_skips: vec![false; hdr.mi_cols * hdr.mi_rows],
-                mi_mvs: vec![(0, 0); hdr.mi_cols * hdr.mi_rows],
-                tile_mi_col_start: hdr.tile_col_starts[tile_col],
-                tile_mi_col_end: hdr.tile_col_starts[tile_col + 1],
-                tile_mi_row_start: hdr.tile_row_starts[tile_row],
-                tile_mi_row_end: hdr.tile_row_starts[tile_row + 1],
+                seq: &pf.seq,
+                hdr: &pf.hdr,
+                ec: EcDecoder::new(tile_bytes, pf.hdr.disable_cdf_update),
+                cdfs: pf.base_cdfs.clone(),
+                y_plane: &mut pf.y_plane,
+                u_plane: &mut pf.u_plane,
+                v_plane: &mut pf.v_plane,
+                y_stride: pf.y_stride,
+                c_stride: pf.c_w,
+                c_w: pf.c_w,
+                c_h: pf.c_h,
+                mi_modes: vec![DC_PRED; pf.hdr.mi_cols * pf.hdr.mi_rows],
+                mi_skips: vec![false; pf.hdr.mi_cols * pf.hdr.mi_rows],
+                mi_mvs: vec![(0, 0); pf.hdr.mi_cols * pf.hdr.mi_rows],
+                tile_mi_col_start: pf.hdr.tile_col_starts[tile_col],
+                tile_mi_col_end: pf.hdr.tile_col_starts[tile_col + 1],
+                tile_mi_row_start: pf.hdr.tile_row_starts[tile_row],
+                tile_mi_row_end: pf.hdr.tile_row_starts[tile_row + 1],
                 refs: &self.refs,
             };
             state.decode_tile()?;
-            if tile_num == hdr.context_update_tile_id && !hdr.disable_frame_end_update_cdf {
-                saved_cdfs = Some(state.cdfs);
+            if tile_num == pf.hdr.context_update_tile_id && !pf.hdr.disable_frame_end_update_cdf {
+                pf.saved_cdfs = Some(state.cdfs);
             }
         }
+        pf.next_tile = tg_end + 1;
+        Ok(())
+    }
+
+    fn finalize_pending_frame(&mut self, mut pf: PendingAv1Frame) -> Option<DecodedAv1Frame> {
+        let seq = &pf.seq;
+        let hdr = &pf.hdr;
+        let sx = usize::from(seq.subsampling_x);
+        let sy = usize::from(seq.subsampling_y);
 
         // Optional in-loop deblocking when enabled in frame header
         if !hdr.coded_lossless && (hdr.loop_filter_level[0] > 0 || hdr.loop_filter_level[1] > 0) {
             let lvl = hdr.loop_filter_level[0].max(hdr.loop_filter_level[1]);
             deblock_plane(
-                &mut y_plane,
-                y_stride,
-                y_h,
+                &mut pf.y_plane,
+                pf.y_stride,
+                pf.y_h,
                 lvl,
                 hdr.loop_filter_sharpness,
                 seq.bit_depth,
             );
             if !seq.monochrome && (hdr.loop_filter_level[2] > 0 || hdr.loop_filter_level[3] > 0) {
                 deblock_plane(
-                    &mut u_plane,
-                    c_w,
-                    c_h,
+                    &mut pf.u_plane,
+                    pf.c_w,
+                    pf.c_h,
                     hdr.loop_filter_level[2],
                     hdr.loop_filter_sharpness,
                     seq.bit_depth,
                 );
                 deblock_plane(
-                    &mut v_plane,
-                    c_w,
-                    c_h,
+                    &mut pf.v_plane,
+                    pf.c_w,
+                    pf.c_h,
                     hdr.loop_filter_level[3],
                     hdr.loop_filter_sharpness,
                     seq.bit_depth,
@@ -3830,54 +4039,27 @@ impl Av1Decoder {
             }
         }
 
-        // Crop padded MI grid to exact display dimensions
         let out_w = hdr.width;
         let out_h = hdr.height;
-        let mut y_out = Vec::with_capacity(out_w * out_h);
-        for row in 0..out_h {
-            y_out.extend_from_slice(&y_plane[row * y_stride..row * y_stride + out_w]);
-        }
-        let out_cw = out_w.div_ceil(1 << sx);
-        let out_ch = out_h.div_ceil(1 << sy);
-        let (u_out, v_out) = if seq.monochrome {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut uo = Vec::with_capacity(out_cw * out_ch);
-            let mut vo = Vec::with_capacity(out_cw * out_ch);
-            for row in 0..out_ch {
-                uo.extend_from_slice(&u_plane[row * c_w..row * c_w + out_cw]);
-                vo.extend_from_slice(&v_plane[row * c_w..row * c_w + out_cw]);
+        let display_frame = if hdr.show_frame {
+            let mut y_out = Vec::with_capacity(out_w * out_h);
+            for row in 0..out_h {
+                y_out.extend_from_slice(&pf.y_plane[row * pf.y_stride..row * pf.y_stride + out_w]);
             }
-            (uo, vo)
-        };
-
-        // Store padded reference frame for DPB slots
-        let ref_frame = DecodedAv1Frame {
-            width: out_w,
-            height: out_h,
-            bit_depth: seq.bit_depth,
-            monochrome: seq.monochrome,
-            subsampling_x: seq.subsampling_x,
-            subsampling_y: seq.subsampling_y,
-            color_primaries: seq.color_primaries,
-            transfer_characteristics: seq.transfer_characteristics,
-            matrix_coefficients: seq.matrix_coefficients,
-            full_range: seq.full_range,
-            y: y_plane,
-            u: u_plane,
-            v: v_plane,
-        };
-        for slot in 0..8 {
-            if (hdr.refresh_frame_flags & (1 << slot)) != 0 {
-                self.refs[slot] = Some(ref_frame.clone());
-                if let Some(ref cdfs) = saved_cdfs {
-                    self.ref_cdfs[slot] = Some(cdfs.clone());
+            let out_cw = out_w.div_ceil(1 << sx);
+            let out_ch = out_h.div_ceil(1 << sy);
+            let (u_out, v_out) = if seq.monochrome {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut uo = Vec::with_capacity(out_cw * out_ch);
+                let mut vo = Vec::with_capacity(out_cw * out_ch);
+                for row in 0..out_ch {
+                    uo.extend_from_slice(&pf.u_plane[row * pf.c_w..row * pf.c_w + out_cw]);
+                    vo.extend_from_slice(&pf.v_plane[row * pf.c_w..row * pf.c_w + out_cw]);
                 }
-            }
-        }
-
-        if hdr.show_frame {
-            Ok(Some(DecodedAv1Frame {
+                (uo, vo)
+            };
+            Some(DecodedAv1Frame {
                 width: out_w,
                 height: out_h,
                 bit_depth: seq.bit_depth,
@@ -3891,10 +4073,41 @@ impl Av1Decoder {
                 y: y_out,
                 u: u_out,
                 v: v_out,
-            }))
+            })
         } else {
-            Ok(None)
+            None
+        };
+
+        // Share padded reference picture & CDFs across all refreshed DPB slots via Arc
+        // so refreshing up to 8 slots allocates at most one picture buffer.
+        if hdr.refresh_frame_flags != 0 {
+            let ref_arc = Arc::new(DecodedAv1Frame {
+                width: out_w,
+                height: out_h,
+                bit_depth: seq.bit_depth,
+                monochrome: seq.monochrome,
+                subsampling_x: seq.subsampling_x,
+                subsampling_y: seq.subsampling_y,
+                color_primaries: seq.color_primaries,
+                transfer_characteristics: seq.transfer_characteristics,
+                matrix_coefficients: seq.matrix_coefficients,
+                full_range: seq.full_range,
+                y: pf.y_plane,
+                u: pf.u_plane,
+                v: pf.v_plane,
+            });
+            let cdf_arc = pf.saved_cdfs.map(|c| Arc::new(*c));
+            for slot in 0..8 {
+                if (hdr.refresh_frame_flags & (1 << slot)) != 0 {
+                    self.refs[slot] = Some(Arc::clone(&ref_arc));
+                    if let Some(ref cdfs) = cdf_arc {
+                        self.ref_cdfs[slot] = Some(Arc::clone(cdfs));
+                    }
+                }
+            }
         }
+
+        display_frame
     }
 }
 
@@ -4739,5 +4952,693 @@ mod tests {
             .max()
             .unwrap();
         assert!(max_err <= 8, "lossy DCT max luma error {max_err}");
+    }
+
+    /// Helper: encode a raw lossless tile payload for a rectangular tile range
+    /// using the provided initial `TileCdfs`, returning `(tile_bytes, updated_cdfs)`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_tile_region_lossless(
+        cfg: &Av1EncodeConfig,
+        mi_rows: usize,
+        mi_cols: usize,
+        tile_mi_row_start: usize,
+        tile_mi_row_end: usize,
+        tile_mi_col_start: usize,
+        tile_mi_col_end: usize,
+        y_src: &[u16],
+        u_src: &[u16],
+        v_src: &[u16],
+        y_stride: usize,
+        c_w: usize,
+        c_h: usize,
+        initial_cdfs: &TileCdfs,
+    ) -> (Vec<u8>, Box<TileCdfs>) {
+        let mid = 1u16 << (cfg.bit_depth - 1);
+        let mut ec = EcEncoder::new(false);
+        let mut cdfs = Box::new(initial_cdfs.clone());
+        let mut y_rec = vec![mid; y_stride * (mi_rows * 4)];
+        let mut u_rec = if cfg.monochrome {
+            Vec::new()
+        } else {
+            vec![mid; c_w * c_h]
+        };
+        let mut v_rec = if cfg.monochrome {
+            Vec::new()
+        } else {
+            vec![mid; c_w * c_h]
+        };
+        let mut r = tile_mi_row_start;
+        while r < tile_mi_row_end {
+            let mut c = tile_mi_col_start;
+            while c < tile_mi_col_end {
+                encode_partition_in_tile(
+                    &mut ec,
+                    &mut cdfs,
+                    cfg,
+                    mi_rows,
+                    mi_cols,
+                    tile_mi_row_start,
+                    tile_mi_col_start,
+                    r,
+                    c,
+                    BlockSize::B64x64,
+                    y_src,
+                    u_src,
+                    v_src,
+                    &mut y_rec,
+                    &mut u_rec,
+                    &mut v_rec,
+                    y_stride,
+                    c_w,
+                    c_w,
+                    c_h,
+                );
+                c += 16;
+            }
+            r += 16;
+        }
+        (ec.finish(), cdfs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_partition_in_tile(
+        ec: &mut EcEncoder,
+        cdfs: &mut TileCdfs,
+        cfg: &Av1EncodeConfig,
+        mi_rows: usize,
+        mi_cols: usize,
+        tile_mi_row_start: usize,
+        tile_mi_col_start: usize,
+        r: usize,
+        c: usize,
+        bsize: BlockSize,
+        y_src: &[u16],
+        u_src: &[u16],
+        v_src: &[u16],
+        y_rec: &mut [u16],
+        u_rec: &mut [u16],
+        v_rec: &mut [u16],
+        y_stride: usize,
+        c_stride: usize,
+        c_w: usize,
+        c_h: usize,
+    ) {
+        if r >= mi_rows || c >= mi_cols {
+            return;
+        }
+        let (bw, bh) = bsize.dims();
+        let mi_w = bw / 4;
+        let mi_h = bh / 4;
+        let fits = r + mi_h <= mi_rows && c + mi_w <= mi_cols;
+        if bsize == BlockSize::B4x4 || (fits && bw <= 16 && bh <= 16) {
+            if bsize != BlockSize::B4x4 {
+                let ctx = match bsize {
+                    BlockSize::B8x8 => 0,
+                    BlockSize::B16x16 => 4,
+                    BlockSize::B32x32 => 8,
+                    _ => 12,
+                };
+                if bsize == BlockSize::B8x8 {
+                    ec.encode_symbol(PARTITION_NONE, &mut cdfs.partition_4[ctx]);
+                } else {
+                    ec.encode_symbol(PARTITION_NONE, &mut cdfs.partition_10[ctx]);
+                }
+            }
+            let sx = usize::from(cfg.subsampling_x);
+            let sy = usize::from(cfg.subsampling_y);
+            let has_chroma =
+                !cfg.monochrome && ((((c + mi_w) & sx) == 0) && (((r + mi_h) & sy) == 0));
+            ec.encode_symbol(0, &mut cdfs.skip[0]);
+            ec.encode_symbol(
+                DC_PRED as usize,
+                &mut cdfs.kf_y_mode[DC_PRED as usize][DC_PRED as usize],
+            );
+            if has_chroma {
+                ec.encode_symbol(DC_PRED as usize, &mut cdfs.uv_mode_cfl[DC_PRED as usize]);
+            }
+            let bx = c * 4;
+            let by = r * 4;
+            let have_top = r > tile_mi_row_start;
+            let have_left = c > tile_mi_col_start;
+            let max_val = (1i32 << cfg.bit_depth) - 1;
+            let q_dc = dc_quant(i32::from(cfg.base_q_idx), 0, cfg.bit_depth);
+            let q_ac = ac_quant(i32::from(cfg.base_q_idx), 0, cfg.bit_depth);
+            let mut pred = [0u16; 16];
+            let mut res = [0i32; 16];
+            for ty in (0..bh).step_by(4) {
+                for tx in (0..bw).step_by(4) {
+                    let px = bx + tx;
+                    let py = by + ty;
+                    predict_intra_block(
+                        y_rec,
+                        y_stride,
+                        y_stride,
+                        mi_rows * 4,
+                        px,
+                        py,
+                        4,
+                        4,
+                        DC_PRED,
+                        cfg.bit_depth,
+                        have_top || ty > 0,
+                        have_left || tx > 0,
+                        &mut pred,
+                    );
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            res[y * 4 + x] = i32::from(y_src[(py + y) * y_stride + px + x])
+                                - i32::from(pred[y * 4 + x]);
+                        }
+                    }
+                    let coeffs = forward_wht4x4(&res);
+                    let rec_res = encode_tx_block_coeffs(
+                        ec, cdfs, 0, TxSize::Tx4x4, &coeffs, q_dc, q_ac, true,
+                    );
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            y_rec[(py + y) * y_stride + px + x] =
+                                (i32::from(pred[y * 4 + x]) + rec_res[y * 4 + x]).clamp(0, max_val)
+                                    as u16;
+                        }
+                    }
+                }
+            }
+            if has_chroma {
+                let cbw = (bw >> sx).max(4);
+                let cbh = (bh >> sy).max(4);
+                let cbx = ((c + mi_w) * 4 - (cbw << sx)) >> sx;
+                let cby = ((r + mi_h) * 4 - (cbh << sy)) >> sy;
+                let mut cpred = [0u16; 16];
+                let mut cres = [0i32; 16];
+                for plane_idx in 1..=2usize {
+                    let (src_plane, rec_plane) = if plane_idx == 1 {
+                        (u_src, &mut *u_rec)
+                    } else {
+                        (v_src, &mut *v_rec)
+                    };
+                    for ty in (0..cbh).step_by(4) {
+                        for tx in (0..cbw).step_by(4) {
+                            let px = cbx + tx;
+                            let py = cby + ty;
+                            predict_intra_block(
+                                rec_plane,
+                                c_stride,
+                                c_w,
+                                c_h,
+                                px,
+                                py,
+                                4,
+                                4,
+                                DC_PRED,
+                                cfg.bit_depth,
+                                have_top || ty > 0,
+                                have_left || tx > 0,
+                                &mut cpred,
+                            );
+                            for y in 0..4 {
+                                for x in 0..4 {
+                                    cres[y * 4 + x] =
+                                        i32::from(src_plane[(py + y) * c_stride + px + x])
+                                            - i32::from(cpred[y * 4 + x]);
+                                }
+                            }
+                            let coeffs = forward_wht4x4(&cres);
+                            let rec_res = encode_tx_block_coeffs(
+                                ec, cdfs, plane_idx, TxSize::Tx4x4, &coeffs, q_dc, q_ac, true,
+                            );
+                            for y in 0..4 {
+                                for x in 0..4 {
+                                    rec_plane[(py + y) * c_stride + px + x] =
+                                        (i32::from(cpred[y * 4 + x]) + rec_res[y * 4 + x])
+                                            .clamp(0, max_val) as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let half_w = mi_w / 2;
+        let half_h = mi_h / 2;
+        let has_rows = r + half_h < mi_rows;
+        let has_cols = c + half_w < mi_cols;
+        let ctx = match bsize {
+            BlockSize::B8x8 => 0,
+            BlockSize::B16x16 => 4,
+            BlockSize::B32x32 => 8,
+            _ => 12,
+        };
+        if has_rows && has_cols {
+            if bsize == BlockSize::B8x8 {
+                ec.encode_symbol(PARTITION_SPLIT, &mut cdfs.partition_4[ctx]);
+            } else {
+                ec.encode_symbol(PARTITION_SPLIT, &mut cdfs.partition_10[ctx]);
+            }
+        } else if has_cols || has_rows {
+            ec.encode_bool(true);
+        }
+        let sub = bsize.subsize(PARTITION_SPLIT).unwrap_or(BlockSize::B4x4);
+        encode_partition_in_tile(
+            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r, c, sub,
+            y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+        );
+        encode_partition_in_tile(
+            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r, c + half_w,
+            sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+        );
+        encode_partition_in_tile(
+            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r + half_h, c,
+            sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+        );
+        encode_partition_in_tile(
+            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r + half_h,
+            c + half_w, sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+        );
+    }
+
+    #[test]
+    fn av1_inter_frame_loads_entropy_cdfs_via_ref_frame_idx_mapping() {
+        // Real 3-frame AV1 stream with non-identity ref_frame_idx:
+        // - Frame A (INTRA_ONLY, refresh_frame_flags = 1 << 0): populates slot 0 with
+        //   all-zero / skipped-pattern CDFs.
+        // - Frame B (INTRA_ONLY, refresh_frame_flags = 1 << 3): populates slot 3 with
+        //   heavily textured non-zero residual CDFs (very different CDF distribution!).
+        // - Frame C (INTER_FRAME, primary_ref_frame = 0, ref_frame_idx = [3, 0, ...]):
+        //   per AV1 Spec 6.8.2, CDFs MUST load from self.ref_cdfs[ref_frame_idx[0]] == slot 3,
+        //   NOT self.ref_cdfs[primary_ref_frame] == slot 0!
+        let w = 16usize;
+        let h = 16usize;
+        let cw = w / 2;
+        let ch = h / 2;
+        let cfg = Av1EncodeConfig::lossless(w, h, 8);
+        let (seq_obu, _seq_hdr) = encode_sequence_header_obu(&cfg).unwrap();
+
+        let y_a = vec![128u16; w * h];
+        let u_a = vec![128u16; cw * ch];
+        let v_a = vec![128u16; cw * ch];
+
+        let y_b: Vec<u16> = (0..w * h).map(|i| (30 + (i * 47) % 190) as u16).collect();
+        let u_b: Vec<u16> = (0..cw * ch).map(|i| (40 + (i * 29) % 170) as u16).collect();
+        let v_b: Vec<u16> = (0..cw * ch).map(|i| (50 + (i * 31) % 160) as u16).collect();
+
+        let build_intra_only = |y: &[u16], u: &[u16], v: &[u16], refresh_flags: u8| -> (Vec<u8>, Box<TileCdfs>) {
+            let mut hdr = BitWriter::new();
+            hdr.bit(false); // show_existing_frame
+            hdr.u(2, u32::from(INTRA_ONLY_FRAME));
+            hdr.bit(false); // show_frame
+            hdr.bit(false); // showable_frame
+            hdr.bit(false); // error_resilient_mode
+            hdr.bit(false); // disable_cdf_update
+            hdr.bit(false); // allow_screen_content_tools
+            hdr.bit(false); // frame_size_override
+            hdr.u(8, u32::from(refresh_flags));
+            hdr.bit(false); // render_and_frame_size_different
+            hdr.bit(false); // disable_frame_end_update_cdf = false -> save CDFs!
+            // tile_info (1x1)
+            hdr.bit(true);
+            // quantization_params (lossless)
+            hdr.u(8, 0);
+            hdr.bit(false);
+            hdr.bit(false);
+            hdr.bit(false);
+            hdr.bit(false);
+            // segmentation_params
+            hdr.bit(false);
+            // reduced_tx_set
+            hdr.bit(true);
+            hdr.byte_align();
+
+            let (tile_bytes, cdfs) = encode_tile_region_lossless(
+                &cfg, 4, 4, 0, 4, 0, 4, y, u, v, 16, 8, 8, &TileCdfs::new_default_boxed(),
+            );
+            let mut payload = hdr.into_bytes();
+            payload.extend_from_slice(&tile_bytes);
+            (wrap_obu(OBU_FRAME, &payload), cdfs)
+        };
+
+        let (obu_a, cdfs_slot0) = build_intra_only(&y_a, &u_a, &v_a, 1 << 0);
+        let (obu_b, cdfs_slot3) = build_intra_only(&y_b, &u_b, &v_b, 1 << 3);
+        assert_ne!(
+            cdfs_slot0.txb_skip, cdfs_slot3.txb_skip,
+            "slot 0 (flat zero-residual) and slot 3 (textured) must carry distinct adapted CDFs"
+        );
+
+        // Build Frame C: INTER_FRAME with primary_ref_frame = 0, ref_frame_idx = [3, 0, 0, 0, 0, 0, 0].
+        // Encode a 16x16 intra-coded block (is_inter = 0) inside the INTER_FRAME using slot 3's CDFs
+        // so that decoding uses the adapted txb_skip / eob / coeff CDFs from slot 3.
+        let y_c: Vec<u16> = (0..w * h).map(|i| (20 + (i * 53 + 7) % 210) as u16).collect();
+        let u_c: Vec<u16> = (0..cw * ch).map(|i| (60 + (i * 17) % 140) as u16).collect();
+        let v_c: Vec<u16> = (0..cw * ch).map(|i| (70 + (i * 23) % 130) as u16).collect();
+
+        let mut hdr_c = BitWriter::new();
+        hdr_c.bit(false); // show_existing_frame
+        hdr_c.u(2, u32::from(INTER_FRAME));
+        hdr_c.bit(true);  // show_frame
+        hdr_c.bit(false); // error_resilient_mode
+        hdr_c.bit(false); // disable_cdf_update
+        hdr_c.bit(false); // allow_screen_content_tools
+        hdr_c.bit(false); // frame_size_override
+        hdr_c.u(3, 0);    // primary_ref_frame = 0 -> MUST map through ref_frame_idx[0] == 3!
+        hdr_c.u(8, 1 << 4); // refresh slot 4
+        // ref_frame_idx[0..7] = [3, 0, 0, 0, 0, 0, 0]
+        hdr_c.u(3, 3);
+        for _ in 1..7 {
+            hdr_c.u(3, 0);
+        }
+        hdr_c.bit(false); // render_and_frame_size_different
+        hdr_c.bit(false); // allow_high_precision_mv
+        hdr_c.bit(true);  // is_filter_switchable
+        hdr_c.bit(false); // is_motion_mode_switchable
+        hdr_c.bit(false); // disable_frame_end_update_cdf
+        // tile_info (1x1)
+        hdr_c.bit(true);
+        // quantization_params (lossless)
+        hdr_c.u(8, 0);
+        hdr_c.bit(false);
+        hdr_c.bit(false);
+        hdr_c.bit(false);
+        hdr_c.bit(false);
+        // segmentation_params
+        hdr_c.bit(false);
+        // reference_select (false), reduced_tx_set (true)
+        hdr_c.bit(false);
+        hdr_c.bit(true);
+        // global_motion_params (7 refs, all is_global=false)
+        for _ in 0..7 {
+            hdr_c.bit(false);
+        }
+        hdr_c.byte_align();
+
+        // Encode Frame C's 16x16 block inside the INTER_FRAME using slot 3's CDFs:
+        // In INTER_FRAME, decode_block reads skip, then is_inter (0 = intra), then y_mode[size_group],
+        // then uv_mode_cfl[y_mode], then 4x4 WHT lossless residual blocks.
+        let mut ec_c = EcEncoder::new(false);
+        let mut cdfs_c = cdfs_slot3.clone();
+        ec_c.encode_symbol(PARTITION_NONE, &mut cdfs_c.partition_10[4]);
+        ec_c.encode_symbol(0, &mut cdfs_c.skip[0]);
+        ec_c.encode_symbol(0, &mut cdfs_c.is_inter[0]);
+        ec_c.encode_symbol(
+            usize::from(DC_PRED),
+            &mut cdfs_c.y_mode[BlockSize::B16x16.size_group()],
+        );
+        ec_c.encode_symbol(
+            usize::from(DC_PRED),
+            &mut cdfs_c.uv_mode_cfl[usize::from(DC_PRED)],
+        );
+        let mut y_rec_c = vec![128u16; 16 * 16];
+        let mut u_rec_c = vec![128u16; 8 * 8];
+        let mut v_rec_c = vec![128u16; 8 * 8];
+        let q_dc_c = dc_quant(0, 0, 8);
+        let q_ac_c = ac_quant(0, 0, 8);
+        for ty in (0..16).step_by(4) {
+            for tx in (0..16).step_by(4) {
+                let mut pred = [0u16; 16];
+                predict_intra_block(
+                    &y_rec_c, 16, 16, 16, tx, ty, 4, 4, DC_PRED, 8, ty > 0, tx > 0, &mut pred,
+                );
+                let mut res = [0i32; 16];
+                for py in 0..4 {
+                    for px in 0..4 {
+                        res[py * 4 + px] =
+                            i32::from(y_c[(ty + py) * 16 + tx + px]) - i32::from(pred[py * 4 + px]);
+                    }
+                }
+                let coeff = forward_wht4x4(&res);
+                let rec_res = encode_tx_block_coeffs(
+                    &mut ec_c, &mut cdfs_c, 0, TxSize::Tx4x4, &coeff, q_dc_c, q_ac_c, true,
+                );
+                for py in 0..4 {
+                    for px in 0..4 {
+                        y_rec_c[(ty + py) * 16 + tx + px] =
+                            (i32::from(pred[py * 4 + px]) + rec_res[py * 4 + px]).clamp(0, 255) as u16;
+                    }
+                }
+            }
+        }
+        for (plane_idx, (src, rec)) in [(&u_c, &mut u_rec_c), (&v_c, &mut v_rec_c)]
+            .into_iter()
+            .enumerate()
+        {
+            for ty in (0..8).step_by(4) {
+                for tx in (0..8).step_by(4) {
+                    let mut pred = [0u16; 16];
+                    predict_intra_block(
+                        rec, 8, 8, 8, tx, ty, 4, 4, DC_PRED, 8, ty > 0, tx > 0, &mut pred,
+                    );
+                    let mut res = [0i32; 16];
+                    for py in 0..4 {
+                        for px in 0..4 {
+                            res[py * 4 + px] = i32::from(src[(ty + py) * 8 + tx + px])
+                                - i32::from(pred[py * 4 + px]);
+                        }
+                    }
+                    let coeff = forward_wht4x4(&res);
+                    let rec_res = encode_tx_block_coeffs(
+                        &mut ec_c,
+                        &mut cdfs_c,
+                        plane_idx + 1,
+                        TxSize::Tx4x4,
+                        &coeff,
+                        q_dc_c,
+                        q_ac_c,
+                        true,
+                    );
+                    for py in 0..4 {
+                        for px in 0..4 {
+                            rec[(ty + py) * 8 + tx + px] =
+                                (i32::from(pred[py * 4 + px]) + rec_res[py * 4 + px]).clamp(0, 255)
+                                    as u16;
+                        }
+                    }
+                }
+            }
+        }
+        let mut payload_c = hdr_c.into_bytes();
+        payload_c.extend_from_slice(&ec_c.finish());
+        let obu_c = wrap_obu(OBU_FRAME, &payload_c);
+
+        // Decode the full 3-frame stream!
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&wrap_obu(OBU_TEMPORAL_DELIMITER, &[]));
+        stream.extend_from_slice(&seq_obu);
+        stream.extend_from_slice(&obu_a);
+        stream.extend_from_slice(&obu_b);
+        stream.extend_from_slice(&obu_c);
+
+        let mut dec = Av1Decoder::new();
+        let mut out = Vec::new();
+        dec.decode_temporal_unit(&stream, |_| Ok(()), |f| {
+            out.push(f);
+            Ok(())
+        })
+        .expect("decode inter frame via ref_frame_idx[primary_ref_frame]");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].y, y_c, "luma must decode bit-exact using slot 3 CDFs");
+        assert_eq!(out[0].u, u_c, "Cb must decode bit-exact using slot 3 CDFs");
+        assert_eq!(out[0].v, v_c, "Cr must decode bit-exact using slot 3 CDFs");
+    }
+
+    #[test]
+    fn av1_frame_header_followed_by_multiple_tile_group_obus_decodes_exact() {
+        // 128x128 frame -> 2x2 superblocks = 4 tiles (tile_cols = 2, tile_rows = 2).
+        // Deliver OBU_FRAME_HEADER followed by 3 separate OBU_TILE_GROUP OBUs:
+        //   TG1: tiles 0..=1, followed by OBU_REDUNDANT_FRAME_HEADER
+        //   TG2: tile 2..=2 (context_update_tile_id = 2)
+        //   TG3: tile 3..=3 (final tile group -> emits frame & refreshes DPB)
+        let w = 128usize;
+        let h = 128usize;
+        let cw = w / 2;
+        let ch = h / 2;
+        let cfg = Av1EncodeConfig::lossless(w, h, 8);
+        let (seq_obu, _seq) = encode_sequence_header_obu(&cfg).unwrap();
+
+        let y: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let r = i / w;
+                let c = i % w;
+                // Distinct pattern in each of the 4 tile quadrants
+                let q = ((r / 64) * 2 + (c / 64)) as u16;
+                (20 + q * 50 + ((r * 3 + c * 5) % 40) as u16) as u16
+            })
+            .collect();
+        let u: Vec<u16> = (0..cw * ch)
+            .map(|i| (64 + ((i * 7) % 120)) as u16)
+            .collect();
+        let v: Vec<u16> = (0..cw * ch)
+            .map(|i| (72 + ((i * 11) % 110)) as u16)
+            .collect();
+
+        // Build OBU_FRAME_HEADER with 2x2 uniform tiles, context_update_tile_id = 2, tile_size_bytes = 2
+        let mut hdr = BitWriter::new();
+        hdr.bit(false); // show_existing_frame
+        hdr.u(2, u32::from(KEY_FRAME));
+        hdr.bit(true);  // show_frame
+        hdr.bit(false); // disable_cdf_update
+        hdr.bit(false); // allow_screen_content_tools
+        hdr.bit(false); // frame_size_override
+        hdr.bit(false); // render_and_frame_size_different
+        hdr.bit(false); // disable_frame_end_update_cdf
+        // tile_info(): sb_cols=2, sb_rows=2 -> max_log2_tc=1, max_log2_tr=1
+        hdr.bit(true);  // uniform_tile_spacing_flag
+        hdr.bit(true);  // increment_tile_cols_log2 -> 1 (2 cols)
+        hdr.bit(true);  // increment_tile_rows_log2 -> 1 (2 rows)
+        hdr.u(2, 2);    // context_update_tile_id = 2 (in TG2!)
+        hdr.u(2, 1);    // tile_size_bytes_minus_1 = 1 -> 2 bytes per tile size
+        // quantization_params (lossless)
+        hdr.u(8, 0);
+        hdr.bit(false);
+        hdr.bit(false);
+        hdr.bit(false);
+        hdr.bit(false);
+        // segmentation_params
+        hdr.bit(false);
+        // reduced_tx_set
+        hdr.bit(true);
+        hdr.byte_align();
+        let hdr_bytes = hdr.into_bytes();
+
+        let default_cdfs = TileCdfs::new_default_boxed();
+        let mut tile_payloads = Vec::with_capacity(4);
+        for tile_num in 0..4usize {
+            let tr = tile_num / 2;
+            let tc = tile_num % 2;
+            let (bytes, _) = encode_tile_region_lossless(
+                &cfg,
+                32,
+                32,
+                tr * 16,
+                (tr + 1) * 16,
+                tc * 16,
+                (tc + 1) * 16,
+                &y,
+                &u,
+                &v,
+                w,
+                cw,
+                ch,
+                &default_cdfs,
+            );
+            tile_payloads.push(bytes);
+        }
+
+        let make_tg_obu = |tg_start: usize, tg_end: usize| -> Vec<u8> {
+            let mut bw = BitWriter::new();
+            bw.bit(true); // tile_start_and_end_present_flag
+            bw.u(2, tg_start as u32); // tile_bits = 1 + 1 = 2
+            bw.u(2, tg_end as u32);
+            bw.byte_align();
+            let mut payload = bw.into_bytes();
+            for t in tg_start..=tg_end {
+                if t < tg_end {
+                    let sz_minus_1 = (tile_payloads[t].len() - 1) as u16;
+                    payload.extend_from_slice(&sz_minus_1.to_le_bytes());
+                }
+                payload.extend_from_slice(&tile_payloads[t]);
+            }
+            wrap_obu(OBU_TILE_GROUP, &payload)
+        };
+
+        let mut tu = Vec::new();
+        tu.extend_from_slice(&wrap_obu(OBU_TEMPORAL_DELIMITER, &[]));
+        tu.extend_from_slice(&seq_obu);
+        tu.extend_from_slice(&wrap_obu(OBU_FRAME_HEADER, &hdr_bytes));
+        tu.extend_from_slice(&make_tg_obu(0, 1));
+        tu.extend_from_slice(&wrap_obu(OBU_REDUNDANT_FRAME_HEADER, &hdr_bytes));
+        tu.extend_from_slice(&make_tg_obu(2, 2));
+        tu.extend_from_slice(&make_tg_obu(3, 3));
+
+        let mut dec = Av1Decoder::new();
+        let mut emitted = Vec::new();
+        dec.decode_temporal_unit(&tu, |_| Ok(()), |f| {
+            emitted.push(f);
+            Ok(())
+        })
+        .expect("multi-tile-group AV1 frame must decode cleanly");
+        assert_eq!(emitted.len(), 1, "exactly one completed frame emitted");
+        assert_eq!(emitted[0].y, y, "all 4 tiles of luma decoded bit-exact");
+        assert_eq!(emitted[0].u, u, "all 4 tiles of Cb decoded bit-exact");
+        assert_eq!(emitted[0].v, v, "all 4 tiles of Cr decoded bit-exact");
+        assert!(
+            dec.ref_cdfs[0].is_some(),
+            "context_update_tile_id = 2 from middle tile group must update ref_cdfs"
+        );
+
+        // Out-of-order / gap tile group must be explicitly rejected.
+        let mut bad_tu = Vec::new();
+        bad_tu.extend_from_slice(&wrap_obu(OBU_TEMPORAL_DELIMITER, &[]));
+        bad_tu.extend_from_slice(&seq_obu);
+        bad_tu.extend_from_slice(&wrap_obu(OBU_FRAME_HEADER, &hdr_bytes));
+        bad_tu.extend_from_slice(&make_tg_obu(0, 0));
+        bad_tu.extend_from_slice(&make_tg_obu(2, 3)); // skips tile 1!
+        let mut dec2 = Av1Decoder::new();
+        let err = dec2
+            .decode_temporal_unit(&bad_tu, |_| Ok(()), |_| Ok(()))
+            .expect_err("skipped tile index must fail");
+        assert!(err.contains("expected 1"), "{err}");
+    }
+
+    #[test]
+    fn av1_keyframe_shares_dpb_reference_buffers_within_budget() {
+        let w = 64usize;
+        let h = 64usize;
+        let cw = w / 2;
+        let ch = h / 2;
+        let cfg = Av1EncodeConfig::lossless(w, h, 10);
+        let y: Vec<u16> = (0..w * h).map(|i| ((i * 17) % 1024) as u16).collect();
+        let u: Vec<u16> = (0..cw * ch).map(|i| ((i * 13) % 1024) as u16).collect();
+        let v: Vec<u16> = (0..cw * ch).map(|i| ((i * 19) % 1024) as u16).collect();
+        let (av1c, samples) = encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())]).unwrap();
+
+        let mut dec = Av1Decoder::new();
+        dec.load_av1c(&av1c).unwrap();
+        let seq = dec.sequence().unwrap().clone();
+        let one_frame_bytes = ((w * h + 2 * cw * ch) * 2) as u64;
+        let budget_ceiling = dec.resident_bytes() + av1_working_bytes(&seq);
+        let mut peak_admitted = 0u64;
+        let mut frames = Vec::new();
+        dec.decode_temporal_unit(
+            &samples[0],
+            |req| {
+                peak_admitted = peak_admitted.max(req);
+                if req > budget_ceiling {
+                    return Err(format!("exceeded budget {req} > {budget_ceiling}"));
+                }
+                Ok(())
+            },
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        )
+        .expect("keyframe refreshing all 8 DPB slots fits budget with shared buffers");
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].y, y);
+        // Keyframe refreshed all 8 slots, yet all 8 slots share ONE Arc allocation!
+        assert_eq!(
+            dec.unique_ref_buffers(),
+            1,
+            "all 8 refreshed DPB slots must share 1 underlying buffer"
+        );
+        for slot in 1..8 {
+            assert!(
+                Arc::ptr_eq(
+                    dec.refs[0].as_ref().unwrap(),
+                    dec.refs[slot].as_ref().unwrap()
+                ),
+                "DPB slot {slot} must share Arc with slot 0"
+            );
+        }
+        let resident_after = dec.resident_bytes();
+        assert!(
+            resident_after < one_frame_bytes * 2 + std::mem::size_of::<TileCdfs>() as u64 + 128 * 1024,
+            "resident_bytes ({resident_after}) must count shared buffers once, not 8x ({})",
+            one_frame_bytes * 8
+        );
+        assert!(
+            resident_after <= peak_admitted,
+            "actual resident bytes ({resident_after}) must not exceed admitted peak ({peak_admitted})"
+        );
     }
 }

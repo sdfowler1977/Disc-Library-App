@@ -7,9 +7,13 @@ use super::tables::{
     INTRA_INV_ANGLE, INTRA_PRED_ANGLE, LUMA_QPEL_FILTER,
 };
 
+thread_local! { static SAMPLE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(8) }; }
+pub(super) fn set_sample_depth(depth: u8) {
+    SAMPLE_DEPTH.with(|cell| cell.set(depth));
+}
 #[inline]
-fn clip_sample(v: i32, bit_depth: u8) -> u16 {
-    v.clamp(0, (1i32 << bit_depth) - 1) as u16
+fn clip_u8(v: i32) -> u16 {
+    SAMPLE_DEPTH.with(|cell| v.clamp(0, (1 << cell.get()) - 1) as u16)
 }
 
 #[inline]
@@ -61,30 +65,22 @@ fn idct_1d(src: &[i32], dst: &mut [i16], n: usize, shift: i32) {
 
 /// Perform 2D inverse transform (or transform-skip scaling) in-place on an `n x n` residual block.
 ///
-/// Per ITU-T H.265 Clause 8.6.4:
+/// For 8-bit HEVC:
 /// - Vertical 1D pass shifts right by 7 (`+ 64`).
-/// - Horizontal 1D pass shifts right by `20 - bit_depth` (`12` for 8-bit, `10` for 10-bit, `8` for 12-bit).
+/// - Horizontal 1D pass shifts right by `20 - 8 = 12` (`+ 2048`).
 pub(super) fn inverse_transform_2d(
     coeffs: &mut [i16],
     log2_size: usize,
     use_dst4: bool,
     transform_skip: bool,
-    bit_depth: u8,
+    depth: u8,
 ) {
     let n = 1usize << log2_size;
-    let h_shift = 20 - i32::from(bit_depth);
     if transform_skip {
-        let shift = 15 - i32::from(bit_depth) - log2_size as i32;
-        if shift > 0 {
-            let add = 1i32 << (shift - 1);
-            for c in coeffs.iter_mut().take(n * n) {
-                *c = ((i32::from(*c) + add) >> shift) as i16;
-            }
-        } else if shift < 0 {
-            let lshift = (-shift) as u32;
-            for c in coeffs.iter_mut().take(n * n) {
-                *c = clip_i16(i32::from(*c) << lshift);
-            }
+        let shift = 15 - i32::from(depth) - log2_size as i32;
+        let add = 1 << (shift - 1);
+        for c in coeffs.iter_mut().take(n * n) {
+            *c = ((i32::from(*c) + add) >> shift) as i16;
         }
         return;
     }
@@ -112,7 +108,7 @@ pub(super) fn inverse_transform_2d(
                 i32::from(tmp[y * 4 + 2]),
                 i32::from(tmp[y * 4 + 3]),
             ];
-            let out = idst_4_1d(&row, h_shift);
+            let out = idst_4_1d(&row, 20 - i32::from(depth));
             coeffs[y * 4..y * 4 + 4].copy_from_slice(&out);
         }
         return;
@@ -137,7 +133,12 @@ pub(super) fn inverse_transform_2d(
         for x in 0..n {
             line_in[x] = i32::from(tmp[y * n + x]);
         }
-        idct_1d(&line_in[..n], &mut coeffs[y * n..y * n + n], n, h_shift);
+        idct_1d(
+            &line_in[..n],
+            &mut coeffs[y * n..y * n + n],
+            n,
+            20 - i32::from(depth),
+        );
     }
 }
 
@@ -159,12 +160,15 @@ pub(super) fn intra_predict_block(
     mode: u8,
     is_luma: bool,
     strong_smoothing: bool,
-    bit_depth: u8,
     is_avail: &dyn Fn(i32, i32) -> bool,
 ) {
     let n = 1usize << log2_size;
     let total_ref = 4 * n + 1;
-    let mid = 1u16 << (bit_depth - 1);
+    let mid = SAMPLE_DEPTH.with(|cell| 1u16 << (cell.get() - 1));
+    // Linearized reference ring in H.265 substitution order:
+    //   0 .. 2*n - 1 : left[2*n - 1] down to left[0]   (x = -1, y = 2*n-1 .. 0)
+    //   2*n          : top_left                         (x = -1, y = -1)
+    //   2*n + 1 .. 4*n : top[0] .. top[2*n - 1]        (x = 0 .. 2*n-1, y = -1)
     let mut ring_val = [mid; 4 * 32 + 1];
     let mut ring_avail = [false; 4 * 32 + 1];
     let ix0 = x0 as i32;
@@ -237,20 +241,24 @@ pub(super) fn intra_predict_block(
     }
 
     // Reference sample smoothing (Clause 8.4.4.2.3, luma only, n >= 8)
-    let min_dist_ver_hor = (i32::from(mode) - 26).abs().min((i32::from(mode) - 10).abs());
+    let min_dist_ver_hor = (i32::from(mode) - 26)
+        .abs()
+        .min((i32::from(mode) - 10).abs());
     let filter_thresh = match log2_size {
         3 => 7,
         4 => 1,
         5 => 0,
         _ => 10,
     };
-    let do_filter = is_luma && n >= 8 && mode != 1 && (mode == 0 || min_dist_ver_hor > filter_thresh);
+    let do_filter =
+        is_luma && n >= 8 && mode != 1 && (mode == 0 || min_dist_ver_hor > filter_thresh);
     if do_filter {
-        let strong_thresh = 1i32 << (bit_depth - 5);
         let bi_int_flag = strong_smoothing
             && n == 32
-            && (i32::from(top[0]) + i32::from(top[64]) - 2 * i32::from(top[32])).abs() < strong_thresh
-            && (i32::from(left[0]) + i32::from(left[64]) - 2 * i32::from(left[32])).abs() < strong_thresh;
+            && (i32::from(top[0]) + i32::from(top[64]) - 2 * i32::from(top[32])).abs()
+                < (8 << (SAMPLE_DEPTH.with(|c| c.get()) - 8))
+            && (i32::from(left[0]) + i32::from(left[64]) - 2 * i32::from(left[32])).abs()
+                < (8 << (SAMPLE_DEPTH.with(|c| c.get()) - 8));
         let orig_top = top;
         let orig_left = left;
         if bi_int_flag {
@@ -265,12 +273,24 @@ pub(super) fn intra_predict_block(
                     >> 6) as u16;
             }
         } else {
-            let corner = ((i32::from(orig_left[1]) + 2 * i32::from(orig_top[0]) + i32::from(orig_top[1]) + 2) >> 2) as u16;
+            let corner = ((i32::from(orig_left[1])
+                + 2 * i32::from(orig_top[0])
+                + i32::from(orig_top[1])
+                + 2)
+                >> 2) as u16;
             top[0] = corner;
             left[0] = corner;
             for i in 1..(2 * n) {
-                left[i] = ((i32::from(orig_left[i - 1]) + 2 * i32::from(orig_left[i]) + i32::from(orig_left[i + 1]) + 2) >> 2) as u16;
-                top[i] = ((i32::from(orig_top[i - 1]) + 2 * i32::from(orig_top[i]) + i32::from(orig_top[i + 1]) + 2) >> 2) as u16;
+                left[i] = ((i32::from(orig_left[i - 1])
+                    + 2 * i32::from(orig_left[i])
+                    + i32::from(orig_left[i + 1])
+                    + 2)
+                    >> 2) as u16;
+                top[i] = ((i32::from(orig_top[i - 1])
+                    + 2 * i32::from(orig_top[i])
+                    + i32::from(orig_top[i + 1])
+                    + 2)
+                    >> 2) as u16;
             }
         }
     }
@@ -299,15 +319,16 @@ pub(super) fn intra_predict_block(
                 sum += i32::from(top[1 + i]) + i32::from(left[1 + i]);
             }
             let dc = sum >> (log2_size + 1);
-            let dc_u16 = dc as u16;
+            let dc_sample = dc as u16;
             for y in 0..n {
-                plane[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + n].fill(dc_u16);
+                plane[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + n].fill(dc_sample);
             }
             if is_luma && n < 32 {
                 plane[y0 * stride + x0] =
                     ((i32::from(left[1]) + 2 * dc + i32::from(top[1]) + 2) >> 2) as u16;
                 for x in 1..n {
-                    plane[y0 * stride + x0 + x] = ((i32::from(top[1 + x]) + 3 * dc + 2) >> 2) as u16;
+                    plane[y0 * stride + x0 + x] =
+                        ((i32::from(top[1 + x]) + 3 * dc + 2) >> 2) as u16;
                 }
                 for y in 1..n {
                     plane[(y0 + y) * stride + x0] =
@@ -319,6 +340,7 @@ pub(super) fn intra_predict_block(
         2..=34 => {
             let angle = INTRA_PRED_ANGLE[usize::from(mode - 2)];
             let last = (n as i32 * angle) >> 5;
+            // Build `ref_main` centered at `offset = 32` so negative indices `-n..-1` are safe.
             let mut ref_main = [mid; 3 * 32 + 4];
             let base = 32usize;
             if mode >= 18 {
@@ -356,7 +378,7 @@ pub(super) fn intra_predict_block(
                     let tl = i32::from(left[0]);
                     for y in 0..n {
                         plane[(y0 + y) * stride + x0] =
-                            clip_sample(t0 + ((i32::from(left[1 + y]) - tl) >> 1), bit_depth);
+                            clip_u8(t0 + ((i32::from(left[1 + y]) - tl) >> 1));
                     }
                 }
             } else {
@@ -394,7 +416,7 @@ pub(super) fn intra_predict_block(
                     let tl = i32::from(top[0]);
                     for x in 0..n {
                         plane[y0 * stride + x0 + x] =
-                            clip_sample(l0 + ((i32::from(top[1 + x]) - tl) >> 1), bit_depth);
+                            clip_u8(l0 + ((i32::from(top[1 + x]) - tl) >> 1));
                     }
                 }
             }
@@ -415,7 +437,7 @@ fn fetch_clamped(plane: &[u16], w: usize, h: usize, x: i32, y: i32) -> i32 {
 }
 
 /// Interpolate a `bw x bh` luma block at quarter-pel motion vector `(mv_x, mv_y)` into
-/// 14-bit unsigned-scaled intermediate buffer `dst` (row stride = `bw`, scale = `1 << (14 - bit_depth)`).
+/// 14-bit unsigned-scaled intermediate buffer `dst` (row stride = `bw`, scale = 64x).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mc_luma_pred(
     ref_y: &[u16],
@@ -427,15 +449,15 @@ pub(super) fn mc_luma_pred(
     bh: usize,
     mv_x: i16,
     mv_y: i16,
-    bit_depth: u8,
     dst: &mut [i32],
 ) {
     let int_x = x0 as i32 + (i32::from(mv_x) >> 2);
+    let depth = SAMPLE_DEPTH.with(|c| c.get());
+    let shift1 = (depth - 8).min(4);
+    let shift3 = (14 - depth).max(2);
     let int_y = y0 as i32 + (i32::from(mv_y) >> 2);
     let frac_x = (mv_x & 3) as usize;
     let frac_y = (mv_y & 3) as usize;
-    let shift1 = u32::from(bit_depth - 8);
-    let shift_int = u32::from(14 - bit_depth);
 
     if frac_x == 0 && frac_y == 0 {
         for y in 0..bh {
@@ -443,7 +465,7 @@ pub(super) fn mc_luma_pred(
             let row = &ref_y[cy * pic_w..];
             for x in 0..bw {
                 let cx = (int_x + x as i32).clamp(0, pic_w as i32 - 1) as usize;
-                dst[y * bw + x] = i32::from(row[cx]) << shift_int;
+                dst[y * bw + x] = i32::from(row[cx]) << shift3;
             }
         }
         return;
@@ -526,20 +548,21 @@ pub(super) fn mc_chroma_pred(
     bh: usize,
     mv_x: i16,
     mv_y: i16,
-    bit_depth: u8,
     dst: &mut [i32],
 ) {
     let int_x = x0 as i32 + (i32::from(mv_x) >> 3);
+    let depth = SAMPLE_DEPTH.with(|c| c.get());
+    let shift1 = (depth - 8).min(4);
+    let shift3 = (14 - depth).max(2);
     let int_y = y0 as i32 + (i32::from(mv_y) >> 3);
     let frac_x = (mv_x & 7) as usize;
     let frac_y = (mv_y & 7) as usize;
-    let shift1 = u32::from(bit_depth - 8);
-    let shift_int = u32::from(14 - bit_depth);
 
     if frac_x == 0 && frac_y == 0 {
         for y in 0..bh {
             for x in 0..bw {
-                dst[y * bw + x] = fetch_clamped(ref_c, cw, ch, int_x + x as i32, int_y + y as i32) << shift_int;
+                dst[y * bw + x] =
+                    fetch_clamped(ref_c, cw, ch, int_x + x as i32, int_y + y as i32) << shift3;
             }
         }
         return;
@@ -618,36 +641,47 @@ pub(super) fn write_uni_pred(
     list: usize,
     ref_idx: usize,
     c_idx: usize,
-    bit_depth: u8,
 ) {
-    let shift_base = usize::from(14 - bit_depth);
     let (use_w, denom, w, off) = if weighted {
         if c_idx == 0 {
             let p = wt.luma[list][ref_idx.min(15)];
-            (p.weighted, usize::from(wt.luma_log2_denom), p.weight, p.offset)
+            (
+                p.weighted,
+                usize::from(wt.luma_log2_denom),
+                p.weight,
+                p.offset,
+            )
         } else {
             let p = wt.chroma[list][ref_idx.min(15)][c_idx - 1];
-            (p.weighted, usize::from(wt.chroma_log2_denom), p.weight, p.offset)
+            (
+                p.weighted,
+                usize::from(wt.chroma_log2_denom),
+                p.weight,
+                p.offset,
+            )
         }
     } else {
         (false, 0, 1, 0)
     };
 
     if use_w {
-        let shift = denom + shift_base;
-        let round = if shift > 0 { 1i32 << (shift - 1) } else { 0 };
+        let shift = denom + usize::from((14 - SAMPLE_DEPTH.with(|c| c.get())).max(2));
+        let round = 1i32 << (shift - 1);
         for y in 0..bh {
             let row = &mut dst[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + bw];
             for x in 0..bw {
-                row[x] = clip_sample(((pred[y * bw + x] * w + round) >> shift) + off, bit_depth);
+                row[x] = clip_u8(
+                    ((pred[y * bw + x] * w + round) >> shift)
+                        + (off << (SAMPLE_DEPTH.with(|c| c.get()) - 8)),
+                );
             }
         }
     } else {
-        let round = if shift_base > 0 { 1i32 << (shift_base - 1) } else { 0 };
         for y in 0..bh {
             let row = &mut dst[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + bw];
             for x in 0..bw {
-                row[x] = clip_sample((pred[y * bw + x] + round) >> shift_base, bit_depth);
+                let shift = (14 - SAMPLE_DEPTH.with(|c| c.get())).max(2);
+                row[x] = clip_u8((pred[y * bw + x] + (1 << (shift - 1))) >> shift);
             }
         }
     }
@@ -669,9 +703,7 @@ pub(super) fn write_bi_pred(
     ref0: usize,
     ref1: usize,
     c_idx: usize,
-    bit_depth: u8,
 ) {
-    let shift_base = usize::from(14 - bit_depth);
     if weighted {
         let (denom, w0, o0, w1, o1) = if c_idx == 0 {
             let p0 = wt.luma[0][ref0.min(15)];
@@ -694,22 +726,25 @@ pub(super) fn write_bi_pred(
                 p1.offset,
             )
         };
-        let shift = denom + shift_base + 1;
-        let off_term = (o0 + o1 + 1) << (denom + shift_base);
+        let depth = SAMPLE_DEPTH.with(|c| c.get());
+        let internal_shift = usize::from((14 - depth).max(2));
+        let bd_shift = usize::from(depth - 8);
+        let shift = denom + internal_shift + 1;
+        let off_term = ((o0 << bd_shift) + (o1 << bd_shift) + 1) << (denom + internal_shift);
         for y in 0..bh {
             let row = &mut dst[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + bw];
             for x in 0..bw {
                 let v = (pred0[y * bw + x] * w0 + pred1[y * bw + x] * w1 + off_term) >> shift;
-                row[x] = clip_sample(v, bit_depth);
+                row[x] = clip_u8(v);
             }
         }
     } else {
-        let shift = shift_base + 1;
-        let round = 1i32 << shift_base;
         for y in 0..bh {
             let row = &mut dst[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + bw];
             for x in 0..bw {
-                row[x] = clip_sample((pred0[y * bw + x] + pred1[y * bw + x] + round) >> shift, bit_depth);
+                let shift = (14 - SAMPLE_DEPTH.with(|c| c.get())).max(2);
+                row[x] =
+                    clip_u8((pred0[y * bw + x] + pred1[y * bw + x] + (1 << shift)) >> (shift + 1));
             }
         }
     }
@@ -817,13 +852,15 @@ fn filter_luma_edge_4(
     tc: i32,
     no_p: bool,
     no_q: bool,
-    bit_depth: u8,
 ) {
     let at = |plane: &[u16], line: usize, d: isize| -> i32 {
-        i32::from(plane[(base as isize + line as isize * step_along as isize + d * step_across) as usize])
+        i32::from(
+            plane[(base as isize + line as isize * step_along as isize + d * step_across) as usize],
+        )
     };
     let set = |plane: &mut [u16], line: usize, d: isize, val: u16| {
-        plane[(base as isize + line as isize * step_along as isize + d * step_across) as usize] = val;
+        plane[(base as isize + line as isize * step_along as isize + d * step_across) as usize] =
+            val;
     };
 
     let dp0 = (at(plane, 0, -3) - 2 * at(plane, 0, -2) + at(plane, 0, -1)).abs();
@@ -857,20 +894,24 @@ fn filter_luma_edge_4(
             let q2 = at(plane, line, 2);
             let q3 = at(plane, line, 3);
             if !no_p {
-                let np0 = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - 2 * tc, p0 + 2 * tc);
+                let np0 =
+                    ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).clamp(p0 - 2 * tc, p0 + 2 * tc);
                 let np1 = ((p2 + p1 + p0 + q0 + 2) >> 2).clamp(p1 - 2 * tc, p1 + 2 * tc);
-                let np2 = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - 2 * tc, p2 + 2 * tc);
-                set(plane, line, -1, clip_sample(np0, bit_depth));
-                set(plane, line, -2, clip_sample(np1, bit_depth));
-                set(plane, line, -3, clip_sample(np2, bit_depth));
+                let np2 =
+                    ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).clamp(p2 - 2 * tc, p2 + 2 * tc);
+                set(plane, line, -1, clip_u8(np0));
+                set(plane, line, -2, clip_u8(np1));
+                set(plane, line, -3, clip_u8(np2));
             }
             if !no_q {
-                let nq0 = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - 2 * tc, q0 + 2 * tc);
+                let nq0 =
+                    ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).clamp(q0 - 2 * tc, q0 + 2 * tc);
                 let nq1 = ((p0 + q0 + q1 + q2 + 2) >> 2).clamp(q1 - 2 * tc, q1 + 2 * tc);
-                let nq2 = ((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - 2 * tc, q2 + 2 * tc);
-                set(plane, line, 0, clip_sample(nq0, bit_depth));
-                set(plane, line, 1, clip_sample(nq1, bit_depth));
-                set(plane, line, 2, clip_sample(nq2, bit_depth));
+                let nq2 =
+                    ((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).clamp(q2 - 2 * tc, q2 + 2 * tc);
+                set(plane, line, 0, clip_u8(nq0));
+                set(plane, line, 1, clip_u8(nq1));
+                set(plane, line, 2, clip_u8(nq2));
             }
         }
     } else {
@@ -888,17 +929,17 @@ fn filter_luma_edge_4(
             if delta.abs() < 10 * tc {
                 let d0 = delta.clamp(-tc, tc);
                 if !no_p {
-                    set(plane, line, -1, clip_sample(p0 + d0, bit_depth));
+                    set(plane, line, -1, clip_u8(p0 + d0));
                     if de_p {
                         let dp1 = ((((p2 + p0 + 1) >> 1) - p1 + d0) >> 1).clamp(-tc2, tc2);
-                        set(plane, line, -2, clip_sample(p1 + dp1, bit_depth));
+                        set(plane, line, -2, clip_u8(p1 + dp1));
                     }
                 }
                 if !no_q {
-                    set(plane, line, 0, clip_sample(q0 - d0, bit_depth));
+                    set(plane, line, 0, clip_u8(q0 - d0));
                     if de_q {
                         let dq1 = ((((q2 + q0 + 1) >> 1) - q1 - d0) >> 1).clamp(-tc2, tc2);
-                        set(plane, line, 1, clip_sample(q1 + dq1, bit_depth));
+                        set(plane, line, 1, clip_u8(q1 + dq1));
                     }
                 }
             }
@@ -915,21 +956,26 @@ fn filter_chroma_edge_2(
     tc: i32,
     no_p: bool,
     no_q: bool,
-    bit_depth: u8,
 ) {
     for line in 0..2 {
-        let p1 = i32::from(plane[(base as isize + line as isize * step_along as isize - 2 * step_across) as usize]);
-        let p0 = i32::from(plane[(base as isize + line as isize * step_along as isize - step_across) as usize]);
+        let p1 = i32::from(
+            plane[(base as isize + line as isize * step_along as isize - 2 * step_across) as usize],
+        );
+        let p0 = i32::from(
+            plane[(base as isize + line as isize * step_along as isize - step_across) as usize],
+        );
         let q0 = i32::from(plane[(base as isize + line as isize * step_along as isize) as usize]);
-        let q1 = i32::from(plane[(base as isize + line as isize * step_along as isize + step_across) as usize]);
+        let q1 = i32::from(
+            plane[(base as isize + line as isize * step_along as isize + step_across) as usize],
+        );
         let delta = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
         if !no_p {
             plane[(base as isize + line as isize * step_along as isize - step_across) as usize] =
-                clip_sample(p0 + delta, bit_depth);
+                clip_u8(p0 + delta);
         }
         if !no_q {
             plane[(base as isize + line as isize * step_along as isize) as usize] =
-                clip_sample(q0 - delta, bit_depth);
+                clip_u8(q0 - delta);
         }
     }
 }
@@ -953,10 +999,6 @@ pub(super) fn deblock_picture(
     let cw = w / 2;
     let bw4 = w / 4;
     let bh4 = h / 4;
-    let bd_y = sps.bit_depth_luma;
-    let bd_c = sps.bit_depth_chroma;
-    let y_shift = u32::from(bd_y - 8);
-    let c_shift = u32::from(bd_c - 8);
 
     // 1. Vertical edges (x = 8, 16, 24, ...)
     for bx in (2..bw4).step_by(2) {
@@ -987,34 +1029,45 @@ pub(super) fn deblock_picture(
             }
             let qp_l = (i32::from(p.qp_y) + i32::from(q.qp_y) + 1) >> 1;
             let beta_idx = (qp_l + i32::from(q.beta_off_div2) * 2).clamp(0, 51) as usize;
-            let tc_idx = (qp_l + 2 * i32::from(bs - 1) + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize;
-            let beta = DEBLOCK_BETA_TABLE[beta_idx] << y_shift;
-            let tc = DEBLOCK_TC_TABLE[tc_idx] << y_shift;
+            let tc_idx =
+                (qp_l + 2 * i32::from(bs - 1) + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize;
+            let beta = DEBLOCK_BETA_TABLE[beta_idx] << (sps.bit_depth - 8);
+            let tc = DEBLOCK_TC_TABLE[tc_idx] << (sps.bit_depth - 8);
             if tc > 0 {
-                filter_luma_edge_4(
-                    y_plane,
-                    y * w + x,
-                    w,
-                    1,
-                    beta,
-                    tc,
-                    p.bypass_lf,
-                    q.bypass_lf,
-                    bd_y,
-                );
+                filter_luma_edge_4(y_plane, y * w + x, w, 1, beta, tc, p.bypass_lf, q.bypass_lf);
             }
             if bs == 2 && (x % 16 == 0) {
                 let cx = x / 2;
                 let cy = y / 2;
                 let qp_cb = map_chroma_qp_420(qp_l + pps.cb_qp_offset);
-                let tc_cb = DEBLOCK_TC_TABLE[(qp_cb + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize] << c_shift;
+                let tc_cb = DEBLOCK_TC_TABLE
+                    [(qp_cb + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize]
+                    << (sps.bit_depth - 8);
                 if tc_cb > 0 {
-                    filter_chroma_edge_2(u_plane, cy * cw + cx, cw, 1, tc_cb, p.bypass_lf, q.bypass_lf, bd_c);
+                    filter_chroma_edge_2(
+                        u_plane,
+                        cy * cw + cx,
+                        cw,
+                        1,
+                        tc_cb,
+                        p.bypass_lf,
+                        q.bypass_lf,
+                    );
                 }
                 let qp_cr = map_chroma_qp_420(qp_l + pps.cr_qp_offset);
-                let tc_cr = DEBLOCK_TC_TABLE[(qp_cr + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize] << c_shift;
+                let tc_cr = DEBLOCK_TC_TABLE
+                    [(qp_cr + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize]
+                    << (sps.bit_depth - 8);
                 if tc_cr > 0 {
-                    filter_chroma_edge_2(v_plane, cy * cw + cx, cw, 1, tc_cr, p.bypass_lf, q.bypass_lf, bd_c);
+                    filter_chroma_edge_2(
+                        v_plane,
+                        cy * cw + cx,
+                        cw,
+                        1,
+                        tc_cr,
+                        p.bypass_lf,
+                        q.bypass_lf,
+                    );
                 }
             }
         }
@@ -1049,9 +1102,10 @@ pub(super) fn deblock_picture(
             }
             let qp_l = (i32::from(p.qp_y) + i32::from(q.qp_y) + 1) >> 1;
             let beta_idx = (qp_l + i32::from(q.beta_off_div2) * 2).clamp(0, 51) as usize;
-            let tc_idx = (qp_l + 2 * i32::from(bs - 1) + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize;
-            let beta = DEBLOCK_BETA_TABLE[beta_idx] << y_shift;
-            let tc = DEBLOCK_TC_TABLE[tc_idx] << y_shift;
+            let tc_idx =
+                (qp_l + 2 * i32::from(bs - 1) + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize;
+            let beta = DEBLOCK_BETA_TABLE[beta_idx] << (sps.bit_depth - 8);
+            let tc = DEBLOCK_TC_TABLE[tc_idx] << (sps.bit_depth - 8);
             if tc > 0 {
                 filter_luma_edge_4(
                     y_plane,
@@ -1062,14 +1116,15 @@ pub(super) fn deblock_picture(
                     tc,
                     p.bypass_lf,
                     q.bypass_lf,
-                    bd_y,
                 );
             }
             if bs == 2 && (y % 16 == 0) {
                 let cx = x / 2;
                 let cy = y / 2;
                 let qp_cb = map_chroma_qp_420(qp_l + pps.cb_qp_offset);
-                let tc_cb = DEBLOCK_TC_TABLE[(qp_cb + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize] << c_shift;
+                let tc_cb = DEBLOCK_TC_TABLE
+                    [(qp_cb + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize]
+                    << (sps.bit_depth - 8);
                 if tc_cb > 0 {
                     filter_chroma_edge_2(
                         u_plane,
@@ -1079,11 +1134,12 @@ pub(super) fn deblock_picture(
                         tc_cb,
                         p.bypass_lf,
                         q.bypass_lf,
-                        bd_c,
                     );
                 }
                 let qp_cr = map_chroma_qp_420(qp_l + pps.cr_qp_offset);
-                let tc_cr = DEBLOCK_TC_TABLE[(qp_cr + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize] << c_shift;
+                let tc_cr = DEBLOCK_TC_TABLE
+                    [(qp_cr + 2 + i32::from(q.tc_off_div2) * 2).clamp(0, 53) as usize]
+                    << (sps.bit_depth - 8);
                 if tc_cr > 0 {
                     filter_chroma_edge_2(
                         v_plane,
@@ -1093,7 +1149,6 @@ pub(super) fn deblock_picture(
                         tc_cr,
                         p.bypass_lf,
                         q.bypass_lf,
-                        bd_c,
                     );
                 }
             }
@@ -1131,7 +1186,6 @@ fn apply_sao_ctb_plane(
     bypass_4x4: &[bool],
     bw4: usize,
     is_luma: bool,
-    bit_depth: u8,
 ) {
     if p.type_idx == 0 {
         return;
@@ -1139,13 +1193,11 @@ fn apply_sao_ctb_plane(
     let xe = (x0 + size).min(w);
     let ye = (y0 + size).min(h);
     let shift4 = if is_luma { 2 } else { 1 };
-    let off_shift = u32::from(bit_depth - bit_depth.min(10));
-    let band_shift = u32::from(bit_depth - 5);
 
     if p.type_idx == 1 {
         let mut band_lut = [0i32; 32];
         for k in 0..4 {
-            band_lut[(usize::from(p.band_pos) + k) & 31] = i32::from(p.offsets[k]) << off_shift;
+            band_lut[(usize::from(p.band_pos) + k) & 31] = i32::from(p.offsets[k]);
         }
         for y in y0..ye {
             for x in x0..xe {
@@ -1153,9 +1205,10 @@ fn apply_sao_ctb_plane(
                     continue;
                 }
                 let s = i32::from(src[y * w + x]);
+                let band_shift = SAMPLE_DEPTH.with(|c| c.get() - 5);
                 let off = band_lut[((s >> band_shift) & 31) as usize];
                 if off != 0 {
-                    dst[y * w + x] = clip_sample(s + off, bit_depth);
+                    dst[y * w + x] = clip_u8(s + off);
                 }
             }
         }
@@ -1167,11 +1220,11 @@ fn apply_sao_ctb_plane(
             _ => (1, -1),
         };
         let eo_lut: [i32; 5] = [
-            i32::from(p.offsets[0]) << off_shift,
-            i32::from(p.offsets[1]) << off_shift,
+            i32::from(p.offsets[0]),
+            i32::from(p.offsets[1]),
             0,
-            i32::from(p.offsets[2]) << off_shift,
-            i32::from(p.offsets[3]) << off_shift,
+            i32::from(p.offsets[2]),
+            i32::from(p.offsets[3]),
         ];
         for y in y0..ye {
             for x in x0..xe {
@@ -1199,7 +1252,7 @@ fn apply_sao_ctb_plane(
                 let edge_idx = 2 + (c - a).signum() + (c - b).signum();
                 let off = eo_lut[edge_idx as usize];
                 if off != 0 {
-                    dst[y * w + x] = clip_sample(c + off, bit_depth);
+                    dst[y * w + x] = clip_u8(c + off);
                 }
             }
         }
@@ -1213,19 +1266,17 @@ pub(super) fn apply_sao_picture(
     v_plane: &mut [u16],
     sao_ctus: &[CtuSaoParams],
     bypass_4x4: &[bool],
-) -> Result<(), String> {
-    if !sps.sao_enabled || sao_ctus.iter().all(|s| s.comp.iter().all(|c| c.type_idx == 0)) {
-        return Ok(());
+) {
+    if !sps.sao_enabled
+        || sao_ctus
+            .iter()
+            .all(|s| s.comp.iter().all(|c| c.type_idx == 0))
+    {
+        return;
     }
-    let copy = |plane: &[u16]| -> Result<Vec<u16>, String> {
-        let mut samples = Vec::new();
-        samples.try_reserve_exact(plane.len()).map_err(|_| "Cannot allocate HEVC filtering plane")?;
-        samples.extend_from_slice(plane);
-        Ok(samples)
-    };
-    let y_src = copy(y_plane)?;
-    let u_src = copy(u_plane)?;
-    let v_src = copy(v_plane)?;
+    let y_src = y_plane.to_vec();
+    let u_src = u_plane.to_vec();
+    let v_src = v_plane.to_vec();
     let ctb = 1usize << sps.log2_ctb_size;
     let ctb_c = ctb / 2;
     let cw = sps.width / 2;
@@ -1247,7 +1298,6 @@ pub(super) fn apply_sao_picture(
                 bypass_4x4,
                 bw4,
                 true,
-                sps.bit_depth_luma,
             );
             apply_sao_ctb_plane(
                 &u_src,
@@ -1261,7 +1311,6 @@ pub(super) fn apply_sao_picture(
                 bypass_4x4,
                 bw4,
                 false,
-                sps.bit_depth_chroma,
             );
             apply_sao_ctb_plane(
                 &v_src,
@@ -1275,9 +1324,45 @@ pub(super) fn apply_sao_picture(
                 bypass_4x4,
                 bw4,
                 false,
-                sps.bit_depth_chroma,
             );
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::syntax::WeightParam;
+
+    #[test]
+    fn hevc_main10_weighted_bi_pred_matches_h265_rounding_without_offset_bias() {
+        set_sample_depth(10);
+        let mut wt = PredWeightTable::default();
+        wt.luma_log2_denom = 6;
+        wt.luma[0][0] = WeightParam {
+            weighted: true,
+            weight: 64,
+            offset: 0,
+        };
+        wt.luma[1][0] = WeightParam {
+            weighted: true,
+            weight: 64,
+            offset: 0,
+        };
+        // Internal 14-bit prediction for 10-bit sample 512 is 512 << 4 = 8192.
+        // With w0 = w1 = 64, denom = 6, o0 = o1 = 0, H.265 Eq (8-219) yields:
+        //   (8192*64 + 8192*64 + (1 << 10)) >> 11 = 512 (not 514).
+        let pred = [512i32 << 4; 4];
+        let mut dst = [0u16; 4];
+        write_bi_pred(&mut dst, 2, 0, 0, 2, 2, &pred, &pred, true, &wt, 0, 0, 0);
+        assert_eq!(dst, [512, 512, 512, 512]);
+
+        // With non-zero offsets o0 = 1, o1 = 3:
+        //   o0_scaled = 4, o1_scaled = 12, average offset = (4 + 12) / 2 = 8 -> 512 + 8 = 520.
+        wt.luma[0][0].offset = 1;
+        wt.luma[1][0].offset = 3;
+        write_bi_pred(&mut dst, 2, 0, 0, 2, 2, &pred, &pred, true, &wt, 0, 0, 0);
+        assert_eq!(dst, [520, 520, 520, 520]);
+        set_sample_depth(8);
+    }
 }
