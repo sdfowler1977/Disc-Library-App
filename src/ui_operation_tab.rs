@@ -1561,6 +1561,17 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a JPEG 2000 / Motion JPEG 2000 result into contract-bound lines for
+/// the Operations panel via `widget.disc-library.jpeg2000-codec` (`jpeg2000_widgets`).
+fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
+    let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_operation_json(response);
+    let mut lines = Vec::new();
+    for line in view.render_lines() {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2641,6 +2652,152 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 push_wrapped(&mut lines, format!("Codec formats: {summary}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// The lines the Premiere ingest panel shows after a run.
+fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            let codecs = response["codecs"].as_array().map_or(0, Vec::len);
+            let presets = response["presets"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Premiere ingest: {codecs} codec(s)  ·  {presets} preset(s)"),
+            );
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let workers = response["workers"].as_u64().unwrap_or(0);
+            let mkv_limit = if response["mkv_metadata_limit_lifted"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                "uncapped".to_owned()
+            } else {
+                format!(
+                    "{} bytes",
+                    response["mkv_metadata_limit_bytes"].as_u64().unwrap_or(0)
+                )
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Resource mode: {mode}  ·  {workers} worker(s)  ·  MKV metadata: {mkv_limit}"),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "analyze" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            let rate = if response["variable_frame_rate"].as_bool().unwrap_or(false) {
+                "variable frame rate"
+            } else {
+                "constant frame rate"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {} frames",
+                    response["container"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {:.1}s",
+                    rate,
+                    response["nominal_frame_rate"].as_str().unwrap_or(""),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+        }
+        "plan" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Planned: {input}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} output frames  ·  {} dropped  ·  {} duplicated",
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                    response["dropped_frames"].as_u64().unwrap_or(0),
+                    response["duplicated_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "render" | "proxy" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let label = if response["action"].as_str() == Some("proxy") {
+                "Proxy"
+            } else {
+                "Rendered"
+            };
+            push_wrapped(&mut lines, format!("{label}: {output}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {}  ·  {} frames",
+                    response["codec_label"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.1}s  ·  {} kbps  ·  {} bit  ·  {} bytes",
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    response["bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(path) = response["proxy"]["output"].as_str() {
+                push_wrapped(&mut lines, format!("Linked proxy · {path}"));
+            }
+            if let Some(directory) = response["stems"]["output_dir"].as_str() {
+                let count = response["stems"]["files"].as_array().map_or(0, Vec::len);
+                push_wrapped(&mut lines, format!("{count} WAV files · {directory}"));
+            }
+            if response["action"].as_str() == Some("proxy") {
+                push_wrapped(
+                    &mut lines,
+                    format!("Scale: {}", response["proxy_scale"].as_str().unwrap_or("")),
+                );
+            }
+        }
+        "split" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Split: {input}"));
+            let files = response["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} track(s)  ·  {} file(s)",
+                    response["layout"].as_str().unwrap_or(""),
+                    response["tracks"].as_u64().unwrap_or(0),
+                    files,
+                ),
+            );
+            if let Some(list) = response["files"].as_array() {
+                for file in list {
+                    let name = file["file"].as_str().unwrap_or("");
+                    let channels = file["channels"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("  {name}  ·  {channels} channel(s)"));
+                }
             }
         }
         _ => {}
@@ -5491,6 +5648,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "premiere_ingest" {
+            let lines = format_premiere_ingest_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -5545,6 +5708,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "jpeg2000" {
+            let lines = format_jpeg2000_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Readout"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -5594,6 +5763,14 @@ fn operation_result_lines(
         }
     }
     if let Some(err) = raw_result.strip_prefix("Error: ") {
+        if kind == "jpeg2000" {
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_error(err);
+            let mut lines = Vec::new();
+            for line in view.render_lines() {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Readout"));
+        }
         if kind == "drive_health" {
             let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
                 ("unavailable", rest)
@@ -5637,17 +5814,29 @@ fn operation_result_lines(
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "premiere_ingest"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
         }
+    }
+    if kind == "jpeg2000" && response.is_none() && raw_result.is_empty() {
+        let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+            &crate::jpeg2000::Jpeg2000Config::default(),
+        );
+        let mut lines = Vec::new();
+        for line in view.render_lines() {
+            push_wrapped(&mut lines, line);
+        }
+        return Some((lines, "Readout"));
     }
     None
 }
@@ -6052,6 +6241,11 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "premiere_ingest" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                crate::premiere_ingest::IngestRequest::accepts(self.action, key)
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -6154,6 +6348,99 @@ impl OperationPanel {
                     ),
                     "evaluate" | "window" => matches!(key, "destination" | "window"),
                     "clear" | "reset" => matches!(key, "destination"),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "jpeg2000" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                            | "output_format"
+                    ),
+                    "probe" => key == "source",
+                    "encode_image" | "transcode" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_image" => matches!(key, "source" | "output" | "workers" | "yolo"),
+                    "encode_video" => matches!(
+                        key,
+                        "source"
+                            | "sources"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_video" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "output"
+                            | "frame_start"
+                            | "frame_count"
+                            | "output_format"
+                            | "workers"
+                            | "yolo"
+                    ),
+                    "verify" => matches!(key, "source" | "reference" | "workers" | "yolo"),
                     _ => false,
                 }
             });
@@ -6370,10 +6657,12 @@ impl OperationPanel {
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "premiere_ingest"
                 | "broadcast_capture"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -6461,6 +6750,9 @@ impl OperationPanel {
                         } else {
                             OperationValue::String(raw.trim().to_owned())
                         }
+                    } else if self.kind == "premiere_ingest" && key == "frame_rate" {
+                        crate::premiere_ingest::cfr::resolve_rate(raw)?;
+                        OperationValue::String(raw.trim().to_owned())
                     } else if self.kind == "vhs_restore" && key == "hum" {
                         let lower = raw.trim().to_ascii_lowercase();
                         if matches!(lower.as_str(), "auto" | "off" | "none") {
@@ -7303,8 +7595,10 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
+                || value == "jpeg2000"
             {
                 "status"
             } else if value == "preview_viewport" || value == "dvd_remote" {
@@ -7699,6 +7993,15 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
+                if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
+                    return Err("Unknown choice".into());
+                }
+                self.operation
+                    .fields
+                    .insert(field.to_owned(), choice.to_owned());
+                return Ok(());
+            }
             let spec = widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .find(|s| s.starts_with(&format!("{field}:choice:")))
@@ -7858,6 +8161,25 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            return Ok(());
+        }
+        if let Some(cmd) = key.strip_prefix("op:jpeg2000:") {
+            let op_action = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                .ok_or_else(|| format!("Unknown jpeg2000 widget command '{cmd}'"))?;
+            self.operation.kind = "jpeg2000";
+            self.operation.action = op_action;
+            self.operation.action_explicit = true;
+            self.operation.field_page = 0;
+            if !self.operation.source.trim().is_empty() {
+                return self.action("op:execute");
+            }
+            self.operation.editing = "source";
+            self.operation.dynamic_editing.clear();
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+                &crate::jpeg2000::Jpeg2000Config::default(),
+            );
+            self.operation.last_response = None;
+            self.operation.result = view.render_lines().join("\n");
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -8215,6 +8537,8 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+            "Source or fps (e.g. 24)".to_owned()
         } else {
             "Click to enter".to_owned()
         };
@@ -8222,7 +8546,8 @@ impl App {
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
         let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
-        let entry_width = if browse {
+        let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
+        let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
@@ -8276,6 +8601,22 @@ impl App {
                 35,
                 &format!("op:pick:{key}"),
                 "Browse",
+                0,
+            );
+        } else if rate_presets {
+            let presets = crate::premiere_ingest::FRAME_RATE_CHOICES;
+            let next = presets
+                .iter()
+                .position(|&option| option == value)
+                .map_or(0, |i| (i + 1) % presets.len());
+            self.btn(
+                c,
+                x + w - 70,
+                y + 22,
+                70,
+                35,
+                &format!("op:choice:frame_rate:{}", presets[next]),
+                "Preset ›",
                 0,
             );
         }
@@ -8444,6 +8785,8 @@ impl App {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
+                        } else if self.operation.kind == "jpeg2000" {
+                            format_jpeg2000_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -9114,6 +9457,13 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("jpeg2000", "probe") => "Probe",
+                ("jpeg2000", "encode_image") => "Encode img",
+                ("jpeg2000", "decode_image") => "Decode img",
+                ("jpeg2000", "encode_video") => "Encode vid",
+                ("jpeg2000", "decode_video") => "Decode vid",
+                ("jpeg2000", "transcode") => "Transcode",
+                ("jpeg2000", "verify") => "Verify",
                 _ => *a,
             };
             self.btn(
@@ -9545,6 +9895,12 @@ impl App {
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+                    "Frame rate (fps or num/den)".to_owned()
+                } else if self.operation.kind == "premiere_ingest"
+                    && key == "mkv_metadata_limit_bytes"
+                {
+                    "MKV metadata limit (bytes, 0=uncapped)".to_owned()
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -9652,6 +10008,27 @@ impl App {
                 "Preview output",
                 0,
             );
+        }
+        if self.operation.kind == "jpeg2000" {
+            for (idx, cmd) in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS
+                .iter()
+                .enumerate()
+            {
+                let label = crate::jpeg2000_widgets::command_label(cmd).unwrap_or(cmd);
+                let action_key = format!("op:jpeg2000:{cmd}");
+                let selected = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                    .is_some_and(|a| self.operation.action == a);
+                self.btn(
+                    c,
+                    x + 198 + idx as i32 * 168,
+                    submit_y,
+                    160,
+                    40,
+                    if self.operation.running { "" } else { &action_key },
+                    label,
+                    if selected { 2 } else { 0 },
+                );
+            }
         }
         if self.operation.kind == "dvd_remote" {
             let win_label = if self.remote_window.is_some() {
@@ -13556,6 +13933,35 @@ mod operation_tests {
         let after = crate::memory_budget::shared_status();
         assert_eq!(after.mode, crate::memory_budget::ResourceMode::Standard);
         assert_eq!(after.system_ceiling, after.measured_system_total / 2);
+
+        // Verify hardware_decode.* settings render on Tab 4 (Disc, Tape & Compute),
+        // persist to studio.json, and sync live HardwareDecodeConfig.
+        app.action("cfg:tab:4").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("hardware_decode.");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "cfg:toggle:hardware_decode.av1_enabled"),
+            "Settings Tab 4 must expose toggle for hardware_decode.av1_enabled"
+        );
+        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("hardware_decode.av1_enabled")
+                .unwrap(),
+            false
+        );
+        assert!(
+            !crate::media_pipeline::hardware_decode::hardware_decode_config().av1_enabled,
+            "GUI toggle must update live HardwareDecodeConfig"
+        );
+        let disk_after_hw = fs::read_to_string(data.path.join("studio.json")).unwrap();
+        assert!(
+            disk_after_hw.contains("hardware_decode.av1_enabled"),
+            "GUI toggle must persist hardware_decode.av1_enabled to studio.json: {disk_after_hw}"
+        );
+        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        assert!(crate::media_pipeline::hardware_decode::hardware_decode_config().av1_enabled);
     }
 
     #[test]
@@ -18086,6 +18492,310 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn premiere_ingest_gui_accepts_preset_and_arbitrary_rational_frame_rates() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-fps");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-ingest-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 500
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Settings tab accepts arbitrary rational rates AND cycles preset choices.
+        let mut app = App::new(start(true));
+        app.action("cfg:set:premiere_ingest.frame_rate:12.5").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "12.5"
+        );
+        app.action("cfg:set:premiere_ingest.frame_rate:24000/1001")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "24000/1001"
+        );
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:0").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:-12.5").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:nan").is_err());
+        app.action("cfg:cycle:premiere_ingest.frame_rate").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            crate::premiere_ingest::FRAME_RATE_CHOICES[0]
+        );
+
+        // Operations panel: select preset choice via op:choice:frame_rate:...
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:choice:frame_rate:23.976").unwrap();
+        let payload_preset = app.operation.payload().unwrap();
+        let res_preset =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_preset).unwrap();
+        assert_eq!(res_preset["frame_rate"], "24000/1001");
+
+        // Operations panel: enter arbitrary decimal and fractional rates via op:field:frame_rate.
+        for (typed, expected_key) in [("12.5", "25/2"), ("24000/1001", "24000/1001")] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(typed);
+            let payload = app.operation.payload().unwrap();
+            let res = crate::engine_cli::gui_operation("premiere_ingest", &payload).unwrap();
+            assert_eq!(res["frame_rate"], expected_key, "typed={typed}: {res}");
+        }
+
+        // Operations panel refuses invalid frame rates cleanly.
+        for bad in ["0", "-5", "nan", "inf", "24/0", "twelve"] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(bad);
+            assert!(
+                app.operation.payload().is_err(),
+                "GUI must refuse invalid frame rate {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn premiere_ingest_gui_configures_mkv_metadata_limit_and_lifts_in_yolo() {
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+        use crate::media_pipeline::mkv::{write_mkv, MkvPacket, MkvVideoTrack};
+        use crate::media_pipeline::types::MemoryPolicy;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-mkv-limit");
+        let mkv_path = data.path.join("gui-meta.mkv");
+
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(64, 32, 25, 1_000);
+        cfg.keyframe_interval = 25;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let y = vec![96u8; 64 * 32];
+        let u = vec![128u8; 32 * 16];
+        let v = vec![128u8; 32 * 16];
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let video_spec = MkvVideoTrack {
+            codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            codec_private: enc.avcc_record(),
+            width: 64,
+            height: 32,
+            fps: (25, 1),
+            packets: vec![MkvPacket {
+                timestamp_ms: 0,
+                duration_ms: 40,
+                keyframe: true,
+                data: coded.avcc_sample,
+            }],
+        };
+        write_mkv(&mkv_path, Some(&video_spec), &[]).unwrap();
+
+        // Settings tab configures premiere_ingest.mkv_metadata_limit_bytes and rejects negatives.
+        let mut app = App::new(start(true));
+        assert!(app
+            .action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:-1")
+            .is_err());
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:32")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            32
+        );
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:0")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            0
+        );
+
+        // Operations panel enforces configured limit in Standard mode and lifts it in YOLO mode.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(mkv_path.to_str().unwrap());
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("16");
+        let payload_refused = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("premiere_ingest", &payload_refused)
+            .expect_err("16-byte limit must refuse MKV Tracks element");
+        assert!(err.contains("16-byte limit"), "{err}");
+
+        // Switching to YOLO mode in the GUI lifts the 16-byte limit.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let payload_yolo = app.operation.payload().unwrap();
+        let res_yolo =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_yolo).unwrap();
+        assert_eq!(res_yolo["frames"], 1);
+
+        // Setting 0 in Standard mode also lifts the limit.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation.fields.remove("mkv_metadata_limit_bytes");
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("0");
+        let payload_zero = app.operation.payload().unwrap();
+        let res_zero =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_zero).unwrap();
+        assert_eq!(res_zero["frames"], 1);
+
+        // Status formatting shows the Matroska metadata limit cleanly.
+        app.action("op:action:status").unwrap();
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let status_payload = app.operation.payload().unwrap();
+        let status_res =
+            crate::engine_cli::gui_operation("premiere_ingest", &status_payload).unwrap();
+        let lines = format_premiere_ingest_lines(&status_res);
+        assert!(
+            lines.iter().any(|l| l.contains("MKV metadata: uncapped")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg2000_operations_panel_wires_widget_declaration_and_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpeg2000-widget-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 820);
+
+        // 1. Validate shipped .dzv3 widget declaration & switch to jpeg2000 in Operations.
+        crate::jpeg2000_widgets::validate_shipped_declaration().unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg2000").unwrap();
+        assert_eq!(app.operation.kind, "jpeg2000");
+
+        // 2. Initial unprobed readout comes directly from jpeg2000_widgets::from_config.
+        let (init_lines, init_title) = operation_result_lines("jpeg2000", None, "")
+            .expect("jpeg2000 must render initial unprobed widget readout");
+        assert_eq!(init_title, "Readout");
+        let init_joined = init_lines.join("\n");
+        assert!(init_joined.contains("State: unprobed"), "{init_joined}");
+        assert!(init_joined.contains("[Structure]"), "{init_joined}");
+        assert!(init_joined.contains("[Precision]"), "{init_joined}");
+        assert!(init_joined.contains("[Cleanliness]"), "{init_joined}");
+
+        // 3. Painting the Operations panel exposes both declared widget buttons as hit targets.
+        app.draw(&mut canvas);
+        for cmd in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS {
+            let expected = format!("op:jpeg2000:{cmd}");
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "Operations panel missing declared jpeg2000 widget button {expected}"
+            );
+        }
+
+        // 4. Write a real 12-bit RGBA lossless JP2 file and trigger both declared widget commands.
+        let img = crate::jpeg2000::J2kImage {
+            width: 32,
+            height: 24,
+            components: (0..4)
+                .map(|c| crate::jpeg2000::Component {
+                    width: 32,
+                    height: 24,
+                    bit_depth: 12,
+                    signed: false,
+                    xrsiz: 1,
+                    yrsiz: 1,
+                    role: if c == 3 {
+                        crate::jpeg2000::ChannelRole::Alpha
+                    } else {
+                        crate::jpeg2000::ChannelRole::Color((c + 1) as u16)
+                    },
+                    samples: (0..32 * 24)
+                        .map(|i| ((i * (c + 3) * 17) % 4096) as i64)
+                        .collect(),
+                })
+                .collect(),
+            color_space: crate::jpeg2000::ColorSpace::Srgb,
+        };
+        let jp2_bytes =
+            crate::jpeg2000::encode_jp2(&img, &crate::jpeg2000::CodestreamEncodeParams::default())
+                .unwrap();
+        let jp2_path = data.path.join("sample_12bit_rgba.jp2");
+        std::fs::write(&jp2_path, &jp2_bytes).unwrap();
+
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "probe");
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "probe_media should bind lossless state: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("[Structure]")
+                && app.operation.result.contains("[Precision]")
+                && app.operation.result.contains("[Cleanliness]"),
+            "probe_media should bind all 3 contracts: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("12u/12u/12u/12u"),
+            "probe_media must report exact 12-bit RGBA precision: {}",
+            app.operation.result
+        );
+
+        app.action("op:jpeg2000:verify_roundtrip").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "verify");
+        assert!(
+            app.operation.result.contains("clean playback-only"),
+            "verify_roundtrip must report clean playback-only metadata: {}",
+            app.operation.result
+        );
+
+        // 5. Scoped failure (missing source) reports State: unavailable locally without
+        // breaking subsequent valid operations.
+        app.operation.source = data.path.join("does-not-exist.jp2").to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        let (err_lines, _) = operation_result_lines("jpeg2000", None, &app.operation.result)
+            .expect("error readout must format via jpeg2000_widgets");
+        let err_joined = err_lines.join("\n");
+        assert!(err_joined.contains("State: unavailable"), "{err_joined}");
+
+        // Recovery on valid source works immediately after scoped failure.
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "recovery after scoped failure failed: {}",
+            app.operation.result
+        );
     }
 
     #[test]
