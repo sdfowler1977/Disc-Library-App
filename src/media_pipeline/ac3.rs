@@ -1489,19 +1489,31 @@ impl Ac3Pcm {
     }
 }
 
-/// Streaming AC-3 syncframe decoder retaining only IMDCT overlap carry state.
-pub struct Ac3PcmDecoder {
+/// Stateful streaming AC-3 syncframe decoder holding only O(1) overlap-add and carry state.
+pub struct Ac3StreamDecoder {
+    dither: u16,
     carry: [[f64; BINS]; 6],
+    pending: Vec<u8>,
     sample_rate: Option<u32>,
     channels: Option<usize>,
+    bytes_consumed: u64,
 }
 
-impl Ac3PcmDecoder {
+impl Default for Ac3StreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ac3StreamDecoder {
     pub fn new() -> Self {
         Self {
+            dither: 1,
             carry: [[0.0; BINS]; 6],
+            pending: Vec::new(),
             sample_rate: None,
             channels: None,
+            bytes_consumed: 0,
         }
     }
 
@@ -1513,48 +1525,84 @@ impl Ac3PcmDecoder {
         self.channels
     }
 
-    /// Decode one or more complete AC-3 syncframes in `stream`, appending
-    /// interleaved normalized `f32` samples matching `decode_pcm` precision.
-    pub fn decode_syncframes_f32(
-        &mut self,
-        stream: &[u8],
-        out_interleaved: &mut Vec<f32>,
-    ) -> Result<(u32, usize), String> {
-        let mut decoded_any = false;
-        visit_frames(stream, |info, frame, switches| {
-            let channels = info.channels as usize;
+    /// Push compressed AC-3 bytes and append all newly decoded interleaved `f32` samples to `out`.
+    pub fn decode_chunk(&mut self, chunk: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.pending.extend_from_slice(chunk);
+        let mut off = 0usize;
+        while off + 7 <= self.pending.len() {
+            let Some(info) = parse_frame_header(&self.pending[off..]) else {
+                return Err(format!(
+                    "AC-3: invalid syncframe header at byte {}",
+                    self.bytes_consumed + off as u64
+                ));
+            };
+            if off + info.frame_bytes > self.pending.len() {
+                break;
+            }
+            let frame_bytes = &self.pending[off..off + info.frame_bytes];
+            let (crc1_ok, crc2_ok) = frame_crc(frame_bytes);
+            if !crc1_ok || !crc2_ok {
+                return Err(format!(
+                    "AC-3: CRC failure at byte {} (crc1_ok={crc1_ok}, crc2_ok={crc2_ok})",
+                    self.bytes_consumed + off as u64
+                ));
+            }
+            let channels = usize::from(info.channels);
             if let (Some(sr), Some(ch)) = (self.sample_rate, self.channels) {
-                if ch != channels || sr != info.sample_rate {
+                if sr != info.sample_rate || ch != channels {
                     return Err("AC-3: PCM format changed within the stream".into());
                 }
             } else {
                 self.sample_rate = Some(info.sample_rate);
                 self.channels = Some(channels);
             }
-            decoded_any = true;
-            let mut block_out = [[0.0f64; BINS]; 6];
+            let mut switches = [[false; 6]; 6];
+            let decoded = decode_frame(
+                frame_bytes,
+                info,
+                (crc1_ok, crc2_ok),
+                &mut switches,
+                &mut self.dither,
+            )
+            .map_err(|e| {
+                format!("{e} in frame at byte {}", self.bytes_consumed + off as u64)
+            })?;
             for (block, flags) in switches.iter().enumerate() {
+                let mut block_out = [[0.0f32; BINS]; 6];
                 for ch in 0..channels {
-                    let out = imdct(&frame.coeffs[block][ch], flags[ch]);
+                    let transformed = imdct(&decoded.coeffs[block][ch], flags[ch]);
                     for i in 0..BINS {
-                        block_out[ch][i] = 2.0 * (self.carry[ch][i] + out[i]);
+                        let sample = 2.0 * (self.carry[ch][i] + transformed[i]);
+                        let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                        block_out[ch][i] = f32::from(quantized) / 32768.0;
                     }
-                    self.carry[ch].copy_from_slice(&out[BINS..]);
+                    self.carry[ch].copy_from_slice(&transformed[BINS..]);
                 }
-                out_interleaved.reserve(BINS * channels);
                 for i in 0..BINS {
                     for ch in 0..channels {
-                        let q = (block_out[ch][i] * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-                        out_interleaved.push(f32::from(q) / 32768.0);
+                        out.push(block_out[ch][i]);
                     }
                 }
             }
-            Ok(())
-        })?;
-        if !decoded_any {
-            return Err("AC-3: no frames to decode".into());
+            off += info.frame_bytes;
         }
-        Ok((self.sample_rate.unwrap(), self.channels.unwrap()))
+        if off > 0 {
+            self.pending.drain(..off);
+            self.bytes_consumed += off as u64;
+        }
+        Ok(())
+    }
+
+    /// Ensure no truncated partial frame remains at stream end.
+    pub fn finish(&mut self) -> Result<(), String> {
+        if !self.pending.is_empty() && !self.pending.iter().all(|&b| b == 0) {
+            return Err(format!(
+                "AC-3: truncated trailing syncframe ({} bytes)",
+                self.pending.len()
+            ));
+        }
+        self.pending.clear();
+        Ok(())
     }
 }
 

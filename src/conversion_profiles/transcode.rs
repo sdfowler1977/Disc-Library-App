@@ -141,7 +141,7 @@ impl AudioTrackStream {
             } => {
                 let file = File::open(path).map_err(|e| e.to_string())?;
                 let kind = if track.codec == "mp4a" {
-                    let dec = aac_lc::AacLcDecoder::new(self.channels, self.sample_rate)?;
+                    let dec = aac_lc::AacLcStreamDecoder::new(self.channels, self.sample_rate)?;
                     CursorKind::Mp4Aac {
                         file,
                         track: track.clone(),
@@ -153,7 +153,7 @@ impl AudioTrackStream {
                         file,
                         track: track.clone(),
                         next_sample: 0,
-                        decoder: ac3::Ac3PcmDecoder::new(),
+                        decoder: ac3::Ac3StreamDecoder::new(),
                     }
                 } else {
                     let bps = pcm_bytes_per_sample(&track.codec)?;
@@ -200,13 +200,13 @@ enum CursorKind {
         file: File,
         track: mp4::Mp4Track,
         next_sample: usize,
-        decoder: aac_lc::AacLcDecoder,
+        decoder: aac_lc::AacLcStreamDecoder,
     },
     Mp4Ac3 {
         file: File,
         track: mp4::Mp4Track,
         next_sample: usize,
-        decoder: ac3::Ac3PcmDecoder,
+        decoder: ac3::Ac3StreamDecoder,
     },
 }
 
@@ -337,7 +337,7 @@ impl AudioCursor {
                 let pkt = mp4::read_sample(file, track, *next_sample)?;
                 *next_sample += 1;
                 let mut decoded = Vec::with_capacity(1024 * self.channels);
-                decoder.decode_packet_into(&pkt, &mut decoded)?;
+                decoder.decode_frame(&pkt, &mut decoded)?;
                 self.append_raw_frames(&decoded);
                 Ok(true)
             }
@@ -353,7 +353,7 @@ impl AudioCursor {
                 let pkt = mp4::read_sample(file, track, *next_sample)?;
                 *next_sample += 1;
                 let mut decoded = Vec::with_capacity(1536 * self.channels);
-                decoder.decode_syncframes_f32(&pkt, &mut decoded)?;
+                decoder.decode_chunk(&pkt, &mut decoded)?;
                 self.append_raw_frames(&decoded);
                 Ok(true)
             }
@@ -553,13 +553,13 @@ fn open_mp4_audio_stream(
             });
         }
         // Variable multi-syncframe AC-3 samples: stream into a disk-backed spool (O(1) RAM).
-        let mut dec = ac3::Ac3PcmDecoder::new();
+        let mut dec = ac3::Ac3StreamDecoder::new();
         let mut writer = PcmSpoolWriter::create(usize::from(info.channels))?;
         let mut buf = Vec::new();
         for i in 0..track.sizes.len() {
             let pkt = mp4::read_sample(file, track, i)?;
             buf.clear();
-            dec.decode_syncframes_f32(&pkt, &mut buf)?;
+            dec.decode_chunk(&pkt, &mut buf)?;
             writer.write_samples(&buf)?;
         }
         let spool = writer.finish()?;
@@ -619,7 +619,7 @@ fn open_mp4_audio_stream(
                 .saturating_mul((std::mem::size_of::<i64>() + std::mem::size_of::<f32>()) as u64);
             let needed = pkt_bytes.saturating_add(frame_est);
             if needed > reserved_bytes {
-                lease = None;
+                drop(lease);
                 lease = Some(crate::memory_budget::reserve_dispatch(
                     &policy, needed, None,
                 )?);
@@ -747,7 +747,7 @@ impl PictureStartCounter {
 struct PsAudioCollector {
     id: u8,
     pending: Vec<u8>,
-    ac3: ac3::Ac3PcmDecoder,
+    ac3: ac3::Ac3StreamDecoder,
     mp2: mp2::Mp2Decoder,
     writer: Option<PcmSpoolWriter>,
     sample_rate: u32,
@@ -759,7 +759,7 @@ impl PsAudioCollector {
         Self {
             id,
             pending: Vec::new(),
-            ac3: ac3::Ac3PcmDecoder::new(),
+            ac3: ac3::Ac3StreamDecoder::new(),
             mp2: mp2::Mp2Decoder::new(),
             writer: None,
             sample_rate: 0,
@@ -810,10 +810,12 @@ impl PsAudioCollector {
                     if let Some(info) = ac3::parse_frame_header(&self.pending[pos..]) {
                         if pos + info.frame_bytes <= self.pending.len() {
                             pcm.clear();
-                            let (sr, ch) = self.ac3.decode_syncframes_f32(
-                                &self.pending[pos..pos + info.frame_bytes],
-                                &mut pcm,
-                            )?;
+                            self.ac3
+                                .decode_chunk(&self.pending[pos..pos + info.frame_bytes], &mut pcm)?;
+                            let (sr, ch) = match (self.ac3.sample_rate(), self.ac3.channels()) {
+                                (Some(sr), Some(ch)) => (sr, ch),
+                                _ => return Err("AC-3: no frames to decode".into()),
+                            };
                             self.sample_rate = sr;
                             self.channels = ch;
                             if self.writer.is_none() {
@@ -863,8 +865,8 @@ impl PsAudioCollector {
 struct MkvAudioCollector {
     track: mkv::MkvDemuxTrack,
     writer: Option<PcmSpoolWriter>,
-    aac: Option<aac_lc::AacLcDecoder>,
-    ac3: ac3::Ac3PcmDecoder,
+    aac: Option<aac_lc::AacLcStreamDecoder>,
+    ac3: ac3::Ac3StreamDecoder,
     mp2: mp2::Mp2Decoder,
     sample_rate: u32,
     channels: usize,
@@ -878,7 +880,7 @@ impl MkvAudioCollector {
             track,
             writer: None,
             aac: None,
-            ac3: ac3::Ac3PcmDecoder::new(),
+            ac3: ac3::Ac3StreamDecoder::new(),
             mp2: mp2::Mp2Decoder::new(),
             sample_rate,
             channels,
@@ -917,15 +919,19 @@ impl MkvAudioCollector {
                             self.channels = usize::from(ch.max(1));
                         }
                     }
-                    self.aac = Some(aac_lc::AacLcDecoder::new(self.channels, self.sample_rate)?);
+                    self.aac = Some(aac_lc::AacLcStreamDecoder::new(self.channels, self.sample_rate)?);
                 }
                 self.aac
                     .as_mut()
                     .unwrap()
-                    .decode_packet_into(data, &mut pcm)?;
+                    .decode_frame(data, &mut pcm)?;
             }
             "A_AC3" => {
-                let (sr, ch) = self.ac3.decode_syncframes_f32(data, &mut pcm)?;
+                self.ac3.decode_chunk(data, &mut pcm)?;
+                let (sr, ch) = match (self.ac3.sample_rate(), self.ac3.channels()) {
+                    (Some(sr), Some(ch)) => (sr, ch),
+                    _ => return Err("AC-3: no frames to decode".into()),
+                };
                 self.sample_rate = sr;
                 self.channels = ch;
             }
@@ -1315,7 +1321,7 @@ fn read_ac3_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
         BufReader::with_capacity(64 * 1024, File::open(path).map_err(|e| e.to_string())?);
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
-    let mut dec = ac3::Ac3PcmDecoder::new();
+    let mut dec = ac3::Ac3StreamDecoder::new();
     let mut writer: Option<PcmSpoolWriter> = None;
     let mut pcm = Vec::new();
     let mut sample_rate = 0u32;
@@ -1338,10 +1344,11 @@ fn read_ac3_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
                             total_frames += 1536;
                         } else {
                             pcm.clear();
-                            let (sr, ch) = dec.decode_syncframes_f32(
-                                &pending[pos..pos + info.frame_bytes],
-                                &mut pcm,
-                            )?;
+                            dec.decode_chunk(&pending[pos..pos + info.frame_bytes], &mut pcm)?;
+                            let (sr, ch) = match (dec.sample_rate(), dec.channels()) {
+                                (Some(sr), Some(ch)) => (sr, ch),
+                                _ => return Err("AC-3: no frames to decode".into()),
+                            };
                             sample_rate = sr;
                             channels = ch;
                             if writer.is_none() {
