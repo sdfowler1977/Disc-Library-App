@@ -1095,7 +1095,12 @@ fn the_operations_widget_carries_the_operation() {
         document["controls"]["stream_health"].is_object(),
         "merging master preserves stream_health in the operations widget"
     );
-    for master_control in ["timecode_slate", "legacy_intake", "radio_podcast"] {
+    for master_control in [
+        "timecode_slate",
+        "legacy_intake",
+        "radio_podcast",
+        "alpha_channel_export",
+    ] {
         assert!(
             document["controls"][master_control].is_object(),
             "merging master preserves {master_control} in the operations widget"
