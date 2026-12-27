@@ -9,10 +9,12 @@ pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
 pub mod memory_budget;
+pub mod parse_budget;
 pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod stream_health;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -37,6 +39,7 @@ pub mod audio_codecs;
 pub mod audio_restoration;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod broadcast_capture;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
@@ -145,6 +148,7 @@ pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.

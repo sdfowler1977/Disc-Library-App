@@ -1259,3 +1259,346 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
 
     fs::remove_dir_all(&root).ok();
 }
+
+/// Write a real playable 64x64 H.264 + 48 kHz stereo AAC MP4 clip carrying a
+/// distinct sine-wave tone so live capture can ingest it through `source_switch`
+/// as a genuine scene media source.
+fn write_real_tone_mp4(path: &std::path::Path, freq_hz: f64, luma: u8) {
+    use disc_library::media_pipeline::{
+        aac::{AacEncoder, AacPcmStream},
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        mp4::{AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let width = 64usize;
+    let height = 64usize;
+    let fps = 25u32;
+    let frames = 25usize; // 1.0 second
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut video = RealH264Encoder::new(width, height, fps, 256);
+    let mut writer =
+        Mp4Writer::create(path, width as u32, height as u32, fps, &MediaTags::default(), &[])
+            .expect("create tone MP4");
+    writer.set_video_config(video.avcc_record());
+
+    let y = vec![luma; width * height];
+    let uv = vec![128u8; (width * height) / 4];
+    for idx in 0..frames {
+        let pts_us = (idx as u64) * 40_000;
+        let (coded, _) = video.encode_yuv420p(&topology, &y, &uv, &uv, pts_us, idx == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("write video sample");
+    }
+
+    let sample_rate = 48_000u32;
+    let aac = AacEncoder::new(sample_rate, 2, 128);
+    let audio_id = writer.add_audio(AudioTrackSpec::aac(
+        "Tone",
+        *b"eng",
+        sample_rate,
+        2,
+        aac.audio_specific_config(),
+    ));
+    let mut stream = AacPcmStream::new(aac);
+    let total_samples = sample_rate as usize; // 1.0 s
+    let mut pcm = Vec::with_capacity(total_samples * 2);
+    for n in 0..total_samples {
+        let t = (n as f64) / f64::from(sample_rate);
+        let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 14_000.0).round() as i16;
+        pcm.push(sample);
+        pcm.push(sample);
+    }
+    for coded in stream.push(&pcm) {
+        writer.set_audio_frame_samples(audio_id, coded.samples_per_channel as u32);
+        writer
+            .write_audio_sample(audio_id, &coded.data)
+            .expect("write AAC frame");
+    }
+    for coded in stream.finish() {
+        writer.set_audio_frame_samples(audio_id, coded.samples_per_channel as u32);
+        writer
+            .write_audio_sample(audio_id, &coded.data)
+            .expect("write trailing AAC frame");
+    }
+    writer.finish().expect("finalize tone MP4");
+}
+
+#[test]
+fn ordinary_public_live_capture_and_replay_save_preserves_more_than_six_audio_tracks() {
+    use disc_library::capture_tray_replay::read_clip_file;
+    use disc_library::media_pipeline::{mkv::read_mkv_media, mp4::read_tracks};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "dl-live-replay-gt6-tracks-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let root = root_guard.0.clone();
+    fs::create_dir_all(&root).unwrap();
+
+    // Enable the MCP server door.
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    // Generate 7 real playable MP4 clips with distinct sine-wave audio tracks.
+    let media_dir = root.join("sources");
+    fs::create_dir_all(&media_dir).unwrap();
+    let freqs = [440.0, 523.25, 587.33, 659.25, 783.99, 880.0, 987.77];
+    let mut clip_paths = Vec::with_capacity(freqs.len());
+    for (idx, &freq) in freqs.iter().enumerate() {
+        let clip_path = media_dir.join(format!("source-track-{}.mp4", idx + 4));
+        write_real_tone_mp4(&clip_path, freq, 40 + (idx as u8) * 20);
+        clip_paths.push(clip_path);
+    }
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server must announce MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let call = |name: &str, arguments: Value| -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+
+    // Configure 8 recording/replay audio tracks (Track 1 Program Mix + Tracks 4..=10
+    // for the 7 real media sources), explicitly exceeding the old 6-track limit.
+    let set_tracks = call(
+        "settings_set",
+        json!({"key": "output.record_audio_tracks", "value": "1,4,5,6,7,8,9,10"}),
+    );
+    assert_eq!(
+        set_tracks["isError"], false,
+        "output.record_audio_tracks must accept >6 tracks: {set_tracks}"
+    );
+    assert_eq!(
+        call(
+            "settings_set",
+            json!({"key": "replay.retention_seconds", "value": "10"})
+        )["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            "settings_set",
+            json!({"key": "output.replay_buffer_enabled", "value": "true"})
+        )["isError"],
+        false
+    );
+
+    // Build a real 64x64 scene carrying all 7 real MP4 media sources via ordinary public RPC.
+    assert_eq!(
+        call(
+            "scene_new",
+            json!({"name": "EightTrackReplay", "width": 64, "height": 64})
+        )["isError"],
+        false
+    );
+    for (idx, clip_path) in clip_paths.iter().enumerate() {
+        let switched = call(
+            "source_switch",
+            json!({
+                "kind": "media",
+                "id": clip_path.display().to_string(),
+                "layer": format!("MediaLayer{}", idx + 1)
+            }),
+        );
+        assert_eq!(
+            switched["isError"], false,
+            "attaching real media source {} failed: {switched}",
+            idx + 1
+        );
+    }
+
+    // Run an ordinary live capture and let real video + 8 audio tracks flow into both
+    // the recording file, the shared ReplayBuffer, and TrayReplayController.
+    let started = call("capture_start", json!({"name": "eight-track-live"}));
+    assert_eq!(started["isError"], false, "capture_start failed: {started}");
+    thread::sleep(Duration::from_millis(900));
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(stopped["isError"], false, "capture_stop failed: {stopped}");
+
+    // 1. Verify the live recording itself wrote all 8 audio tracks (Track 1 + Tracks 4..=10).
+    let rec_path = PathBuf::from(
+        stopped["structuredContent"]["output"]
+            .as_str()
+            .expect("recording output path"),
+    );
+    assert!(rec_path.is_file(), "recording file must exist: {}", rec_path.display());
+    let rec_tracks = read_tracks(&rec_path).expect("read multi-track recording MP4");
+    let rec_audio_tracks: Vec<_> = rec_tracks.iter().filter(|t| t.is_audio()).collect();
+    assert_eq!(
+        rec_audio_tracks.len(),
+        8,
+        "live recording must carry all 8 configured audio tracks (1,4,5,6,7,8,9,10), got {}",
+        rec_audio_tracks.len()
+    );
+
+    // 2. Save replay clips in MP4, MOV, and MKV via ordinary public replay_save and verify
+    //    every saved clip preserves all 8 audio tracks (> 6) with real AAC samples.
+    let out_dir = root.join("clips");
+    fs::create_dir_all(&out_dir).unwrap();
+    for container in ["mp4", "mov", "mkv"] {
+        let saved = call(
+            "replay_save",
+            json!({
+                "duration_seconds": 5,
+                "name": format!("live-eight-track-{container}"),
+                "container": container,
+                "output_dir": out_dir.display().to_string()
+            }),
+        );
+        assert_eq!(
+            saved["isError"], false,
+            "replay_save ({container}) with 8 live audio tracks failed: {saved}"
+        );
+        let receipt = &saved["structuredContent"];
+        assert_eq!(
+            receipt["audio_track_count"],
+            json!(8),
+            "{container} replay receipt must report 8 audio tracks: {receipt}"
+        );
+        assert_eq!(
+            receipt["audio_tracks"],
+            json!([
+                "Program Mix",
+                "Aux Track 5",
+                "Aux Track 6",
+                "Aux Track 7",
+                "Aux Track 8",
+                "Aux Track 9",
+                "Aux Track 10",
+                "Aux Track 11"
+            ]),
+            "{container} replay receipt track labels mismatch: {receipt}"
+        );
+        let saved_path = PathBuf::from(receipt["saved"].as_str().expect("saved clip path"));
+        assert!(saved_path.is_file());
+        if container == "mkv" {
+            let mkv = read_mkv_media(&saved_path).expect("demux 8-track replay MKV");
+            let mkv_audio: Vec<_> = mkv.tracks.iter().filter(|t| t.track_type == 2).collect();
+            assert_eq!(
+                mkv_audio.len(),
+                8,
+                "saved MKV must carry 8 audio tracks, got {}",
+                mkv_audio.len()
+            );
+            for tr in &mkv_audio {
+                let block_count = mkv
+                    .blocks
+                    .iter()
+                    .filter(|b| b.track_number == tr.track_number)
+                    .count();
+                assert!(
+                    block_count > 0,
+                    "MKV audio track {} ({}) must contain real encoded blocks",
+                    tr.track_number,
+                    tr.name
+                );
+            }
+        } else {
+            let tracks = read_tracks(&saved_path).expect("read 8-track replay MP4/MOV");
+            let video_count = tracks.iter().filter(|t| t.is_video()).count();
+            let audio_tracks: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+            assert_eq!(video_count, 1, "{container} must contain 1 video track");
+            assert_eq!(
+                audio_tracks.len(),
+                8,
+                "{container} must contain 8 audio tracks, got {}",
+                audio_tracks.len()
+            );
+            for (idx, tr) in audio_tracks.iter().enumerate() {
+                assert!(
+                    !tr.sizes.is_empty(),
+                    "{container} audio track {idx} must carry encoded AAC samples"
+                );
+            }
+        }
+    }
+
+    // 3. Verify TrayReplayController received all 8 live audio tracks via the continuous tap
+    //    and writes all 8 tracks into its `.dclip` archive.
+    let dclip_dir = root.join("tray-clips");
+    fs::create_dir_all(&dclip_dir).unwrap();
+    let tray_saved = call(
+        "tray_replay",
+        json!({
+            "action": "save",
+            "output_dir": dclip_dir.display().to_string()
+        }),
+    );
+    assert_eq!(
+        tray_saved["isError"], false,
+        "tray_replay save with 8 live audio tracks failed: {tray_saved}"
+    );
+    let dclip_path = PathBuf::from(
+        tray_saved["structuredContent"]["saved"]["path"]
+            .as_str()
+            .expect("dclip path"),
+    );
+    let dclip_packets = read_clip_file(&dclip_path).expect("round-trip 8-track .dclip");
+    let mut dclip_audio_tracks: Vec<u32> = dclip_packets
+        .iter()
+        .filter_map(|p| p.kind.audio_track_index())
+        .collect();
+    dclip_audio_tracks.sort_unstable();
+    dclip_audio_tracks.dedup();
+    assert_eq!(
+        dclip_audio_tracks,
+        vec![0, 4, 5, 6, 7, 8, 9, 10],
+        "tray .dclip must preserve all 8 live audio tracks without capping at 6"
+    );
+
+    drop(server);
+}

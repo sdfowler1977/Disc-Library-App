@@ -943,6 +943,8 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A percentage between 0 and 100 inclusive.
+    Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
     /// A silence-detection threshold in decibels relative to full scale (-120..=0 dBFS).
@@ -1098,6 +1100,12 @@ impl Rule {
             Rule::Fraction => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 1.0 => {
                     Err("the fraction must be between zero and one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::Percentage => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
+                    Err("the percentage must be a finite number between 0 and 100".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -1519,6 +1527,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Fraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
+        },
+        Rule::Percentage => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(100.0),
+            quantity: "one hundred percent",
         },
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
@@ -4082,7 +4094,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "time_remap",
-        "Time mapping (speed, curve, refinements)",
+        "Time remap (source or source_path, output, speed, direction, ramp_shape, speed_points, segments, interpolation, refinements, search_radius, window_radius, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, target_fps, cfr, bit_depth, chroma, preserve_alpha, audio_mode, audio_resync, audio_sync_offset_ms, sync_reference, accelerator)",
         r#"{"speed":1}"#,
     ),
     (
@@ -4139,6 +4151,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "whep_studio",
         "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
+        "broadcast_capture",
+        "Broadcast radio discovery, live and parallel multi-station recording with automatic splitting and tagging, wish-list matching, podcast subscriptions and downloads, and scheduled station recording (action, directory_url, stream_url, station_id, station_ids, feed_url, podcast_id, output_dir, output_format, duration_seconds, auto_split, write_tags, schedule_kind, start_utc, weekdays, time_of_day)",
         r#"{}"#,
     ),
     (
@@ -4277,6 +4294,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "stream_health",
+        "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
+        "{}",
+    ),
+    (
         "disc_mastering",
         "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, author_mp3_cd, verify, burn_disc, burn_audio_cd)",
         r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
@@ -4357,8 +4379,137 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    entries.push(descriptor(
+        "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.direction", "Playback direction", ValueType::Text, Unit::Choice,
+        SettingValue::Text("forward".into()), Rule::Choice(&["forward", "reverse"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.ramp_shape", "Speed ramp curve shape", ValueType::Text, Unit::Choice,
+        SettingValue::Text("linear".into()),
+        Rule::Choice(&["linear", "bezier", "ease_in", "ease_out", "ease_in_out"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.interpolation", "Frame interpolation", ValueType::Text, Unit::Choice,
+        SettingValue::Text("motion".into()), Rule::Choice(&["motion", "blend"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_mode", "Audio time-stretch mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("phase".into()), Rule::Choice(&["phase", "wsola", "resample"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync", "Audio resynchronization mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("exact".into()), Rule::Choice(&["exact", "auto", "none"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_offset_ms", "Audio sync offset in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_max_offset_ms", "Maximum allowed audio sync offset in milliseconds (uncapped when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync_horizon_ms", "Automatic audio resync search horizon in milliseconds (full overlap when zero)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(5000), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.container", "Video output container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "mp4", "hybrid_mp4", "fmp4", "mov", "mkv", "webm", "avi", "ts", "flv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.video_codec", "Video output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16", "vp8"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_codec", "Audio output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.rate_control", "Bitrate control mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bitrate_kbps", "Target video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.max_bitrate_kbps", "Maximum video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.qp", "Constant quantizer level", ValueType::Int, Unit::Level,
+        SettingValue::Int(18), Rule::BoundedInt { min: 0, max: 51 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.crf", "Constant rate factor", ValueType::Float, Unit::Level,
+        SettingValue::Float(18.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.passes", "Rate-control encoding passes", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::BoundedInt { min: 1, max: 2 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.target_fps", "Target constant frame rate (empty keeps source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.cfr", "Enforce constant frame rate output", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bit_depth", "Output bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.chroma", "Output chroma subsampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "420", "422", "444"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.preserve_alpha", "Preserve source alpha channel when supported", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bitrate_kbps", "Audio bitrate in kbps (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bit_depth", "Audio bit depth (zero preserves source precision)", ValueType::Int, Unit::Level,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.accelerator", "Compute route for time remap", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
+        BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("time_remap.search_radius", "Motion search radius (automatic by default)"),
+        ("time_remap.window_radius", "Motion window radius (automatic by default)"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Pixels,
+            SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
     for (key, label, value, rule) in [
-        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegativeU32),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
             "render.workers",
@@ -4888,6 +5039,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    entries.push(descriptor(
+        "ui.window_backend",
+        "Window surface backend (auto follows the desktop session)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Choice(&["auto", "x11", "wayland"]),
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value_type, unit, default, rule) in [
         (
             "scene_collections.directory",
@@ -5122,6 +5283,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Stream transport protocol",
             "rtmps",
             &["rtmp", "rtmps", "srt", "custom"],
+        ),
+        (
+            "stream.video_encoder",
+            "Stream video encoder codec",
+            "h264",
+            &["auto", "h264", "hevc", "av1"],
+        ),
+        (
+            "stream.rate_control",
+            "Stream video rate control",
+            "cbr",
+            &["cbr", "vbr", "cqp", "crf", "abr"],
+        ),
+        (
+            "broadcast_capture.output_format",
+            "Broadcast capture output container",
+            "source",
+            &["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"],
         ),
         (
             "output.container",
@@ -5517,6 +5696,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("broadcast_capture.auto_split", "Automatically split recorded radio streams into individual tracks", true),
+        ("broadcast_capture.write_tags", "Write playback tags on recorded radio tracks and podcast episodes", true),
+        ("broadcast_capture.track_sheet", "Write track-sheet metadata alongside split radio captures", true),
+        ("broadcast_capture.deduplicate", "Deduplicate wish-list matches and podcast downloads", true),
         ("stream.scheduler_enabled", "Background stream recording scheduler", true),
         ("stream.podcast_auto_sync", "Auto-download subscribed podcast episodes", true),
         ("stream.wishlist_auto_match", "Auto-fulfill radio and podcast capture wishlist", true),
@@ -5588,9 +5771,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.snap_distance_px", "Source snap distance", 10, Unit::Pixels, Rule::NonNegative),
         ("stream.reconnect_delay_sec", "Stream reconnect delay", 2, Unit::Seconds, Rule::Positive),
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
+        ("stream.video_bitrate_kbps", "Stream video bitrate", 6000, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.video_max_bitrate_kbps", "Stream peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("stream.audio_bitrate_kbps", "Stream audio bitrate", 160, Unit::KilobitsPerSecond, Rule::Positive),
+        ("stream.keyframe_interval_sec", "Stream keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("broadcast_capture.duration_seconds", "Default timed radio recording duration", 60, Unit::Seconds, Rule::Positive),
+        ("broadcast_capture.max_episodes", "Default maximum podcast episodes per sync", 10, Unit::Count, Rule::Positive),
+        ("broadcast_capture.poll_interval_ms", "Unattended schedule runner poll interval", 1000, Unit::Milliseconds, Rule::Positive),
         ("stream.scheduler_poll_secs", "Stream scheduler poll interval", 15, Unit::Seconds, Rule::Positive),
+        ("stream_health.ring_capacity", "Telemetry samples kept per destination (zero keeps every sample)", 240, Unit::Count, Rule::NonNegative),
+        ("stream_health.decision_capacity", "Decision history entries kept per destination (zero keeps every decision)", 240, Unit::Count, Rule::NonNegative),
+        ("stream_health.rungs_per_step", "Bitrate ladder rungs moved in one step", 1, Unit::Count, Rule::Positive),
+        ("stream_health.stable_samples_before_step_up", "Clean samples before the ladder steps up", 5, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_down", "Dropped frames that step the ladder down", 30, Unit::Count, Rule::NonNegative),
+        ("stream_health.dropped_frames_step_up", "Dropped frames that hold the ladder up", 5, Unit::Count, Rule::NonNegative),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5668,6 +5864,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.eq_band_4_freq_hz", "Parametric EQ band 4 frequency", 10000.0, Unit::Hertz, Rule::Positive),
         ("audio.eq_band_4_gain_db", "Parametric EQ band 4 gain", 0.0, Unit::Decibels, Rule::GainDb),
         ("audio.eq_band_4_q", "Parametric EQ band 4 Q factor", 0.707, Unit::Ratio, Rule::Positive),
+        ("stream_health.rtt_step_down_ms", "Round-trip time that steps the ladder down (zero does not watch it)", 250.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.rtt_step_up_ms", "Round-trip time that holds the ladder up", 120.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_down_ms", "Jitter that steps the ladder down (zero does not watch it)", 60.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.jitter_step_up_ms", "Jitter that holds the ladder up", 25.0, Unit::Milliseconds, Rule::NonNegative),
+        ("stream_health.packet_loss_step_down_percent", "Packet loss percent that steps the ladder down (zero does not watch it)", 3.0, Unit::None, Rule::Percentage),
+        ("stream_health.packet_loss_step_up_percent", "Packet loss percent that holds the ladder up", 1.0, Unit::None, Rule::Percentage),
+        ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
+        ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -5689,7 +5893,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("stream_health.ladder_rungs", "Bitrate ladder rungs in kilobits per second, comma-separated", "400,800,1500,3000,6000"),
+        ("stream_health.watch", "Destinations watched for health, name=protocol;name=protocol", ""),
         ("output.directory", "Recording output folder", ""),
+        ("broadcast_capture.output_dir", "Broadcast radio and podcast output folder (blank uses default)", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
@@ -5903,7 +6110,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
+        || key.starts_with("stream_health.")
         || key.starts_with("output.")
+        || key.starts_with("broadcast_capture.")
         || key.starts_with("srt.")
         || key.starts_with("captions.")
         || key.starts_with("studio.")
@@ -5929,6 +6138,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
+        || key.starts_with("time_remap.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
     {

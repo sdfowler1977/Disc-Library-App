@@ -1047,6 +1047,94 @@ fn make_hs(hs_type: u8, msg_seq: u16, body: &[u8]) -> Vec<u8> {
     msg
 }
 
+struct SrtcpSender {
+    enc_aes: Aes128,
+    auth_key: [u8; 20],
+    salt: [u8; 14],
+    srtcp_index: u32,
+}
+
+impl SrtcpSender {
+    fn derive(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Self {
+        let prf = |label: u8, out_len: usize| -> Vec<u8> {
+            let aes = Aes128::new(master_key);
+            let mut iv = [0u8; 16];
+            iv[..14].copy_from_slice(master_salt);
+            iv[7] ^= label;
+            let mut out = Vec::with_capacity(out_len);
+            let mut ctr: u16 = 0;
+            while out.len() < out_len {
+                iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+                let block = aes.encrypt_block(&iv);
+                let take = (out_len - out.len()).min(16);
+                out.extend_from_slice(&block[..take]);
+                ctr = ctr.wrapping_add(1);
+            }
+            out
+        };
+        let mut enc_key = [0u8; 16];
+        let mut auth_key = [0u8; 20];
+        let mut salt = [0u8; 14];
+        enc_key.copy_from_slice(&prf(0x03, 16));
+        auth_key.copy_from_slice(&prf(0x04, 20));
+        salt.copy_from_slice(&prf(0x05, 14));
+        Self {
+            enc_aes: Aes128::new(&enc_key),
+            auth_key,
+            salt,
+            srtcp_index: 0,
+        }
+    }
+
+    fn protect_rtcp(&mut self, rtcp: &[u8]) -> Vec<u8> {
+        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
+        let idx = self.srtcp_index & 0x7FFF_FFFF;
+        self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
+        let mut iv = [0u8; 16];
+        iv[..14].copy_from_slice(&self.salt);
+        let ssrc_b = ssrc.to_be_bytes();
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc_b[i];
+        }
+        let idx_b = u64::from(idx).to_be_bytes();
+        for i in 0..6 {
+            iv[8 + i] ^= idx_b[2 + i];
+        }
+        let mut out = Vec::with_capacity(rtcp.len() + 14);
+        out.extend_from_slice(&rtcp[..8]);
+        let mut ctr: u16 = 0;
+        for chunk in rtcp[8..].chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        let e_idx = 0x8000_0000u32 | idx;
+        out.extend_from_slice(&e_idx.to_be_bytes());
+        let tag = hmac_sha1(&self.auth_key, &out);
+        out.extend_from_slice(&tag[..10]);
+        out
+    }
+}
+
+fn build_rtcp_rr(media_ssrc: u32, fraction_lost: u8, jitter_ticks: u32, high_seq: u32) -> Vec<u8> {
+    let mut rr = Vec::with_capacity(32);
+    rr.push(0x81); // V=2, P=0, RC=1
+    rr.push(201); // RTCP PT=RR
+    rr.extend_from_slice(&7u16.to_be_bytes()); // length = 7 words -> 32 bytes
+    rr.extend_from_slice(&0x5252_0001u32.to_be_bytes()); // sender SSRC
+    rr.extend_from_slice(&media_ssrc.to_be_bytes());
+    rr.push(fraction_lost);
+    rr.extend_from_slice(&[0, 0, u8::from(fraction_lost > 0)]); // 24-bit cumulative lost
+    rr.extend_from_slice(&high_seq.to_be_bytes());
+    rr.extend_from_slice(&jitter_ticks.to_be_bytes());
+    rr.extend_from_slice(&0u32.to_be_bytes()); // LSR
+    rr.extend_from_slice(&0u32.to_be_bytes()); // DLSR
+    rr
+}
+
 /// Spawn a full RFC 9725 WHIP loopback server:
 /// - HTTP `POST /ingest` responds `201 Created` with `Transfer-Encoding: chunked`
 ///   and `Location: /whip/session/99` carrying a real ICE/DTLS/Opus/H.264 SDP Answer.
@@ -1055,6 +1143,26 @@ fn make_hs(hs_type: u8, msg_seq: u16, body: &[u8]) -> Vec<u8> {
 /// - HTTP `DELETE /whip/session/99` cleanly terminates the session.
 pub fn spawn_loopback_whip_server(
     expected_video_packets: usize,
+) -> (u16, thread::JoinHandle<WhipCapture>) {
+    spawn_loopback_whip_server_inner(expected_video_packets, None)
+}
+
+/// Spawn a full RFC 9725 WHIP loopback server that also transmits a real
+/// RFC 3711 SRTCP Receiver Report (`fraction_lost` out of 256, `jitter_ticks`
+/// in 90 kHz RTP clock units) back to the sender after each incoming video
+/// SRTP packet.
+#[allow(dead_code)]
+pub fn spawn_loopback_whip_server_with_rr(
+    expected_video_packets: usize,
+    fraction_lost: u8,
+    jitter_ticks: u32,
+) -> (u16, thread::JoinHandle<WhipCapture>) {
+    spawn_loopback_whip_server_inner(expected_video_packets, Some((fraction_lost, jitter_ticks)))
+}
+
+fn spawn_loopback_whip_server_inner(
+    expected_video_packets: usize,
+    rtcp_rr: Option<(u8, u32)>,
 ) -> (u16, thread::JoinHandle<WhipCapture>) {
     let srv_cert_key = P256KeyPair::generate();
     let srv_cert_der = srv_cert_key.build_self_signed_cert_der();
@@ -1183,6 +1291,7 @@ pub fn spawn_loopback_whip_server(
         let mut tx_seq_e1 = 0u64;
         let mut tx_mseq = 0u16;
         let mut srtp_rx: Option<SrtpReceiver> = None;
+        let mut srtcp_tx: Option<SrtcpSender> = None;
         let mut c_key = [0u8; 16];
         let mut s_key = [0u8; 16];
         let mut c_iv = [0u8; 4];
@@ -1232,6 +1341,21 @@ pub fn spawn_loopback_whip_server(
                     if let Some(plain) = ctx.unprotect_rtp(pkt) {
                         let pt = plain[1] & 0x7F;
                         if pt == 96 {
+                            if let (Some((frac_lost, jitter_ticks)), Some(ref mut tx)) =
+                                (rtcp_rr, srtcp_tx.as_mut())
+                            {
+                                let media_ssrc =
+                                    u32::from_be_bytes([plain[8], plain[9], plain[10], plain[11]]);
+                                let seq = u16::from_be_bytes([plain[2], plain[3]]);
+                                let rr = build_rtcp_rr(
+                                    media_ssrc,
+                                    frac_lost,
+                                    jitter_ticks,
+                                    u32::from(seq),
+                                );
+                                let srtcp = tx.protect_rtcp(&rr);
+                                let _ = udp_srv.send_to(&srtcp, peer);
+                            }
                             video_rtp_packets.push(plain);
                         } else if pt == 111 || pt == 0 {
                             audio_rtp_packets.push(plain);
@@ -1366,10 +1490,15 @@ pub fn spawn_loopback_whip_server(
                         let exported =
                             tls12_prf_sha256(&master_secret, b"EXTRACTOR-dtls_srtp", &seed_cs, 60);
                         let mut ck = [0u8; 16];
+                        let mut sk = [0u8; 16];
                         let mut cs = [0u8; 14];
+                        let mut ss = [0u8; 14];
                         ck.copy_from_slice(&exported[0..16]);
+                        sk.copy_from_slice(&exported[16..32]);
                         cs.copy_from_slice(&exported[32..46]);
+                        ss.copy_from_slice(&exported[46..60]);
                         srtp_rx = Some(SrtpReceiver::derive(&ck, &cs));
+                        srtcp_tx = Some(SrtcpSender::derive(&sk, &ss));
                     }
                     if server_fin_msg.is_none() && client_flight_msgs.len() >= 3 {
                         if let Some(pt) = pending_client_fin.take() {
