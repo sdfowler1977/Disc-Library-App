@@ -231,6 +231,9 @@ pub(crate) fn repair_program_sectors(root: &Path, job: &Path, key: &str) -> R<(u
     if receipt["selection"] != idx || idx["navigation"] == true {
         return Ok((0, 0));
     }
+    // A repair interrupted after rewriting sectors but before re-sealing the
+    // receipt leaves this marker; the next pass always re-seals.
+    let interrupted = receipt["repair_pending"].as_u64().unwrap_or(0);
     let path = job.join("feature.mpg");
     let mut file = fs::OpenOptions::new().read(true).write(true).open(&path).msg()?;
     let bytes = file.metadata().msg()?.len();
@@ -251,7 +254,23 @@ pub(crate) fn repair_program_sectors(root: &Path, job: &Path, key: &str) -> R<(u
         }
         at += n as u64;
     }
+    let reseal = |path: &Path, repaired: u64| -> R<()> {
+        let hash = crate::net::digest(path)?;
+        let mut sealed = receipt.clone();
+        if let Some(map) = sealed.as_object_mut() {
+            map.remove("repair_pending");
+        }
+        sealed["sha256"] = json!(hash);
+        sealed["repaired_sectors"] =
+            json!(receipt["repaired_sectors"].as_u64().unwrap_or(0) + repaired);
+        crate::queue::save(&job.join("sectors.json"), &sealed.to_string())
+    };
     if bad.is_empty() {
+        if interrupted > 0 {
+            drop(file);
+            reseal(&path, interrupted)?;
+            return Ok((interrupted, 0));
+        }
         return Ok((0, 0));
     }
     let all = titles(root)?;
@@ -281,6 +300,7 @@ pub(crate) fn repair_program_sectors(root: &Path, job: &Path, key: &str) -> R<(u
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut repaired = 0u64;
     let mut sector = [0u8; SECTOR];
+    let mut marked = false;
     for &index in &bad {
         let offset = index * SECTOR as u64;
         let attempts = if Instant::now() < deadline { 8 } else { 1 };
@@ -288,22 +308,23 @@ pub(crate) fn repair_program_sectors(root: &Path, job: &Path, key: &str) -> R<(u
             continue;
         };
         if crate::disc::reread_dvd_sector(&file_path, file_offset, &mut sector, attempts) {
+            if !marked {
+                let mut pending = receipt.clone();
+                pending["repair_pending"] = json!(interrupted + bad.len() as u64);
+                crate::queue::save(&job.join("sectors.json"), &pending.to_string())?;
+                marked = true;
+            }
             file.seek(SeekFrom::Start(offset)).msg()?;
             file.write_all(&sector).msg()?;
             repaired += 1;
         }
     }
-    if repaired > 0 {
+    if repaired > 0 || interrupted > 0 {
         file.sync_all().msg()?;
         drop(file);
-        let hash = crate::net::digest(&path)?;
-        let mut sealed = receipt.clone();
-        sealed["sha256"] = json!(hash);
-        sealed["repaired_sectors"] =
-            json!(receipt["repaired_sectors"].as_u64().unwrap_or(0) + repaired);
-        crate::queue::save(&job.join("sectors.json"), &sealed.to_string())?;
+        reseal(&path, repaired + interrupted)?;
     }
-    Ok((repaired, bad.len() as u64 - repaired))
+    Ok((repaired + interrupted, bad.len() as u64 - repaired))
 }
 #[cfg(test)]
 #[test]
