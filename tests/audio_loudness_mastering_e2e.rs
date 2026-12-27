@@ -3233,7 +3233,10 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             .unwrap_or_else(|| panic!("missing tool {tool_name}"));
         let schema = &t["inputSchema"];
         assert_eq!(schema["additionalProperties"], json!(false), "{tool_name}");
-        assert_eq!(schema["required"], json!(exp_req), "{tool_name} required");
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["oneOf"][0]["required"], json!(exp_req), "{tool_name} direct requirements");
+        assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+        assert_eq!(schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"], json!(exp_req));
         assert_eq!(
             schema["properties"]["bitrate_kbps"],
             json!({"type": "integer", "minimum": 16, "maximum": 2304}),
