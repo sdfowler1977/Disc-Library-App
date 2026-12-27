@@ -53,6 +53,7 @@ pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
+pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
@@ -84,6 +85,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dv.rs"]
+    pub mod dv;
     #[path = "ffv1.rs"]
     pub mod ffv1;
     #[path = "flv1.rs"]

@@ -2659,6 +2659,152 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines the Premiere ingest panel shows after a run.
+fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            let codecs = response["codecs"].as_array().map_or(0, Vec::len);
+            let presets = response["presets"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Premiere ingest: {codecs} codec(s)  ·  {presets} preset(s)"),
+            );
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let workers = response["workers"].as_u64().unwrap_or(0);
+            let mkv_limit = if response["mkv_metadata_limit_lifted"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                "uncapped".to_owned()
+            } else {
+                format!(
+                    "{} bytes",
+                    response["mkv_metadata_limit_bytes"].as_u64().unwrap_or(0)
+                )
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Resource mode: {mode}  ·  {workers} worker(s)  ·  MKV metadata: {mkv_limit}"),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "analyze" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            let rate = if response["variable_frame_rate"].as_bool().unwrap_or(false) {
+                "variable frame rate"
+            } else {
+                "constant frame rate"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {} frames",
+                    response["container"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {:.1}s",
+                    rate,
+                    response["nominal_frame_rate"].as_str().unwrap_or(""),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+        }
+        "plan" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Planned: {input}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} output frames  ·  {} dropped  ·  {} duplicated",
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                    response["dropped_frames"].as_u64().unwrap_or(0),
+                    response["duplicated_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "render" | "proxy" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let label = if response["action"].as_str() == Some("proxy") {
+                "Proxy"
+            } else {
+                "Rendered"
+            };
+            push_wrapped(&mut lines, format!("{label}: {output}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {}  ·  {} frames",
+                    response["codec_label"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.1}s  ·  {} kbps  ·  {} bit  ·  {} bytes",
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    response["bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(path) = response["proxy"]["output"].as_str() {
+                push_wrapped(&mut lines, format!("Linked proxy · {path}"));
+            }
+            if let Some(directory) = response["stems"]["output_dir"].as_str() {
+                let count = response["stems"]["files"].as_array().map_or(0, Vec::len);
+                push_wrapped(&mut lines, format!("{count} WAV files · {directory}"));
+            }
+            if response["action"].as_str() == Some("proxy") {
+                push_wrapped(
+                    &mut lines,
+                    format!("Scale: {}", response["proxy_scale"].as_str().unwrap_or("")),
+                );
+            }
+        }
+        "split" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Split: {input}"));
+            let files = response["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} track(s)  ·  {} file(s)",
+                    response["layout"].as_str().unwrap_or(""),
+                    response["tracks"].as_u64().unwrap_or(0),
+                    files,
+                ),
+            );
+            if let Some(list) = response["files"].as_array() {
+                for file in list {
+                    let name = file["file"].as_str().unwrap_or("");
+                    let channels = file["channels"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("  {name}  ·  {channels} channel(s)"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -5502,6 +5648,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "premiere_ingest" {
+            let lines = format_premiere_ingest_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -5669,6 +5821,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "premiere_ingest"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -6088,6 +6241,11 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "premiere_ingest" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                crate::premiere_ingest::IngestRequest::accepts(self.action, key)
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -6504,6 +6662,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "premiere_ingest"
                 | "broadcast_capture"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -6591,6 +6750,9 @@ impl OperationPanel {
                         } else {
                             OperationValue::String(raw.trim().to_owned())
                         }
+                    } else if self.kind == "premiere_ingest" && key == "frame_rate" {
+                        crate::premiere_ingest::cfr::resolve_rate(raw)?;
+                        OperationValue::String(raw.trim().to_owned())
                     } else if self.kind == "vhs_restore" && key == "hum" {
                         let lower = raw.trim().to_ascii_lowercase();
                         if matches!(lower.as_str(), "auto" | "off" | "none") {
@@ -7433,6 +7595,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
                 || value == "jpeg2000"
@@ -7830,6 +7993,15 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
+                if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
+                    return Err("Unknown choice".into());
+                }
+                self.operation
+                    .fields
+                    .insert(field.to_owned(), choice.to_owned());
+                return Ok(());
+            }
             let spec = widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .find(|s| s.starts_with(&format!("{field}:choice:")))
@@ -8365,6 +8537,8 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+            "Source or fps (e.g. 24)".to_owned()
         } else {
             "Click to enter".to_owned()
         };
@@ -8372,7 +8546,8 @@ impl App {
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
         let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
-        let entry_width = if browse {
+        let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
+        let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
@@ -8426,6 +8601,22 @@ impl App {
                 35,
                 &format!("op:pick:{key}"),
                 "Browse",
+                0,
+            );
+        } else if rate_presets {
+            let presets = crate::premiere_ingest::FRAME_RATE_CHOICES;
+            let next = presets
+                .iter()
+                .position(|&option| option == value)
+                .map_or(0, |i| (i + 1) % presets.len());
+            self.btn(
+                c,
+                x + w - 70,
+                y + 22,
+                70,
+                35,
+                &format!("op:choice:frame_rate:{}", presets[next]),
+                "Preset ›",
                 0,
             );
         }
@@ -9694,6 +9885,12 @@ impl App {
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+                    "Frame rate (fps or num/den)".to_owned()
+                } else if self.operation.kind == "premiere_ingest"
+                    && key == "mkv_metadata_limit_bytes"
+                {
+                    "MKV metadata limit (bytes, 0=uncapped)".to_owned()
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -18285,6 +18482,195 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn premiere_ingest_gui_accepts_preset_and_arbitrary_rational_frame_rates() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-fps");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-ingest-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 500
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Settings tab accepts arbitrary rational rates AND cycles preset choices.
+        let mut app = App::new(start(true));
+        app.action("cfg:set:premiere_ingest.frame_rate:12.5").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "12.5"
+        );
+        app.action("cfg:set:premiere_ingest.frame_rate:24000/1001")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "24000/1001"
+        );
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:0").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:-12.5").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:nan").is_err());
+        app.action("cfg:cycle:premiere_ingest.frame_rate").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            crate::premiere_ingest::FRAME_RATE_CHOICES[0]
+        );
+
+        // Operations panel: select preset choice via op:choice:frame_rate:...
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:choice:frame_rate:23.976").unwrap();
+        let payload_preset = app.operation.payload().unwrap();
+        let res_preset =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_preset).unwrap();
+        assert_eq!(res_preset["frame_rate"], "24000/1001");
+
+        // Operations panel: enter arbitrary decimal and fractional rates via op:field:frame_rate.
+        for (typed, expected_key) in [("12.5", "25/2"), ("24000/1001", "24000/1001")] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(typed);
+            let payload = app.operation.payload().unwrap();
+            let res = crate::engine_cli::gui_operation("premiere_ingest", &payload).unwrap();
+            assert_eq!(res["frame_rate"], expected_key, "typed={typed}: {res}");
+        }
+
+        // Operations panel refuses invalid frame rates cleanly.
+        for bad in ["0", "-5", "nan", "inf", "24/0", "twelve"] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(bad);
+            assert!(
+                app.operation.payload().is_err(),
+                "GUI must refuse invalid frame rate {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn premiere_ingest_gui_configures_mkv_metadata_limit_and_lifts_in_yolo() {
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+        use crate::media_pipeline::mkv::{write_mkv, MkvPacket, MkvVideoTrack};
+        use crate::media_pipeline::types::MemoryPolicy;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-mkv-limit");
+        let mkv_path = data.path.join("gui-meta.mkv");
+
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(64, 32, 25, 1_000);
+        cfg.keyframe_interval = 25;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let y = vec![96u8; 64 * 32];
+        let u = vec![128u8; 32 * 16];
+        let v = vec![128u8; 32 * 16];
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let video_spec = MkvVideoTrack {
+            codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            codec_private: enc.avcc_record(),
+            width: 64,
+            height: 32,
+            fps: (25, 1),
+            packets: vec![MkvPacket {
+                timestamp_ms: 0,
+                duration_ms: 40,
+                keyframe: true,
+                data: coded.avcc_sample,
+            }],
+        };
+        write_mkv(&mkv_path, Some(&video_spec), &[]).unwrap();
+
+        // Settings tab configures premiere_ingest.mkv_metadata_limit_bytes and rejects negatives.
+        let mut app = App::new(start(true));
+        assert!(app
+            .action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:-1")
+            .is_err());
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:32")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            32
+        );
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:0")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            0
+        );
+
+        // Operations panel enforces configured limit in Standard mode and lifts it in YOLO mode.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(mkv_path.to_str().unwrap());
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("16");
+        let payload_refused = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("premiere_ingest", &payload_refused)
+            .expect_err("16-byte limit must refuse MKV Tracks element");
+        assert!(err.contains("16-byte limit"), "{err}");
+
+        // Switching to YOLO mode in the GUI lifts the 16-byte limit.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let payload_yolo = app.operation.payload().unwrap();
+        let res_yolo =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_yolo).unwrap();
+        assert_eq!(res_yolo["frames"], 1);
+
+        // Setting 0 in Standard mode also lifts the limit.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation.fields.remove("mkv_metadata_limit_bytes");
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("0");
+        let payload_zero = app.operation.payload().unwrap();
+        let res_zero =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_zero).unwrap();
+        assert_eq!(res_zero["frames"], 1);
+
+        // Status formatting shows the Matroska metadata limit cleanly.
+        app.action("op:action:status").unwrap();
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let status_payload = app.operation.payload().unwrap();
+        let status_res =
+            crate::engine_cli::gui_operation("premiere_ingest", &status_payload).unwrap();
+        let lines = format_premiere_ingest_lines(&status_res);
+        assert!(
+            lines.iter().any(|l| l.contains("MKV metadata: uncapped")),
+            "{lines:?}"
+        );
     }
 
     #[test]
