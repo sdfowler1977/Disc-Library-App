@@ -1184,6 +1184,10 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         .unwrap()
         .iter()
         .any(|f| f.as_str() == Some("drain_ms:uint")));
+    assert!(
+        ops["controls"]["premiere_ingest"].is_object(),
+        "merged operations widget must preserve master premiere_ingest control alongside transport_rist"
+    );
     assert!(ops["controls"]["per_app_audio"].is_object());
     assert!(ops["controls"]["streaming_outputs"]["fields"]
         .as_array()

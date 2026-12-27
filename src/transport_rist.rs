@@ -1072,14 +1072,15 @@ pub struct RistStats {
 }
 
 impl RistStats {
-    /// Link quality percentage (`0.0..=100.0`) computed from delivered vs. lost packets.
-    /// Returns `None` when no packets have been observed (truthful unknown state).
+    /// Link quality percentage (`0.0..=100.0`) computed from unique delivered vs. lost packets.
+    /// Duplicate arrivals are not penalized as packet loss.
+    /// Returns `None` when no unique packets have been delivered or lost (truthful unknown state).
     pub fn quality_percent(&self) -> Option<f64> {
-        let total = self.packets_received.saturating_add(self.late_dropped_packets);
+        let delivered = self.packets_received.saturating_sub(self.duplicate_packets);
+        let total = delivered.saturating_add(self.late_dropped_packets);
         if total == 0 {
             return None;
         }
-        let delivered = self.packets_received.saturating_sub(self.duplicate_packets);
         Some(((delivered as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
     }
 
@@ -3521,7 +3522,8 @@ impl JitterBuffer {
             }
             if let Some(miss) = self.missing.get(&next_seq) {
                 let expired = flush_all
-                    || (buffer_us > 0 && now_us.saturating_sub(miss.first_detected_us) >= buffer_us);
+                    || buffer_us == 0
+                    || now_us.saturating_sub(miss.first_detected_us) >= buffer_us;
                 if expired {
                     self.missing.remove(&next_seq);
                     self.late_dropped_packets += 1;
@@ -3532,7 +3534,7 @@ impl JitterBuffer {
             }
             // No packet at next_seq and no recorded missing gap yet (we're caught up).
             if let Some(&first_buffered) = self.slots.keys().next() {
-                if flush_all && first_buffered > next_seq {
+                if (flush_all || buffer_us == 0) && first_buffered > next_seq {
                     self.late_dropped_packets += (first_buffered - next_seq) as u64;
                     self.next_release = Some(first_buffered);
                     continue;
@@ -3867,39 +3869,52 @@ fn bind_rist_udp(addr: SocketAddr) -> R<UdpSocket> {
 /// Bind a consecutive (RTP, RTCP = RTP + 1) UDP socket pair for Simple Profile.
 fn bind_rist_simple_pair(addr: SocketAddr) -> R<(UdpSocket, UdpSocket)> {
     if addr.port() != 0 {
+        let rtcp_port = addr
+            .port()
+            .checked_add(1)
+            .ok_or("Simple profile bind port 65535 has no valid RTCP port + 1")?;
         let rtp = bind_rist_udp(addr)?;
-        let rtcp_addr = SocketAddr::new(addr.ip(), addr.port().wrapping_add(1));
+        let rtcp_addr = SocketAddr::new(addr.ip(), rtcp_port);
         let rtcp = bind_rist_udp(rtcp_addr)?;
         return Ok((rtp, rtcp));
     }
-    // Ephemeral allocation: pick an even port P such that both P and P+1 bind cleanly.
-    for _ in 0..64 {
+    // Ephemeral allocation: bind an even/odd consecutive (RTP = P, RTCP = P + 1) UDP pair
+    // as required by VSF TR-06-1 / RFC 3550.
+    for _ in 0..256 {
         let probe = bind_rist_udp(addr)?;
         let p = probe
             .local_addr()
             .map_err(|e| format!("read ephemeral RIST port: {e}"))?
             .port();
-        let even = if p % 2 == 0 { p } else { p.wrapping_add(1) };
-        if even == 0 || even == u16::MAX {
-            continue;
-        }
-        if p == even {
-            if let Ok(rtcp) = bind_rist_udp(SocketAddr::new(addr.ip(), even + 1)) {
+        if p % 2 == 0 {
+            if p == 0 || p == u16::MAX {
+                continue;
+            }
+            if let Ok(rtcp) = bind_rist_udp(SocketAddr::new(addr.ip(), p + 1)) {
                 return Ok((probe, rtcp));
             }
         } else {
+            // Probe landed on odd port p: try pairing with even port p - 1 as RTP while
+            // keeping probe as RTCP = RTP + 1.
+            if p > 1 {
+                if let Ok(rtp) = bind_rist_udp(SocketAddr::new(addr.ip(), p - 1)) {
+                    return Ok((rtp, probe));
+                }
+            }
             drop(probe);
-            if let Ok(rtp) = bind_rist_udp(SocketAddr::new(addr.ip(), even)) {
-                if let Ok(rtcp) = bind_rist_udp(SocketAddr::new(addr.ip(), even + 1)) {
-                    return Ok((rtp, rtcp));
+            if p <= u16::MAX - 2 {
+                let even = p + 1;
+                if let Ok(rtp) = bind_rist_udp(SocketAddr::new(addr.ip(), even)) {
+                    if let Ok(rtcp) = bind_rist_udp(SocketAddr::new(addr.ip(), even + 1)) {
+                        return Ok((rtp, rtcp));
+                    }
                 }
             }
         }
     }
-    // Fallback: bind any two independent ephemeral sockets.
-    let rtp = bind_rist_udp(addr)?;
-    let rtcp = bind_rist_udp(addr)?;
-    Ok((rtp, rtcp))
+    Err(format!(
+        "failed to bind consecutive Simple Profile RTP/RTCP UDP port pair on {addr}"
+    ))
 }
 
 /// RIST Sender supporting Simple Profile (dual-port RTP+RTCP) and Main Profile
@@ -3953,12 +3968,17 @@ impl RistSender {
 
         let (rtp_socket, rtcp_socket, peer_rtcp, tunnel) = match config.profile {
             RistProfile::Simple => {
-                let (rtp, rtcp) = if bind.port() == 0 {
-                    (bind_rist_udp(bind)?, bind_rist_udp(bind)?)
-                } else {
-                    bind_rist_simple_pair(bind)?
+                let (rtp, rtcp) = bind_rist_simple_pair(bind)?;
+                let p_rtcp = match peer {
+                    Some(p) => {
+                        let rtcp_port = p
+                            .port()
+                            .checked_add(1)
+                            .ok_or("Simple profile peer RTP port 65535 has no valid RTCP port + 1")?;
+                        Some(SocketAddr::new(p.ip(), rtcp_port))
+                    }
+                    None => None,
                 };
-                let p_rtcp = peer.map(|p| SocketAddr::new(p.ip(), p.port().wrapping_add(1)));
                 (rtp, Some(rtcp), p_rtcp, None)
             }
             RistProfile::Main => {
@@ -4718,7 +4738,16 @@ impl RistReceiver {
         let (rtp_socket, rtcp_socket, peer_rtcp, tunnel) = match config.profile {
             RistProfile::Simple => {
                 let (rtp, rtcp) = bind_rist_simple_pair(bind)?;
-                let p_rtcp = peer.map(|p| SocketAddr::new(p.ip(), p.port().wrapping_add(1)));
+                let p_rtcp = match peer {
+                    Some(p) => {
+                        let rtcp_port = p
+                            .port()
+                            .checked_add(1)
+                            .ok_or("Simple profile peer RTP port 65535 has no valid RTCP port + 1")?;
+                        Some(SocketAddr::new(p.ip(), rtcp_port))
+                    }
+                    None => None,
+                };
                 (rtp, Some(rtcp), p_rtcp, None)
             }
             RistProfile::Main => {
@@ -5158,6 +5187,11 @@ impl RistReceiver {
                         Ok((n, from)) => {
                             if self.peer_rtp.is_none() {
                                 self.peer_rtp = Some(from);
+                                if self.peer_rtcp.is_none() {
+                                    if let Some(rtcp_port) = from.port().checked_add(1) {
+                                        self.peer_rtcp = Some(SocketAddr::new(from.ip(), rtcp_port));
+                                    }
+                                }
                             }
                             if let Ok(rtp) = RtpPacket::decode(&buf[..n]) {
                                 self.last_peer_activity_us = Some(now_us);
@@ -5186,7 +5220,7 @@ impl RistReceiver {
                     }
                 }
                 for (data, from) in rtcp_in {
-                    if self.peer_rtcp.is_none() {
+                    if self.role == RistRole::Listener || self.peer_rtcp.is_none() {
                         self.peer_rtcp = Some(from);
                     }
                     self.last_peer_activity_us = Some(now_us);

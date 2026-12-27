@@ -2713,3 +2713,292 @@ fn main_profile_timeout_fires_before_first_peer_activity_and_stops_keepalives() 
         assert!(!receiver.is_peer_idle_timed_out());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Regression Tests: Simple Profile Ephemeral RTP+1 Pair, Zero-Buffer Gap
+//     Expiry, and Duplicate-Safe Link Quality Accounting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn simple_profile_ephemeral_caller_binds_consecutive_rtp_plus_one_and_handles_direct_nack() {
+    let peer_port = reserve_even_udp_port();
+    let peer_rtp_addr: SocketAddr = format!("127.0.0.1:{peer_port}").parse().unwrap();
+    let peer_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", peer_port + 1).parse().unwrap();
+    let raw_peer_rtp = UdpSocket::bind(peer_rtp_addr).unwrap();
+    let raw_peer_rtcp = UdpSocket::bind(peer_rtcp_addr).unwrap();
+    raw_peer_rtp.set_nonblocking(true).unwrap();
+    raw_peer_rtcp.set_nonblocking(true).unwrap();
+
+    // 1. Open 16 Simple Profile callers with ephemeral bind ("127.0.0.1:0");
+    //    every one must bind an even RTP port and RTCP at RTP + 1.
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Simple;
+    cfg.buffer_ms = 200;
+    cfg.rtcp_interval_ms = 50;
+
+    let mut callers = Vec::new();
+    for i in 0..16 {
+        let sender = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(peer_rtp_addr),
+            cfg.clone(),
+        )
+        .expect("open ephemeral Simple Profile caller");
+        let rtp_local = sender.local_addr().unwrap();
+        let rtcp_local = sender.local_rtcp_addr().unwrap();
+        assert_eq!(
+            rtp_local.port() % 2,
+            0,
+            "caller #{i}: Simple Profile ephemeral RTP port must be even, got {rtp_local}"
+        );
+        assert_eq!(
+            rtcp_local.port(),
+            rtp_local.port() + 1,
+            "caller #{i}: Simple Profile RTCP port must equal RTP + 1 (rtp={rtp_local}, rtcp={rtcp_local})"
+        );
+        callers.push(sender);
+    }
+
+    // 2. Prove direct, unproxied RTCP NACK delivery to RTP_source_port + 1 recovers a dropped
+    //    MPEG-TS packet from an ephemeral Simple Profile caller without relying on prior RTCP.
+    let mut sender = callers.pop().unwrap();
+    drop(callers);
+
+    // Drain any startup SR packets so the peer derives RTCP strictly from RTP source port + 1.
+    let mut buf = [0u8; 4096];
+    while raw_peer_rtcp.recv_from(&mut buf).is_ok() {}
+
+    let mut sent_payloads = Vec::new();
+    for seq_idx in 1..=4u16 {
+        let mut ts = vec![0x47u8; 188];
+        ts[1] = 0x10;
+        ts[2] = seq_idx as u8;
+        ts[3] = 0xA0 | (seq_idx as u8 & 0x0F);
+        sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(seq_idx) * 3_000, seq_idx == 4, &ts)
+            .expect("send real MPEG-TS packet");
+        sent_payloads.push(ts);
+    }
+
+    let mut observed_rtp_from: Option<SocketAddr> = None;
+    let mut observed_ssrc: u32 = 0;
+    let mut kept_seqs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while kept_seqs.len() < 3 && Instant::now() < deadline {
+        match raw_peer_rtp.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let pkt = RtpPacket::decode(&buf[..n]).expect("decode real RTP");
+                observed_rtp_from = Some(from);
+                observed_ssrc = pkt.original_ssrc();
+                // Simulate unproxied loss of sequence 2.
+                if pkt.sequence != 2 {
+                    kept_seqs.push(pkt.sequence);
+                }
+            }
+            Err(_) => thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    let sender_rtp_src = observed_rtp_from.expect("peer must receive sender RTP packets");
+    assert_eq!(sender_rtp_src, sender.local_addr().unwrap());
+    assert_eq!(kept_seqs, vec![1, 3, 4]);
+
+    // Send a conforming VSF TR-06-1 Range NACK for sequence 2 directly to RTP_source_port + 1.
+    let derived_sender_rtcp = SocketAddr::new(sender_rtp_src.ip(), sender_rtp_src.port() + 1);
+    assert_eq!(derived_sender_rtcp, sender.local_rtcp_addr().unwrap());
+    let nack_wire = encode_compound_rtcp(&[
+        RtcpPacket::ReceiverReport {
+            ssrc: 0x4444_0000,
+            reports: Vec::new(),
+        },
+        RtcpPacket::Sdes {
+            chunks: vec![(0x4444_0000, "direct-peer".to_string())],
+        },
+        RtcpPacket::NackRange {
+            ssrc: observed_ssrc,
+            ranges: encode_range_nacks(&[2]),
+        },
+    ])
+    .expect("encode NACK");
+    raw_peer_rtcp
+        .send_to(&nack_wire, derived_sender_rtcp)
+        .expect("send direct RTCP NACK to RTP+1");
+
+    let mut recovered: Option<RtpPacket> = None;
+    let rtx_deadline = Instant::now() + Duration::from_secs(2);
+    while recovered.is_none() && Instant::now() < rtx_deadline {
+        sender.pump().unwrap();
+        while let Ok((n, _from)) = raw_peer_rtp.recv_from(&mut buf) {
+            let pkt = RtpPacket::decode(&buf[..n]).expect("decode retransmitted RTP");
+            if pkt.sequence == 2 && pkt.is_retransmission() {
+                recovered = Some(pkt);
+                break;
+            }
+        }
+        if recovered.is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let rtx = recovered.expect("ephemeral Simple caller must receive direct NACK on RTP+1 and retransmit seq 2");
+    assert_eq!(rtx.payload, sent_payloads[1]);
+    assert_eq!(rtx.original_ssrc(), observed_ssrc);
+    assert!(sender.stats().nacks_received >= 1);
+    assert!(sender.stats().retransmitted_packets >= 1);
+}
+
+#[test]
+fn zero_jitter_buffer_expires_permanent_gaps_without_stalling_later_packets() {
+    // 1. Direct JitterBuffer unit verification on real MPEG-TS RTP packets:
+    //    push seq 1 and seq 3 (permanent gap at seq 2), pop with buffer_us = 0.
+    let mut jb = JitterBuffer::new(128);
+    let make_ts = |seq: u16| {
+        let mut payload = vec![0x47u8; 188];
+        payload[1] = 0x22;
+        payload[2] = seq as u8;
+        RtpPacket::new(RTP_PT_MPEG_TS, seq, u32::from(seq) * 3_000, 0x3333_0000, false, payload)
+    };
+
+    assert_eq!(jb.push(make_ts(1), 1_000), JitterInsertOutcome::Accepted);
+    assert_eq!(jb.push(make_ts(3), 2_000), JitterInsertOutcome::Accepted);
+    assert_eq!(jb.missing_count(), 1);
+
+    let first_pop = jb.pop_ready(2_000, 0, false);
+    let seqs: Vec<u16> = first_pop.iter().map(|p| p.sequence).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 3],
+        "zero jitter buffer must expire missing head seq 2 and immediately release seq 3"
+    );
+    assert_eq!(jb.missing_count(), 0);
+    assert_eq!(jb.buffered_count(), 0);
+    assert_eq!(jb.late_dropped_packets, 1);
+
+    // Subsequent packet after the gap also releases cleanly with no lingering stall.
+    assert_eq!(jb.push(make_ts(4), 3_000), JitterInsertOutcome::Accepted);
+    let next_pop = jb.pop_ready(3_000, 0, false);
+    assert_eq!(next_pop.iter().map(|p| p.sequence).collect::<Vec<_>>(), vec![4]);
+
+    // 2. End-to-end real UDP verification through RistReceiver::receive_rtp with buffer_ms = 0:
+    //    raw peer sends seq 1, drops seq 2 permanently, then sends seq 3 and seq 4.
+    let recv_port = reserve_even_udp_port();
+    let recv_addr: SocketAddr = format!("127.0.0.1:{recv_port}").parse().unwrap();
+    let mut rx_cfg = RistConfig::default();
+    rx_cfg.profile = RistProfile::Simple;
+    rx_cfg.buffer_ms = 0;
+
+    let mut receiver =
+        RistReceiver::open(RistRole::Listener, recv_addr, None, rx_cfg).expect("open zero-buffer rx");
+    let raw_tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    raw_tx
+        .send_to(&make_ts(1).encode().unwrap(), recv_addr)
+        .unwrap();
+    let got1 = receiver.receive_rtp(Duration::from_millis(80)).unwrap();
+    assert_eq!(got1.iter().map(|p| p.sequence).collect::<Vec<_>>(), vec![1]);
+
+    // Skip seq 2 permanently, send seq 3 and seq 4 over real loopback UDP.
+    raw_tx
+        .send_to(&make_ts(3).encode().unwrap(), recv_addr)
+        .unwrap();
+    raw_tx
+        .send_to(&make_ts(4).encode().unwrap(), recv_addr)
+        .unwrap();
+
+    let mut got_after_gap = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while got_after_gap.len() < 2 && Instant::now() < deadline {
+        got_after_gap.extend(receiver.receive_rtp(Duration::from_millis(20)).unwrap());
+    }
+    assert_eq!(
+        got_after_gap.iter().map(|p| p.sequence).collect::<Vec<_>>(),
+        vec![3, 4],
+        "RistReceiver with buffer_ms=0 must release seq 3 and 4 behind permanent gap at seq 2"
+    );
+    assert_eq!(receiver.stats().late_dropped_packets, 1);
+}
+
+#[test]
+fn duplicate_rtp_packets_do_not_penalize_reported_link_quality() {
+    // 1. Direct RistStats accounting: duplicates without loss must report 100.0%,
+    //    and duplicates combined with real loss must reflect only unique loss ratio.
+    let mut dup_no_loss = RistStats::default();
+    dup_no_loss.packets_received = 2;
+    dup_no_loss.duplicate_packets = 1;
+    dup_no_loss.late_dropped_packets = 0;
+    assert_eq!(
+        dup_no_loss.quality_percent(),
+        Some(100.0),
+        "1 unique packet + 1 duplicate with 0 loss must report 100% quality"
+    );
+    assert_eq!(dup_no_loss.to_json()["quality_percent"], json!(100.0));
+
+    let mut dup_with_loss = RistStats::default();
+    dup_with_loss.packets_received = 12; // 8 unique + 4 duplicates
+    dup_with_loss.duplicate_packets = 4;
+    dup_with_loss.late_dropped_packets = 2; // 2 unique lost => 8 / (8 + 2) = 80.0%
+    assert_eq!(dup_with_loss.quality_percent(), Some(80.0));
+    assert_eq!(dup_with_loss.to_json()["quality_percent"], json!(80.0));
+
+    // 2. Real loopback UDP verification for both Simple Profile and Main Profile:
+    //    send real MPEG-TS RTP packets with intentional duplicate datagrams on the wire.
+    for profile in [RistProfile::Simple, RistProfile::Main] {
+        let mut cfg = RistConfig::default();
+        cfg.profile = profile;
+        cfg.buffer_ms = 0;
+        let bind_addr: SocketAddr = if profile == RistProfile::Simple {
+            format!("127.0.0.1:{}", reserve_even_udp_port()).parse().unwrap()
+        } else {
+            "127.0.0.1:0".parse().unwrap()
+        };
+        let mut receiver =
+            RistReceiver::open(RistRole::Listener, bind_addr, None, cfg.clone()).unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        let raw_tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut tx_tunnel = (profile == RistProfile::Main).then(|| GreTunnel::new(&cfg).unwrap());
+
+        let mut send_wire = |pkt: &RtpPacket| {
+            let raw = pkt.encode().unwrap();
+            let wire = if let Some(ref mut t) = tx_tunnel {
+                t.wrap_rtp(&raw).unwrap()
+            } else {
+                raw
+            };
+            raw_tx.send_to(&wire, recv_addr).unwrap();
+        };
+
+        let mut payload1 = vec![0x47u8; 188];
+        payload1[1] = 0x55;
+        payload1[2] = 0x01;
+        let pkt1 = RtpPacket::new(RTP_PT_MPEG_TS, 1, 3_000, 0x6666_0000, false, payload1);
+
+        let mut payload2 = vec![0x47u8; 188];
+        payload2[1] = 0x55;
+        payload2[2] = 0x02;
+        let pkt2 = RtpPacket::new(RTP_PT_MPEG_TS, 2, 6_000, 0x6666_0000, true, payload2);
+
+        // Send pkt1 twice (duplicate while/after playout) and pkt2 twice -> 4 arrivals, 2 unique, 2 duplicates, 0 lost.
+        send_wire(&pkt1);
+        send_wire(&pkt1.as_retransmission());
+        send_wire(&pkt2);
+        send_wire(&pkt2);
+
+        let mut received_seqs = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while (receiver.stats().packets_received < 4) && Instant::now() < deadline {
+            for p in receiver.receive_rtp(Duration::from_millis(15)).unwrap() {
+                received_seqs.push(p.sequence);
+            }
+        }
+        assert_eq!(received_seqs, vec![1, 2], "{profile:?} must deliver each unique packet once");
+        let st = receiver.stats();
+        assert_eq!(st.packets_received, 4, "{profile:?} stats={st:?}");
+        assert_eq!(st.duplicate_packets, 2, "{profile:?} stats={st:?}");
+        assert_eq!(st.late_dropped_packets, 0, "{profile:?} stats={st:?}");
+        assert_eq!(
+            st.quality_percent(),
+            Some(100.0),
+            "{profile:?}: duplicate RTP packets with zero loss must report 100.0% quality, stats={st:?}"
+        );
+        assert_eq!(st.to_json()["quality_percent"], json!(100.0));
+    }
+}
