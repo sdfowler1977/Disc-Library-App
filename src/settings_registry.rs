@@ -3283,6 +3283,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
+            crate::music_video_rip::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("cd_rip.") {
             crate::cd_rip::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -3615,6 +3623,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("music_video_rip.") {
+                if let Err(reason) =
+                    crate::music_video_rip::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("cd_rip.") {
                 if let Err(reason) =
                     crate::cd_rip::validate_default_field(field, d.default.to_json())
@@ -3683,6 +3701,16 @@ impl SettingsRegistry {
                                 field,
                                 value.to_json(),
                             ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("music_video_rip.") {
+                            if let Err(reason) =
+                                crate::music_video_rip::validate_default_field(field, value.to_json())
+                            {
                                 findings.push(AuditFinding {
                                     key: key.clone(),
                                     reason: format!("the {label} layer breaks the rule: {reason}"),

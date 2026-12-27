@@ -94,14 +94,123 @@ const WORD_LINES: [&str; 4] = [
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Supply three planar 176x144 4:2:0 sequences via a platform path list to
+/// repeat the edit with camera footage. The ordinary suite uses a moving
+/// textured frame in each shot, with the same timed edits and flash.
+#[test]
+fn moving_picture_boundaries_with_a_single_frame_flash() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("motion");
+    let source = scratch.path().join("edits.mp4");
+    let mut writer = Mp4Writer::create(&source, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        WIDTH as usize, HEIGHT as usize, FPS, 600,
+    ));
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let sources = std::env::var_os("DISC_MUSIC_TEST_Y4M").map(|paths| {
+        let paths = std::env::split_paths(&paths).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 3, "Provide one input per shot");
+        paths
+    });
+    let mut raw = vec![0; 176 * 144 * 3 / 2];
+    let neutral = vec![128; (WIDTH * HEIGHT / 4) as usize];
+    for shot in 0..3 {
+        let mut frames = sources.as_ref().map(|inputs| {
+            let mut reader = BufReader::new(fs::File::open(&inputs[shot]).unwrap());
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            assert!(header.starts_with("YUV4MPEG2 W176 H144 "), "{header}");
+            reader
+        });
+        for i in 0..40 {
+            let mut plane = if let Some(reader) = &mut frames {
+                let mut marker = String::new();
+                reader.read_line(&mut marker).unwrap();
+                assert!(marker.starts_with("FRAME"));
+                reader.read_exact(&mut raw).unwrap();
+                analysis::gray_plane(&raw[..176 * 144], 176, 144, WIDTH as usize, HEIGHT as usize)
+            } else {
+                (0..WIDTH * HEIGHT).map(|p| {
+                    let stripe = (p / WIDTH + (p % WIDTH + i) / 4) % 16;
+                    LUMAS[shot].saturating_add(stripe as u8)
+                }).collect()
+            };
+            if shot == 0 && i == 20 {
+                plane.fill(250);
+            }
+            let pts = (shot as u64 * 40 + u64::from(i)) * 100_000;
+            let (sample, _) = encoder.try_encode_yuv420p(&topology, &plane, &neutral, &neutral, pts, i == 0).unwrap();
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    let report = music_video_rip::operation(&json!({
+        "action": "detect", "input": source, "min_clip_ms": 500,
+        "boundary_window_ms": 300
+    })).unwrap();
+    let segments = report["segments"].as_array().unwrap();
+    let actual = segments.iter().skip(1)
+        .map(|s| s["start_ms"].as_u64().unwrap()).collect::<Vec<_>>();
+    let labels = [4000_u64, 8000];
+    let hits = labels.iter().filter(|&&expected| actual.iter().any(|&t| t.abs_diff(expected) <= 100)).count();
+    eprintln!("camera inputs={}   cuts={actual:?}   matched={hits}   extra={}   missed={}",
+        sources.is_some(), actual.len() - hits, labels.len() - hits);
+    assert_eq!(hits, labels.len(), "{report}");
+    assert_eq!(actual.len(), hits, "{report}");
+    assert_eq!(segments[0]["start_ms"], 0, "{report}");
+    assert_eq!(segments.last().unwrap()["end_ms"], 12_000);
+}
+
+#[test]
+fn reencoding_drops_keyframe_preroll_and_preserves_the_audio_clock() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("between-sync-samples");
+    let output = scratch.path().join("selection.mp4");
+    let outcome = music_video_rip::reencode::cut_mp4_reencoded(
+        base_capture(), &output, 700, 1800, 600, 192, &MediaTags::default(), &TrackTags::default()
+    ).unwrap();
+    assert_eq!(outcome.video_samples, 11);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.sizes.len(), 11);
+    let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+    let duration_ms = audio.sample_durations.iter().map(|&d| u64::from(d)).sum::<u64>()
+        * 1000 / u64::from(audio.timescale);
+    assert!(duration_ms.abs_diff(1100) <= 45, "audio spans {duration_ms} ms");
+    assert!((mean_mp4_luma(&output) - f64::from(LUMAS[0])).abs() < 12.0);
+}
+
+#[test]
+fn disabled_tags_skip_artwork_and_preserve_independent_sidecars() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("tags-off");
+    let capture = capture_for(&scratch);
+    company_for(&capture);
+    let report = music_video_rip::operation(&json!({
+        "action": "rip", "input": capture, "container": "mkv", "min_clip_ms": MIN_CLIP_MS,
+        "output_dir": scratch.path().join("clips"), "write_tags": false, "write_cover": true,
+        "cover_path": capture.with_file_name("cover.png")
+    })).unwrap();
+    let clips = report["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 3);
+    for clip in clips {
+        let path = Path::new(clip["path"].as_str().unwrap());
+        let meta = mkv::read_mkv_metadata(path).unwrap();
+        assert_eq!(clip["cover"], false);
+        assert!(meta.attachments.is_empty() && meta.tags.is_empty() && meta.title.is_none());
+        let words = mvr_lyrics::parse(&fs::read_to_string(path.with_extension("lrc")).unwrap());
+        assert_eq!(words.lines, expected_clip_words(clip["start_ms"].as_i64().unwrap(), clip["end_ms"].as_i64().unwrap()));
+    }
+}
+
 /// A fresh folder inside the project work tree, removed when the guard drops.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let path = std::env::temp_dir()
             .join("music-video-rip-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -217,7 +326,7 @@ fn write_capture(path: &Path) {
             .expect("the picture is written");
     }
 
-    for frame in AacEncoder::new(RATE, CHANNELS, 64_000).encode_pcm(&sound(), 0) {
+    for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&sound(), 0) {
         writer.set_audio_frame_samples(track, frame.samples_per_channel);
         writer
             .write_audio_sample(track, &frame.data)
@@ -233,8 +342,7 @@ fn write_capture(path: &Path) {
 fn base_capture() -> &'static Path {
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     BASE.get_or_init(|| {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let folder = std::env::temp_dir()
             .join("music-video-rip-scratch");
         fs::create_dir_all(&folder).expect("the scratch folder is created");
         let path = folder.join(format!("base-{}.mp4", std::process::id()));
@@ -455,7 +563,7 @@ fn write_mkv_capture(path: &Path, tags: &[(String, String)], attachments: &[MkvA
         FPS,
         600,
     ));
-    let aac_enc = AacEncoder::new(RATE, CHANNELS, 64_000);
+    let aac_enc = AacEncoder::new(RATE, CHANNELS, 192);
     let specs = vec![
         MkvTrackSpec {
             track_number: 1,
@@ -1084,7 +1192,7 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
         while pcm.len() % 1024 != 0 {
             pcm.push(0);
         }
-        for frame in AacEncoder::new(RATE, CHANNELS, 64_000).encode_pcm(&pcm, 0) {
+        for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&pcm, 0) {
             writer.set_audio_frame_samples(track, frame.samples_per_channel);
             writer.write_audio_sample(track, &frame.data).unwrap();
         }
@@ -1165,7 +1273,7 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
         while pcm.len() % 1024 != 0 {
             pcm.push(0);
         }
-        for frame in AacEncoder::new(RATE, CHANNELS, 64_000).encode_pcm(&pcm, 0) {
+        for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&pcm, 0) {
             writer.set_audio_frame_samples(track, frame.samples_per_channel);
             writer.write_audio_sample(track, &frame.data).unwrap();
         }
@@ -2339,7 +2447,7 @@ fn write_continuous_audio_two_video_capture(path: &Path) {
     while pcm.len() % 1024 != 0 {
         pcm.push(0);
     }
-    for frame in AacEncoder::new(RATE, CHANNELS, 64_000).encode_pcm(&pcm, 0) {
+    for frame in AacEncoder::new(RATE, CHANNELS, 192).encode_pcm(&pcm, 0) {
         writer.set_audio_frame_samples(track, frame.samples_per_channel);
         writer.write_audio_sample(track, &frame.data).unwrap();
     }

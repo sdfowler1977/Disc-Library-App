@@ -221,6 +221,10 @@ pub struct MkvWriter {
     max_ts_ms: u64,
 }
 
+const BUFFER_SIZE: usize = 4 * 1024 * 1024;
+// File buffer and cluster capacity, including growth on the last block.
+pub const WRITER_BUFFER_BYTES: u64 = (3 * BUFFER_SIZE) as u64;
+
 impl MkvWriter {
     /// Start a Matroska file that carries no tags.
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
@@ -252,7 +256,7 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let mut writer = BufWriter::with_capacity(BUFFER_SIZE, file);
 
         // 1. EBML Header (0x1A45DFA3)
         let mut ebml_body = Vec::new();
@@ -441,7 +445,7 @@ impl MkvWriter {
                 pts_ms < ct
                     || pts_ms.saturating_sub(ct) >= 2000
                     || (keyframe && track_number == 1 && pts_ms.saturating_sub(ct) >= 1000)
-                    || self.cluster_buf.len() >= 4 * 1024 * 1024
+                    || self.cluster_buf.len() >= BUFFER_SIZE
             }
         };
         if start_new {

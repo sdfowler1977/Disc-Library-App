@@ -266,6 +266,7 @@ pub(crate) fn detect_with_policy(
     settings: &DetectSettings,
     policy: &BudgetPolicy,
 ) -> R<Detection> {
+    super::check_detect_settings(settings)?;
     let workers = super::worker_count(policy, 2);
     let (sound, pictures) = if workers >= 2 {
         std::thread::scope(|scope| {
@@ -281,6 +282,9 @@ pub(crate) fn detect_with_policy(
         let pictures = analyse_pictures(path, settings, policy)?;
         (sound, pictures)
     };
+    if !sound.available && !pictures.available {
+        return Err("music_video_rip: no decodable audio or video in the recording".into());
+    }
     Ok(join(&sound, &pictures, settings))
 }
 
@@ -606,17 +610,23 @@ impl<'a> SoundStreamAnalyzer<'a> {
         let channels = channels.max(1);
         let level_hop_ms = settings.level_hop_ms.max(1);
         let spectral_hop_ms = settings.frame_hop_ms.max(1);
-        let window_frames = ((settings.level_window_ms.max(1) * rate) / 1000).max(1) as usize;
-        let hop_frames = ((level_hop_ms * rate) / 1000).max(1) as usize;
+        let frames_for = |ms: u64| -> R<usize> {
+            let frames = (u128::from(ms) * u128::from(rate) / 1000).max(1);
+            usize::try_from(frames).map_err(|_| "Audio window exceeds addressable storage".into())
+        };
+        let window_frames = frames_for(settings.level_window_ms)?;
+        let hop_frames = frames_for(level_hop_ms)?;
         let rms_window_samples = window_frames.saturating_mul(channels);
         let rms_step_samples = hop_frames.saturating_mul(channels);
 
         let fft_size = settings.fft_size as usize;
         let fft_enabled = fft_size >= 16 && (fft_size & (fft_size - 1)) == 0;
         let active_fft = if fft_enabled { fft_size } else { 0 };
-        let fft_hop_samples = ((spectral_hop_ms * rate) / 1000).max(1) as usize;
+        let fft_hop_samples = frames_for(spectral_hop_ms)?;
 
-        let repeat_window = (settings.level_window_ms.max(1) * 10) as usize;
+        let repeat_window = usize::try_from(settings.level_window_ms.max(1))
+            .ok().and_then(|v| v.checked_mul(10))
+            .ok_or("Audio window exceeds addressable storage")?;
         let repeat_step = (level_hop_ms as usize).max(1);
         let repeat_eval_stride = ((settings.boundary_window_ms / 4) / level_hop_ms).max(1);
 
@@ -1984,16 +1994,21 @@ fn analyse_pictures_mp4(
         .saturating_mul(u64::from(video.height.max(16)))
         .saturating_mul(3)
         / 2;
-    let work_bytes = frame_bytes.saturating_mul(4).saturating_add(128 * 1024);
+    let grid = picture_grid(settings, video.width, video.height);
+    let work_bytes = frame_bytes.saturating_mul(4)
+        .saturating_add((grid as u64).saturating_pow(2).saturating_mul(3))
+        .saturating_add(video.sizes.iter().copied().max().unwrap_or(0) as u64)
+        .saturating_add((video.sizes.len() as u64).saturating_mul(96))
+        .saturating_add(128 * 1024);
     let _lease = super::acquire_budget(policy, "detect_video_mp4", work_bytes)?;
 
     let times = display_times_ms(video);
     let mut analysis = PictureAnalysis {
         available: true,
-        duration_ms: times.last().copied().unwrap_or(0),
+        duration_ms: video.sample_durations.iter().map(|&d| u64::from(d)).sum::<u64>()
+            .saturating_mul(1000) / u64::from(video.timescale.max(1)),
         ..PictureAnalysis::default()
     };
-    let grid = settings.grid_size.max(2) as usize;
     let mut measure = PictureMeasure::new(settings);
     let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
@@ -2003,12 +2018,18 @@ fn analyse_pictures_mp4(
         Ok(true)
     })?;
     analysis.frame_count = measure.frames;
+    analysis.available = measure.frames > 0;
     let measure = measure.finish();
     analysis.shot_changes = measure.shot_changes;
     analysis.title_cards = measure.title_cards;
     analysis.letterbox_changes = measure.letterbox_changes;
     analysis.overlay_changes = measure.overlay_changes;
     Ok(analysis)
+}
+
+// Sampling above the source dimensions would only duplicate pixels.
+fn picture_grid(settings: &DetectSettings, width: u32, height: u32) -> usize {
+    settings.grid_size.min(width.max(height)).max(2) as usize
 }
 
 fn analyse_pictures_mkv(
@@ -2033,8 +2054,13 @@ fn analyse_pictures_mkv(
         .saturating_mul(u64::from(video.height.max(16)))
         .saturating_mul(3)
         / 2;
-    let work_bytes = frame_bytes.saturating_mul(4).saturating_add(128 * 1024);
-    let _lease = super::acquire_budget(policy, "detect_video_mkv", work_bytes)?;
+    // AVC permits up to 16 reference frames in the decoded picture buffer.
+    const REORDER_WINDOW: usize = 16;
+    let grid = picture_grid(settings, video.width, video.height);
+    let work_bytes = frame_bytes.saturating_mul(4)
+        .saturating_add((grid as u64).saturating_pow(2).saturating_mul(REORDER_WINDOW as u64 + 4))
+        .saturating_add(128 * 1024);
+    let mut lease = super::acquire_budget(policy, "detect_video_mkv", work_bytes)?;
 
     let mut avcc = video.codec_private.clone();
     let nal_len_size = if avcc.len() >= 5 && avcc[0] == 1 {
@@ -2046,13 +2072,11 @@ fn analyse_pictures_mkv(
     };
     let mut decoder = BaselineH264Decoder::from_avcc(&avcc)
         .map_err(|e| format!("Cannot decode Matroska H.264 header: {e}"))?;
-    let grid = settings.grid_size.max(2) as usize;
     let mut measure = PictureMeasure::new(settings);
     let mut max_pts_ms = meta.duration_ms;
 
     // Small bounded reorder window restores display order for B-frames while
     // keeping video analysis memory strictly bounded.
-    const REORDER_WINDOW: usize = 16;
     let mut reorder: VecDeque<(u64, u64, Vec<u8>)> = VecDeque::with_capacity(REORDER_WINDOW + 1);
     let mut seq = 0u64;
     let default_frame_ms = if video.default_duration_ns > 0 {
@@ -2070,6 +2094,9 @@ fn analyse_pictures_mkv(
             _ => default_frame_ms,
         };
         for (idx, raw) in blk.frames.iter().enumerate() {
+            lease.ensure(policy, "detect_video_mkv",
+                work_bytes.saturating_add((raw.len() as u64).saturating_mul(3))
+                    .saturating_add(seq.saturating_mul(64)), EVENT_BUDGET_CHUNK_BYTES)?;
             let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
             let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
             let frame = decoder.decode_avcc_sample(&cleaned)?;
@@ -2138,6 +2165,8 @@ fn display_times_ms(video: &Mp4Track) -> Vec<u64> {
 #[derive(Clone, Debug)]
 struct PictureMeasure {
     previous: Option<Vec<u8>>,
+    before_cut: Option<(u64, Vec<u8>)>,
+    motion: f64,
     still_run: u64,
     frames: u64,
     seen_bright: bool,
@@ -2158,6 +2187,8 @@ impl PictureMeasure {
     fn new(settings: &DetectSettings) -> Self {
         Self {
             previous: None,
+            before_cut: None,
+            motion: 0.0,
             still_run: 0,
             frames: 0,
             seen_bright: false,
@@ -2200,6 +2231,21 @@ impl PictureMeasure {
             return;
         };
         let difference = grid_difference(previous, picture);
+        // A one-frame flash produces two large differences but returns to
+        // the same scene. Retract the evidence from both edges together.
+        if let Some((edge, original)) = self.before_cut.take() {
+            if difference >= self.shot_change_level
+                && grid_difference(&original, picture) <= self.still_level.max(self.motion.ceil() as u32)
+            {
+                for events in [&mut self.shot_changes, &mut self.letterbox_changes, &mut self.overlay_changes] {
+                    while events.last().is_some_and(|&t| t >= edge) {
+                        events.pop();
+                    }
+                }
+                self.previous = Some(picture.to_vec());
+                return;
+            }
+        }
         let corner = corner_difference(previous, picture);
         let (top_black, bottom_black) = black_rows(picture, self.black_luma);
         let (prev_top, prev_bottom) = black_rows(previous, self.black_luma);
@@ -2209,7 +2255,11 @@ impl PictureMeasure {
         if corner >= self.overlay_change_level {
             self.overlay_changes.push(pts_ms);
         }
-        if difference >= self.shot_change_level {
+        // Continuous movement raises the local noise floor. A cut must
+        // stand out from that movement as well as pass the user's floor.
+        let level = f64::from(self.shot_change_level).max(self.motion * 2.0);
+        if f64::from(difference) >= level {
+            self.before_cut = Some((pts_ms, previous.clone()));
             if self.shot_changes.last().copied() != Some(pts_ms) {
                 self.shot_changes.push(pts_ms);
             }
@@ -2224,6 +2274,8 @@ impl PictureMeasure {
         } else {
             self.still_run = 0;
         }
+        self.motion += (f64::from(difference).min(level) - self.motion)
+            / self.title_card_frames.max(1) as f64;
         self.previous = Some(picture.to_vec());
     }
 
@@ -2238,11 +2290,11 @@ fn grid_difference(first: &[u8], second: &[u8]) -> u32 {
     if first.len() != second.len() || first.is_empty() {
         return 0;
     }
-    let mut sum = 0u32;
+    let mut sum = 0u64;
     for (a, b) in first.iter().zip(second.iter()) {
-        sum += u32::from(a.abs_diff(*b));
+        sum += u64::from(a.abs_diff(*b));
     }
-    sum / first.len() as u32
+    (sum / first.len() as u64) as u32
 }
 
 /// The movement in the corners of two pictures.
@@ -2257,30 +2309,19 @@ fn corner_difference(first: &[u8], second: &[u8]) -> u32 {
     if grid < 4 {
         return 0;
     }
-    let band = grid / 8;
-    let mut sum = 0u32;
-    let mut count = 0u32;
-    for row in 0..band {
-        for column in 0..grid {
-            for index in [row * grid + column, row * grid + (grid - 1 - column)] {
-                sum += u32::from(first[index].abs_diff(second[index]));
-                count += 1;
+    let band = (grid / 8).max(1);
+    let mut sum = 0u64;
+    for top in [0, grid - band] {
+        for left in [0, grid - band] {
+            for row in top..top + band {
+                for col in left..left + band {
+                    let index = row * grid + col;
+                    sum += u64::from(first[index].abs_diff(second[index]));
+                }
             }
         }
     }
-    for row in (grid - band)..grid {
-        for column in 0..grid {
-            for index in [row * grid + column, row * grid + (grid - 1 - column)] {
-                sum += u32::from(first[index].abs_diff(second[index]));
-                count += 1;
-            }
-        }
-    }
-    if count == 0 {
-        0
-    } else {
-        sum / count
-    }
+    (sum / (4 * band * band) as u64) as u32
 }
 
 /// The dark rows at the top and the bottom of a picture.
@@ -2292,14 +2333,11 @@ fn black_rows(grid: &[u8], black_luma: u32) -> (u32, u32) {
     if size == 0 {
         return (0, 0);
     }
-    let mut top = 0u32;
-    while top < size as u32 && u32::from(grid[top as usize * size]) <= black_luma {
-        top += 1;
-    }
-    let mut bottom = 0u32;
-    while bottom < size as u32 && u32::from(grid[(size - 1 - bottom as usize) * size]) <= black_luma {
-        bottom += 1;
-    }
+    let dark = |row: &&[u8]| {
+        row.iter().map(|&y| u64::from(y)).sum::<u64>() <= u64::from(black_luma) * size as u64
+    };
+    let top = grid.chunks_exact(size).take_while(dark).count() as u32;
+    let bottom = grid.rchunks_exact(size).take_while(dark).count() as u32;
     (top, bottom)
 }
 

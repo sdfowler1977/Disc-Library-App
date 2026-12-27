@@ -1656,7 +1656,7 @@ fn validate_strict_operation_fields(
                     "overlay_weight",
                 ],
                 "identify" => &["action", "input", "catalog_dir"],
-                "lyrics" => &["action", "input", "output", "lyrics_source"],
+                "lyrics" => &["action", "input", "output", "lyrics_source", "overwrite"],
                 other => {
                     return Err(format!(
                         "Unknown music video rip action {other}; expected status, detect, rip, identify or lyrics"
@@ -6228,6 +6228,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("music_video_rip.") {
+        crate::music_video_rip::validate_default_field(field, value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
     }
@@ -7463,7 +7466,10 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
-        "music_video_rip" => crate::music_video_rip::operation(&x),
+        "music_video_rip" => {
+            sync_memory_budget_settings()?;
+            crate::music_video_rip::operation(&x)
+        }
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
             sync_memory_budget_settings()?;

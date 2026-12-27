@@ -2877,7 +2877,7 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                     let index = segment["index"].as_u64().unwrap_or(0);
                     let start = segment["start_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
                     let end = segment["end_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
-                    let confidence = segment["confidence"].as_f64().unwrap_or(0.0);
+                    let confidence = 100.0 * segment["confidence"].as_f64().unwrap_or(0.0);
                     push_wrapped(
                         &mut lines,
                         format!("Clip {index}: {start:.1}s - {end:.1}s  ·  {confidence:.0}% certain"),
@@ -2933,6 +2933,12 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                         ),
                     );
                     let words = clip["lyrics"]["source"].as_str().unwrap_or("");
+                    if clip["cover"].as_bool() == Some(true) {
+                        push_wrapped(&mut lines, "Cover art embedded".to_owned());
+                    }
+                    if let Some(sidecar) = clip["lyrics"]["sidecar"].as_str() {
+                        push_wrapped(&mut lines, format!("Lyrics file: {sidecar}"));
+                    }
                     if clip["lyrics"]["found"].as_bool().unwrap_or(false) {
                         let timed = if clip["lyrics"]["timed"].as_bool().unwrap_or(false) {
                             "with times"
@@ -2979,6 +2985,7 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                     format!(
                         "{} line(s)  ·  {timed}  ·  from {source}",
                         response["line_count"].as_u64().unwrap_or(0)
+                            + response["plain_lines"].as_u64().unwrap_or(0)
                     ),
                 );
             } else {
@@ -3240,7 +3247,7 @@ fn music_video_rip_allows(action: &str, key: &str) -> bool {
             ) || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key)
         }
         "identify" => matches!(key, "input" | "catalog_dir"),
-        "lyrics" => matches!(key, "input" | "output" | "lyrics_source"),
+        "lyrics" => matches!(key, "input" | "output" | "lyrics_source" | "overwrite"),
         _ => false,
     }
 }
@@ -11967,6 +11974,69 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("music-video-panel");
+        let source = data.path.join("studio.mp4");
+        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4, 64, 48, (10, 1), 256, None,
+        );
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&source, options).unwrap();
+        for _ in 0..5 {
+            sink.push_bgra(&[128; 64 * 48 * 4]).unwrap();
+        }
+        sink.finish().unwrap();
+        fs::write(source.with_extension("lrc"), "[00:00.123]Opening cue\n").unwrap();
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides": {"music_video_rip.min_clip_ms": 100, "music_video_rip.grid_size": 16,
+                "music_video_rip.container": "mp4", "music_video_rip.write_cover": false}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:music_video_rip").unwrap();
+        assert_eq!(app.operation.action, "rip");
+        app.draw(&mut canvas);
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_MUSIC_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        snapshot(&mut canvas, "controls.png");
+        for action in ["op:action:rip", "op:action:detect", "op:action:lyrics",
+                       "op:action:identify", "op:action:status", "op:field:input", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "Missing control {action}");
+        }
+        app.action("op:field:input").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:choice:container:mkv").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("write_cover"), Some(&false));
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["container"], "mkv", "{response}");
+        let path = PathBuf::from(response["clips"][0]["path"].as_str().unwrap());
+        let meta = crate::media_pipeline::mkv::read_mkv_metadata(&path).unwrap();
+        assert!(meta.tracks.iter().any(|track| track.track_type == 1));
+        assert!(meta.tags.iter().any(|(k, v)| k == "LYRICS" && v.contains("[00:00.123]Opening cue")));
+        assert!(app.operation.result.contains("Lyrics file"), "{}", app.operation.result);
+        snapshot(&mut canvas, "clips.png");
+
+        app.action("op:action:lyrics").unwrap();
+        assert!(app.operation.visible_fields().contains(&"overwrite:bool"));
+        app.action("op:action:status").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["defaults"]["min_clip_ms"], 100);
+        assert_eq!(response["defaults"]["grid_size"], 16);
+        let lines = format_music_video_rip_lines(&serde_json::json!({
+            "action": "detect", "segments": [{"index":1,"confidence":0.875}]
+        }));
+        assert!(lines.join(" ").contains("88%"));
+    }
+
     #[test]
     fn photo_slideshow_controls_export_and_recover() {
         let _lock = crate::overrides::test_env_lock();

@@ -147,16 +147,24 @@ impl Lyrics {
             return out;
         }
 
-        let mut sorted = self.lines.clone();
-        sorted.sort_by_key(|line| line.time_ms);
+        let mut ordered;
+        let sorted = if self.lines.is_sorted_by_key(|line| line.time_ms) {
+            self.lines.as_slice()
+        } else {
+            ordered = self.lines.clone();
+            ordered.sort_by_key(|line| line.time_ms);
+            ordered.as_slice()
+        };
+        let first = sorted.partition_point(|line| line.time_ms < start_ms);
+        let last = sorted.partition_point(|line| line.time_ms < end_ms);
 
         // Any timestamped entry at the clip start — whether a new lyric or an
         // empty clear marker — terminates the preceding lyric and prevents
         // carry-in into the new clip.
-        let has_event_at_start = sorted.iter().any(|line| line.time_ms == start_ms);
+        let has_event_at_start = sorted.get(first).is_some_and(|line| line.time_ms == start_ms);
 
         if !has_event_at_start {
-            if let Some(prev) = sorted.iter().rev().find(|line| line.time_ms < start_ms) {
+            if let Some(prev) = sorted[..first].last() {
                 let text_present = !prev.text.trim().is_empty();
                 let ended_by_silence = silence_runs.iter().any(|&(sil_start, sil_dur)| {
                     if sil_dur == 0 {
@@ -175,10 +183,7 @@ impl Lyrics {
             }
         }
 
-        for line in sorted {
-            if line.time_ms < start_ms || line.time_ms >= end_ms {
-                continue;
-            }
+        for line in &sorted[first..last] {
             if line.text.trim().is_empty() {
                 if out
                     .lines
@@ -194,7 +199,7 @@ impl Lyrics {
             }
             out.lines.push(TimedLine {
                 time_ms: line.time_ms.saturating_sub(start_ms),
-                text: line.text,
+                text: line.text.clone(),
             });
         }
 
@@ -399,8 +404,12 @@ pub fn format_timestamp(time_ms: i64) -> String {
     let time_ms = time_ms.max(0);
     let minutes = time_ms / 60_000;
     let seconds = (time_ms % 60_000) / 1000;
-    let hundredths = (time_ms % 1000) / 10;
-    format!("{minutes:02}:{seconds:02}.{hundredths:02}")
+    let millis = time_ms % 1000;
+    if millis % 10 == 0 {
+        format!("{minutes:02}:{seconds:02}.{:02}", millis / 10)
+    } else {
+        format!("{minutes:02}:{seconds:02}.{millis:03}")
+    }
 }
 
 /// The names a sidecar lyrics file may hold, in the order they are tried.
@@ -453,10 +462,7 @@ fn read_embedded(path: &Path) -> R<Found> {
         lyrics: Lyrics::default(),
         source: "embedded_tags",
     };
-    let Ok(head) = read_head(path) else {
-        return Ok(empty());
-    };
-    let Some(format) = crate::audio_track_splitter::stream::detect_format(&head) else {
+    let Some(format) = super::detect_file_format(path) else {
         return Ok(empty());
     };
     let tags = match format {
@@ -482,7 +488,7 @@ fn read_embedded(path: &Path) -> R<Found> {
             }
             tags
         }
-        _ => crate::audio_track_splitter::tags::read_input_tags(format, &head),
+        _ => crate::audio_track_splitter::tags::read_input_tags(format, &read_head(path)?),
     };
     let Some(text) = tags.lyrics else {
         return Ok(empty());
@@ -561,9 +567,8 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
     let Some(sidecar) = sidecar_path(path) else {
         return Ok(empty());
     };
-    let Ok(file) = std::fs::File::open(&sidecar) else {
-        return Ok(empty());
-    };
+    let file = std::fs::File::open(&sidecar)
+        .map_err(|e| format!("Cannot read {}: {e}", sidecar.display()))?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let read_buf_cap = if file_len == 0 {
         SIDECAR_MIN_BUF_BYTES
@@ -652,10 +657,7 @@ fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
     };
 
     loop {
-        let chunk = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(_) => return Ok(empty()),
-        };
+        let chunk = reader.fill_buf().map_err(|e| format!("Cannot read {}: {e}", sidecar.display()))?;
         if chunk.is_empty() {
             if !line_bytes.is_empty() {
                 let line_buf_bytes = line_bytes.capacity() as u64;

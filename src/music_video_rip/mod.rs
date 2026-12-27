@@ -151,7 +151,7 @@ pub(crate) fn worker_count(policy: &BudgetPolicy, items: usize) -> usize {
         ResourceMode::Performance => (limits.cpu_cores / 2).max(limits.parallel_encodes),
         ResourceMode::Yolo => limits.cpu_cores,
     };
-    max_workers.min(items).max(1)
+    max_workers.min(limits.cpu_cores).min(items).max(1)
 }
 
 /// Resolve the active R16 [`MemoryPolicy`] for media pipeline topology.
@@ -404,8 +404,10 @@ pub fn operation(input: &Value) -> R<Value> {
     let request: RipRequest =
         serde_json::from_value(input.clone()).map_err(|e| format!("music_video_rip: {e}"))?;
     let settings = detect_settings_from(&request)?;
+    check_choices(&request)?;
+    check_name_template(&request)?;
     match request.action.as_deref().unwrap_or("rip") {
-        "status" => status(&request),
+        "status" => status(&request, &settings),
         "detect" => detect_action(&request, &settings),
         "rip" => rip(&request, &settings),
         "identify" => identify_action(&request),
@@ -611,6 +613,16 @@ fn detect_settings_from(request: &RipRequest) -> R<DetectSettings> {
 
 /// Refuse a detection setting that cannot be measured with.
 fn check_detect_settings(settings: &DetectSettings) -> R<()> {
+    if settings.black_luma > 255 || settings.shot_change_level > 255
+        || settings.still_level > 255 || settings.overlay_change_level > 255
+    {
+        return Err("music_video_rip: luma and picture differences must be in 0..=255".into());
+    }
+    if settings.peak_floor_percent > 100 || settings.spectral_change_percent > 100
+        || settings.title_card_extreme_percent > 100
+    {
+        return Err("music_video_rip: percentages must be in 0..=100".into());
+    }
     if !settings.sensitivity.is_finite() || !(0.0..=1.0).contains(&settings.sensitivity) {
         return Err(format!(
             "music_video_rip: sensitivity must be between 0 and 1, got {}",
@@ -662,9 +674,9 @@ fn check_detect_settings(settings: &DetectSettings) -> R<()> {
             ));
         }
     }
-    if settings.fft_size < 16 {
+    if settings.fft_size < 16 || !settings.fft_size.is_power_of_two() {
         return Err(format!(
-            "music_video_rip: fft_size must be at least 16, got {}",
+            "music_video_rip: fft_size must be a power of two of at least 16, got {}",
             settings.fft_size
         ));
     }
@@ -725,9 +737,8 @@ fn check_choices(request: &RipRequest) -> R<()> {
 }
 
 /// Report what this operation does and the defaults it runs under.
-fn status(request: &RipRequest) -> R<Value> {
-    let defaults = DetectSettings::default();
-    Ok(json!({
+fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
+    let mut report = json!({
         "action": "status",
         "actions": ACTIONS,
         "cut_modes": CUT_MODES,
@@ -744,15 +755,14 @@ fn status(request: &RipRequest) -> R<Value> {
             "overwrite": request.overwrite.unwrap_or(DEFAULT_OVERWRITE),
             "video_bitrate_kbps": request.video_bitrate_kbps.unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS),
             "audio_bitrate_kbps": request.audio_bitrate_kbps.unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS),
-            "sensitivity": defaults.sensitivity,
-            "min_clip_ms": defaults.min_clip_ms,
-            "max_clip_ms": defaults.max_clip_ms,
-            "silence_db": defaults.silence_db,
-            "min_silence_ms": defaults.min_silence_ms,
-            "boundary_window_ms": defaults.boundary_window_ms,
         },
         "evidence": ["silence", "spectrum_change", "beat", "opening_repeat", "shot_change", "title_card", "letterbox_change", "overlay_change"],
-    }))
+    });
+    let detection = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    if let (Some(defaults), Value::Object(fields)) = (report["defaults"].as_object_mut(), detection) {
+        defaults.extend(fields);
+    }
+    Ok(report)
 }
 
 /// Find the music videos inside a recording and report them.
@@ -828,6 +838,7 @@ fn lyrics_action(request: &RipRequest) -> R<Value> {
     if let Some(output) = request.output.as_deref() {
         if found.lyrics.is_timed() {
             let path = PathBuf::from(output);
+            protect_input(&input, &path)?;
             let text = lyrics::format_lrc(&found.lyrics);
             write_protected_file(&path, text.as_bytes(), overwrite)?;
             written = Some(path.display().to_string());
@@ -864,7 +875,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         .clone()
         .unwrap_or_else(|| DEFAULT_NAME_TEMPLATE.to_owned());
     let write_tags = request.write_tags.unwrap_or(DEFAULT_WRITE_TAGS);
-    let write_cover = request.write_cover.unwrap_or(DEFAULT_WRITE_COVER);
+    let write_cover = write_tags && request.write_cover.unwrap_or(DEFAULT_WRITE_COVER);
     let write_sidecar = request.write_lyrics_sidecar.unwrap_or(DEFAULT_WRITE_LYRICS_SIDECAR);
     let overwrite = request.overwrite.unwrap_or(DEFAULT_OVERWRITE);
     let lyrics_source = request.lyrics_source.as_deref().unwrap_or(DEFAULT_LYRICS_SOURCE);
@@ -874,9 +885,13 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 
     let policy = crate::memory_budget::shared_system_policy();
     let detection = detect::detect_with_policy(&input, settings, &policy)?;
+    if detection.segments.is_empty() {
+        return Err("music_video_rip: no clips meet the requested duration and detection settings".into());
+    }
     let identity = identify::identify(&input, catalog.as_deref())?;
+    let mut cover_lease = acquire_budget(&policy, "source_cover", 0)?;
     let cover = if write_cover {
-        cover_for(request, &input)?
+        cover_for(request, &input, &policy, &mut cover_lease)?
     } else {
         None
     };
@@ -906,6 +921,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         let stem = sanitize_name(&name);
         let file_name = format!("{stem}.{}", container.extension());
         let target = safe_output_path(&output_dir, &file_name, overwrite)?;
+        protect_input(&input, &target)?;
         if !seen_targets.insert(target.clone()) {
             return Err(format!(
                 "music_video_rip: multiple clips map to the same output file {}; include {{index}} in name_template",
@@ -918,8 +934,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         let (clip_start, clip_end) = if cut_mode == "reencode" {
             (segment.start_ms, segment.end_ms)
         } else {
-            cut::clip_bounds_ms(&input, segment.start_ms, segment.end_ms)
-                .unwrap_or((segment.start_ms, segment.end_ms))
+            cut::clip_bounds_ms(&input, segment.start_ms, segment.end_ms)?
         };
         let clip_words = words.lyrics.for_clip_with_silences(
             clip_start as i64,
@@ -939,7 +954,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         } else {
             None
         };
-        let mut track_tags = if write_tags {
+        let track_tags = if write_tags {
             TrackTags {
                 title: Some(title.clone()),
                 artist: non_empty(&artist),
@@ -950,11 +965,8 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         } else {
             TrackTags::default()
         };
-        if write_cover {
-            track_tags.cover = cover.clone();
-        }
         let media_tags = MediaTags {
-            title,
+            title: if write_tags { title } else { String::new() },
             ..MediaTags::default()
         };
         plans.push(ClipPlan {
@@ -969,33 +981,48 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 
     let workers = worker_count(&policy, plans.len());
     let run_one = |plan: &ClipPlan| -> R<Value> {
+        let _cover_lease = acquire_budget(&policy, "clip_cover",
+            cover.as_ref().map_or(0, |art| (art.data.len() as u64).saturating_mul(4)))?;
+        let mut tags = plan.track_tags.clone();
+        tags.cover = cover.clone();
+        let staged = StagedOutput::new(&plan.target)?;
         let outcome = match cut_mode {
             "reencode" => reencode::cut_reencoded_with_options(
                 &input,
-                &plan.target,
+                &staged.path,
                 plan.segment.start_ms,
                 plan.segment.end_ms,
                 container,
                 video_bitrate,
                 audio_bitrate,
                 &plan.media_tags,
-                &plan.track_tags,
-                overwrite,
+                &tags,
+                false,
                 &policy,
             )?,
             _ => cut::cut_with_options(
                 &input,
-                &plan.target,
+                &staged.path,
                 plan.segment.start_ms,
                 plan.segment.end_ms,
                 container,
                 audio_bitrate,
                 &plan.media_tags,
-                &plan.track_tags,
-                overwrite,
+                &tags,
+                false,
                 &policy,
             )?,
         };
+        if outcome.video_samples == 0 {
+            return Err("music_video_rip: no video was written".into());
+        }
+        if let Some(expected) = &cover {
+            let written = embedded_cover(&staged.path);
+            if !outcome.cover_written || written.as_ref().map(|art| &art.data) != Some(&expected.data) {
+                return Err(format!("Cover art did not survive writing {}", plan.target.display()));
+            }
+        }
+        staged.publish(&plan.target, overwrite)?;
         let mut sidecar = None;
         if let Some(sidecar_path) = plan.sidecar_target.as_deref() {
             let text = lyrics::format_lrc(&plan.clip_words);
@@ -1004,7 +1031,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         }
         Ok(json!({
             "index": plan.segment.index,
-            "path": outcome.path.display().to_string(),
+            "path": plan.target.display().to_string(),
             "start_ms": outcome.start_ms,
             "end_ms": outcome.end_ms,
             "duration_ms": outcome.end_ms.saturating_sub(outcome.start_ms),
@@ -1093,6 +1120,14 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     }))
 }
 
+fn output_size(path: &Path) -> R<u64> {
+    let bytes = path.metadata().map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?.len();
+    if bytes == 0 {
+        return Err(format!("No media was written to {}", path.display()));
+    }
+    Ok(bytes)
+}
+
 /// The recording the operation works on.
 fn input_path(request: &RipRequest) -> R<PathBuf> {
     let value = request
@@ -1149,29 +1184,37 @@ fn container_for(request: &RipRequest, input: &Path) -> R<cut::Container> {
 }
 
 /// The cover art written into the clips.
-fn cover_for(request: &RipRequest, input: &Path) -> R<Option<CoverImage>> {
+fn cover_for(request: &RipRequest, input: &Path, policy: &BudgetPolicy, lease: &mut BudgetLease) -> R<Option<CoverImage>> {
     let path = match request.cover_path.as_deref() {
         Some(value) => PathBuf::from(value),
         None => {
-            let sidecar = input.with_extension("jpg");
-            if sidecar.is_file() {
+            if let Some(sidecar) = ["jpg", "jpeg", "png"].iter()
+                .map(|ext| input.with_extension(ext)).find(|p| p.is_file()) {
                 sidecar
             } else {
-                return Ok(embedded_cover(input));
+                let cover = embedded_cover(input);
+                if let Some(art) = &cover {
+                    lease.grow(policy, "source_cover", art.data.len() as u64)?;
+                }
+                return Ok(cover);
             }
         }
     };
     reject_parent_dir(&path)?;
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let data = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if data.is_empty() {
-        return Ok(None);
-    }
-    let mime = match path.extension().and_then(|extension| extension.to_str()) {
-        Some("png") => "image/png",
-        _ => "image/jpeg",
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    lease.grow(policy, "source_cover", size)?;
+    let size = usize::try_from(size).map_err(|_| "Cover exceeds addressable memory")?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size).map_err(|e| format!("Cannot allocate cover: {e}"))?;
+    data.resize(size, 0);
+    file.read_exact(&mut data).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mime = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else {
+        return Err(format!("{} is not a PNG or JPEG cover", path.display()));
     };
     Ok(Some(CoverImage {
         mime: mime.to_owned(),
@@ -1274,9 +1317,10 @@ fn render_placeholder(
                         "music_video_rip: the name template placeholder {{{spec}}} needs a numeric width"
                     )
                 })?;
-                if !(1..=6).contains(&digits) {
+                // A single output filename component must fit on the target filesystem.
+                if !(1..=255).contains(&digits) {
                     return Err(format!(
-                        "music_video_rip: the name template placeholder {{{spec}}} needs a width between 1 and 6"
+                        "music_video_rip: the name template placeholder {{{spec}}} needs a positive width that fits a filename (255 characters)"
                     ));
                 }
                 Ok(if zero_padded {
@@ -1343,6 +1387,9 @@ fn check_output_target(target: &Path, overwrite: bool) -> R<()> {
                 target.display()
             ));
         }
+        if !metadata.is_file() {
+            return Err(format!("music_video_rip: {} is not a regular file", target.display()));
+        }
         if !overwrite {
             return Err(format!(
                 "music_video_rip: {} is already there; choose another name or allow writing over it",
@@ -1353,44 +1400,65 @@ fn check_output_target(target: &Path, overwrite: bool) -> R<()> {
     Ok(())
 }
 
-/// Write `contents` to `target` with overwrite and symlink protection enforced
-/// immediately prior to opening the file (using `create_new` when `overwrite`
-/// is false so an existing file or symlink cannot be clobbered).
+fn protect_input(input: &Path, target: &Path) -> R<()> {
+    if target.exists() && input.canonicalize().map_err(|e| e.to_string())?
+        == target.canonicalize().map_err(|e| e.to_string())?
+    {
+        return Err("music_video_rip: an output cannot replace the input recording".into());
+    }
+    Ok(())
+}
+
+/// Keep a partial mux or sidecar private until the writer finishes successfully.
+/// An exclusive sibling directory also gives writers a fresh, same-volume path.
+struct StagedOutput {
+    directory: PathBuf,
+    path: PathBuf,
+}
+
+impl StagedOutput {
+    fn new(target: &Path) -> R<Self> {
+        let parent = target.parent().ok_or("Output needs a parent directory")?;
+        loop {
+            let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let directory = parent.join(format!(".clip-{}-{seq}", std::process::id()));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => {
+                    let path = directory.join("media");
+                    return Ok(Self { directory, path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Cannot stage {}: {e}", target.display())),
+            }
+        }
+    }
+
+    fn publish(&self, target: &Path, overwrite: bool) -> R<()> {
+        check_output_target(target, overwrite)?;
+        if overwrite {
+            std::fs::rename(&self.path, target)
+        } else {
+            disc_os_ffi::fs::atomic_move_no_replace(&self.path, target)
+        }.map_err(|e| format!("Cannot publish {}: {e}", target.display()))
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
 fn write_protected_file(target: &Path, contents: &[u8], overwrite: bool) -> R<()> {
     check_output_target(target, overwrite)?;
-    let mut file = if overwrite {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(target)
-            .map_err(|e| format!("Cannot write {}: {e}", target.display()))?
-    } else {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    if std::fs::symlink_metadata(target)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    {
-                        return format!(
-                            "music_video_rip: refusing to write {} because it is a link",
-                            target.display()
-                        );
-                    }
-                    return format!(
-                        "music_video_rip: {} is already there; choose another name or allow writing over it",
-                        target.display()
-                    );
-                }
-                format!("Cannot write {}: {e}", target.display())
-            })?
-    };
-    file.write_all(contents)
-        .map_err(|e| format!("Cannot write {}: {e}", target.display()))
+    let staged = StagedOutput::new(target)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&staged.path)
+        .map_err(|e| format!("Cannot stage {}: {e}", target.display()))?;
+    file.write_all(contents).and_then(|_| file.flush())
+        .map_err(|e| format!("Cannot write {}: {e}", target.display()))?;
+    drop(file);
+    staged.publish(target, overwrite)
 }
 
 /// The path one clip is written to, refused when it cannot be written.

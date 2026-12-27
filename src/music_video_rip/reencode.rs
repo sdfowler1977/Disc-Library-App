@@ -191,6 +191,10 @@ pub(crate) fn cut_mp4_reencoded_with_options(
         let picture = decoder
             .decode_avcc_sample(&sample_buf)
             .map_err(|e| format!("The picture at {index} cannot be read: {e}"))?;
+        // Decode from the preceding sync sample only to warm the decoder.
+        if times[index] < start_ms {
+            continue;
+        }
         let pts_us = times
             .get(index)
             .copied()
@@ -214,6 +218,11 @@ pub(crate) fn cut_mp4_reencoded_with_options(
         )?;
         video_samples += 1;
     }
+
+    if video_samples == 0 {
+        return Err("The requested interval contains no video samples".into());
+    }
+    writer.set_video_durations(&video.sample_durations[last - video_samples..last])?;
 
     let mut audio_tracks = 0usize;
     for track in tracks.iter().filter(|track| track.is_audio()) {
@@ -255,8 +264,7 @@ pub(crate) fn cut_mp4_reencoded_with_options(
             if pcm_batch.len() >= 16 * 1024 * channels || sample_index + 1 == audio_last {
                 let frames = sound.encode_pcm_f32(&pcm_batch, pts_us);
                 for frame in &frames {
-                    let duration =
-                        ((u64::from(frame.samples_per_channel) * 1000) / u64::from(rate)) as u32;
+                    let duration = frame.samples_per_channel;
                     writer.write_audio_sample_with_duration(index, &frame.data, duration.max(1))?;
                     pts_us = pts_us.saturating_add(
                         u64::from(frame.samples_per_channel) * 1_000_000 / u64::from(rate),
@@ -273,7 +281,7 @@ pub(crate) fn cut_mp4_reencoded_with_options(
         .cover
         .as_ref()
         .is_some_and(|cover| !cover.data.is_empty());
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms,
@@ -332,8 +340,8 @@ fn cut_mp4_reencoded_to_mkv(
         "reencode_mp4_to_mkv",
         frame_bytes
             .saturating_mul(4)
-            .saturating_add(att_bytes)
-            .saturating_add(256 * 1024),
+            .saturating_add(att_bytes.saturating_mul(4))
+            .saturating_add(mkv::WRITER_BUFFER_BYTES),
     )?;
 
     let topology = ComputeTopology::discover(super::active_memory_policy(), false);
@@ -411,6 +419,10 @@ fn cut_mp4_reencoded_to_mkv(
         let picture = decoder
             .decode_avcc_sample(&sample_buf)
             .map_err(|e| format!("The picture at {index} cannot be read: {e}"))?;
+        // Decode from the preceding sync sample only to warm the decoder.
+        if times[index] < start_ms {
+            continue;
+        }
         let pts_ms = times
             .get(index)
             .copied()
@@ -430,6 +442,9 @@ fn cut_mp4_reencoded_to_mkv(
         video_samples += 1;
     }
 
+    if video_samples == 0 {
+        return Err("The requested interval contains no video samples".into());
+    }
     let mut audio_tracks = 0usize;
     for (track, track_num, sound) in &audio_tracks_info {
         let track_times =
@@ -461,7 +476,7 @@ fn cut_mp4_reencoded_to_mkv(
     }
 
     writer.finish_with_chapters(Some(end_ms.saturating_sub(start_ms)), &chapters)?;
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms,
@@ -506,7 +521,7 @@ fn cut_mkv_reencoded(
     }
     let fps = if video.default_duration_ns > 0 {
         ((1_000_000_000u64 + video.default_duration_ns / 2) / video.default_duration_ns)
-            .clamp(1, 240) as u32
+            .max(1) as u32
     } else {
         24
     };
@@ -525,7 +540,11 @@ fn cut_mkv_reencoded(
     let _lease = super::acquire_budget(
         policy,
         "reencode_mkv",
-        frame_bytes.saturating_mul(4).saturating_add(256 * 1024),
+        frame_bytes.saturating_mul(4).saturating_add(if container == Container::Mkv {
+            mkv::WRITER_BUFFER_BYTES
+        } else {
+            256 * 1024
+        }),
     )?;
 
     let topology = ComputeTopology::discover(super::active_memory_policy(), false);
@@ -578,6 +597,11 @@ fn cut_mkv_reencoded(
         } else {
             mp4::Mp4Writer::create_exclusive(target, video.width.max(16), video.height.max(16), fps, media_tags, &chapters)?
         };
+        if let Ok(delta) = u32::try_from(video.default_duration_ns) {
+            if delta > 0 {
+                w.set_picture_rate(1_000_000_000, delta)?;
+            }
+        }
         w.set_video_config(encoder.avcc_record());
         if !track_tags.is_empty() {
             w.set_custom_ilst_body(crate::audio_track_splitter::mp4_audio::build_ilst_body(track_tags));
@@ -655,11 +679,7 @@ fn cut_mkv_reencoded(
     let mut pcm_batch: Vec<f32> = Vec::new();
     let mut audio_pts_us = 0u64;
     let mut wrote_audio = false;
-    let stop_after_ms = end_ms.saturating_add(2_000);
     mkv::stream_mkv_blocks(source, |_meta, blk| {
-        if blk.pts_ms > stop_after_ms {
-            return Ok(false);
-        }
         if blk.track_number == video.track_number {
             for raw in &blk.frames {
                 let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
@@ -698,10 +718,9 @@ fn cut_mkv_reencoded(
                     if pcm_batch.len() >= 16 * 1024 * channels {
                         let frames = enc.encode_pcm_f32(&pcm_batch, audio_pts_us);
                         for frame in &frames {
-                            let dur =
-                                ((u64::from(frame.samples_per_channel) * 1000) / u64::from(rate)) as u32;
+                            let duration = frame.samples_per_channel;
                             if let Some((ref mut w, Some(idx))) = mp4_writer {
-                                w.write_audio_sample_with_duration(idx, &frame.data, dur.max(1))?;
+                                w.write_audio_sample_with_duration(idx, &frame.data, duration.max(1))?;
                             } else if let Some(ref mut w) = mkv_writer {
                                 w.write_block(2, audio_pts_us / 1000, true, &frame.data)?;
                             }
@@ -722,9 +741,9 @@ fn cut_mkv_reencoded(
         if let Some((_, _, _, rate, _, _, ref enc)) = audio_setup {
             let frames = enc.encode_pcm_f32(&pcm_batch, audio_pts_us);
             for frame in &frames {
-                let dur = ((u64::from(frame.samples_per_channel) * 1000) / u64::from(rate)) as u32;
+                let duration = frame.samples_per_channel;
                 if let Some((ref mut w, Some(idx))) = mp4_writer {
-                    w.write_audio_sample_with_duration(idx, &frame.data, dur.max(1))?;
+                    w.write_audio_sample_with_duration(idx, &frame.data, duration.max(1))?;
                 } else if let Some(ref mut w) = mkv_writer {
                     w.write_block(2, audio_pts_us / 1000, true, &frame.data)?;
                 }
@@ -736,13 +755,16 @@ fn cut_mkv_reencoded(
         }
     }
 
+    if video_samples == 0 {
+        return Err("The requested interval contains no video samples".into());
+    }
     if let Some((w, _)) = mp4_writer {
         w.finish()?;
     } else if let Some(w) = mkv_writer {
         w.finish_with_chapters(Some(end_ms.saturating_sub(start_ms)), &chapters)?;
     }
 
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms,

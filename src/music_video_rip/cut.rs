@@ -297,7 +297,7 @@ fn cut_mp4(
         .cover
         .as_ref()
         .is_some_and(|cover| !cover.data.is_empty());
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms: cut_start_ms,
@@ -440,7 +440,7 @@ fn sample_duration(track: &Mp4Track, index: usize) -> u32 {
 pub fn picture_rate(video: &Mp4Track) -> u32 {
     let numerator = u64::from(video.timescale.max(1));
     let denominator = u64::from(video.sample_delta.max(1));
-    ((numerator + denominator / 2) / denominator).clamp(1, 1000) as u32
+    ((numerator + denominator / 2) / denominator).max(1) as u32
 }
 
 /// The moment every sample of a track starts at, in milliseconds.
@@ -478,7 +478,12 @@ pub fn video_range(
         .collect();
     syncs.sort_unstable();
     syncs.dedup();
-    let mut first = 0usize;
+    // ISO BMFF omits stss when every sample is a sync sample.
+    let mut first = if syncs.is_empty() {
+        times.partition_point(|&pts| pts <= start_ms).saturating_sub(1)
+    } else {
+        0
+    };
     for index in syncs {
         if times.get(index).copied().unwrap_or(u64::MAX) <= start_ms {
             first = index;
@@ -743,7 +748,7 @@ fn cut_mp4_into_mkv(
     let _lease = super::acquire_budget(
         policy,
         "cut_mp4_into_mkv",
-        max_sample.saturating_add(att_bytes).saturating_add(128 * 1024),
+        max_sample.saturating_mul(4).saturating_add(att_bytes.saturating_mul(4)).saturating_add(mkv::WRITER_BUFFER_BYTES),
     )?;
 
     let title = media_tags.title.clone();
@@ -813,7 +818,7 @@ fn cut_mp4_into_mkv(
     let duration_ms = cut_end_ms.saturating_sub(cut_start_ms);
     writer.finish_with_chapters(Some(duration_ms), chapters)?;
 
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms: cut_start_ms,
@@ -829,6 +834,15 @@ fn cut_mp4_into_mkv(
         cover_written,
         notes,
     })
+}
+
+/// Timestamp of a frame within a laced block. BlockDuration covers the whole lace.
+pub(crate) fn frame_time_ms(block: &mkv::MkvStreamBlock<'_>, track: &mkv::MkvDemuxTrack, index: usize) -> u64 {
+    let offset = match block.duration_ms {
+        Some(ms) if ms > 0 => ms.saturating_mul(index as u64) / block.frames.len().max(1) as u64,
+        _ => track.default_duration_ns.saturating_mul(index as u64) / 1_000_000,
+    };
+    block.pts_ms.saturating_add(offset)
 }
 
 /// Cut one clip out of a Matroska recording by streaming blocks without
@@ -933,7 +947,7 @@ fn cut_mkv(
     let _lease = super::acquire_budget(
         policy,
         "cut_mkv",
-        att_bytes.saturating_add(256 * 1024),
+        att_bytes.saturating_mul(4).saturating_add(mkv::WRITER_BUFFER_BYTES),
     )?;
 
     let title = media_tags.title.clone();
@@ -941,65 +955,36 @@ fn cut_mkv(
         mkv::MkvWriter::create_with_tags_and_attachments(target, &title, &specs, &tags, &attachments)?;
     let video_out_num = map.get(&video.track_number).copied();
     let mut video_samples = 0usize;
-    // Bounded reorder buffer ensures blocks within nearby clusters are written
-    // in strictly monotonic timestamp order with O(1) memory overhead.
-    const WINDOW: usize = 64;
-    let mut pending: Vec<(u64, u64, bool, Vec<u8>)> = Vec::with_capacity(WINDOW + 1);
-    let flush_min = |writer: &mut mkv::MkvWriter,
-                     pending: &mut Vec<(u64, u64, bool, Vec<u8>)>,
-                     video_samples: &mut usize|
-     -> R<()> {
-        if let Some((pos, _)) = pending
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (pts, num, _, _))| (*pts, *num))
-        {
-            let (pts_ms, number, keyframe, data) = pending.swap_remove(pos);
-            writer.write_block(number, pts_ms, keyframe, &data)?;
-            if Some(number) == video_out_num {
-                *video_samples += 1;
-            }
-        }
-        Ok(())
-    };
-
-    let stop_after_ms = cut_end_ms.saturating_add(2_000);
+    // Preserve the physical decode order, including B pictures. The muxer accepts
+    // presentation timestamps out of order. Pass each borrowed frame straight
+    // through instead of sorting and copying a queue of compressed payloads.
+    let mut payload = super::acquire_budget(policy, "mkv_block", 0)?;
     mkv::stream_mkv_blocks(source, |_meta, blk| {
-        if blk.pts_ms > stop_after_ms {
-            return Ok(false);
-        }
-        let block_end = blk.pts_ms.saturating_add(blk.duration_ms.unwrap_or(0));
-        if block_end < cut_start_ms || blk.pts_ms >= cut_end_ms {
-            return Ok(true);
-        }
-        // Only start writing video at or after the keyframe boundary.
-        if blk.track_number == video.track_number && blk.pts_ms < cut_start_ms {
-            return Ok(true);
-        }
         let Some(&out_num) = map.get(&blk.track_number) else {
             return Ok(true);
         };
-        let rel_pts = blk.pts_ms.saturating_sub(cut_start_ms);
+        let track = &meta.tracks[out_num as usize - 1];
         for (idx, frame) in blk.frames.iter().enumerate() {
-            pending.push((rel_pts, out_num, blk.keyframe && idx == 0, frame.to_vec()));
-            if pending.len() > WINDOW {
-                flush_min(&mut writer, &mut pending, &mut video_samples)?;
+            let pts = frame_time_ms(blk, track, idx);
+            if pts >= cut_end_ms || (pts < cut_start_ms && (track.track_type != 17
+                || pts.saturating_add(blk.duration_ms.unwrap_or(0)) <= cut_start_ms)) {
+                continue;
+            }
+            payload.grow(policy, "mkv_block", (frame.len() as u64).saturating_mul(4))?;
+            writer.write_block(out_num, pts.saturating_sub(cut_start_ms), blk.keyframe, frame)?;
+            if Some(out_num) == video_out_num && !frame.is_empty() {
+                video_samples += 1;
             }
         }
         Ok(true)
     })?;
-
-    pending.sort_by_key(|(pts, num, _, _)| (*pts, *num));
-    for (pts_ms, number, keyframe, data) in pending {
-        writer.write_block(number, pts_ms, keyframe, &data)?;
-        if Some(number) == video_out_num {
-            video_samples += 1;
-        }
+    if video_samples == 0 {
+        return Err("The requested interval contains no video samples".into());
     }
 
     let duration_ms = cut_end_ms.saturating_sub(cut_start_ms);
     writer.finish_with_chapters(Some(duration_ms), &chapters)?;
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms: cut_start_ms,
@@ -1499,7 +1484,7 @@ fn cut_mkv_into_mp4(
 
     let fps = if video.default_duration_ns > 0 {
         ((1_000_000_000u64 + video.default_duration_ns / 2) / video.default_duration_ns)
-            .clamp(1, 240) as u32
+            .max(1) as u32
     } else {
         24
     };
@@ -1530,6 +1515,11 @@ fn cut_mkv_into_mp4(
     } else {
         4
     };
+    if let Ok(delta) = u32::try_from(video.default_duration_ns) {
+        if delta > 0 {
+            writer.set_picture_rate(1_000_000_000, delta)?;
+        }
+    }
     writer.set_video_config(avcc);
     if !ilst_body.is_empty() {
         writer.set_custom_ilst_body(ilst_body);
@@ -1639,11 +1629,7 @@ fn cut_mkv_into_mp4(
 
     let mut video_samples = 0usize;
     let mut pcm_chunk = Vec::new();
-    let stop_after_ms = cut_end_ms.saturating_add(2_000);
     mkv::stream_mkv_blocks(source, |_meta, blk| {
-        if blk.pts_ms > stop_after_ms {
-            return Ok(false);
-        }
         if blk.track_number == video.track_number {
             if blk.pts_ms < cut_start_ms || blk.pts_ms >= cut_end_ms {
                 return Ok(true);
@@ -1806,7 +1792,7 @@ fn cut_mkv_into_mp4(
         .cover
         .as_ref()
         .is_some_and(|cover| !cover.data.is_empty());
-    let bytes_written = std::fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    let bytes_written = super::output_size(target)?;
     Ok(CutOutcome {
         path: target.to_path_buf(),
         start_ms: cut_start_ms,
@@ -1887,10 +1873,10 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_without_key_frames_begins_at_the_first_picture() {
+    fn an_all_sync_track_can_start_on_any_picture() {
         let times: Vec<u64> = (0..10).map(|index| index * 1000).collect();
         let (first, _, _) = video_range(&[], &times, 7000, 9000);
-        assert_eq!(first, 0);
+        assert_eq!(first, 7);
     }
 
     #[test]
