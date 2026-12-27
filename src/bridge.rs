@@ -214,6 +214,7 @@ struct StudioState {
     capture: Option<RunningCapture>,
     stream: Option<RunningCapture>,
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
+    application_inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
     track_count: u64,
     profile: EncodeProfile,
     transition: String,
@@ -363,6 +364,52 @@ fn replay_mode_for(mode: &str) -> CaptureMode {
 }
 
 impl StudioState {
+    /// Keep channel numbers and labels fixed until the active file closes.
+    /// Refreshes of unrelated settings must not reset a live fader.
+    fn sync_application_inputs(&mut self, limits: &crate::settings_registry::SettingsRegistry) -> R<()> {
+        if self.capture.is_some() || self.stream.is_some() {
+            return Ok(());
+        }
+        let inputs = disc_library::studio_audio_mixer::application_inputs(
+            &limits.get_text("capture.app_audio_inputs").map_err(|e| e.to_string())?,
+        )?;
+        if inputs == self.application_inputs {
+            return Ok(());
+        }
+        let mut control = self.control.lock().map_err(|_| "Capture control lock failed")?;
+        // Scene faders also move when the number of applications changes.
+        let old_first = if self.application_inputs.is_empty() { 2 } else { 3 + self.application_inputs.len() as u64 };
+        let new_first = if inputs.is_empty() { 2 } else { 3 + inputs.len() as u64 };
+        let previous = self.audio.split_off(&old_first);
+        self.audio.retain(|&id, _| id < 3 && id < new_first);
+        for (i, input) in inputs.iter().enumerate() {
+            self.audio.insert(i as u64 + 3, AudioTrackState {
+                muted: input.mute, gain_db: input.gain_db, solo: input.solo,
+            });
+        }
+        for (id, state) in previous {
+            if let Some(new_id) = (id - old_first).checked_add(new_first) {
+                self.audio.insert(new_id, state);
+            }
+        }
+        control.tracks = self.audio.iter().map(|(&id, s)| (id, (s.muted, s.gain_db))).collect();
+        control.solo_tracks = self.audio.iter().filter_map(|(&id, s)| s.solo.then_some(id)).collect();
+        self.application_inputs = inputs;
+        Ok(())
+    }
+
+    fn mixer_sources(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.application_inputs.is_empty() {
+            names.push("Microphone".to_owned());
+            names.extend(self.application_inputs.iter().map(|a| a.label.clone()));
+        }
+        if let Ok(scenes) = &self.scenes {
+            names.extend(crate::screen_capture::studio::recorder::audio_sources(scenes));
+        }
+        names
+    }
+
     fn scene_stamp() -> Option<(std::time::SystemTime, u64)> {
         let metadata = fs::metadata(SceneSet::path()).ok()?;
         Some((metadata.modified().ok()?, metadata.len()))
@@ -381,7 +428,6 @@ impl StudioState {
             crate::screen_capture::studio::recorder::audio_sources(set).len()
         })
     }
-
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::system_policy_for(mode),
@@ -402,16 +448,7 @@ impl StudioState {
                 self.replay_config.retention_ms(),
                 target_budget,
             ) {
-                let drained = self
-                    .replay
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .flush_all();
-                let mut ring = ReplayBuffer::new(config);
-                for packet in drained.packets {
-                    let _ = ring.push(packet);
-                }
-                *self.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+                self.replay.lock().unwrap_or_else(|p| p.into_inner()).reconfigure(config);
                 self.replay_config = config;
             }
         }
@@ -517,13 +554,14 @@ impl StudioState {
         };
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
-        Ok(Self {
+        let mut state = Self {
             scene_stamp: Self::scene_stamp(),
             scenes: SceneSet::load_or_default(),
             settings,
             capture: None,
             stream: None,
             audio: Default::default(),
+            application_inputs: Vec::new(),
             track_count,
             limits,
             profile,
@@ -541,7 +579,12 @@ impl StudioState {
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
-        })
+        };
+        state.sync_application_inputs(&state.limits.clone())?;
+        if !state.application_inputs.is_empty() {
+            state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
+        }
+        Ok(state)
     }
 }
 
@@ -581,7 +624,7 @@ fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
 
 fn audio_track(st: &mut StudioState, track: u64) -> R<&mut AudioTrackState> {
     let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
-    if track == 0 || (configured > 0 && track > configured as u64) {
+    if track == 0 || (configured > 0 && track > st.track_count) {
         return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
     }
     if configured == 0 { st.track_count = st.track_count.max(track); }
@@ -627,6 +670,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
         .map(|c| c.track_levels.clone())
         .unwrap_or_default();
     let any_solo = st.audio.values().any(|s| s.solo);
+    let sources = st.mixer_sources();
     (offset..end)
         .map(|index| {
             let track = index + 1;
@@ -641,6 +685,9 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             };
             json!({
                 "track": track,
+                "label": if track == 1 { Some("Program Mix") } else {
+                    sources.get((track - 2) as usize).map(String::as_str)
+                },
                 "muted": muted,
                 "solo": solo,
                 "gain_db": gain_db,
@@ -1546,9 +1593,15 @@ impl Studio {
                 .reconfigure(next_replay);
             st.replay_config = next_replay;
         }
+        st.sync_application_inputs(&limits)?;
         st.track_count = if tracks == 0 {
-            st.audio.keys().next_back().copied().unwrap_or(0).max(1 + st.source_count() as u64)
-        } else { tracks as u64 };
+            let inputs = st.mixer_sources();
+            st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
+        } else if st.application_inputs.is_empty() {
+            tracks as u64
+        } else {
+            (tracks as u64).max(1 + st.mixer_sources().len() as u64)
+        };
         let configured_profile = limits
             .get_text("hotkeys.profile_path")
             .ok()
@@ -2056,7 +2109,7 @@ impl Studio {
                 "transition": st.transition,
             },
             "audio_tracks": audio_json(&st, offset),
-            "source_tracks": crate::screen_capture::studio::recorder::audio_sources(scenes)
+            "source_tracks": st.mixer_sources()
                 .into_iter().enumerate().map(|(i, id)| json!({"track":i+2,"source":id})).collect::<Vec<_>>(),
             "track_count": st.track_count,
             "track_offset": offset,
@@ -2071,7 +2124,7 @@ impl Studio {
                 "codec": st.settings.studio.video_codec,
                 "timing": st.settings.studio.timing,
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
-                "multi_track_audio": st.settings.studio.audio_tracks.len() > 1,
+                "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
             },
             "workspace": {
@@ -2338,12 +2391,17 @@ impl Studio {
                         st.limits.get_int("studio.audio_tracks").unwrap_or(0).max(0),
                     )
                     .unwrap_or(0);
+                    let recording_labels = st.control.lock().unwrap_or_else(|p| p.into_inner()).recording_labels.clone();
                     let live_audio_sources = if st.scenes.is_ok() {
                         st.source_count()
                     } else {
                         running.audio_source_count
                     };
-                    let active_audio_sources = (1 + live_audio_sources).max(configured_tracks);
+                    let active_audio_sources = if recording_labels.is_empty() {
+                        (1 + live_audio_sources).max(configured_tracks)
+                    } else {
+                        recording_labels.len()
+                    };
                     let post = finalize_recording_deliverables(
                         &summary.output,
                         summary.frames,
@@ -2353,6 +2411,9 @@ impl Studio {
                         active_audio_sources.max(1),
                     );
                     let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
+                    if !recording_labels.is_empty() {
+                        receipt["recording_tracks"] = json!(recording_labels);
+                    }
                     let event = self.log(&mut st, "capture_stopped", &detail);
                     if !post.interchange_files.is_empty() {
                         receipt["interchange_files"] = json!(post.interchange_files);
@@ -3013,6 +3074,7 @@ impl Studio {
         if ring.is_empty() { return Err("The replay buffer contains no media packets".into()); }
         let end_ms = ring.newest_pts_ms();
         let clip = ring.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        let recording_labels = std::mem::take(&mut ring.recording_labels);
         drop(ring);
         let clip = trim_clip_to_window(
             clip,
@@ -3055,15 +3117,25 @@ impl Studio {
         let mut picture_times = Vec::new();
         let audio_track_ids = clip.audio_track_indices();
         let has_audio = !audio_track_ids.is_empty();
-        let mut audio_tracks: std::collections::BTreeMap<u8, (usize, AacPcmStream)> =
+        let mut audio_tracks: std::collections::BTreeMap<usize, (usize, AacPcmStream)> =
             std::collections::BTreeMap::new();
+        let bitrate = if recording_labels.is_empty() {
+            st.settings.studio.audio_bitrate_kbps
+        } else {
+            u32::try_from(st.limits.get_int("output.audio_bitrate_kbps").map_err(|e| e.to_string())?.max(192))
+                .map_err(|_| "Invalid replay audio bitrate")?
+        };
+        let mut labels = Vec::new();
         for &tid in &audio_track_ids {
-            let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps);
-            let label = if audio_track_ids.len() == 1 && tid == 0 {
+            let encoder = AacEncoder::new(48_000, 2, bitrate);
+            let label = if let Some(label) = recording_labels.get(tid) {
+                label.as_str()
+            } else if audio_track_ids.len() == 1 && tid == 0 {
                 "Sound"
             } else {
                 PacketKind::audio_track_label(tid)
             };
+            labels.push(label);
             let track = writer.add_audio(AudioTrackSpec::aac(
                 label,
                 *b"und",
@@ -3110,6 +3182,9 @@ impl Studio {
         writer.finish()?;
         let mut receipt = clip_receipt(&clip, duration_seconds, Some(measured), grown, None);
         if has_audio {
+            if !recording_labels.is_empty() {
+                receipt["audio_tracks"] = json!(labels);
+            }
             receipt["audio_encoding"] = json!("aac");
             receipt["audio_sample_rate"] = json!(48_000);
             receipt["audio_channels"] = json!(2);
@@ -4840,6 +4915,15 @@ impl State {
         }
         (count, tracks)
     }
+    pub(crate) fn studio_audio_labels(&self) -> Vec<String> {
+        let st = self.shared.studio.lock();
+        if st.application_inputs.is_empty() {
+            return Vec::new();
+        }
+        let mut labels = vec!["Program Mix".to_owned()];
+        labels.extend(st.mixer_sources());
+        labels
+    }
     pub(crate) fn studio_audio_solo(&self, track: u64, solo: Option<bool>) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.audio_solo(track, solo)
@@ -5631,6 +5715,30 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "per_app_audio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list_sessions", "start", "stop", "status"]},
+                    "pid": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "window": {"type": "string", "minLength": 1},
+                    "executable": {"type": "string", "minLength": 1},
+                    "label": {"type": "string", "minLength": 1},
+                    "match_priority": {"type": "string", "enum": ["class", "executable", "title"]},
+                    "mode": {"type": "string", "enum": ["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]},
+                    "audio_source": {"type": "string", "enum": ["system_loopback", "per_application"]},
+                    "format": {"type": "string", "enum": ["wav", "flac", "aac"]},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "sample_rate": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "channels": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "channel_layout": {"type": "string", "enum": ["source", "mono", "stereo", "surround_2_1", "surround_3_0", "surround_4_0", "surround_5_0", "surround_5_1", "surround_7_1"]},
+                    "channel_map": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 64},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 4608},
+                    "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
+                    "mute_speakers": {"type": "boolean"},
+                    "duration_ms": {"type": "integer", "minimum": 1}
+                });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
                 // host and the renderer impose: a window edge is the edge
@@ -6356,6 +6464,13 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 // widget injects its typed field properties into this schema
                 // and the engine refuses fields and actions it does not
                 // declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "timecode_slate" {
+                // The timecode tool is strict on the wire the same way: the
+                // shipped DZV3 widget injects its typed field properties into
+                // this schema and the engine refuses fields and actions it
+                // does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
