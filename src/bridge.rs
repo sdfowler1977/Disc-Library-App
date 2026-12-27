@@ -466,6 +466,7 @@ impl StudioState {
 
     fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
         crate::engine_cli::sync_memory_budget_settings()?;
+        crate::engine_cli::sync_hardware_decode_settings()?;
         // The replay ring is seeded from the saved replay settings and the
         // active capture mode: these are the product's readers for the window,
         // the memory budget, and the Basic/Professional mode. The shared
@@ -1545,6 +1546,7 @@ impl Studio {
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
         crate::engine_cli::sync_memory_budget_settings()?;
+        crate::engine_cli::sync_hardware_decode_settings()?;
         let tracks = limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
         if tracks < 0 { return Err("Studio audio track count cannot be negative".into()); }
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7013,6 +7015,60 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
                 });
+            } else if name == "jpeg2000" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::jpeg2000::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "oneOf": [
+                                {"type": "string", "minLength": 1},
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["source"],
+                                    "properties": {
+                                        "source": {"type": "string", "minLength": 1}
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "reference": {"type": "string", "minLength": 1},
+                    "mode": {"type": "string", "enum": ["lossless", "lossy"]},
+                    "container": {"type": "string", "enum": ["j2k", "jp2", "mp4", "mov", "mj2"]},
+                    "decomposition_levels": {"type": "integer", "minimum": 0, "maximum": 32},
+                    "codeblock_width": {"type": "integer", "minimum": 4, "maximum": 1024},
+                    "codeblock_height": {"type": "integer", "minimum": 4, "maximum": 1024},
+                    "tile_width": {"type": "integer", "minimum": 0},
+                    "tile_height": {"type": "integer", "minimum": 0},
+                    "progression_order": {"type": "string", "enum": ["lrcp", "rlcp", "rpcl", "pcrl", "cprl"]},
+                    "quality_layers": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "quantization_step": {"type": "number", "exclusiveMinimum": 0},
+                    "compression_ratio": {"type": "number", "minimum": 0},
+                    "color_transform": {"type": "string", "enum": ["auto", "rct", "ict", "none"]},
+                    "guard_bits": {"type": "integer", "minimum": 0, "maximum": 7},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "bit_depth": {"type": "integer", "minimum": 0, "maximum": 38},
+                    "signed_components": {"type": "boolean"},
+                    "frame_start": {"type": "integer", "minimum": 0},
+                    "frame_count": {"type": "integer", "minimum": 1},
+                    "output_format": {"type": "string", "enum": ["pam", "png", "ppm", "pgm"]}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -7619,6 +7675,23 @@ impl App for Desktop {
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
                     }
+                }
+                if key.starts_with("hardware_decode.") {
+                    let cli_key = match key {
+                        "hardware_decode.enabled" => Some("hardware_decode_enabled"),
+                        "hardware_decode.av1_enabled" => Some("hardware_decode_av1_enabled"),
+                        "hardware_decode.av1_verify_window_frames" => {
+                            Some("hardware_decode_av1_verify_window_frames")
+                        }
+                        "hardware_decode.av1_verify_max_plane_mae" => {
+                            Some("hardware_decode_av1_verify_max_plane_mae")
+                        }
+                        _ => None,
+                    };
+                    if let Some(cli_key) = cli_key {
+                        crate::overrides::remove_cli_override(cli_key);
+                    }
+                    crate::engine_cli::sync_hardware_decode_settings()?;
                 }
                 self.studio.refresh_settings()?;
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
