@@ -2681,7 +2681,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, camera, microphone, audio_output, app_audio, media, srt, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2702,6 +2702,13 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::AudioOutput | SourceKind::ApplicationAudio, Some(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("Desktop or application audio source id must be a non-empty printable identifier".into());
+                    }
+                    trimmed.to_string()
+                }
                 (_, Some(id)) => sanitize_name(id)?,
                 (_, None) => kind.name().to_string(),
             };
@@ -5447,7 +5454,7 @@ impl Desktop {
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|audio_output|app_audio|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -7741,10 +7748,27 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+    let _stream_scheduler = if reg.get_bool("stream.scheduler_enabled").unwrap_or(true) {
+        let poll_secs = reg.get_int("stream.scheduler_poll_secs").unwrap_or(15).max(1) as u64;
+        Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+            crate::queue::home(),
+            Duration::from_secs(poll_secs),
+        ))
+    } else {
+        None
+    };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
-    for url in s.addresses() {
-        println!("{url}");
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        for url in s.addresses() {
+            if writeln!(out, "{url}").is_err() {
+                break;
+            }
+        }
+        let _ = out.flush();
     }
     let mut sync=Instant::now();
     while !disc_os_ffi::fs::shutdown_requested() {

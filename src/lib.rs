@@ -137,6 +137,9 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod dvd_remote;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

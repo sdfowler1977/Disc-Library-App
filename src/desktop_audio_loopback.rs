@@ -4,16 +4,20 @@
 //! output mix (a monitor device) or one application's own output stream. The
 //! capture runs in-process through the platform audio server - PipeWire on
 //! Linux, WASAPI on Windows - with no external capture program. Audio is
-//! converted to the requested sample rate and channel layout, shifted by an
-//! optional sync offset, written to a file, or routed into a mixer track. The
-//! bounded capture queue never drops audio: it grows up to a one-second budget
-//! and the capture loop drains it as fast as it is produced.
+//! preserved at its native sample rate and multichannel layout or converted to
+//! the requested format, shifted by an optional sync offset, streamed directly
+//! to a WAV/RF64 file with bounded memory, or routed into the live Studio
+//! mixer and recorder. Queue budgets follow the active R16 resource mode
+//! (Standard, Performance, or uncapped YOLO) and remain runtime-configurable.
 
-use crate::studio_audio_mixer::{Block, Mixer, MixReport, TrackSettings};
+use crate::memory_budget::{self, ResourceMode};
+use crate::studio_audio_mixer::{Block, MixReport, Mixer, TrackSettings};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,14 +28,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The sample rate the platform audio server delivers desktop audio at.
+/// Default reference sample rate when a caller does not select native rate.
 pub const NATIVE_SAMPLE_RATE: u32 = 48_000;
-/// The channel count the platform audio server delivers desktop audio at.
+/// Default reference channel count when a caller does not select native layout.
 pub const NATIVE_CHANNELS: u16 = 2;
-/// The bounded capture queue budget in interleaved samples: one second.
+/// Default Standard-mode queue duration in milliseconds (1 second).
+pub const DEFAULT_STANDARD_QUEUE_MS: u64 = 1_000;
+/// Default Performance-mode queue duration in milliseconds (4 seconds).
+pub const DEFAULT_PERFORMANCE_QUEUE_MS: u64 = 4_000;
+/// Backward-compatible one-second stereo 48 kHz sample count.
 pub const QUEUE_LIMIT_SAMPLES: usize = NATIVE_SAMPLE_RATE as usize * NATIVE_CHANNELS as usize;
-/// One capture chunk handed to the mixer and the file writer, in frames.
+/// Default capture chunk size in frames.
 pub const CAPTURE_CHUNK_FRAMES: usize = 4_800;
+/// Default idle poll interval when no samples are ready, in milliseconds.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 10;
+/// Maximum byte span of a standard 32-bit RIFF/WAVE payload (`riffSize = data + 36` or `data + 72`).
+const RIFF_MAX_PAYLOAD_BYTES: u64 = u32::MAX as u64 - 80;
+/// Size of the EBU Tech 3306 `ds64` / `JUNK` header chunk payload (28 bytes).
+const DS64_CHUNK_PAYLOAD_SIZE: u32 = 28;
+/// Total header size when the `JUNK`/`ds64` placeholder is present:
+/// `RIFF`(12) + `JUNK`/`ds64`(8+28) + `fmt `(8+16) + `data`(8) = 80 bytes.
+pub const EXTENDED_WAV_HEADER_BYTES: u64 = 80;
 
 fn value_kind(value: &Value) -> &'static str {
     match value {
@@ -52,12 +69,31 @@ fn text<'a>(input: &'a Value, key: &str) -> R<Option<&'a str>> {
     }
 }
 
+fn flag(input: &Value, key: &str, default: bool) -> R<bool> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!("{key} must be a boolean, found {}", value_kind(other))),
+    }
+}
+
 fn number(input: &Value, key: &str, default: u64) -> R<u64> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Number(n)) => n
             .as_u64()
             .ok_or_else(|| format!("{key} must be a whole number, found {n}")),
+        Some(other) => Err(format!("{key} must be a number, found {}", value_kind(other))),
+    }
+}
+
+fn optional_number(input: &Value, key: &str) -> R<Option<u64>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| format!("{key} must be a whole number, found {n}"))
+            .map(Some),
         Some(other) => Err(format!("{key} must be a number, found {}", value_kind(other))),
     }
 }
@@ -78,10 +114,48 @@ fn duration_ms(input: &Value, key: &str) -> R<Option<Duration>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n
             .as_u64()
-            .map(|ms| Duration::from_millis(ms))
+            .map(Duration::from_millis)
             .ok_or_else(|| format!("{key} must be a whole number of milliseconds, found {n}"))
             .map(Some),
-        Some(other) => Err(format!("{key} must be a number of milliseconds, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a number of milliseconds, found {}",
+            value_kind(other)
+        )),
+    }
+}
+
+/// Container format for streamed WAV output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WavFormatMode {
+    /// Standard RIFF/WAVE up to the 32-bit RIFF ceiling, automatically upgraded
+    /// in-place to EBU Tech 3306 RF64 (`ds64`) when the recording exceeds 4 GiB.
+    #[default]
+    Auto,
+    /// Classic 44-byte RIFF/WAVE header; fails cleanly instead of truncating if
+    /// the recording exceeds the 32-bit RIFF size ceiling.
+    Wav,
+    /// Always emit EBU Tech 3306 RF64 with 64-bit `ds64` sizes.
+    Rf64,
+}
+
+impl WavFormatMode {
+    pub fn parse(value: &str) -> R<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "wav" | "riff" => Ok(Self::Wav),
+            "rf64" => Ok(Self::Rf64),
+            other => Err(format!(
+                "wav_format must be auto, wav or rf64, found {other}"
+            )),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wav => "wav",
+            Self::Rf64 => "rf64",
+        }
     }
 }
 
@@ -100,10 +174,14 @@ pub struct Device {
     pub application: Option<String>,
     /// The owning process id, for an application source.
     pub process_id: Option<String>,
-    /// The device sample rate.
+    /// The device native sample rate in Hz.
     pub sample_rate: u32,
-    /// The device channel count.
+    /// The device native channel count.
     pub channels: u16,
+    /// Native bits per sample (0 when unknown).
+    pub bits_per_sample: u16,
+    /// Speaker layout bitmask when reported by the OS (0 when unspecified).
+    pub channel_mask: u32,
     /// Whether this is the system default output.
     pub is_default: bool,
 }
@@ -119,6 +197,8 @@ impl Device {
             "process_id": self.process_id,
             "sample_rate": self.sample_rate,
             "channels": self.channels,
+            "bits_per_sample": self.bits_per_sample,
+            "channel_mask": self.channel_mask,
             "is_default": self.is_default,
         })
     }
@@ -136,12 +216,186 @@ pub trait CaptureSource: Send {
     fn frames_captured(&self) -> u64;
     /// Whether the source is still delivering audio.
     fn is_running(&self) -> bool;
-    /// The sample rate the source delivers at.
+    /// The native sample rate the source delivers at.
     fn sample_rate(&self) -> u32;
-    /// The channel count the source delivers at.
+    /// The native channel count the source delivers at.
     fn channels(&self) -> u16;
     /// A short human readable description of the source.
     fn describe(&self) -> String;
+}
+
+/// Shared selection for routing a specific desktop monitor or application
+/// audio source into the live Studio mixer and recorder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudioDesktopSelection {
+    pub enabled: bool,
+    pub device: Option<String>,
+    pub device_name: Option<String>,
+    pub kind: Option<String>,
+    pub sync_offset_ms: f64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub queue_limit_ms: Option<u64>,
+    pub resource_mode: Option<String>,
+}
+
+impl Default for StudioDesktopSelection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            device: None,
+            device_name: None,
+            kind: None,
+            sync_offset_ms: 0.0,
+            sample_rate: 0,
+            channels: 0,
+            queue_limit_ms: None,
+            resource_mode: None,
+        }
+    }
+}
+
+impl StudioDesktopSelection {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "device": self.device,
+            "device_name": self.device_name,
+            "kind": self.kind,
+            "sync_offset_ms": self.sync_offset_ms,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "queue_limit_ms": self.queue_limit_ms,
+            "resource_mode": self.resource_mode,
+        })
+    }
+
+    /// True when the selection explicitly identifies a non-default device or app.
+    pub fn has_explicit_selector(&self) -> bool {
+        self.device
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
+            || self
+                .device_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("default"))
+    }
+}
+
+fn studio_selection_cell() -> &'static Mutex<StudioDesktopSelection> {
+    static SELECTION: Mutex<StudioDesktopSelection> = Mutex::new(StudioDesktopSelection {
+        enabled: true,
+        device: None,
+        device_name: None,
+        kind: None,
+        sync_offset_ms: 0.0,
+        sample_rate: 0,
+        channels: 0,
+        queue_limit_ms: None,
+        resource_mode: None,
+    });
+    &SELECTION
+}
+
+/// Read the active Studio desktop/app audio source selection.
+pub fn selected_studio_source() -> StudioDesktopSelection {
+    lock(studio_selection_cell()).clone()
+}
+
+/// Set the active Studio desktop/app audio source selection.
+pub fn select_studio_source(selection: StudioDesktopSelection) {
+    *lock(studio_selection_cell()) = selection;
+}
+
+/// Reset the Studio desktop audio selection back to default system loopback.
+pub fn clear_studio_source() {
+    *lock(studio_selection_cell()) = StudioDesktopSelection::default();
+}
+
+/// Compute the effective capture queue limit in interleaved samples according
+/// to the configured resource mode and any explicit runtime queue setting.
+///
+/// * `ResourceMode::Yolo` with no explicit positive `queue_limit_ms` returns
+///   `None` (uncapped).
+/// * `queue_limit_ms == Some(0)` explicitly selects an uncapped queue (`None`).
+/// * `Standard` and `Performance` apply their respective defaults (`1000 ms`
+///   and `4000 ms`) or the caller's explicit duration, respecting the measured
+///   R16 system-memory ceiling when bounded.
+pub fn resolve_queue_limit_samples(
+    sample_rate: u32,
+    channels: u16,
+    queue_limit_ms: Option<u64>,
+    mode_override: Option<ResourceMode>,
+) -> (ResourceMode, Option<usize>) {
+    let policy = memory_budget::shared_system_policy();
+    let mode = mode_override.unwrap_or(policy.mode);
+    let rate = sample_rate.max(1) as u128;
+    let ch = channels.max(1) as u128;
+    let effective_ms = match queue_limit_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms),
+        None => match mode {
+            ResourceMode::Yolo => None,
+            ResourceMode::Performance => Some(DEFAULT_PERFORMANCE_QUEUE_MS),
+            ResourceMode::Standard => Some(DEFAULT_STANDARD_QUEUE_MS),
+        },
+    };
+    let Some(ms) = effective_ms else {
+        return (mode, None);
+    };
+    let frames = ((rate * ms as u128) / 1_000).max(1);
+    let mut samples = (frames * ch).min(usize::MAX as u128) as usize;
+    // In Standard and Performance modes, keep automatic queues within a safe
+    // fraction of the active resident system-memory ceiling if one is measured.
+    if queue_limit_ms.is_none() && mode != ResourceMode::Yolo {
+        let ceiling = policy.system_ceiling();
+        if ceiling != memory_budget::UNBOUNDED_CEILING && ceiling > 0 {
+            // Allocate at most 1/16th of the resident ceiling for a single audio
+            // capture queue (4 bytes per f32 sample).
+            let max_bytes = (ceiling / 16).max((ch as u64).saturating_mul(4));
+            let max_samples = ((max_bytes / 4) as usize).max(channels.max(1) as usize);
+            samples = samples.min(max_samples);
+        }
+    }
+    let aligned = (samples / channels.max(1) as usize).max(1) * channels.max(1) as usize;
+    (mode, Some(aligned))
+}
+
+/// Compute the streaming disk write buffer size in bytes for the active
+/// resource mode and optional explicit override.
+pub fn resolve_write_buffer_bytes(
+    explicit_bytes: Option<usize>,
+    mode_override: Option<ResourceMode>,
+) -> usize {
+    if let Some(bytes) = explicit_bytes {
+        return bytes.max(4_096);
+    }
+    let policy = memory_budget::shared_system_policy();
+    let mode = mode_override.unwrap_or(policy.mode);
+    let limits = policy.runtime_limits();
+    match mode {
+        ResourceMode::Yolo => limits.io_chunk_bytes.max(1 << 20),
+        ResourceMode::Performance => 512 * 1024,
+        ResourceMode::Standard => 64 * 1024,
+    }
+}
+
+/// Compute the capture streaming chunk size in frames for the active resource
+/// mode and optional explicit override.
+pub fn resolve_chunk_frames(
+    explicit_frames: Option<usize>,
+    mode_override: Option<ResourceMode>,
+) -> usize {
+    if let Some(frames) = explicit_frames {
+        return frames.max(1);
+    }
+    let policy = memory_budget::shared_system_policy();
+    let mode = mode_override.unwrap_or(policy.mode);
+    match mode {
+        ResourceMode::Yolo => CAPTURE_CHUNK_FRAMES * 4,
+        ResourceMode::Performance => CAPTURE_CHUNK_FRAMES * 2,
+        ResourceMode::Standard => CAPTURE_CHUNK_FRAMES,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -151,8 +405,7 @@ mod platform {
 
     /// List every PipeWire monitor and application output.
     pub fn enumerate() -> R<Vec<Device>> {
-        pipewire::enumerate()
-            .map(|infos| infos.into_iter().map(from_info).collect())
+        pipewire::enumerate().map(|infos| infos.into_iter().map(from_info).collect())
     }
 
     fn from_info(info: AudioDeviceInfo) -> Device {
@@ -168,37 +421,71 @@ mod platform {
             process_id: info.process_id.map(|pid| pid.to_string()),
             sample_rate: info.sample_rate,
             channels: info.channels,
+            bits_per_sample: 32,
+            channel_mask: 0,
             is_default: info.is_default,
         }
     }
 
-    /// Resolve a selector to the node ids to tap. `None` follows the default
-    /// device; an id taps that exact node; a name matches the first device with
-    /// that name.
+    /// Resolve a selector to the node ids to tap. `None` (or `"default"`)
+    /// follows the default device; a numeric id taps that exact node; a name
+    /// matches the first device with that name, description, or application.
     pub fn resolve_nodes(device: Option<&str>, device_name: Option<&str>) -> R<Vec<u32>> {
-        if let Some(id) = device {
-            let node = id
-                .parse::<u32>()
-                .map_err(|_| format!("desktop audio device id must be a node number: {id}"))?;
-            return Ok(vec![node]);
+        if let Some(id) = device.map(str::trim).filter(|s| !s.is_empty()) {
+            if !id.eq_ignore_ascii_case("default") {
+                if let Ok(node) = id.parse::<u32>() {
+                    return Ok(vec![node]);
+                }
+                let devices = enumerate()?;
+                if let Some(found) = devices.iter().find(|d| {
+                    d.id == id
+                        || d.name == id
+                        || d.description == id
+                        || d.application.as_deref() == Some(id)
+                        || d.name.eq_ignore_ascii_case(id)
+                        || d.description.eq_ignore_ascii_case(id)
+                        || d.application
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(id))
+                }) {
+                    return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+                }
+                return Err(format!("no desktop audio device matching {id}"));
+            }
         }
         let devices = enumerate()?;
-        if let Some(name) = device_name {
-            if let Some(found) = devices.iter().find(|d| d.name == name) {
-                return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+        if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if !name.eq_ignore_ascii_case("default") {
+                if let Some(found) = devices.iter().find(|d| {
+                    d.name == name
+                        || d.description == name
+                        || d.application.as_deref() == Some(name)
+                        || d.name.eq_ignore_ascii_case(name)
+                        || d.description.eq_ignore_ascii_case(name)
+                        || d.application
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(name))
+                }) {
+                    return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+                }
+                return Err(format!("no desktop audio device named {name}"));
             }
-            return Err(format!("no desktop audio device named {name}"));
         }
         let default = devices
             .iter()
             .find(|d| d.is_default && d.kind == "monitor")
             .or_else(|| devices.iter().find(|d| d.is_default))
+            .or_else(|| devices.iter().find(|d| d.kind == "monitor"))
             .ok_or("no default desktop audio device")?;
         Ok(vec![default.id.parse().map_err(|_| "bad node id".to_string())?])
     }
 
     /// Open a capture on the selected node ids.
-    pub fn open_source(device: Option<&str>, device_name: Option<&str>, sample_limit: Option<usize>) -> R<Box<dyn CaptureSource>> {
+    pub fn open_source(
+        device: Option<&str>,
+        device_name: Option<&str>,
+        sample_limit: Option<usize>,
+    ) -> R<Box<dyn CaptureSource>> {
         let node_ids = resolve_nodes(device, device_name)?;
         let capture = DesktopCapture::open(&node_ids, sample_limit)?;
         Ok(Box::new(PipeWireSource { capture }))
@@ -225,7 +512,11 @@ mod platform {
             self.capture.channels()
         }
         fn describe(&self) -> String {
-            format!("pipewire desktop audio loopback @ {} Hz", self.capture.sample_rate())
+            format!(
+                "pipewire desktop audio loopback ({} ch @ {} Hz)",
+                self.capture.channels(),
+                self.capture.sample_rate()
+            )
         }
     }
 }
@@ -234,8 +525,10 @@ mod platform {
 mod platform {
     use super::{CaptureSource, Device, R};
     use disc_os_ffi::capture_win::{WasapiLoopback, WasapiRenderDevice};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// List the active WASAPI render endpoints, default first.
+    /// List the active WASAPI render endpoints, default first, with native
+    /// sample rate, channel count, bit depth, and speaker mask metadata.
     pub fn enumerate() -> R<Vec<Device>> {
         disc_os_ffi::capture_win::wasapi_render_devices()
             .map(|endpoints| endpoints.into_iter().map(from_endpoint).collect())
@@ -249,62 +542,87 @@ mod platform {
             kind: "monitor".to_string(),
             application: None,
             process_id: None,
-            sample_rate: 0,
-            channels: 0,
+            sample_rate: endpoint.sample_rate,
+            channels: endpoint.channels,
+            bits_per_sample: endpoint.bits_per_sample,
+            channel_mask: endpoint.channel_mask,
             is_default: endpoint.is_default,
         }
     }
 
-    /// Open a capture on the selected render endpoint. `device` is an endpoint
-    /// id, `device_name` a display name, and neither follows the default device.
-    pub fn open_source(device: Option<&str>, device_name: Option<&str>, _sample_limit: Option<usize>) -> R<Box<dyn CaptureSource>> {
-        let id: String = match (device, device_name) {
-            (Some(id), _) => id.to_string(),
-            (None, Some(name)) => {
-                let devices = enumerate()?;
-                let found = devices
-                    .iter()
-                    .find(|d| d.name == name)
-                    .ok_or_else(|| format!("no WASAPI render endpoint named {name}"))?;
-                found.id.clone()
+    /// Resolve a device selector (WASAPI id or friendly name) to `(id, display_name)`.
+    fn resolve_endpoint(device: Option<&str>, device_name: Option<&str>) -> R<Option<(String, String)>> {
+        let dev = device.map(str::trim).filter(|s| !s.is_empty());
+        let name = device_name.map(str::trim).filter(|s| !s.is_empty());
+        if dev.is_some_and(|s| s.eq_ignore_ascii_case("default"))
+            || (dev.is_none() && name.is_some_and(|s| s.eq_ignore_ascii_case("default")))
+        {
+            return Ok(None);
+        }
+        if let Some(id_or_name) = dev {
+            if let Ok(devices) = enumerate() {
+                if let Some(found) = devices.iter().find(|d| {
+                    d.id == id_or_name
+                        || d.name == id_or_name
+                        || d.name.eq_ignore_ascii_case(id_or_name)
+                }) {
+                    return Ok(Some((found.id.clone(), found.name.clone())));
+                }
             }
-            (None, None) => {
-                return Ok(Box::new(WasapiSource {
-                    loopback: WasapiLoopback::open().ok_or("no default WASAPI render endpoint")?,
-                }));
-            }
-        };
-        let loopback =
-            WasapiLoopback::open_device(&id).ok_or(format!("no WASAPI render endpoint {id}"))?;
-        Ok(Box::new(WasapiSource { loopback }))
+            return Ok(Some((id_or_name.to_string(), id_or_name.to_string())));
+        }
+        if let Some(name) = name {
+            let devices = enumerate()?;
+            let found = devices
+                .iter()
+                .find(|d| d.name == name || d.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("no WASAPI render endpoint named {name}"))?;
+            return Ok(Some((found.id.clone(), found.name.clone())));
+        }
+        Ok(None)
     }
 
-    /// Resample stereo 16-bit PCM to a new rate with linear interpolation.
-    fn wasapi_resample(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
-        if src_rate == dst_rate || src.is_empty() {
-            return src.to_vec();
-        }
-        let in_frames = src.len() / 2;
-        let ratio = dst_rate as f64 / src_rate as f64;
-        let out_frames = ((in_frames as f64) * ratio).round().max(0.0) as usize;
-        let mut out = Vec::with_capacity(out_frames * 2);
-        for frame in 0..out_frames {
-            let position = frame as f64 / ratio;
-            let base = (position.floor() as usize).min(in_frames.saturating_sub(1));
-            let next = (base + 1).min(in_frames.saturating_sub(1));
-            let frac = (position - base as f64) as f32;
-            for channel in 0..2 {
-                let a = src[base * 2 + channel] as f32;
-                let b = src[next * 2 + channel] as f32;
-                let value = a + (b - a) * frac;
-                out.push(value.round().clamp(-32768.0, 32767.0) as i16);
+    /// Open a capture on the selected render endpoint. `device` is an endpoint
+    /// id (or friendly name), `device_name` a display name, and neither follows
+    /// the default device.
+    pub fn open_source(
+        device: Option<&str>,
+        device_name: Option<&str>,
+        sample_limit: Option<usize>,
+    ) -> R<Box<dyn CaptureSource>> {
+        let (loopback, label) = match resolve_endpoint(device, device_name)? {
+            Some((id, label)) => (
+                WasapiLoopback::open_device(&id)
+                    .ok_or_else(|| format!("no WASAPI render endpoint {id}"))?,
+                label,
+            ),
+            None => {
+                let default_name = enumerate()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|d| d.is_default))
+                    .map(|d| d.name)
+                    .unwrap_or_else(|| "Default".to_string());
+                (
+                    WasapiLoopback::open().ok_or("no default WASAPI render endpoint")?,
+                    default_name,
+                )
             }
-        }
-        out
+        };
+        Ok(Box::new(WasapiSource {
+            loopback,
+            label,
+            sample_limit,
+            frames_captured: AtomicU64::new(0),
+            running: AtomicBool::new(true),
+        }))
     }
 
     struct WasapiSource {
         loopback: WasapiLoopback,
+        label: String,
+        sample_limit: Option<usize>,
+        frames_captured: AtomicU64,
+        running: AtomicBool,
     }
 
     // SAFETY: the session's capture worker thread exclusively owns the loopback
@@ -313,28 +631,58 @@ mod platform {
 
     impl CaptureSource for WasapiSource {
         fn read(&self) -> Result<Vec<f32>, String> {
-            let pcm = self.loopback.read_stereo_48k_pcm(wasapi_resample);
-            let mut out = Vec::with_capacity(pcm.len() / 2);
-            for pair in pcm.chunks_exact(2) {
-                out.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
+            let samples = self.loopback.read_native_f32();
+            if let Some(limit) = self.sample_limit {
+                if samples.len() > limit {
+                    self.running.store(false, Ordering::Release);
+                    return Err(
+                        "desktop audio queue overflow: the reader fell behind the capture budget"
+                            .to_string(),
+                    );
+                }
             }
-            Ok(out)
+            let ch = usize::from(self.loopback.channels().max(1));
+            self.frames_captured
+                .fetch_add((samples.len() / ch) as u64, Ordering::Relaxed);
+            Ok(samples)
         }
         fn frames_captured(&self) -> u64 {
-            0
+            self.frames_captured.load(Ordering::Relaxed)
         }
         fn is_running(&self) -> bool {
-            true
+            self.running.load(Ordering::Acquire)
         }
         fn sample_rate(&self) -> u32 {
-            48_000
+            self.loopback.sample_rate()
         }
         fn channels(&self) -> u16 {
-            2
+            self.loopback.channels()
         }
         fn describe(&self) -> String {
-            "wasapi desktop audio loopback @ 48000 Hz".to_string()
+            format!(
+                "wasapi desktop audio loopback ({}, {} ch @ {} Hz)",
+                self.label,
+                self.loopback.channels(),
+                self.loopback.sample_rate()
+            )
         }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+mod platform {
+    use super::{CaptureSource, Device, R};
+
+    pub fn enumerate() -> R<Vec<Device>> {
+        Err("desktop audio loopback is supported on Linux (PipeWire) and Windows (WASAPI)".into())
+    }
+
+    pub fn open_source(
+        _device: Option<&str>,
+        _device_name: Option<&str>,
+        _sample_limit: Option<usize>,
+    ) -> R<Box<dyn CaptureSource>> {
+        Err("desktop audio loopback is supported on Linux (PipeWire) and Windows (WASAPI)".into())
     }
 }
 
@@ -376,6 +724,81 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32, channels: usize) 
     out
 }
 
+/// Stateful streaming linear resampler that maintains fractional phase across
+/// consecutive audio chunks without introducing clicks at chunk boundaries.
+pub struct StreamingResampler {
+    from_rate: u32,
+    to_rate: u32,
+    channels: usize,
+    phase: f64,
+    prev_frame: Vec<f32>,
+    has_prev: bool,
+}
+
+impl StreamingResampler {
+    pub fn new(from_rate: u32, to_rate: u32, channels: usize) -> Self {
+        Self {
+            from_rate: from_rate.max(1),
+            to_rate: to_rate.max(1),
+            channels: channels.max(1),
+            phase: 0.0,
+            prev_frame: vec![0.0; channels.max(1)],
+            has_prev: false,
+        }
+    }
+
+    /// Process one interleaved input chunk at `from_rate` and emit interleaved
+    /// output samples at `to_rate`.
+    pub fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        let ch = self.channels;
+        if samples.len() < ch {
+            return Vec::new();
+        }
+        if self.from_rate == self.to_rate {
+            let usable = (samples.len() / ch) * ch;
+            return samples[..usable].to_vec();
+        }
+        let in_frames = samples.len() / ch;
+        let step = self.from_rate as f64 / self.to_rate as f64;
+        let est_frames = ((in_frames as f64) / step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est_frames * ch);
+
+        if !self.has_prev {
+            self.prev_frame.copy_from_slice(&samples[..ch]);
+            self.has_prev = true;
+        }
+
+        // Virtual timeline for this call: index 0 is `prev_frame`, indices
+        // `1..=in_frames` are the frames in `samples`.
+        let total = in_frames + 1;
+        while self.phase < in_frames as f64 {
+            let pos = self.phase + 1.0;
+            let idx0 = (pos.floor() as usize).min(total - 1);
+            let idx1 = (idx0 + 1).min(total - 1);
+            let frac = (pos - pos.floor()) as f32;
+            for c in 0..ch {
+                let s0 = if idx0 == 0 {
+                    self.prev_frame[c]
+                } else {
+                    samples[(idx0 - 1) * ch + c]
+                };
+                let s1 = if idx1 == 0 {
+                    self.prev_frame[c]
+                } else {
+                    samples[(idx1 - 1) * ch + c]
+                };
+                out.push(s0 + (s1 - s0) * frac);
+            }
+            self.phase += step;
+        }
+        self.phase -= in_frames as f64;
+        let last_start = (in_frames - 1) * ch;
+        self.prev_frame
+            .copy_from_slice(&samples[last_start..last_start + ch]);
+        out
+    }
+}
+
 /// Convert interleaved audio between channel layouts. A downmix averages the
 /// source channels that map to each output channel; an upmix repeats the
 /// nearest source channel.
@@ -398,7 +821,13 @@ pub fn convert_channels(samples: &[f32], from: usize, to: usize) -> Vec<f32> {
 }
 
 /// Convert interleaved audio to a target sample rate and channel layout.
-pub fn convert(samples: &[f32], src_rate: u32, src_channels: usize, dst_rate: u32, dst_channels: usize) -> Vec<f32> {
+pub fn convert(
+    samples: &[f32],
+    src_rate: u32,
+    src_channels: usize,
+    dst_rate: u32,
+    dst_channels: usize,
+) -> Vec<f32> {
     let resampled = resample(samples, src_rate, dst_rate, src_channels);
     convert_channels(&resampled, src_channels, dst_channels)
 }
@@ -426,46 +855,159 @@ pub fn apply_sync_offset(samples: &[f32], offset_ms: f64, rate: u32, channels: u
 pub struct CaptureRequest {
     /// The file the captured audio is written to.
     pub output: PathBuf,
-    /// The sample rate of the written audio.
+    /// Target sample rate in Hz (`0` = preserve source native sample rate).
     pub sample_rate: u32,
-    /// The channel count of the written audio.
+    /// Target channel count (`0` = preserve source native channel count).
     pub channels: u16,
+    /// When `true`, preserve the source's native sample rate and channel count.
+    pub native_format: bool,
     /// The written sample width: 16, 24 or 32 bits.
     pub bit_depth: u16,
     /// The sync offset applied to the audio, in milliseconds.
     pub sync_offset_ms: f64,
     /// The label the session registry shows.
     pub label: String,
+    /// Optional capture queue budget in milliseconds (`Some(0)` = uncapped,
+    /// `None` = follow configured resource mode where YOLO is uncapped).
+    pub queue_limit_ms: Option<u64>,
+    /// Optional streaming chunk size in frames (`None` = follow resource mode).
+    pub chunk_frames: Option<usize>,
+    /// Optional disk write buffer size in bytes (`None` = follow resource mode).
+    pub write_buffer_bytes: Option<usize>,
+    /// Idle poll interval in milliseconds.
+    pub poll_interval_ms: u64,
+    /// Optional per-capture resource mode override (`None` = active global mode).
+    pub resource_mode: Option<ResourceMode>,
+    /// Output container format (`Auto` upgrades to RF64 above 4 GiB).
+    pub wav_format: WavFormatMode,
 }
 
 impl CaptureRequest {
+    /// Construct a request with sensible defaults for programmatic/test callers.
+    pub fn simple(
+        output: PathBuf,
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+        sync_offset_ms: f64,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            output,
+            sample_rate,
+            channels,
+            native_format: false,
+            bit_depth,
+            sync_offset_ms,
+            label: label.into(),
+            queue_limit_ms: None,
+            chunk_frames: None,
+            write_buffer_bytes: None,
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+            resource_mode: None,
+            wav_format: WavFormatMode::Auto,
+        }
+    }
+
     fn from_input(input: &Value, output: PathBuf) -> R<Self> {
-        let sample_rate = number(input, "sample_rate", NATIVE_SAMPLE_RATE as u64)?;
-        let channels = number(input, "channels", NATIVE_CHANNELS as u64)?;
+        let native_format = flag(input, "native_format", false)?;
+        let raw_rate = optional_number(input, "sample_rate")?;
+        let raw_channels = optional_number(input, "channels")?;
+        let sample_rate = match raw_rate {
+            Some(0) => 0,
+            Some(r) => u32::try_from(r)
+                .map_err(|_| format!("sample_rate exceeds u32 range: {r}"))?,
+            None => {
+                if native_format {
+                    0
+                } else {
+                    NATIVE_SAMPLE_RATE
+                }
+            }
+        };
+        let channels = match raw_channels {
+            Some(0) => 0,
+            Some(c) => u16::try_from(c)
+                .map_err(|_| format!("channels exceeds u16 range: {c}"))?,
+            None => {
+                if native_format {
+                    0
+                } else {
+                    NATIVE_CHANNELS
+                }
+            }
+        };
         let bit_depth = number(input, "bit_depth", 16u64)?;
-        if sample_rate == 0 || !(8_000..=384_000).contains(&sample_rate) {
-            return Err(format!("sample_rate must be between 8000 and 384000, found {sample_rate}"));
-        }
-        if !(1..=8).contains(&channels) {
-            return Err(format!("channels must be between 1 and 8, found {channels}"));
-        }
         if !matches!(bit_depth, 16 | 24 | 32) {
             return Err(format!("bit_depth must be 16, 24 or 32, found {bit_depth}"));
         }
         let sync_offset_ms = floating(input, "sync_offset_ms", 0.0)?;
+        if !sync_offset_ms.is_finite() {
+            return Err("sync_offset_ms must be finite".into());
+        }
         let label = text(input, "label")?.unwrap_or("desktop-audio").to_string();
+        let queue_limit_ms = optional_number(input, "queue_limit_ms")?;
+        let chunk_frames = match optional_number(input, "chunk_frames")? {
+            Some(0) => return Err("chunk_frames must be at least 1".into()),
+            Some(v) => Some(usize::try_from(v).map_err(|_| format!("chunk_frames overflow: {v}"))?),
+            None => None,
+        };
+        let write_buffer_bytes = match optional_number(input, "write_buffer_bytes")? {
+            Some(v) if v < 4_096 => {
+                return Err(format!("write_buffer_bytes must be at least 4096, found {v}"));
+            }
+            Some(v) => Some(
+                usize::try_from(v).map_err(|_| format!("write_buffer_bytes overflow: {v}"))?,
+            ),
+            None => None,
+        };
+        let poll_interval_ms = number(input, "poll_interval_ms", DEFAULT_POLL_INTERVAL_MS)?;
+        let resource_mode = match text(input, "resource_mode")? {
+            None => None,
+            Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => None,
+            Some(raw) => Some(ResourceMode::parse(raw).ok_or_else(|| {
+                format!("resource_mode must be auto, standard, performance or yolo, found {raw}")
+            })?),
+        };
+        let wav_format = match text(input, "wav_format")? {
+            None => WavFormatMode::Auto,
+            Some(raw) => WavFormatMode::parse(raw)?,
+        };
         Ok(Self {
             output,
-            sample_rate: sample_rate as u32,
-            channels: channels as u16,
+            sample_rate,
+            channels,
+            native_format,
             bit_depth: bit_depth as u16,
             sync_offset_ms,
             label,
+            queue_limit_ms,
+            chunk_frames,
+            write_buffer_bytes,
+            poll_interval_ms,
+            resource_mode,
+            wav_format,
         })
+    }
+
+    fn effective_rate(&self, src_rate: u32) -> u32 {
+        if self.native_format || self.sample_rate == 0 {
+            src_rate.max(1)
+        } else {
+            self.sample_rate
+        }
+    }
+
+    fn effective_channels(&self, src_channels: u16) -> u16 {
+        if self.native_format || self.channels == 0 {
+            src_channels.max(1)
+        } else {
+            self.channels
+        }
     }
 }
 
-/// The outcome of one completed capture.
+/// The outcome of one completed or active capture.
 #[derive(Clone, Debug)]
 pub struct CaptureReport {
     pub label: String,
@@ -473,12 +1015,17 @@ pub struct CaptureReport {
     pub source: String,
     pub sample_rate: u32,
     pub channels: u16,
+    pub native_sample_rate: u32,
+    pub native_channels: u16,
     pub bit_depth: u16,
     pub sync_offset_ms: f64,
     pub frames: u64,
     pub duration_ms: u64,
     pub peak: f32,
     pub bytes: u64,
+    pub wav_format: String,
+    pub resource_mode: String,
+    pub queue_limit_samples: Option<usize>,
     pub running: bool,
     pub error: Option<String>,
 }
@@ -491,44 +1038,568 @@ impl CaptureReport {
             "source": self.source,
             "sample_rate": self.sample_rate,
             "channels": self.channels,
+            "native_sample_rate": self.native_sample_rate,
+            "native_channels": self.native_channels,
             "bit_depth": self.bit_depth,
             "sync_offset_ms": self.sync_offset_ms,
             "frames": self.frames,
             "duration_ms": self.duration_ms,
             "peak": self.peak,
             "bytes": self.bytes,
+            "wav_format": self.wav_format,
+            "resource_mode": self.resource_mode,
+            "queue_limit_samples": self.queue_limit_samples,
             "running": self.running,
             "error": self.error,
         })
     }
 }
 
-/// Run a capture to completion against `source`, writing the converted audio
-/// to `request.output`. The loop stops when the target frame count is reached,
-/// when `stop` is set, or when a live source stalls past its duration grace.
+/// Live atomic counters updated as a streaming capture writes chunks to disk.
+#[derive(Default)]
+pub struct CaptureProgress {
+    pub frames_written: AtomicU64,
+    pub bytes_written: AtomicU64,
+    pub peak_bits: AtomicU32,
+}
+
+impl CaptureProgress {
+    fn record(&self, frames: u64, bytes: u64, peak: f32) {
+        self.frames_written.store(frames, Ordering::Relaxed);
+        self.bytes_written.store(bytes, Ordering::Relaxed);
+        self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64, f32) {
+        (
+            self.frames_written.load(Ordering::Relaxed),
+            self.bytes_written.load(Ordering::Relaxed),
+            f32::from_bits(self.peak_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+fn format_params(bit_depth: u16) -> R<(u16, usize)> {
+    match bit_depth {
+        16 => Ok((1u16, 2usize)),
+        24 => Ok((1u16, 3usize)),
+        32 => Ok((3u16, 4usize)),
+        other => Err(format!("bit_depth must be 16, 24 or 32, found {other}")),
+    }
+}
+
+fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) {
+    scratch.clear();
+    let bps = match bit_depth {
+        16 => 2,
+        24 => 3,
+        _ => 4,
+    };
+    scratch.reserve(samples.len() * bps);
+    match bit_depth {
+        16 => {
+            for &sample in samples {
+                let value = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                scratch.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        24 => {
+            for &sample in samples {
+                let value = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                scratch.push((value & 0xff) as u8);
+                scratch.push(((value >> 8) & 0xff) as u8);
+                scratch.push(((value >> 16) & 0xff) as u8);
+            }
+        }
+        _ => {
+            for &sample in samples {
+                scratch.extend_from_slice(&sample.clamp(-1.0, 1.0).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Streaming WAV / RF64 (EBU Tech 3306) disk writer.
+///
+/// Writes encoded PCM directly through a bounded `BufWriter<File>` without
+/// retaining audio samples in memory. In `Auto` mode it reserves a 36-byte
+/// `JUNK` placeholder chunk at the head of the file so finalization patches
+/// standard RIFF/WAVE headers for recordings under 4 GiB and upgrades in-place
+/// to 64-bit RF64 (`ds64`) for recordings exceeding 4 GiB in O(1) time.
+pub struct StreamingWavWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    sample_rate: u32,
+    channels: u16,
+    bit_depth: u16,
+    format_tag: u16,
+    bytes_per_sample: usize,
+    mode: WavFormatMode,
+    rf64_threshold_bytes: u64,
+    data_bytes: u64,
+    frames_written: u64,
+    scratch: Vec<u8>,
+    finalized: bool,
+}
+
+impl StreamingWavWriter {
+    /// Open a streaming WAV/RF64 file with configurable buffer size and mode.
+    pub fn create(
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+        mode: WavFormatMode,
+        write_buffer_bytes: usize,
+    ) -> R<Self> {
+        Self::create_with_threshold(
+            path,
+            sample_rate,
+            channels,
+            bit_depth,
+            mode,
+            write_buffer_bytes,
+            RIFF_MAX_PAYLOAD_BYTES,
+        )
+    }
+
+    /// Open a streaming WAV/RF64 writer with an explicit RF64 promotion
+    /// threshold (useful for deterministic large-file RF64 verification).
+    pub fn create_with_threshold(
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+        mode: WavFormatMode,
+        write_buffer_bytes: usize,
+        rf64_threshold_bytes: u64,
+    ) -> R<Self> {
+        let (format_tag, bytes_per_sample) = format_params(bit_depth)?;
+        if sample_rate == 0 {
+            return Err("sample_rate must be positive".into());
+        }
+        if channels == 0 {
+            return Err("channels must be positive".into());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut writer = BufWriter::with_capacity(write_buffer_bytes.max(4_096), file);
+        let initial_header = Self::build_header(
+            sample_rate,
+            channels,
+            bit_depth,
+            format_tag,
+            bytes_per_sample,
+            mode,
+            0,
+            0,
+            false,
+        );
+        writer
+            .write_all(&initial_header)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer,
+            sample_rate,
+            channels,
+            bit_depth,
+            format_tag,
+            bytes_per_sample,
+            mode,
+            rf64_threshold_bytes,
+            data_bytes: 0,
+            frames_written: 0,
+            scratch: Vec::new(),
+            finalized: false,
+        })
+    }
+
+    fn header_len(&self) -> u64 {
+        match self.mode {
+            WavFormatMode::Wav => 44,
+            WavFormatMode::Auto | WavFormatMode::Rf64 => EXTENDED_WAV_HEADER_BYTES,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_header(
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+        format_tag: u16,
+        bytes_per_sample: usize,
+        mode: WavFormatMode,
+        data_bytes: u64,
+        frames: u64,
+        use_rf64: bool,
+    ) -> Vec<u8> {
+        let block_align = channels.saturating_mul(bytes_per_sample as u16);
+        let byte_rate = sample_rate
+            .saturating_mul(channels as u32)
+            .saturating_mul(bytes_per_sample as u32);
+        let mut hdr = Vec::with_capacity(EXTENDED_WAV_HEADER_BYTES as usize);
+        match mode {
+            WavFormatMode::Wav => {
+                let riff_size = (data_bytes + 36).min(u32::MAX as u64) as u32;
+                let data_size = data_bytes.min(u32::MAX as u64) as u32;
+                hdr.extend_from_slice(b"RIFF");
+                hdr.extend_from_slice(&riff_size.to_le_bytes());
+                hdr.extend_from_slice(b"WAVE");
+                hdr.extend_from_slice(b"fmt ");
+                hdr.extend_from_slice(&16u32.to_le_bytes());
+                hdr.extend_from_slice(&format_tag.to_le_bytes());
+                hdr.extend_from_slice(&channels.to_le_bytes());
+                hdr.extend_from_slice(&sample_rate.to_le_bytes());
+                hdr.extend_from_slice(&byte_rate.to_le_bytes());
+                hdr.extend_from_slice(&block_align.to_le_bytes());
+                hdr.extend_from_slice(&bit_depth.to_le_bytes());
+                hdr.extend_from_slice(b"data");
+                hdr.extend_from_slice(&data_size.to_le_bytes());
+            }
+            WavFormatMode::Auto | WavFormatMode::Rf64 => {
+                let riff_payload = (EXTENDED_WAV_HEADER_BYTES - 8).saturating_add(data_bytes);
+                if use_rf64 || mode == WavFormatMode::Rf64 {
+                    hdr.extend_from_slice(b"RF64");
+                    hdr.extend_from_slice(&u32::MAX.to_le_bytes());
+                    hdr.extend_from_slice(b"WAVE");
+                    hdr.extend_from_slice(b"ds64");
+                    hdr.extend_from_slice(&DS64_CHUNK_PAYLOAD_SIZE.to_le_bytes());
+                    hdr.extend_from_slice(&riff_payload.to_le_bytes());
+                    hdr.extend_from_slice(&data_bytes.to_le_bytes());
+                    hdr.extend_from_slice(&frames.to_le_bytes());
+                    hdr.extend_from_slice(&0u32.to_le_bytes()); // tableLength
+                } else {
+                    hdr.extend_from_slice(b"RIFF");
+                    hdr.extend_from_slice(&(riff_payload as u32).to_le_bytes());
+                    hdr.extend_from_slice(b"WAVE");
+                    hdr.extend_from_slice(b"JUNK");
+                    hdr.extend_from_slice(&DS64_CHUNK_PAYLOAD_SIZE.to_le_bytes());
+                    hdr.extend_from_slice(&[0u8; DS64_CHUNK_PAYLOAD_SIZE as usize]);
+                }
+                hdr.extend_from_slice(b"fmt ");
+                hdr.extend_from_slice(&16u32.to_le_bytes());
+                hdr.extend_from_slice(&format_tag.to_le_bytes());
+                hdr.extend_from_slice(&channels.to_le_bytes());
+                hdr.extend_from_slice(&sample_rate.to_le_bytes());
+                hdr.extend_from_slice(&byte_rate.to_le_bytes());
+                hdr.extend_from_slice(&block_align.to_le_bytes());
+                hdr.extend_from_slice(&bit_depth.to_le_bytes());
+                hdr.extend_from_slice(b"data");
+                let data_field = if use_rf64 || mode == WavFormatMode::Rf64 {
+                    u32::MAX
+                } else {
+                    data_bytes as u32
+                };
+                hdr.extend_from_slice(&data_field.to_le_bytes());
+            }
+        }
+        hdr
+    }
+
+    /// Stream one interleaved float chunk to disk.
+    pub fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+        let ch = usize::from(self.channels);
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return Ok(());
+        }
+        let usable = &samples[..frames * ch];
+        encode_pcm_chunk(usable, self.bit_depth, &mut self.scratch);
+        let next_bytes = self
+            .data_bytes
+            .checked_add(self.scratch.len() as u64)
+            .ok_or("WAV/RF64 byte counter overflow")?;
+        if self.mode == WavFormatMode::Wav && next_bytes + 36 > u32::MAX as u64 {
+            return Err(
+                "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
+                    .into(),
+            );
+        }
+        self.writer
+            .write_all(&self.scratch)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.data_bytes = next_bytes;
+        self.frames_written = self.frames_written.saturating_add(frames as u64);
+        Ok(())
+    }
+
+    /// Stream `frames` of silence directly to disk in bounded chunks.
+    pub fn write_silence_frames(&mut self, mut frames: u64, chunk_frames: usize) -> R<()> {
+        let ch = usize::from(self.channels);
+        let step = chunk_frames.max(1);
+        let zeros = vec![0.0f32; step * ch];
+        while frames > 0 {
+            let take = (frames as usize).min(step);
+            self.write_samples(&zeros[..take * ch])?;
+            frames -= take as u64;
+        }
+        Ok(())
+    }
+
+    /// Total frames streamed so far.
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    /// Total file bytes written so far (header + PCM payload).
+    pub fn total_bytes(&self) -> u64 {
+        self.header_len().saturating_add(self.data_bytes)
+    }
+
+    /// Patch the RIFF or RF64 header in place and flush all buffered audio to
+    /// disk, returning `(total_bytes, effective_format_label)`.
+    pub fn finalize(mut self) -> R<(u64, &'static str)> {
+        let pad_byte = (self.data_bytes & 1) == 1;
+        if pad_byte {
+            self.writer
+                .write_all(&[0u8])
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        }
+        self.writer
+            .flush()
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let use_rf64 = match self.mode {
+            WavFormatMode::Rf64 => true,
+            WavFormatMode::Wav => false,
+            WavFormatMode::Auto => {
+                self.data_bytes > self.rf64_threshold_bytes
+                    || self.data_bytes.saturating_add(EXTENDED_WAV_HEADER_BYTES - 8)
+                        > u32::MAX as u64
+            }
+        };
+        if self.mode == WavFormatMode::Wav && self.data_bytes.saturating_add(36) > u32::MAX as u64 {
+            return Err(
+                "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
+                    .into(),
+            );
+        }
+        let header = Self::build_header(
+            self.sample_rate,
+            self.channels,
+            self.bit_depth,
+            self.format_tag,
+            self.bytes_per_sample,
+            self.mode,
+            self.data_bytes,
+            self.frames_written,
+            use_rf64,
+        );
+        let file = self.writer.get_mut();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        file.write_all(&header)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        file.flush()
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.finalized = true;
+        let total = self
+            .header_len()
+            .saturating_add(self.data_bytes)
+            .saturating_add(if pad_byte { 1 } else { 0 });
+        let label = if use_rf64 { "rf64" } else { "wav" };
+        Ok((total, label))
+    }
+}
+
+/// Parsed summary of a WAV or RF64 header, useful for verification and reading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WavHeaderSummary {
+    pub is_rf64: bool,
+    pub format_tag: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bit_depth: u16,
+    pub data_offset: usize,
+    pub data_size: u64,
+    pub sample_count: Option<u64>,
+}
+
+/// Parse a standard RIFF/WAVE or EBU Tech 3306 RF64 header from raw bytes.
+pub fn parse_wav_header(bytes: &[u8]) -> R<WavHeaderSummary> {
+    if bytes.len() < 12 || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAVE/RF64 file".into());
+    }
+    let is_rf64 = match &bytes[0..4] {
+        b"RIFF" => false,
+        b"RF64" => true,
+        _ => return Err("missing RIFF/RF64 signature".into()),
+    };
+    let mut pos = 12usize;
+    let mut ds64_data_size: Option<u64> = None;
+    let mut ds64_samples: Option<u64> = None;
+    let mut fmt_info: Option<(u16, u16, u32, u16)> = None;
+    let mut data_info: Option<(usize, u64)> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size32 = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let body_start = pos + 8;
+        match id {
+            b"ds64" => {
+                if body_start + 28 > bytes.len() {
+                    return Err("truncated ds64 chunk".into());
+                }
+                let data_size = u64::from_le_bytes(
+                    bytes[body_start + 8..body_start + 16].try_into().unwrap(),
+                );
+                let sample_count = u64::from_le_bytes(
+                    bytes[body_start + 16..body_start + 24].try_into().unwrap(),
+                );
+                ds64_data_size = Some(data_size);
+                ds64_samples = Some(sample_count);
+            }
+            b"fmt " => {
+                if body_start + 16 > bytes.len() {
+                    return Err("truncated fmt chunk".into());
+                }
+                let format_tag = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
+                let channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+                let sample_rate = u32::from_le_bytes([
+                    bytes[body_start + 4],
+                    bytes[body_start + 5],
+                    bytes[body_start + 6],
+                    bytes[body_start + 7],
+                ]);
+                let bit_depth =
+                    u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+                fmt_info = Some((format_tag, channels, sample_rate, bit_depth));
+            }
+            b"data" => {
+                let data_size = if is_rf64 && size32 == u32::MAX {
+                    ds64_data_size.ok_or("RF64 data chunk missing ds64 size")?
+                } else {
+                    size32 as u64
+                };
+                data_info = Some((body_start, data_size));
+                break;
+            }
+            _ => {}
+        }
+        let step = (size32 as usize).saturating_add(size32 as usize & 1);
+        pos = body_start.saturating_add(step);
+    }
+
+    let (format_tag, channels, sample_rate, bit_depth) =
+        fmt_info.ok_or("WAVE/RF64 file missing fmt chunk")?;
+    let (data_offset, data_size) = data_info.ok_or("WAVE/RF64 file missing data chunk")?;
+    Ok(WavHeaderSummary {
+        is_rf64,
+        format_tag,
+        channels,
+        sample_rate,
+        bit_depth,
+        data_offset,
+        data_size,
+        sample_count: ds64_samples,
+    })
+}
+
+/// Run a streaming capture to completion against `source`, writing converted
+/// audio directly to `request.output` without retaining all samples in RAM.
 pub fn capture_to_file(
     source: &dyn CaptureSource,
     request: &CaptureRequest,
     duration: Option<Duration>,
     stop: &AtomicBool,
 ) -> R<CaptureReport> {
+    capture_to_file_with_progress(source, request, duration, stop, None)
+}
+
+/// Streaming capture loop that also publishes live frame/byte/peak progress.
+pub fn capture_to_file_with_progress(
+    source: &dyn CaptureSource,
+    request: &CaptureRequest,
+    duration: Option<Duration>,
+    stop: &AtomicBool,
+    progress: Option<&CaptureProgress>,
+) -> R<CaptureReport> {
     let started = Instant::now();
-    let src_rate = source.sample_rate();
-    let src_channels = source.channels() as usize;
-    let dst_rate = request.sample_rate;
-    let dst_channels = request.channels as usize;
-    let target_frames = duration
-        .map(|d| ((d.as_secs_f64() * dst_rate as f64).round() as usize).max(1))
-        .unwrap_or(usize::MAX);
+    let src_rate = source.sample_rate().max(1);
+    let src_channels = source.channels().max(1);
+    let dst_rate = request.effective_rate(src_rate);
+    let dst_channels = request.effective_channels(src_channels);
+    let dst_channels_usize = usize::from(dst_channels);
+
+    let (effective_mode, queue_limit_samples) = resolve_queue_limit_samples(
+        src_rate,
+        src_channels,
+        request.queue_limit_ms,
+        request.resource_mode,
+    );
+    let write_buffer_bytes =
+        resolve_write_buffer_bytes(request.write_buffer_bytes, Some(effective_mode));
+    let chunk_frames = resolve_chunk_frames(request.chunk_frames, Some(effective_mode));
+
+    // Reserve streaming working set in the R16 memory budget (Standard and
+    // Performance account for queue + disk buffer; YOLO lifts software caps).
+    let mut policy = memory_budget::shared_system_policy();
+    policy.mode = effective_mode;
+    let queue_bytes = queue_limit_samples
+        .map(|s| (s as u64).saturating_mul(4))
+        .unwrap_or(0);
+    let working_set_bytes = queue_bytes
+        .saturating_add(write_buffer_bytes as u64)
+        .saturating_add((chunk_frames as u64).saturating_mul(dst_channels as u64).saturating_mul(8));
+    let _budget_lease = if working_set_bytes > 0 {
+        Some(memory_budget::reserve_dispatch(&policy, working_set_bytes, None)?)
+    } else {
+        None
+    };
+
+    let target_frames: Option<u64> =
+        duration.map(|d| ((d.as_secs_f64() * dst_rate as f64).round() as u64).max(1));
     let grace = duration.map(|d| d + Duration::from_secs(10));
 
-    let mut samples: Vec<f32> = Vec::new();
+    let mut writer = StreamingWavWriter::create(
+        &request.output,
+        dst_rate,
+        dst_channels,
+        request.bit_depth,
+        request.wav_format,
+        write_buffer_bytes,
+    )?;
+
+    // Streaming sync offset: positive offsets stream leading silence directly
+    // to disk; negative offsets discard leading converted frames on the fly.
+    let offset_frames_signed =
+        ((request.sync_offset_ms / 1_000.0) * dst_rate as f64).round() as i64;
+    let mut skip_frames_remaining: u64 = if offset_frames_signed < 0 {
+        (-offset_frames_signed) as u64
+    } else {
+        0
+    };
+    if offset_frames_signed > 0 {
+        writer.write_silence_frames(offset_frames_signed as u64, chunk_frames)?;
+        if let Some(p) = progress {
+            p.record(writer.frames_written(), writer.total_bytes(), 0.0);
+        }
+    }
+
+    let mut resampler = StreamingResampler::new(src_rate, dst_rate, usize::from(src_channels));
+    let mut captured_dst_frames: u64 = 0;
     let mut peak = 0.0f32;
+    let poll_sleep = Duration::from_millis(request.poll_interval_ms);
+
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
-        if samples.len() / dst_channels.max(1) >= target_frames {
+        if target_frames.is_some_and(|target| captured_dst_frames >= target) {
             break;
         }
         if let Some(limit) = grace {
@@ -538,91 +1609,108 @@ pub fn capture_to_file(
         }
         match source.read() {
             Ok(chunk) if !chunk.is_empty() => {
-                let converted = convert(&chunk, src_rate, src_channels, dst_rate, dst_channels);
-                for &sample in &converted {
-                    peak = peak.max(sample.abs());
+                let resampled = resampler.process(&chunk);
+                let mut converted =
+                    convert_channels(&resampled, usize::from(src_channels), dst_channels_usize);
+                let mut chunk_frames_in = (converted.len() / dst_channels_usize) as u64;
+                if chunk_frames_in == 0 {
+                    continue;
                 }
-                samples.extend_from_slice(&converted);
+                if let Some(target) = target_frames {
+                    let remaining = target.saturating_sub(captured_dst_frames);
+                    if chunk_frames_in > remaining {
+                        chunk_frames_in = remaining;
+                        converted.truncate((chunk_frames_in as usize) * dst_channels_usize);
+                    }
+                }
+                captured_dst_frames = captured_dst_frames.saturating_add(chunk_frames_in);
+
+                // Apply negative sync offset by skipping leading frames without buffering.
+                let slice: &[f32] = if skip_frames_remaining > 0 {
+                    if chunk_frames_in <= skip_frames_remaining {
+                        skip_frames_remaining -= chunk_frames_in;
+                        &[]
+                    } else {
+                        let skip_samples = (skip_frames_remaining as usize) * dst_channels_usize;
+                        skip_frames_remaining = 0;
+                        &converted[skip_samples..]
+                    }
+                } else {
+                    &converted[..]
+                };
+
+                if !slice.is_empty() {
+                    for &sample in slice {
+                        peak = peak.max(sample.abs());
+                    }
+                    // Stream in bounded sub-chunks so peak allocation stays strictly bounded.
+                    let max_samples = chunk_frames.saturating_mul(dst_channels_usize).max(dst_channels_usize);
+                    for part in slice.chunks(max_samples) {
+                        writer.write_samples(part)?;
+                    }
+                    if let Some(p) = progress {
+                        p.record(writer.frames_written(), writer.total_bytes(), peak);
+                    }
+                }
             }
-            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
-            Err(error) => return Err(error),
+            Ok(_) => {
+                if !source.is_running() {
+                    break;
+                }
+                if poll_sleep.is_zero() {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(poll_sleep);
+                }
+            }
+            Err(error) => {
+                let _ = writer.finalize();
+                return Err(error);
+            }
         }
     }
 
-    let shifted = apply_sync_offset(&samples, request.sync_offset_ms, dst_rate, dst_channels);
-    let frames = (shifted.len() / dst_channels.max(1)) as u64;
-    let bytes = write_wav(&request.output, &shifted, dst_rate, request.channels, request.bit_depth)?;
+    let frames = writer.frames_written();
+    let (bytes, actual_wav_format) = writer.finalize()?;
+    if let Some(p) = progress {
+        p.record(frames, bytes, peak);
+    }
     Ok(CaptureReport {
         label: request.label.clone(),
         output: request.output.clone(),
         source: source.describe(),
         sample_rate: dst_rate,
-        channels: request.channels,
+        channels: dst_channels,
+        native_sample_rate: src_rate,
+        native_channels: src_channels,
         bit_depth: request.bit_depth,
         sync_offset_ms: request.sync_offset_ms,
         frames,
-        duration_ms: (frames as u64 * 1_000) / dst_rate as u64,
+        duration_ms: (frames.saturating_mul(1_000)) / u64::from(dst_rate),
         peak,
         bytes,
+        wav_format: actual_wav_format.to_string(),
+        resource_mode: effective_mode.key().to_string(),
+        queue_limit_samples,
         running: false,
         error: None,
     })
 }
 
-/// Write interleaved 32-bit float audio to a WAV file.
+/// Write interleaved 32-bit float audio to a WAV file (classic 44-byte RIFF
+/// when within the 32-bit size limit, automatically RF64 above 4 GiB).
 pub fn write_wav(path: &Path, samples: &[f32], rate: u32, channels: u16, bit_depth: u16) -> R<u64> {
-    let (format_tag, bytes_per_sample) = match bit_depth {
-        16 => (1u16, 2usize),
-        24 => (1u16, 3usize),
-        32 => (3u16, 4usize),
-        other => return Err(format!("bit_depth must be 16, 24 or 32, found {other}")),
+    let (_, bytes_per_sample) = format_params(bit_depth)?;
+    let data_bytes = (samples.len() as u64).saturating_mul(bytes_per_sample as u64);
+    let mode = if data_bytes.saturating_add(36) <= u32::MAX as u64 {
+        WavFormatMode::Wav
+    } else {
+        WavFormatMode::Rf64
     };
-    let block_align = channels as usize * bytes_per_sample;
-    let data_len = samples.len() * bytes_per_sample;
-
-    let mut pcm = Vec::with_capacity(data_len);
-    for &sample in samples {
-        let clamped = sample.clamp(-1.0, 1.0);
-        match bit_depth {
-            16 => {
-                let value = (clamped * 32_767.0).round() as i16;
-                pcm.extend_from_slice(&value.to_le_bytes());
-            }
-            24 => {
-                let value = (clamped * 8_388_607.0).round() as i32;
-                pcm.push((value & 0xff) as u8);
-                pcm.push(((value >> 8) & 0xff) as u8);
-                pcm.push(((value >> 16) & 0xff) as u8);
-            }
-            _ => {
-                pcm.extend_from_slice(&clamped.to_le_bytes());
-            }
-        }
-    }
-
-    let mut wav = Vec::with_capacity(pcm.len() + 44);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&((pcm.len() + 36) as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&format_tag.to_le_bytes());
-    wav.extend_from_slice(&channels.to_le_bytes());
-    wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&(rate * channels as u32 * bytes_per_sample as u32).to_le_bytes());
-    wav.extend_from_slice(&(block_align as u16).to_le_bytes());
-    wav.extend_from_slice(&bit_depth.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&pcm);
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-    }
-    std::fs::write(path, &wav).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(wav.len() as u64)
+    let mut writer = StreamingWavWriter::create(path, rate, channels, bit_depth, mode, 64 * 1024)?;
+    writer.write_samples(samples)?;
+    let (bytes, _) = writer.finalize()?;
+    Ok(bytes)
 }
 
 /// A deterministic desktop audio fixture that delivers a continuous tone.
@@ -635,7 +1723,9 @@ pub struct FixtureSource {
     rate: u32,
     channels: u16,
     position: AtomicUsize,
-    captured_frames: std::sync::atomic::AtomicU64,
+    captured_frames: AtomicU64,
+    chunk_frames: usize,
+    description: String,
 }
 
 impl FixtureSource {
@@ -655,8 +1745,54 @@ impl FixtureSource {
             rate,
             channels,
             position: AtomicUsize::new(0),
-            captured_frames: std::sync::atomic::AtomicU64::new(0),
+            captured_frames: AtomicU64::new(0),
+            chunk_frames: CAPTURE_CHUNK_FRAMES,
+            description: format!("fixture tone ({channels} ch @ {rate} Hz)"),
         }
+    }
+
+    /// Build a multichannel fixture where each channel carries a distinct
+    /// frequency (`base_hz * (channel + 1)`) and distinct amplitude so tests
+    /// can verify true multichannel isolation end-to-end.
+    pub fn multichannel_tones(
+        seconds: f32,
+        rate: u32,
+        channels: u16,
+        base_frequency: f32,
+        amplitude: f32,
+    ) -> Self {
+        let ch = channels.max(1) as usize;
+        let frames = (rate as f32 * seconds).round().max(1.0) as usize;
+        let mut buffer = Vec::with_capacity(frames * ch);
+        for frame in 0..frames {
+            let t = frame as f32 / rate as f32;
+            for c in 0..ch {
+                let freq = base_frequency * (c + 1) as f32;
+                let scale = amplitude * (1.0 - (c as f32 * 0.08)).max(0.2);
+                buffer.push((2.0 * std::f32::consts::PI * freq * t).sin() * scale);
+            }
+        }
+        Self {
+            buffer,
+            rate,
+            channels: channels.max(1),
+            position: AtomicUsize::new(0),
+            captured_frames: AtomicU64::new(0),
+            chunk_frames: CAPTURE_CHUNK_FRAMES,
+            description: format!("fixture multichannel ({} ch @ {rate} Hz)", channels.max(1)),
+        }
+    }
+
+    /// Override the per-read chunk size in frames (useful for streaming tests).
+    pub fn with_chunk_frames(mut self, chunk_frames: usize) -> Self {
+        self.chunk_frames = chunk_frames.max(1);
+        self
+    }
+
+    /// Override the human-readable description.
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
     }
 }
 
@@ -666,12 +1802,14 @@ impl CaptureSource for FixtureSource {
             return Ok(Vec::new());
         }
         let channels = self.channels as usize;
-        let mut out = Vec::with_capacity(CAPTURE_CHUNK_FRAMES * channels);
-        for _ in 0..CAPTURE_CHUNK_FRAMES {
-            let index = self.position.fetch_add(1, Ordering::Relaxed) % (self.buffer.len() / channels);
+        let total_frames = self.buffer.len() / channels;
+        let mut out = Vec::with_capacity(self.chunk_frames * channels);
+        for _ in 0..self.chunk_frames {
+            let index = self.position.fetch_add(1, Ordering::Relaxed) % total_frames;
             out.extend_from_slice(&self.buffer[index * channels..(index + 1) * channels]);
         }
-        self.captured_frames.fetch_add(CAPTURE_CHUNK_FRAMES as u64, Ordering::Relaxed);
+        self.captured_frames
+            .fetch_add(self.chunk_frames as u64, Ordering::Relaxed);
         Ok(out)
     }
     fn frames_captured(&self) -> u64 {
@@ -687,7 +1825,7 @@ impl CaptureSource for FixtureSource {
         self.channels
     }
     fn describe(&self) -> String {
-        format!("fixture tone @ {} Hz", self.rate)
+        self.description.clone()
     }
 }
 
@@ -707,7 +1845,9 @@ pub fn capture_block(samples: &[f32], channels: usize) -> Result<Block, String> 
 
 /// Add a desktop audio track to a mixer and return its index.
 pub fn route_into_mixer(mixer: &mut Mixer, name: &str, channels: usize) -> Result<usize, String> {
-    mixer.add_track(desktop_track(name, channels)).map_err(|error| format!("{error:?}"))
+    mixer
+        .add_track(desktop_track(name, channels))
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// Mix a set of source blocks, with the desktop audio block first when present.
@@ -716,14 +1856,31 @@ pub fn mix_sources(mixer: &mut Mixer, sources: &[Block]) -> Result<MixReport, St
 }
 
 struct Session {
+    id: u64,
     label: String,
     source: String,
     output: PathBuf,
     stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    progress: Arc<CaptureProgress>,
+    finished_elapsed_ms: Arc<Mutex<Option<u64>>>,
     report: Arc<Mutex<Option<CaptureReport>>>,
     handle: Option<JoinHandle<()>>,
     started: Instant,
-    running: bool,
+}
+
+impl Session {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire) && lock(&self.report).is_none()
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        if let Some(done_ms) = *lock(&self.finished_elapsed_ms) {
+            done_ms
+        } else {
+            self.started.elapsed().as_millis() as u64
+        }
+    }
 }
 
 fn sessions() -> &'static Mutex<BTreeMap<String, Arc<Mutex<Session>>>> {
@@ -731,7 +1888,154 @@ fn sessions() -> &'static Mutex<BTreeMap<String, Arc<Mutex<Session>>>> {
     &SESSIONS
 }
 
-#[allow(clippy::too_many_arguments)]
+fn lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+fn next_session_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn finish_and_join_session(session: Arc<Mutex<Session>>) -> Option<CaptureReport> {
+    let (handle, report) = {
+        let mut guard = lock(&session);
+        guard.stop.store(true, Ordering::Release);
+        (guard.handle.take(), guard.report.clone())
+    };
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+    lock(&session).running.store(false, Ordering::Release);
+    let taken = lock(&report).take();
+    taken
+}
+
+/// Start a managed background capture session using an explicit `CaptureSource`.
+///
+/// If a session with the same `label` already exists, it is cleanly stopped and
+/// its worker thread is joined before the replacement session starts.
+pub fn start_with_source(
+    label: String,
+    request: CaptureRequest,
+    source: Box<dyn CaptureSource>,
+    duration: Option<Duration>,
+) -> R<CaptureReport> {
+    let _lifecycle = lock(lifecycle_lock());
+    let previous = lock(sessions()).remove(&label);
+    if let Some(old) = previous {
+        let _ = finish_and_join_session(old);
+    }
+
+    let describe = source.describe();
+    let native_sample_rate = source.sample_rate().max(1);
+    let native_channels = source.channels().max(1);
+    let dst_rate = request.effective_rate(native_sample_rate);
+    let dst_channels = request.effective_channels(native_channels);
+    let (effective_mode, queue_limit_samples) = resolve_queue_limit_samples(
+        native_sample_rate,
+        native_channels,
+        request.queue_limit_ms,
+        request.resource_mode,
+    );
+
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let progress = Arc::new(CaptureProgress::default());
+    let finished_elapsed_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
+
+    let worker_source = source;
+    let worker_stop = stop.clone();
+    let worker_running = running.clone();
+    let worker_progress = progress.clone();
+    let worker_finished_elapsed = finished_elapsed_ms.clone();
+    let worker_report = report.clone();
+    let worker_request = request.clone();
+    let worker_describe = describe.clone();
+    let worker_mode = effective_mode.key().to_string();
+
+    let handle = std::thread::Builder::new()
+        .name(format!("desktop-audio-{label}"))
+        .spawn(move || {
+            let result = capture_to_file_with_progress(
+                &*worker_source,
+                &worker_request,
+                duration,
+                &worker_stop,
+                Some(&worker_progress),
+            );
+            let final_report = match result {
+                Ok(report) => report,
+                Err(error) => CaptureReport {
+                    label: worker_request.label.clone(),
+                    output: worker_request.output.clone(),
+                    source: worker_describe,
+                    sample_rate: dst_rate,
+                    channels: dst_channels,
+                    native_sample_rate,
+                    native_channels,
+                    bit_depth: worker_request.bit_depth,
+                    sync_offset_ms: worker_request.sync_offset_ms,
+                    frames: worker_progress.frames_written.load(Ordering::Relaxed),
+                    duration_ms: (worker_progress
+                        .frames_written
+                        .load(Ordering::Relaxed)
+                        .saturating_mul(1_000))
+                        / u64::from(dst_rate),
+                    peak: f32::from_bits(worker_progress.peak_bits.load(Ordering::Relaxed)),
+                    bytes: worker_progress.bytes_written.load(Ordering::Relaxed),
+                    wav_format: worker_request.wav_format.label().to_string(),
+                    resource_mode: worker_mode,
+                    queue_limit_samples,
+                    running: false,
+                    error: Some(error),
+                },
+            };
+            *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
+            *lock(&worker_report) = Some(final_report);
+            worker_running.store(false, Ordering::Release);
+        })
+        .map_err(|e| format!("desktop audio worker: {e}"))?;
+
+    let session = Session {
+        id: next_session_id(),
+        label: label.clone(),
+        source: describe.clone(),
+        output: request.output.clone(),
+        stop,
+        running,
+        progress,
+        finished_elapsed_ms,
+        report,
+        handle: Some(handle),
+        started,
+    };
+    lock(sessions()).insert(label.clone(), Arc::new(Mutex::new(session)));
+    Ok(CaptureReport {
+        label,
+        output: request.output,
+        source: describe,
+        sample_rate: dst_rate,
+        channels: dst_channels,
+        native_sample_rate,
+        native_channels,
+        bit_depth: request.bit_depth,
+        sync_offset_ms: request.sync_offset_ms,
+        frames: 0,
+        duration_ms: 0,
+        peak: 0.0,
+        bytes: 0,
+        wav_format: request.wav_format.label().to_string(),
+        resource_mode: effective_mode.key().to_string(),
+        queue_limit_samples,
+        running: true,
+        error: None,
+    })
+}
+
 fn start(
     label: String,
     request: CaptureRequest,
@@ -739,116 +2043,88 @@ fn start(
     device_name: Option<String>,
     duration: Option<Duration>,
 ) -> R<CaptureReport> {
-    let source = open_source(device.as_deref(), device_name.as_deref(), Some(QUEUE_LIMIT_SAMPLES))?;
-    let describe = source.describe();
-    let stop = Arc::new(AtomicBool::new(false));
-    let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
-    let worker_source = source;
-    let worker_stop = stop.clone();
-    let worker_report = report.clone();
-    let worker_request = request.clone();
-    let worker_describe = describe.clone();
-    let handle = std::thread::Builder::new()
-        .name(format!("desktop-audio-{label}"))
-        .spawn(move || {
-            let result = capture_to_file(&*worker_source, &worker_request, duration, &worker_stop);
-            let report = match result {
-                Ok(report) => report,
-                Err(error) => CaptureReport {
-                    label: worker_request.label.clone(),
-                    output: worker_request.output.clone(),
-                    source: worker_describe,
-                    sample_rate: worker_request.sample_rate,
-                    channels: worker_request.channels,
-                    bit_depth: worker_request.bit_depth,
-                    sync_offset_ms: worker_request.sync_offset_ms,
-                    frames: 0,
-                    duration_ms: 0,
-                    peak: 0.0,
-                    bytes: 0,
-                    running: false,
-                    error: Some(error),
-                },
-            };
-            *lock(&worker_report) = Some(report);
-        })
-        .map_err(|e| format!("desktop audio worker: {e}"))?;
-
-    let session = Session {
-        label: label.clone(),
-        source: describe.clone(),
-        output: request.output.clone(),
-        stop,
-        report,
-        handle: Some(handle),
-        started: Instant::now(),
-        running: true,
+    let hint_rate = if request.sample_rate > 0 {
+        request.sample_rate
+    } else {
+        NATIVE_SAMPLE_RATE
     };
-    lock(&sessions()).insert(label.clone(), Arc::new(Mutex::new(session)));
-    Ok(CaptureReport {
-        label,
-        output: request.output,
-        source: describe,
-        sample_rate: request.sample_rate,
-        channels: request.channels,
-        bit_depth: request.bit_depth,
-        sync_offset_ms: request.sync_offset_ms,
-        frames: 0,
-        duration_ms: 0,
-        peak: 0.0,
-        bytes: 0,
-        running: true,
-        error: None,
-    })
-}
-
-fn stop_session(label: &str) -> R<CaptureReport> {
-    let session = lock(&sessions())
-        .get(label)
-        .cloned()
-        .ok_or_else(|| format!("no desktop audio session {label}"))?;
-    let (handle, report) = {
-        let mut guard = lock(&session);
-        guard.running = false;
-        guard.stop.store(true, Ordering::Relaxed);
-        (guard.handle.take(), guard.report.clone())
+    let hint_channels = if request.channels > 0 {
+        request.channels
+    } else {
+        NATIVE_CHANNELS
     };
-    if let Some(handle) = handle {
-        let _ = handle.join();
+    let (_, sample_limit) = resolve_queue_limit_samples(
+        hint_rate,
+        hint_channels,
+        request.queue_limit_ms,
+        request.resource_mode,
+    );
+    // Stop any previous worker holding this label before opening the new device
+    // so an exclusive or busy handle is released cleanly.
+    {
+        let _lifecycle = lock(lifecycle_lock());
+        if let Some(old) = lock(sessions()).remove(&label) {
+            let _ = finish_and_join_session(old);
+        }
     }
-    let captured = lock(&report).take();
-    lock(&sessions()).remove(label);
-    captured.ok_or_else(|| format!("desktop audio session {label} produced no report"))
+    let source = open_source(device.as_deref(), device_name.as_deref(), sample_limit)?;
+    start_with_source(label, request, source, duration)
 }
 
-fn status(label: &str) -> R<Value> {
-    let session = lock(&sessions())
+/// Stop a running or completed capture session, join its worker thread, remove
+/// it from the registry, and return its final report.
+pub fn stop_session(label: &str) -> R<CaptureReport> {
+    let _lifecycle = lock(lifecycle_lock());
+    let session = lock(sessions())
+        .remove(label)
+        .ok_or_else(|| format!("no desktop audio session {label}"))?;
+    finish_and_join_session(session)
+        .ok_or_else(|| format!("desktop audio session {label} produced no report"))
+}
+
+/// Inspect the current state of one session by label.
+pub fn session_status(label: &str) -> R<Value> {
+    let session = lock(sessions())
         .get(label)
         .cloned()
         .ok_or_else(|| format!("no desktop audio session {label}"))?;
     let guard = lock(&session);
     let captured = lock(&guard.report).clone();
+    let is_running = guard.is_running();
+    let (frames, bytes, peak) = guard.progress.snapshot();
     Ok(json!({
+        "session_id": guard.id,
         "label": guard.label,
         "source": guard.source,
         "output": guard.output.display().to_string(),
-        "running": guard.running,
-        "elapsed_ms": guard.started.elapsed().as_millis() as u64,
+        "running": is_running,
+        "elapsed_ms": guard.elapsed_ms(),
+        "frames": frames,
+        "bytes": bytes,
+        "peak": peak,
         "report": captured.map(|r| r.to_json()),
     }))
 }
 
 fn list_sessions() -> Vec<Value> {
-    lock(&sessions())
+    lock(sessions())
         .values()
         .map(|session| {
             let guard = lock(session);
+            let is_running = guard.is_running();
+            let (frames, bytes, peak) = guard.progress.snapshot();
+            let has_report = lock(&guard.report).is_some();
             json!({
+                "session_id": guard.id,
                 "label": guard.label,
                 "source": guard.source,
                 "output": guard.output.display().to_string(),
-                "running": guard.running,
-                "elapsed_ms": guard.started.elapsed().as_millis() as u64,
+                "running": is_running,
+                "completed": has_report,
+                "elapsed_ms": guard.elapsed_ms(),
+                "frames": frames,
+                "bytes": bytes,
+                "peak": peak,
             })
         })
         .collect()
@@ -857,10 +2133,11 @@ fn list_sessions() -> Vec<Value> {
 /// Run one desktop audio loopback operation.
 ///
 /// Supported actions:
-/// * `list` - every capturable desktop audio source.
-/// * `start` - open a capture and record it in the background.
-/// * `stop` - stop a running capture and return its report.
-/// * `status` - the state of one or all sessions.
+/// * `list` - every capturable desktop audio source (with native sample rate & channels).
+/// * `select` - select the desktop monitor or per-application source for live Studio mixing & recording.
+/// * `start` - open a capture and stream it directly to disk in the background.
+/// * `stop` - stop a capture, finalize its file, and return its report.
+/// * `status` - the state of one or all sessions plus the active Studio selection.
 pub fn operation(input: &Value) -> R<Value> {
     match text(input, "action")?.unwrap_or("status") {
         "list" => {
@@ -868,6 +2145,85 @@ pub fn operation(input: &Value) -> R<Value> {
             Ok(json!({
                 "devices": devices.iter().map(Device::to_json).collect::<Vec<_>>(),
                 "count": devices.len(),
+                "studio_selection": selected_studio_source().to_json(),
+            }))
+        }
+        "select" => {
+            let device = text(input, "device")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let device_name = text(input, "device_name")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let disabled = device
+                .as_deref()
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"))
+                || device_name
+                    .as_deref()
+                    .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"));
+            let enabled = flag(input, "enabled", !disabled)?;
+            let sync_offset_ms = floating(input, "sync_offset_ms", 0.0)?;
+            if !sync_offset_ms.is_finite() {
+                return Err("sync_offset_ms must be finite".into());
+            }
+            let sample_rate = optional_number(input, "sample_rate")?
+                .map(|v| u32::try_from(v).map_err(|_| format!("sample_rate exceeds u32: {v}")))
+                .transpose()?
+                .unwrap_or(0);
+            let channels = optional_number(input, "channels")?
+                .map(|v| u16::try_from(v).map_err(|_| format!("channels exceeds u16: {v}")))
+                .transpose()?
+                .unwrap_or(0);
+            let queue_limit_ms = optional_number(input, "queue_limit_ms")?;
+            let resource_mode = match text(input, "resource_mode")? {
+                None => None,
+                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => {
+                    None
+                }
+                Some(raw) => Some(
+                    ResourceMode::parse(raw)
+                        .ok_or_else(|| {
+                            format!(
+                                "resource_mode must be auto, standard, performance or yolo, found {raw}"
+                            )
+                        })?
+                        .key()
+                        .to_string(),
+                ),
+            };
+            let mut resolved_device = if disabled { None } else { device };
+            let mut resolved_name = if disabled { None } else { device_name };
+            let mut resolved_kind = text(input, "kind")?.map(str::to_string);
+            if enabled {
+                if let Ok(devices) = list_devices() {
+                    if let Some(sel) = resolved_device.as_deref().or(resolved_name.as_deref()) {
+                        if !sel.eq_ignore_ascii_case("default") {
+                            if let Some(found) = devices.iter().find(|d| {
+                                d.id == sel
+                                    || d.name == sel
+                                    || d.description == sel
+                                    || d.application.as_deref() == Some(sel)
+                                    || d.name.eq_ignore_ascii_case(sel)
+                            }) {
+                                resolved_device = Some(found.id.clone());
+                                resolved_name = Some(found.name.clone());
+                                resolved_kind = Some(found.kind.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let selection = StudioDesktopSelection {
+                enabled,
+                device: resolved_device,
+                device_name: resolved_name,
+                kind: resolved_kind,
+                sync_offset_ms,
+                sample_rate,
+                channels,
+                queue_limit_ms,
+                resource_mode,
+            };
+            select_studio_source(selection.clone());
+            Ok(json!({
+                "selected": true,
+                "studio_selection": selection.to_json(),
             }))
         }
         "start" => {
@@ -887,8 +2243,21 @@ pub fn operation(input: &Value) -> R<Value> {
             Ok(stop_session(label)?.to_json())
         }
         "status" => match text(input, "label")? {
-            Some(label) => status(label),
-            None => Ok(json!({ "sessions": list_sessions() })),
+            Some(label) => {
+                let mut value = session_status(label)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "studio_selection".to_string(),
+                        selected_studio_source().to_json(),
+                    );
+                }
+                Ok(value)
+            }
+            None => Ok(json!({
+                "sessions": list_sessions(),
+                "studio_selection": selected_studio_source().to_json(),
+                "resource_mode": memory_budget::shared_config().mode.key(),
+            })),
         },
         other => Err(format!("unknown desktop audio action: {other}")),
     }
@@ -952,9 +2321,71 @@ mod tests {
         // format tag 1 (PCM), 2 channels, 48000 Hz, 16 bit
         assert_eq!(u16::from_le_bytes([written[20], written[21]]), 1);
         assert_eq!(u16::from_le_bytes([written[22], written[23]]), 2);
-        assert_eq!(u32::from_le_bytes([written[24], written[25], written[26], written[27]]), 48_000);
+        assert_eq!(
+            u32::from_le_bytes([written[24], written[25], written[26], written[27]]),
+            48_000
+        );
         assert_eq!(u16::from_le_bytes([written[34], written[35]]), 16);
         assert_eq!(&written[36..40], b"data");
+    }
+
+    #[test]
+    fn streaming_wav_upgrades_in_place_to_rf64_above_threshold() {
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio-rf64", "auto-upgrade");
+        let path = dir.join("large.wav");
+        // Set threshold to 64 bytes so a 100-frame stereo 16-bit recording (400 bytes)
+        // deterministically exercises the exact EBU Tech 3306 RF64 in-place upgrade path.
+        let mut writer = StreamingWavWriter::create_with_threshold(
+            &path,
+            96_000,
+            6,
+            24,
+            WavFormatMode::Auto,
+            8_192,
+            64,
+        )
+        .unwrap();
+        let chunk = vec![0.25f32; 100 * 6];
+        writer.write_samples(&chunk).unwrap();
+        let (total_bytes, fmt) = writer.finalize().unwrap();
+        assert_eq!(fmt, "rf64");
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len() as u64, total_bytes);
+        assert_eq!(&raw[0..4], b"RF64");
+        assert_eq!(
+            u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            u32::MAX
+        );
+        assert_eq!(&raw[12..16], b"ds64");
+        let parsed = parse_wav_header(&raw).unwrap();
+        assert!(parsed.is_rf64);
+        assert_eq!(parsed.sample_rate, 96_000);
+        assert_eq!(parsed.channels, 6);
+        assert_eq!(parsed.bit_depth, 24);
+        assert_eq!(parsed.data_size, 100 * 6 * 3);
+        assert_eq!(parsed.sample_count, Some(100));
+    }
+
+    #[test]
+    fn resource_mode_yolo_keeps_queue_uncapped_while_standard_bounds_it() {
+        let (std_mode, std_limit) =
+            resolve_queue_limit_samples(48_000, 2, None, Some(ResourceMode::Standard));
+        assert_eq!(std_mode, ResourceMode::Standard);
+        assert!(std_limit.is_some());
+
+        let (perf_mode, perf_limit) =
+            resolve_queue_limit_samples(48_000, 2, None, Some(ResourceMode::Performance));
+        assert_eq!(perf_mode, ResourceMode::Performance);
+        assert!(perf_limit.unwrap() >= std_limit.unwrap());
+
+        let (yolo_mode, yolo_limit) =
+            resolve_queue_limit_samples(48_000, 2, None, Some(ResourceMode::Yolo));
+        assert_eq!(yolo_mode, ResourceMode::Yolo);
+        assert_eq!(yolo_limit, None, "YOLO queue must remain uncapped");
+
+        let (_, explicit_uncapped) =
+            resolve_queue_limit_samples(48_000, 2, Some(0), Some(ResourceMode::Standard));
+        assert_eq!(explicit_uncapped, None, "queue_limit_ms=0 must disable cap");
     }
 
     #[test]
@@ -962,20 +2393,50 @@ mod tests {
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-capture", "fixture");
         let path = dir.join("capture.wav");
         let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
-        let request = CaptureRequest {
-            output: path.clone(),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            sync_offset_ms: 0.0,
-            label: "fixture".to_string(),
-        };
-        let report = capture_to_file(&source, &request, Some(Duration::from_millis(500)), &AtomicBool::new(false)).unwrap();
+        let request = CaptureRequest::simple(path.clone(), 48_000, 2, 16, 0.0, "fixture");
+        let report = capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(500)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(report.frames, 24_000);
         assert!(report.peak > 0.49 && report.peak <= 0.5);
         assert!(path.exists());
         let written = std::fs::read(&path).unwrap();
-        assert_eq!(&written[0..4], b"RIFF");
+        let parsed = parse_wav_header(&written).unwrap();
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.channels, 2);
+        assert_eq!(parsed.bit_depth, 16);
+        assert_eq!(parsed.data_size, 24_000 * 2 * 2);
+    }
+
+    #[test]
+    fn native_multichannel_and_high_sample_rate_capture_are_preserved() {
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio-native", "multichannel");
+        let path = dir.join("surround_96k.wav");
+        let source = FixtureSource::multichannel_tones(0.5, 96_000, 6, 220.0, 0.8);
+        let mut request = CaptureRequest::simple(path.clone(), 0, 0, 32, 0.0, "surround");
+        request.native_format = true;
+        let report = capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(100)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.sample_rate, 96_000);
+        assert_eq!(report.channels, 6);
+        assert_eq!(report.native_sample_rate, 96_000);
+        assert_eq!(report.native_channels, 6);
+        assert_eq!(report.frames, 9_600);
+        let raw = std::fs::read(&path).unwrap();
+        let parsed = parse_wav_header(&raw).unwrap();
+        assert_eq!(parsed.sample_rate, 96_000);
+        assert_eq!(parsed.channels, 6);
+        assert_eq!(parsed.bit_depth, 32);
+        assert_eq!(parsed.format_tag, 3);
     }
 
     #[test]
@@ -983,17 +2444,102 @@ mod tests {
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-offset", "negative");
         let path = dir.join("capture.wav");
         let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
-        let request = CaptureRequest {
-            output: path.clone(),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            sync_offset_ms: -100.0,
-            label: "offset".to_string(),
-        };
-        let report = capture_to_file(&source, &request, Some(Duration::from_millis(500)), &AtomicBool::new(false)).unwrap();
+        let request = CaptureRequest::simple(path.clone(), 48_000, 2, 16, -100.0, "offset");
+        let report = capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(500)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         // 24000 frames captured, minus the 100 ms (4800 frames) the offset advances.
         assert_eq!(report.frames, 24_000 - 4_800);
+    }
+
+    #[test]
+    fn a_positive_sync_offset_streams_leading_silence_to_disk() {
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio-offset", "positive");
+        let path = dir.join("capture.wav");
+        let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
+        let request = CaptureRequest::simple(path.clone(), 48_000, 2, 16, 100.0, "offset-pos");
+        let report = capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(500)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.frames, 24_000 + 4_800);
+        let raw = std::fs::read(&path).unwrap();
+        let parsed = parse_wav_header(&raw).unwrap();
+        let pcm = &raw[parsed.data_offset..];
+        // Leading 4800 stereo frames (19200 bytes) must be zero silence.
+        assert!(pcm[..4_800 * 4].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn timed_session_transitions_to_not_running_and_duplicate_label_stops_first_worker() {
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio-lifecycle", "timed-replace");
+        let label = "lifecycle-unit-test".to_string();
+
+        // 1. Timed session finishes on its own and flips status running -> false.
+        let p1 = dir.join("timed.wav");
+        let req1 = CaptureRequest::simple(p1.clone(), 48_000, 2, 16, 0.0, label.clone());
+        let src1 = Box::new(FixtureSource::tone(1.0, 48_000, 2, 440.0, 0.5));
+        let started = start_with_source(
+            label.clone(),
+            req1,
+            src1,
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(started.running);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = session_status(&label).unwrap();
+            if st["running"] == json!(false) {
+                assert!(st["report"].is_object());
+                assert_eq!(st["report"]["running"], json!(false));
+                assert_eq!(st["report"]["frames"], json!(4_800));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed session never transitioned running -> false: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. Starting an active indefinite session and then replacing it with the
+        //    same label cleanly stops and finalizes the first worker.
+        let p2 = dir.join("first-long.wav");
+        let req2 = CaptureRequest::simple(p2.clone(), 48_000, 2, 16, 0.0, label.clone());
+        let src2 = Box::new(FixtureSource::tone(1.0, 48_000, 2, 440.0, 0.5));
+        start_with_source(label.clone(), req2, src2, None).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let p3 = dir.join("replacement.wav");
+        let req3 = CaptureRequest::simple(p3.clone(), 48_000, 2, 16, 0.0, label.clone());
+        let src3 = Box::new(FixtureSource::tone(1.0, 48_000, 2, 880.0, 0.4));
+        let replaced = start_with_source(
+            label.clone(),
+            req3,
+            src3,
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(replaced.running);
+
+        // The first worker must have been stopped and finalized its WAV header!
+        let first_raw = std::fs::read(&p2).unwrap();
+        let first_hdr = parse_wav_header(&first_raw).unwrap();
+        assert!(first_hdr.data_size > 0, "replaced worker must finalize its file");
+
+        let final_report = stop_session(&label).unwrap();
+        assert!(!final_report.running);
+        assert_eq!(final_report.output, p3);
+        assert!(session_status(&label).is_err());
     }
 
     #[test]
@@ -1008,18 +2554,17 @@ mod tests {
     fn desktop_audio_routes_into_a_mixer_and_mixes() {
         let source = FixtureSource::tone(1.0, 48_000, 2, 440.0, 0.5);
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-mixer", "route");
-        let request = CaptureRequest {
-            output: dir.join("capture.wav"),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            sync_offset_ms: 0.0,
-            label: "mixer".to_string(),
-        };
-        let report = capture_to_file(&source, &request, Some(Duration::from_millis(100)), &AtomicBool::new(false)).unwrap();
+        let request = CaptureRequest::simple(dir.join("capture.wav"), 48_000, 2, 16, 0.0, "mixer");
+        let report = capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(100)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let captured = std::fs::read(&report.output).unwrap();
-        // Strip the 44 byte WAV header and decode the 16 bit PCM back to float.
-        let pcm = &captured[44..];
+        let parsed = parse_wav_header(&captured).unwrap();
+        let pcm = &captured[parsed.data_offset..parsed.data_offset + parsed.data_size as usize];
         let mut samples = Vec::with_capacity(pcm.len() / 2);
         for pair in pcm.chunks_exact(2) {
             samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_767.0);
@@ -1034,8 +2579,6 @@ mod tests {
             .unwrap();
         let index = route_into_mixer(&mut mixer, "Desktop", 2).unwrap();
         assert_eq!(index, 0);
-        // An unrouted track contributes nothing to the mix, so the desktop
-        // track needs a send to a bus before its audio can be mixed.
         let mut settings = mixer.track_settings(index).unwrap().clone();
         settings.routes.push(Route::post_fader(bus, 0.0));
         mixer.set_track_settings(index, settings).unwrap();
@@ -1055,5 +2598,25 @@ mod tests {
         let input = json!({ "action": "start", "output": "/tmp/x.wav", "bit_depth": 8 });
         let error = CaptureRequest::from_input(&input, PathBuf::from("/tmp/x.wav")).unwrap_err();
         assert!(error.contains("bit_depth"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_device_enumeration_reports_real_mix_metadata() {
+        let devices = list_devices().expect("WASAPI device enumeration should succeed on Windows");
+        for dev in &devices {
+            assert!(!dev.id.is_empty(), "endpoint id must not be empty");
+            assert!(!dev.name.is_empty(), "endpoint name must not be empty");
+            assert!(
+                dev.sample_rate > 0,
+                "WASAPI endpoint {} reported zero sample_rate",
+                dev.name
+            );
+            assert!(
+                dev.channels > 0,
+                "WASAPI endpoint {} reported zero channels",
+                dev.name
+            );
+        }
     }
 }

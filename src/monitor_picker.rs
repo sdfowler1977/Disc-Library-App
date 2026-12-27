@@ -902,6 +902,30 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
 
 fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
+    let declaration = bind_document(&value)?;
+    if verify_digest {
+        let id = &declaration.id;
+        let declared = value.as_object().and_then(|object| object.get("content_digest"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
+    Ok(declaration)
+}
+
+#[cfg(test)]
+fn bind_source(source: &str) -> Result<Declaration, BindingError> {
+    let value = parse_json(source).map_err(BindingError::Parse)?;
+    bind_document(&value)
+}
+
+fn bind_document(value: &Value) -> Result<Declaration, BindingError> {
     let object = value
         .as_object()
         .ok_or_else(|| BindingError::Parse("the declaration is not an object".to_owned()))?;
@@ -944,9 +968,9 @@ fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaratio
             "{id} and its root disagree on the stable identity"
         )),
     )?;
-    collect_tokens(&value, &id, &mut walk.tokens)?;
+    collect_tokens(value, &id, &mut walk.tokens)?;
     let labels = collect_labels(&mut walk, object)?;
-    check_user_rules(&value, &id)?;
+    check_user_rules(value, &id)?;
     let actions = check_commands(&walk, &id)?;
     let declared_actions = object
         .get("actions")
@@ -973,19 +997,6 @@ fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaratio
                 "{id} carries the version {version:?} in user-facing text"
             )));
         }
-    }
-    if verify_digest {
-        let declared = object
-            .get("content_digest")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-        let computed = content_digest(&value);
-        check(
-            computed == declared,
-            BindingError::Digest(format!(
-                "{id} declares {declared}, the document digests to {computed}"
-            )),
-        )?;
     }
     let nodes = walk
         .nodes
@@ -2854,6 +2865,10 @@ mod tests {
             .insert("title".to_owned(), Value::Text("Capture monitor picker surface".to_owned()));
         let error = validate_source(&canonical(&document)).expect_err("the digest breaks");
         assert!(matches!(error, BindingError::Digest(_)));
+        assert_eq!(bind_source(&canonical(&document)).unwrap().title, "Capture monitor picker surface");
+        document.as_object_mut().unwrap().remove("content_digest");
+        assert!(validate_source(&canonical(&document)).is_err());
+        assert_eq!(bind_source(&canonical(&document)).unwrap().id, WIDGET_ID);
     }
 
     #[test]

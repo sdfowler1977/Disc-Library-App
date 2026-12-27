@@ -267,7 +267,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     } else if msg.id == 0x100 {
                         dirty = true;
                         let shift = get_key_state(16) < 0;
-                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                        let remote = !ctrl && !shift && a.remote_key(msg.wp, msg.lp & (1 << 30) != 0);
+                        if !remote && !a.handle_capture_key(msg.wp, ctrl, shift) {
                             match msg.wp {
                                 27 if a.page == Page::Settings && a.settings_editing.is_some() => {
                                     a.settings_editing = None;
@@ -432,5 +433,6 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();
     }
+    crate::dvd_remote_window::close_active_window();
     Ok(())
 }

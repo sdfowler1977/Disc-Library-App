@@ -103,6 +103,7 @@ const EROLE_CONSOLE: u32 = 0;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 const STGM_READ: u32 = 0;
 const VT_BSTR: u16 = 8;
+const VT_LPWSTR: u16 = 31;
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
@@ -172,8 +173,9 @@ struct PropertyKey {
     pid: u32,
 }
 
+// PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
 const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
-    fmtid: g(0xa45c254edf1c4efd802067d14650a0e2),
+    fmtid: g(0xa45c254edf1c4efd802067d146a850e0),
     pid: 14,
 };
 
@@ -250,6 +252,56 @@ pub fn decode_wasapi_packet_multichannel(
         }
     } else {
         out.resize(out.len() + total_samples, 0i16);
+    }
+}
+
+/// Decode one WASAPI capture packet of `frames` frames across ALL native
+/// device channels into normalized `f32` samples in `[-1.0, 1.0]`, preserving
+/// full 32-bit float / 32-bit PCM / 24-bit PCM / 16-bit PCM precision and
+/// every native channel without folding surround channels to stereo.
+pub fn decode_wasapi_packet_f32(
+    raw: &[u8],
+    channels: usize,
+    bits: u16,
+    is_float: bool,
+    frames: usize,
+    silent: bool,
+    out: &mut Vec<f32>,
+) {
+    let ch = channels.max(1);
+    let total_samples = frames.saturating_mul(ch);
+    if total_samples == 0 {
+        return;
+    }
+    if silent {
+        out.resize(out.len() + total_samples, 0.0f32);
+        return;
+    }
+    out.reserve(total_samples);
+    if is_float && bits == 32 {
+        for chunk in raw.chunks_exact(4).take(total_samples) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+        }
+    } else if bits == 16 {
+        for chunk in raw.chunks_exact(2).take(total_samples) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            out.push(s as f32 / 32768.0);
+        }
+    } else if bits == 24 {
+        for chunk in raw.chunks_exact(3).take(total_samples) {
+            // Sign-extend signed 24-bit little-endian sample into i32.
+            let raw24 = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+            let signed = ((raw24 << 8) as i32) >> 8;
+            out.push((signed as f32 / 8_388_608.0).clamp(-1.0, 1.0));
+        }
+    } else if bits == 32 {
+        for chunk in raw.chunks_exact(4).take(total_samples) {
+            let s32 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push((s32 as f32 / 2_147_483_648.0).clamp(-1.0, 1.0));
+        }
+    } else {
+        out.resize(out.len() + total_samples, 0.0f32);
     }
 }
 
@@ -1339,12 +1391,28 @@ pub struct WasapiLoopback {
     channel_mask: u32,
 }
 
-impl WasapiLoopback {
-    pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
-        // an interface GUID and an out pointer for the new object.
-        let hr = unsafe {
+/// Create an `IMMDeviceEnumerator` COM instance, initializing the current
+/// thread's COM apartment automatically if it has not been initialized yet.
+fn co_create_mmdevice_enumerator() -> Result<Com, i32> {
+    let mut enumerator = Com::default();
+    // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
+    // an interface GUID and an out pointer for the new object.
+    let mut hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+            0,
+            23,
+            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+            &mut enumerator.0 as *mut P as *mut H,
+        )
+    };
+    if hr == CO_E_NOTINITIALIZED {
+        // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) initialize this thread's COM apartment.
+        unsafe {
+            let _ = CoInitializeEx(nil(), 0);
+        }
+        // SAFETY: retry CoCreateInstance with the same validated COM pointers.
+        hr = unsafe {
             CoCreateInstance(
                 &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
                 0,
@@ -1353,9 +1421,16 @@ impl WasapiLoopback {
                 &mut enumerator.0 as *mut P as *mut H,
             )
         };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+    }
+    if hr < 0 || enumerator.0.is_null() {
+        return Err(hr);
+    }
+    Ok(enumerator)
+}
+
+impl WasapiLoopback {
+    pub fn open() -> Option<Self> {
+        let enumerator = co_create_mmdevice_enumerator().ok()?;
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0 {
             return None;
@@ -1365,24 +1440,11 @@ impl WasapiLoopback {
 
     /// Open a loopback capture on the render endpoint with this device id.
     pub fn open_device(id: &str) -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
-        // IMMDeviceEnumerator::GetDevice resolves an endpoint by its id string.
+        let enumerator = co_create_mmdevice_enumerator().ok()?;
+        // IMMDeviceEnumerator::GetDevice is vtable slot 5 (slot 4 is GetDefaultAudioEndpoint).
         let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
         let mut device = Com::default();
-        if vcall!(enumerator, 4, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
+        if vcall!(enumerator, 5, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
             || device.0.is_null()
         {
             return None;
@@ -1451,6 +1513,73 @@ impl WasapiLoopback {
     /// Native device sample rate in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Native device bits per sample.
+    pub fn bits_per_sample(&self) -> u16 {
+        self.bits
+    }
+
+    /// Drain available WASAPI loopback audio preserving ALL native device channels,
+    /// native sample rate, and full 32-bit float dynamic range without folding to
+    /// stereo or resampling to 48 kHz.
+    pub fn read_native_f32(&self) -> Vec<f32> {
+        let mut native_src: Vec<f32> = Vec::new();
+        let ch = usize::from(self.channels.max(1));
+        let bytes_per_sample = usize::from((self.bits / 8).max(1));
+        loop {
+            let mut pkt_len = 0u32;
+            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr: P = nil();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            let mut dev_pos = 0u64;
+            let mut qpc_pos = 0u64;
+            let hr = vcall!(
+                self.capture,
+                3,
+                *mut P => &mut data_ptr,
+                *mut u32 => &mut num_frames,
+                *mut u32 => &mut flags,
+                *mut u64 => &mut dev_pos,
+                *mut u64 => &mut qpc_pos
+            );
+            if hr < 0 {
+                break;
+            }
+            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            let raw_len = (num_frames as usize)
+                .saturating_mul(ch)
+                .saturating_mul(bytes_per_sample);
+            if silent || raw_len == 0 {
+                decode_wasapi_packet_f32(
+                    &[],
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    true,
+                    &mut native_src,
+                );
+            } else {
+                // SAFETY: data_ptr points at num_frames * ch * (bits/8) contiguous bytes owned
+                // by the capture client until ReleaseBuffer below.
+                let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, raw_len) };
+                decode_wasapi_packet_f32(
+                    raw,
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    false,
+                    &mut native_src,
+                );
+            }
+            let _ = vcall!(self.capture, 4, u32 => num_frames);
+        }
+        native_src
     }
 
     fn drain_native_i16(&self) -> Vec<i16> {
@@ -1554,6 +1683,7 @@ impl Drop for WasapiLoopback {
 }
 
 /// One active WASAPI render (output) endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasapiRenderDevice {
     /// The device id string usable with [`WasapiLoopback::open_device`].
     pub id: String,
@@ -1561,6 +1691,14 @@ pub struct WasapiRenderDevice {
     pub name: String,
     /// Whether this is the system default render endpoint.
     pub is_default: bool,
+    /// Native endpoint mix sample rate in Hz.
+    pub sample_rate: u32,
+    /// Native endpoint mix channel count.
+    pub channels: u16,
+    /// Native endpoint mix bit depth per sample.
+    pub bits_per_sample: u16,
+    /// Windows `WAVEFORMATEXTENSIBLE::dwChannelMask` speaker bitmask (0 when unspecified).
+    pub channel_mask: u32,
 }
 
 /// Read a null-terminated UTF-16 string without taking ownership of the buffer.
@@ -1603,30 +1741,40 @@ fn com_device_name(device: &Com, variant: &mut PropVariant) -> String {
     if vcall!(store, 5, *const PropertyKey => &PKEY_DEVICE_FRIENDLY_NAME, *mut PropVariant => variant) < 0 {
         return String::new();
     }
-    if variant.vt == VT_BSTR {
+    if variant.vt == VT_LPWSTR || variant.vt == VT_BSTR {
         wide_view(variant.value as *mut u16)
     } else {
         String::new()
     }
 }
 
-/// List the active WASAPI render endpoints, flagging the system default.
-pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
-    let mut enumerator = Com::default();
-    // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
-    let hr = unsafe {
-        CoCreateInstance(
-            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-            0,
-            23,
-            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-            &mut enumerator.0 as *mut P as *mut H,
-        )
-    };
-    ck(hr, "CoCreateInstance(MMDeviceEnumerator)")?;
-    if enumerator.0.is_null() {
-        return Err("MMDeviceEnumerator unavailable".into());
+/// Read the active mix format `(channels, sample_rate, bits_per_sample, channel_mask)`
+/// from a resolved WASAPI endpoint via `IAudioClient::GetMixFormat`.
+fn com_device_mix_format(device: &Com) -> Option<(u16, u32, u16, u32)> {
+    let mut client = Com::default();
+    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0
+        || client.0.is_null()
+    {
+        return None;
     }
+    let mut fmt_ptr: P = nil();
+    if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE
+    // valid until CoTaskMemFree immediately below.
+    let (channels, sample_rate, bits, _is_float, channel_mask) =
+        unsafe { parse_wasapi_mix_format(fmt_ptr) };
+    // SAFETY: fmt_ptr was allocated by GetMixFormat via CoTaskMemAlloc.
+    unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
+    Some((channels, sample_rate, bits, channel_mask))
+}
+
+/// List the active WASAPI render endpoints, flagging the system default and
+/// reporting each endpoint's native mix format metadata.
+pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
+    let enumerator = co_create_mmdevice_enumerator()
+        .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
     let default_id = {
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0
@@ -1665,12 +1813,19 @@ pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
         // SAFETY: the variant owns any payload GetValue allocated.
         unsafe { PropVariantClear(&mut variant) };
         let name = if friendly.is_empty() { id.clone() } else { friendly };
+        let (channels, sample_rate, bits_per_sample, channel_mask) =
+            com_device_mix_format(&device).unwrap_or((0, 0, 0, 0));
         devices.push(WasapiRenderDevice {
             is_default: !default_id.is_empty() && id == default_id,
             id,
             name,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            channel_mask,
         });
     }
+    devices.sort_by(|a, b| (b.is_default, &a.name, &a.id).cmp(&(a.is_default, &b.name, &b.id)));
     Ok(devices)
 }
 
@@ -1691,20 +1846,7 @@ impl WasapiMicCapture {
     /// `eCommunications` first and falling back to `eConsole`. Returns `None` cleanly if no
     /// capture hardware is attached or permissions are denied.
     pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+        let enumerator = co_create_mmdevice_enumerator().ok()?;
         // EDataFlow::eCapture = 1; try ERole::eCommunications (2) then ERole::eConsole (0).
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0
@@ -1779,6 +1921,73 @@ impl WasapiMicCapture {
     /// Native device sample rate in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Native device bits per sample.
+    pub fn bits_per_sample(&self) -> u16 {
+        self.bits
+    }
+
+    /// Drain available WASAPI loopback audio preserving ALL native device channels,
+    /// native sample rate, and full 32-bit float dynamic range without folding to
+    /// stereo or resampling to 48 kHz.
+    pub fn read_native_f32(&self) -> Vec<f32> {
+        let mut native_src: Vec<f32> = Vec::new();
+        let ch = usize::from(self.channels.max(1));
+        let bytes_per_sample = usize::from((self.bits / 8).max(1));
+        loop {
+            let mut pkt_len = 0u32;
+            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr: P = nil();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            let mut dev_pos = 0u64;
+            let mut qpc_pos = 0u64;
+            let hr = vcall!(
+                self.capture,
+                3,
+                *mut P => &mut data_ptr,
+                *mut u32 => &mut num_frames,
+                *mut u32 => &mut flags,
+                *mut u64 => &mut dev_pos,
+                *mut u64 => &mut qpc_pos
+            );
+            if hr < 0 {
+                break;
+            }
+            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            let raw_len = (num_frames as usize)
+                .saturating_mul(ch)
+                .saturating_mul(bytes_per_sample);
+            if silent || raw_len == 0 {
+                decode_wasapi_packet_f32(
+                    &[],
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    true,
+                    &mut native_src,
+                );
+            } else {
+                // SAFETY: data_ptr points at num_frames * ch * (bits/8) contiguous bytes owned
+                // by the capture client until ReleaseBuffer below.
+                let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, raw_len) };
+                decode_wasapi_packet_f32(
+                    raw,
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    false,
+                    &mut native_src,
+                );
+            }
+            let _ = vcall!(self.capture, 4, u32 => num_frames);
+        }
+        native_src
     }
 
     fn drain_native_i16(&self) -> Vec<i16> {
@@ -2109,6 +2318,18 @@ impl Mp4SinkWriter {
     /// constant frame rate recording an editor-safe one, and an H.264 stream
     /// is held at the High profile so an editor takes it without a transcode.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::ProResProxy
+                | EncodeVideoCodec::ProResLt
+                | EncodeVideoCodec::ProRes422
+                | EncodeVideoCodec::ProRes422Hq
+        ) {
+            return Err(format!(
+                "{} must be encoded through the QuickTime ProRes container writer, not the Media Foundation MP4 sink",
+                settings.codec.label()
+            ));
+        }
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
         set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
@@ -2118,9 +2339,8 @@ impl Mp4SinkWriter {
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
         // The rate control mode the runtime settings chose. The platform's
-        // H.264 encoder carries a constant or a variable mode; a quantizer
-        // or lossless target is carried as the variable mode at the rate the
-        // settings name, which is what the encoder can hold of it.
+        // H.264 encoder carries a constant or a variable mode; CRF, 2-pass VBR,
+        // quantizer, and lossless targets map to the variable rate envelope on MF.
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
@@ -2130,15 +2350,19 @@ impl Mp4SinkWriter {
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;
-        // The keyframe interval the runtime settings chose; zero leaves the
-        // interval to the encoder.
-        if settings.keyframe_interval_frames > 0 {
-            set_u32(&v_out, KEYFRAME, settings.keyframe_interval_frames)?;
+        // The keyframe interval the runtime settings chose; all-intra forces 1.
+        let kf = if settings.codec == EncodeVideoCodec::H264Intra {
+            1
+        } else {
+            settings.keyframe_interval_frames
+        };
+        if kf > 0 {
+            set_u32(&v_out, KEYFRAME, kf)?;
         }
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if settings.codec == EncodeVideoCodec::H264 {
+        if matches!(settings.codec, EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;
@@ -2532,6 +2756,22 @@ mod tests {
         assert_eq!(decoded24.len(), 8);
         for c in 0..8 {
             assert_eq!(decoded24[c], ((c as i16) + 1) * 1024);
+        }
+
+        // Verify native f32 decoding preserves 8ch float and 24-bit precision without stereo folding.
+        let mut f32_out = Vec::new();
+        decode_wasapi_packet_f32(&raw_f32, 8, 32, true, 2, false, &mut f32_out);
+        assert_eq!(f32_out.len(), 16);
+        for c in 0..8 {
+            let expected = ((c as f32) + 1.0) * 0.1;
+            assert!((f32_out[c] - expected).abs() < 1e-6, "f32 ch {c} mismatch");
+        }
+        let mut f32_24 = Vec::new();
+        decode_wasapi_packet_f32(&raw_24, 8, 24, false, 1, false, &mut f32_24);
+        assert_eq!(f32_24.len(), 8);
+        for c in 0..8 {
+            let expected = (((c as i32) + 1) * 1024 * 256) as f32 / 8_388_608.0;
+            assert!((f32_24[c] - expected).abs() < 1e-5, "24-bit f32 ch {c} mismatch");
         }
     }
 }

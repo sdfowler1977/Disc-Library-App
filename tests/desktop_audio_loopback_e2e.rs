@@ -1,0 +1,522 @@
+//! End-to-end verification of OBS-style desktop audio loopback across core,
+//! streaming WAV/RF64 output, R16 resource modes (including uncapped YOLO),
+//! session lifecycle, Windows device metadata, CLI, served MCP/JSON-RPC,
+//! settings registry, and the operations widget contract.
+
+use disc_library::desktop_audio_loopback::{
+    capture_to_file, clear_studio_source, parse_wav_header, resolve_queue_limit_samples,
+    session_status, start_with_source, stop_session, CaptureRequest, FixtureSource,
+    StreamingWavWriter, WavFormatMode,
+};
+use disc_library::memory_budget::ResourceMode;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("desktop-audio-loopback-e2e-scratch")
+            .join(format!("{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create scratch dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        let d = self.0.join("data");
+        fs::create_dir_all(&d).expect("create data dir");
+        d
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_disc-library")
+}
+
+struct LiveServer {
+    child: Child,
+    port: u16,
+    token: String,
+    _scratch: Scratch,
+}
+
+impl LiveServer {
+    fn start(label: &str) -> Self {
+        let scratch = Scratch::new(label);
+        let data = scratch.data_dir();
+        let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+        fs::write(data.join("settings"), settings).expect("seed settings");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut child = Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disc-library --serve");
+
+        let mut stdout = BufReader::new(child.stdout.take().expect("server stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("server address line");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("disc-library --serve failed to listen: {address:?} {err}");
+        }
+        let token = fs::read_to_string(data.join("server.key"))
+            .expect("read server.key")
+            .trim()
+            .to_string();
+        Self {
+            child,
+            port,
+            token,
+            _scratch: scratch,
+        }
+    }
+
+    fn post_rpc(&self, body: &Value) -> (u16, Value) {
+        let payload = serde_json::to_vec(body).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.token,
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(&payload).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut body_bytes = Vec::new();
+        reader.read_to_end(&mut body_bytes).unwrap();
+        let parsed = if body_bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body_bytes).unwrap_or_else(|e| {
+                panic!(
+                    "non-JSON response ({code}): {e}: {}",
+                    String::from_utf8_lossy(&body_bytes)
+                )
+            })
+        };
+        (code, parsed)
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn operations_widget_preserves_both_dvd_remote_and_desktop_audio_loopback_with_valid_digest() {
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let controls = doc["controls"].as_object().unwrap();
+
+    // Both origin/master's dvd_remote and this lane's desktop_audio_loopback must be preserved.
+    assert!(
+        controls.contains_key("dvd_remote"),
+        "origin/master dvd_remote control must be preserved"
+    );
+    let loopback = controls
+        .get("desktop_audio_loopback")
+        .expect("desktop_audio_loopback control must be present");
+    let actions: Vec<&str> = loopback["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in ["list", "select", "start", "stop", "status"] {
+        assert!(actions.contains(&expected), "missing action {expected}");
+    }
+    let fields: Vec<&str> = loopback["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        "device:text",
+        "native_format:bool",
+        "queue_limit_ms:uint",
+        "chunk_frames:uint",
+        "write_buffer_bytes:uint",
+        "poll_interval_ms:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "wav_format:choice:auto|wav|rf64",
+    ] {
+        assert!(fields.contains(&expected), "missing field {expected}");
+    }
+
+    let declared = doc["content_digest"].as_str().unwrap();
+    let mut body = doc.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 digest mismatch");
+}
+
+#[test]
+fn streaming_capture_rf64_resource_modes_and_native_multichannel_e2e() {
+    let scratch = Scratch::new("streaming-rf64-native");
+
+    // 1. Native 96 kHz 8-channel (7.1) 32-bit float capture streamed to RF64.
+    let rf64_path = scratch.path().join("native_7_1_96k.rf64.wav");
+    let source = FixtureSource::multichannel_tones(0.5, 96_000, 8, 180.0, 0.7)
+        .with_chunk_frames(1_200);
+    let mut req = CaptureRequest::simple(rf64_path.clone(), 0, 0, 32, 0.0, "e2e-7-1");
+    req.native_format = true;
+    req.wav_format = WavFormatMode::Rf64;
+    req.resource_mode = Some(ResourceMode::Yolo);
+    req.chunk_frames = Some(1_024);
+    req.write_buffer_bytes = Some(32_768);
+    let report = capture_to_file(
+        &source,
+        &req,
+        Some(Duration::from_millis(125)),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.sample_rate, 96_000);
+    assert_eq!(report.channels, 8);
+    assert_eq!(report.native_sample_rate, 96_000);
+    assert_eq!(report.native_channels, 8);
+    assert_eq!(report.frames, 12_000);
+    assert_eq!(report.wav_format, "rf64");
+    assert_eq!(report.resource_mode, "yolo");
+    assert_eq!(report.queue_limit_samples, None, "YOLO must keep queue uncapped");
+
+    let raw = fs::read(&rf64_path).unwrap();
+    let hdr = parse_wav_header(&raw).unwrap();
+    assert!(hdr.is_rf64);
+    assert_eq!(hdr.sample_rate, 96_000);
+    assert_eq!(hdr.channels, 8);
+    assert_eq!(hdr.bit_depth, 32);
+    assert_eq!(hdr.data_size, 12_000 * 8 * 4);
+    assert_eq!(hdr.sample_count, Some(12_000));
+
+    // 2. Auto RF64 in-place promotion above size threshold (simulates >4 GiB without writing 4 GiB).
+    let auto_rf64 = scratch.path().join("auto_promoted.wav");
+    let mut writer = StreamingWavWriter::create_with_threshold(
+        &auto_rf64,
+        48_000,
+        2,
+        16,
+        WavFormatMode::Auto,
+        8_192,
+        128,
+    )
+    .unwrap();
+    writer.write_samples(&vec![0.1f32; 500 * 2]).unwrap();
+    let (_, fmt) = writer.finalize().unwrap();
+    assert_eq!(fmt, "rf64");
+    let promoted = parse_wav_header(&fs::read(&auto_rf64).unwrap()).unwrap();
+    assert!(promoted.is_rf64);
+    assert_eq!(promoted.data_size, 500 * 2 * 2);
+
+    // 3. Resource-mode queue budgets scale Standard < Performance and leave YOLO uncapped.
+    let (_, std_lim) = resolve_queue_limit_samples(48_000, 6, None, Some(ResourceMode::Standard));
+    let (_, perf_lim) =
+        resolve_queue_limit_samples(48_000, 6, None, Some(ResourceMode::Performance));
+    let (_, yolo_lim) = resolve_queue_limit_samples(48_000, 6, None, Some(ResourceMode::Yolo));
+    assert!(std_lim.is_some());
+    assert!(perf_lim.unwrap() >= std_lim.unwrap());
+    assert_eq!(yolo_lim, None);
+}
+
+#[test]
+fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() {
+    let scratch = Scratch::new("session-lifecycle");
+    let label = format!("e2e-session-{}", std::process::id());
+
+    // Start timed session and confirm status flips to running=false with final report.
+    let out1 = scratch.path().join("timed.wav");
+    let req1 = CaptureRequest::simple(out1.clone(), 48_000, 2, 16, 0.0, label.clone());
+    start_with_source(
+        label.clone(),
+        req1,
+        Box::new(FixtureSource::tone(0.5, 48_000, 2, 440.0, 0.5)),
+        Some(Duration::from_millis(80)),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = session_status(&label).unwrap();
+        if st["running"] == json!(false) {
+            assert_eq!(st["report"]["running"], json!(false));
+            assert_eq!(st["report"]["frames"], json!(3_840));
+            let frozen_elapsed = st["elapsed_ms"].as_u64().unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            let st2 = session_status(&label).unwrap();
+            assert_eq!(
+                st2["elapsed_ms"].as_u64().unwrap(),
+                frozen_elapsed,
+                "elapsed_ms must stay frozen after timed session completes"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed session stayed running: {st}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Start active session, then start a second with the SAME label -> first worker is stopped & finalized.
+    let out2 = scratch.path().join("first_active.wav");
+    let req2 = CaptureRequest::simple(out2.clone(), 48_000, 2, 16, 0.0, label.clone());
+    start_with_source(
+        label.clone(),
+        req2,
+        Box::new(FixtureSource::tone(0.5, 48_000, 2, 440.0, 0.4)),
+        None,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let out3 = scratch.path().join("second_replacement.wav");
+    let req3 = CaptureRequest::simple(out3.clone(), 48_000, 2, 16, 0.0, label.clone());
+    start_with_source(
+        label.clone(),
+        req3,
+        Box::new(FixtureSource::tone(0.5, 48_000, 2, 880.0, 0.6)),
+        None,
+    )
+    .unwrap();
+
+    let hdr2 = parse_wav_header(&fs::read(&out2).unwrap()).unwrap();
+    assert!(hdr2.data_size > 0, "first session must finalize before replacement");
+
+    std::thread::sleep(Duration::from_millis(30));
+    let report3 = stop_session(&label).unwrap();
+    assert!(!report3.running);
+    assert!(report3.frames > 0);
+    assert!(session_status(&label).is_err());
+}
+
+#[test]
+fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2e() {
+    let scratch = Scratch::new("cli-mcp-e2e");
+    let data = scratch.data_dir();
+
+    // 1. CLI: status, select, and list (on Windows verifies non-zero device metadata).
+    let status_out = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--desktop-audio-loopback", "status"])
+        .output()
+        .expect("run CLI status");
+    assert!(
+        status_out.status.success(),
+        "CLI status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert!(status_json["sessions"].is_array());
+    assert!(status_json["studio_selection"].is_object());
+
+    let select_out = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--desktop-audio-loopback",
+            "select",
+            r#"{"device":"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}","device_name":"Studio Monitors","kind":"monitor","sync_offset_ms":15.0,"resource_mode":"yolo"}"#,
+        ])
+        .output()
+        .expect("run CLI select");
+    assert!(
+        select_out.status.success(),
+        "CLI select failed: {}",
+        String::from_utf8_lossy(&select_out.stderr)
+    );
+    let select_json: Value = serde_json::from_slice(&select_out.stdout).unwrap();
+    assert_eq!(select_json["selected"], json!(true));
+    assert_eq!(
+        select_json["studio_selection"]["resource_mode"],
+        json!("yolo")
+    );
+
+    // Confirm select persisted audio.desktop_device_1 into studio settings.
+    let saved_settings: Value =
+        serde_json::from_str(&fs::read_to_string(data.join("studio.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved_settings["overrides"]["audio.desktop_device_1"],
+        json!("{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}")
+    );
+
+    #[cfg(windows)]
+    {
+        let list_out = Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--desktop-audio-loopback", "list"])
+            .output()
+            .expect("run CLI list");
+        assert!(
+            list_out.status.success(),
+            "CLI list failed on Windows: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        let devices = list_json["devices"].as_array().unwrap();
+        for dev in devices {
+            assert!(
+                dev["sample_rate"].as_u64().unwrap_or(0) > 0,
+                "Windows device missing sample_rate: {dev}"
+            );
+            assert!(
+                dev["channels"].as_u64().unwrap_or(0) > 0,
+                "Windows device missing channels: {dev}"
+            );
+        }
+    }
+
+    // 2. Scoped failure isolation: invalid bit_depth is refused without breaking subsequent status.
+    let bad_out = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--desktop-audio-loopback",
+            "start",
+            r#"{"bit_depth":8,"output":"bad.wav"}"#,
+        ])
+        .output()
+        .expect("run CLI invalid bit_depth");
+    assert!(!bad_out.status.success(), "bit_depth=8 must be refused");
+
+    // 3. Served MCP/JSON-RPC: tools/list + desktop_audio_loopback + source_switch for audio_output/app_audio.
+    let server = LiveServer::start("mcp-desktop-audio");
+    let (code, _) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-test", "version": "1.0" }
+        }
+    }));
+    assert_eq!(code, 200);
+    let _ = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+
+    let (code, tools_resp) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list"
+    }));
+    assert_eq!(code, 200);
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    let loopback_tool = tools
+        .iter()
+        .find(|t| t["name"] == "desktop_audio_loopback")
+        .expect("desktop_audio_loopback registered in MCP tools/list");
+    let props = loopback_tool["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for expected in ["action", "device", "native_format", "queue_limit_ms", "resource_mode", "wav_format"] {
+        assert!(props.contains_key(expected), "MCP schema missing {expected}");
+    }
+
+    let (code, call_select) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": {
+                "action": "select",
+                "device": "Default",
+                "resource_mode": "performance"
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{call_select}");
+    assert_ne!(call_select["result"]["isError"], json!(true), "{call_select}");
+
+    // source_switch accepts Windows WASAPI-style GUIDs and PipeWire-style names for audio_output & app_audio.
+    let (code, sw_resp) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "source_switch",
+            "arguments": {
+                "kind": "audio_output",
+                "id": "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+                "layer": "DesktopLoopback"
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{sw_resp}");
+    assert_ne!(sw_resp["result"]["isError"], json!(true), "{sw_resp}");
+
+    let (code, app_resp) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "source_switch",
+            "arguments": {
+                "kind": "app_audio",
+                "id": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+                "layer": "GameAudio"
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{app_resp}");
+    assert_ne!(app_resp["result"]["isError"], json!(true), "{app_resp}");
+
+    clear_studio_source();
+}

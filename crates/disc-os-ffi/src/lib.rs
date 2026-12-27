@@ -18,8 +18,10 @@ pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 
+#[cfg(target_os = "linux")]
 pub mod audio_desktop;
 pub mod audio_linux;
+pub mod audio_out;
 pub mod h264_annexb;
 pub mod vcam_com;
 pub mod vcam_win;

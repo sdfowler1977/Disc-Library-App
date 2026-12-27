@@ -7,6 +7,7 @@
 //! per-application output (a `Stream/Output/Audio` owned by a client that
 //! reports a pid). Each chosen node is tapped with a capture stream that mixes
 //! into one timeline the caller drains.
+#![cfg(target_os = "linux")]
 #![allow(improper_ctypes_definitions)]
 
 use std::ffi::CString;
@@ -63,12 +64,9 @@ const PW_ID_CORE: u32 = 0;
 const STREAMING: c_int = 3;
 const NEGOTIATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The negotiated capture format. The server picks from the offered PCM
-/// formats; the product converts to whatever the operator asked for afterwards.
+/// The default capture format when a PipeWire node does not publish one.
 pub const CAPTURE_RATE: u32 = 48_000;
 pub const CAPTURE_CHANNELS: u16 = 2;
-/// The same channel count as a plain `u32` so a match pattern can name it.
-const CAPTURE_CHANNEL_COUNT: u32 = CAPTURE_CHANNELS as u32;
 
 /// Which kind of desktop audio a node carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +303,7 @@ struct SpaChunk {
     flags: i32,
 }
 
+#[cfg(target_os = "linux")]
 #[link(name = "dl")]
 extern "C" {
     fn dlopen(path: *const c_char, flags: c_int) -> Ptr;
@@ -312,6 +311,7 @@ extern "C" {
     fn dlclose(handle: Ptr) -> c_int;
 }
 
+#[cfg(target_os = "linux")]
 extern "C" {
     fn mmap(addr: Ptr, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> Ptr;
     fn munmap(addr: Ptr, len: usize) -> c_int;
@@ -1088,6 +1088,8 @@ struct NodeInfo {
     client_id: u32,
     name: String,
     desc: String,
+    sample_rate: u32,
+    channels: u16,
 }
 
 struct Registry {
@@ -1185,11 +1187,28 @@ unsafe extern "C" fn on_node_info(data: *mut c_void, info: *const PwNodeInfo) {
     let client_id = dict_get_u32(props, "client.id").unwrap_or(0);
     let name = dict_get(props, "node.name").unwrap_or_default();
     let desc = dict_get(props, "node.description").unwrap_or_default();
+    let sample_rate = dict_get_u32(props, "audio.rate")
+        .or_else(|| {
+            dict_get(props, "node.rate").and_then(|rate| {
+                rate.split('/')
+                    .nth(1)
+                    .or_else(|| rate.split('/').next())
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            })
+        })
+        .filter(|&r| r > 0)
+        .unwrap_or(CAPTURE_RATE);
+    let channels = dict_get_u32(props, "audio.channels")
+        .filter(|&c| c > 0 && c <= u16::MAX as u32)
+        .map(|c| c as u16)
+        .unwrap_or(CAPTURE_CHANNELS);
     state.node_infos.push(NodeInfo {
         id: info.id,
         client_id,
         name,
         desc,
+        sample_rate,
+        channels,
     });
 }
 
@@ -1383,8 +1402,8 @@ pub fn enumerate() -> Result<Vec<AudioDeviceInfo>, String> {
             kind,
             application,
             process_id,
-            sample_rate: CAPTURE_RATE,
-            channels: CAPTURE_CHANNELS,
+            sample_rate: node.sample_rate.max(1),
+            channels: node.channels.max(1),
             is_default,
         });
     }
@@ -1415,6 +1434,8 @@ struct Input {
 struct Mix {
     samples: VecDeque<f32>,
     inputs: Vec<Input>,
+    sample_rate: u32,
+    channels: u16,
     limit: Option<usize>,
     captured: u64,
     failure: Option<&'static str>,
@@ -1423,11 +1444,13 @@ struct Mix {
 }
 
 impl Mix {
-    fn new(count: usize, limit: Option<usize>) -> Result<Self, String> {
+    fn new(count: usize, sample_rate: u32, channels: u16, limit: Option<usize>) -> Result<Self, String> {
         if count == 0 {
             return Err("desktop audio needs at least one source".into());
         }
-        if limit.is_some_and(|size| size < CAPTURE_CHANNELS as usize) {
+        let channels = channels.max(1);
+        let sample_rate = sample_rate.max(1);
+        if limit.is_some_and(|size| size < channels as usize) {
             return Err("the desktop audio queue budget cannot hold one frame".into());
         }
         let mut inputs = Vec::new();
@@ -1438,6 +1461,8 @@ impl Mix {
         Ok(Self {
             samples: VecDeque::new(),
             inputs,
+            sample_rate,
+            channels,
             limit,
             captured: 0,
             failure: None,
@@ -1477,7 +1502,7 @@ impl Mix {
             self.samples.resize(end, 0.0);
             self.captured = self
                 .captured
-                .saturating_add(((end - len) / CAPTURE_CHANNELS as usize) as u64);
+                .saturating_add(((end - len) / self.channels as usize) as u64);
         }
         Ok(())
     }
@@ -1504,7 +1529,7 @@ impl Mix {
             SPA_AUDIO_FORMAT_S32_LE | SPA_AUDIO_FORMAT_F32_LE => 4,
             _ => return Err("unsupported PipeWire PCM format"),
         };
-        if raw.len() % (width * CAPTURE_CHANNELS as usize) != 0 {
+        if raw.len() % (width * self.channels as usize) != 0 {
             return Err("incomplete frame in the PipeWire buffer");
         }
         let start = input.cursor;
@@ -1597,17 +1622,19 @@ unsafe extern "C" fn on_stream_param_changed(data: Ptr, id: u32, param: *const u
         mix.inputs[tap.index].format = None;
         return;
     }
+    let expected_rate = mix.sample_rate;
+    let expected_channels = mix.channels as u32;
     match pod_bytes(param).and_then(parse_audio_format_pod) {
         Some((
             fmt @ (SPA_AUDIO_FORMAT_F32_LE
             | SPA_AUDIO_FORMAT_S32_LE
             | SPA_AUDIO_FORMAT_S16_LE),
-            CAPTURE_RATE,
-            CAPTURE_CHANNEL_COUNT,
-        )) => {
+            rate,
+            channels,
+        )) if rate == expected_rate && channels == expected_channels => {
             mix.inputs[tap.index].format = Some(fmt);
         }
-        _ => mix.failure = Some("PipeWire did not negotiate 48 kHz stereo PCM"),
+        _ => mix.failure = Some("PipeWire did not negotiate the requested PCM format"),
     }
 }
 
@@ -1722,10 +1749,22 @@ pub struct DesktopCapture {
 unsafe impl Send for DesktopCapture {}
 
 impl DesktopCapture {
-    /// Taps every named node exactly once. `sample_limit` is the aggregate
-    /// queue budget in interleaved samples; `None` is uncapped but every
-    /// allocation remains fallible.
+    /// Taps every named node exactly once using the node's native format when
+    /// available (falling back to 48 kHz stereo). `sample_limit` is the
+    /// aggregate queue budget in interleaved samples; `None` is uncapped.
     pub fn open(node_ids: &[u32], sample_limit: Option<usize>) -> Result<Self, String> {
+        Self::open_with_format(node_ids, None, None, sample_limit)
+    }
+
+    /// Taps every named node exactly once at an explicit or native sample rate
+    /// and channel count. `sample_limit` of `None` keeps the queue uncapped
+    /// (YOLO mode) while every allocation remains fallible.
+    pub fn open_with_format(
+        node_ids: &[u32],
+        requested_rate: Option<u32>,
+        requested_channels: Option<u16>,
+        sample_limit: Option<usize>,
+    ) -> Result<Self, String> {
         if node_ids.is_empty() {
             return Err("desktop audio capture needs at least one source".into());
         }
@@ -1738,27 +1777,44 @@ impl DesktopCapture {
         ids.extend_from_slice(node_ids);
         ids.sort_unstable();
         ids.dedup();
-        let mix = Arc::new(Mutex::new(Mix::new(ids.len(), sample_limit)?));
-        let watch = Watch {
-            nodes: ids.clone(),
-            mix: mix.clone(),
-        };
-        let (conn, state) = scan_registry(Some(watch))?;
+        let (conn, state) = scan_registry(None)?;
         for &id in &ids {
-            if !state
-                .node_globals
-                .iter()
-                .any(|(node, _)| *node == id)
-            {
+            if !state.node_globals.iter().any(|(node, _)| *node == id) {
                 return Err(format!("PipeWire audio node {id} is unavailable"));
             }
         }
+        let native_rate = ids
+            .iter()
+            .filter_map(|id| state.node_infos.iter().find(|n| n.id == *id))
+            .map(|n| n.sample_rate)
+            .filter(|&r| r > 0)
+            .max()
+            .unwrap_or(CAPTURE_RATE);
+        let native_channels = ids
+            .iter()
+            .filter_map(|id| state.node_infos.iter().find(|n| n.id == *id))
+            .map(|n| n.channels)
+            .filter(|&c| c > 0)
+            .max()
+            .unwrap_or(CAPTURE_CHANNELS);
+        let sample_rate = requested_rate.filter(|&r| r > 0).unwrap_or(native_rate);
+        let channels = requested_channels.filter(|&c| c > 0).unwrap_or(native_channels);
+        let mix = Arc::new(Mutex::new(Mix::new(
+            ids.len(),
+            sample_rate,
+            channels,
+            sample_limit,
+        )?));
+        conn.scan.lock().unwrap_or_else(|e| e.into_inner()).watch = Some(Watch {
+            nodes: ids.clone(),
+            mix: mix.clone(),
+        });
         let mut capture = Self {
             conn,
             taps: Vec::new(),
             mix,
-            sample_rate: CAPTURE_RATE,
-            channels: CAPTURE_CHANNELS,
+            sample_rate,
+            channels,
         };
         capture
             .taps
@@ -1847,7 +1903,7 @@ impl DesktopCapture {
             SPA_AUDIO_FORMAT_S32_LE,
             SPA_AUDIO_FORMAT_S16_LE,
         ]
-        .map(|format| build_audio_enum_format_pod(format, CAPTURE_RATE, CAPTURE_CHANNELS.into()));
+        .map(|format| build_audio_enum_format_pod(format, self.sample_rate, self.channels.into()));
         let params: Vec<*const u8> = pods.iter().map(|pod| pod.as_ptr()).collect();
         // SAFETY: the event table, hook, tap and stream outlive registration.
         // The server copies the parameter pods during this call.
