@@ -52,15 +52,7 @@ impl Drop for Tasks {
     fn drop(&mut self) {
         for c in &mut self.0 {
             if c.try_wait().ok().flatten().is_none() {
-                #[cfg(unix)]
                 disc_os_ffi::fs::kill_process_group(c.id());
-                #[cfg(windows)]
-                if let Some(root) = std::env::var_os("SystemRoot") {
-                    let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
-                        .creation_flags(0x08000000)
-                        .args(["/PID", &c.id().to_string(), "/T", "/F"])
-                        .output();
-                }
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -556,6 +548,7 @@ impl Job {
                     "DVD read stalled for {stalled_secs}s at {pct:.1}% with no data (disc may be scratched or drive stopped responding). Clean the disc and retry."
                 );
                 let _ = save(&job.join("read-failure.txt"), &msg);
+                disc_os_ffi::fs::kill_process_group(tasks.0[0].id());
                 let _ = tasks.0[0].kill();
                 let _ = tasks.0[0].wait();
                 return Err(msg);

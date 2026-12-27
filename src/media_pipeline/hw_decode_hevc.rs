@@ -1008,6 +1008,8 @@ mod tests {
             sps_max_dec_pic_buffering_minus1: 4,
             width: 1920,
             height: 1088,
+            bit_depth: 10,
+            color: (None, None, None, None),
             crop_left: 0,
             crop_right: 0,
             crop_top: 0,

@@ -1272,6 +1272,8 @@ impl ResidencyLedger {
 
 #[derive(Clone, Debug)]
 struct Entry {
+    // Live operation buffers cannot be freed by dropping a cache entry.
+    pinned: bool,
     name: String,
     system_bytes: u64,
     accelerator_bytes: u64,
@@ -1396,6 +1398,7 @@ impl ResidencyLedger {
         if self.fits(system_bytes, accelerator_bytes) {
             self.order += 1;
             self.entries.push(Entry {
+                pinned: false,
                 name: name.to_owned(),
                 system_bytes,
                 accelerator_bytes,
@@ -1436,6 +1439,7 @@ impl ResidencyLedger {
         self.tick += 1;
         let snapshot = self.entries.clone();
         let existing_order = self.entries[pos].order;
+        let existing_pinned = self.entries[pos].pinned;
         self.entries.remove(pos);
         let mut evicted = Vec::new();
         while !self.fits(system_bytes, accelerator_bytes) {
@@ -1446,6 +1450,7 @@ impl ResidencyLedger {
         }
         if self.fits(system_bytes, accelerator_bytes) {
             self.entries.push(Entry {
+                pinned: existing_pinned,
                 name: name.to_owned(),
                 system_bytes,
                 accelerator_bytes,
@@ -1467,6 +1472,14 @@ impl ResidencyLedger {
                 resident,
                 evicted,
             })
+        }
+    }
+
+    /// Keep the allocation charged for its owner's lifetime, including when
+    /// another request loads a module or lowers the ceiling.
+    pub fn pin(&mut self, name: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.name == name) {
+            entry.pinned = true;
         }
     }
 
@@ -1676,17 +1689,9 @@ impl ResidencyLedger {
     }
 
     fn evict_lru(&mut self) -> Option<String> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let mut oldest = 0;
-        for i in 1..self.entries.len() {
-            if (self.entries[i].last_used, self.entries[i].order)
-                < (self.entries[oldest].last_used, self.entries[oldest].order)
-            {
-                oldest = i;
-            }
-        }
+        let oldest = self.entries.iter().enumerate()
+            .filter(|(_, entry)| !entry.pinned)
+            .min_by_key(|(_, entry)| (entry.last_used, entry.order))?.0;
         Some(self.entries.remove(oldest).name)
     }
 

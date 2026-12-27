@@ -1,3 +1,20 @@
+/// Return the activated control, or move the focus ring without activating it.
+fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
+    match key {
+        9 => {
+            let len = app.hits.len().max(1);
+            app.focus = if shift {
+                app.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+            } else {
+                app.focus.wrapping_add(1) % len
+            };
+            None
+        }
+        13 | 32 if app.focus < app.hits.len() => Some(app.focus),
+        _ => None,
+    }
+}
+
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
@@ -146,6 +163,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     }
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    {
+        let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = crate::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -159,7 +183,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_preedit = String::new();
     loop {
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
         while peek_message(&mut msg) {
             let mut hit = None;
             let ctrl = get_key_state(17) < 0;
@@ -281,7 +311,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     } else if msg.id == 0x100 {
                         dirty = true;
                         let shift = get_key_state(16) < 0;
-                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                        let remote = !ctrl && !shift && a.remote_key(msg.wp, msg.lp & (1 << 30) != 0);
+                        if !remote
+                            && !a.handle_capture_key(msg.wp, ctrl, shift)
+                            && !(!ctrl && a.handle_text_cursor_key(msg.wp))
+                        {
                             match msg.wp {
                                 27 if a.page == Page::Settings && a.settings_editing.is_some() => {
                                     a.settings_editing = None;
@@ -298,16 +332,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                     if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                                 }
-                                9 => {
-                                    let len = a.hits.len().max(1);
-                                    a.focus = if shift {
-                                        a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                    } else {
-                                        a.focus.wrapping_add(1) % len
-                                    }
-                                }
-                                13 | 32 if a.focus < a.hits.len() => {
-                                    hit = Some(a.focus);
+                                9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
+                                    hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
                                 65 if ctrl => a.all = true,
                                 86 if ctrl => a.input(&clip(win, None)),
@@ -320,6 +346,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             }
                         }
                     }
+                }
+                #[cfg(target_os="linux")]
+                0x8001 => {
+                    a.handle_wayland_text_commit_msg(win, &msg);
+                    dirty = true;
+                }
+                #[cfg(target_os = "linux")]
+                0x8002 => {
+                    a.status = "The compositor revoked a background shortcut.".into();
+                    dirty = true;
                 }
                 0x102 if !ctrl => {
                     if let Some(ch) = char::from_u32(msg.wp as u32) {
@@ -355,6 +391,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                     dirty = true
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if sync_wayland_text_input(win, &a) {
+                dirty = true;
             }
         }
         if disc_os_ffi::fs::shutdown_requested() {
@@ -421,7 +461,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             initial_scan=false;
         }
         dirty |= a.poll();
-        if a.page == Page::Operations && a.operation.running { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
+        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if wayland::preedit(win) != last_preedit {
+            dirty = true;
+        }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
@@ -431,6 +479,17 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
+                #[cfg(target_os = "linux")]
+                {
+                    let preview = wayland::preedit(win);
+                    let preedit_px = if !preview.is_empty() {
+                        a.draw_preedit(&mut c, &preview)
+                    } else {
+                        None
+                    };
+                    last_preedit = preview;
+                    wayland::set_cursor_rectangle(win, preedit_px.or_else(|| a.text_caret_px()));
+                }
                 c.show(win)
             }
             dirty = false;
@@ -442,9 +501,19 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    crate::broadcast_capture::stop_all_schedule_runners();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();
     }
+    crate::dvd_remote_window::close_active_window();
     Ok(())
 }
+#[cfg(target_os = "linux")]
+fn sync_wayland_text_input(win: H, app: &App) -> bool {
+    let focused_field = app.focused_text_field();
+    let surrounding = app.focused_surrounding_text();
+    wayland::editing(win, focused_field.as_deref(), surrounding)
+}
+
+include!("text_cursor.rs");

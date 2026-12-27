@@ -114,11 +114,11 @@ fn frame_candidates(
         }
         for profile in router.devices() {
             let matches = if backend == "npu" {
-                profile.engine == Engine::HexagonNpu
+                profile.engine == Engine::Npu
             } else {
                 matches!(
                     profile.engine,
-                    Engine::Graphics | Engine::DirectMl | Engine::Vulkan
+                    Engine::Graphics | Engine::Gpu | Engine::Vulkan
                 )
             };
             if !matches {
@@ -419,7 +419,7 @@ fn selection(
     let npu = compute.is_some_and(|c| c.npu.is_ok());
     let npu_contended = compute
         .and_then(|c| c.npu.as_ref().err())
-        .filter(|e| disc_os_ffi::compute::is_htp_contention_error(e));
+        .filter(|e| disc_os_ffi::compute::is_npu_contention_error(e));
     let gpu = compute.is_some_and(|c| c.gpu.is_ok());
     let dsp = signal.is_some_and(|s| s.unsigned.is_ok());
     let unavailable = |name: &str, result: Option<&Result<String, String>>| match result {
@@ -492,7 +492,7 @@ pub fn devices() -> Vec<Value> {
 }
 
 /// Non-blocking cached accelerator inventory for UI paint and click paths.
-/// Never initiates a hardware probe or blocks on `Local\DiscLibraryHexagonHtpMutex`
+/// Never initiates a hardware probe or blocks on `Local\DiscLibraryNpuMutex`
 /// while an active background render holds the NPU session.
 pub fn cached_devices() -> Vec<Value> {
     let c = cached_compute_report();
@@ -527,7 +527,7 @@ fn inventory(
                 .npu
                 .as_ref()
                 .err()
-                .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e));
+                .is_some_and(|e| disc_os_ffi::compute::is_npu_contention_error(e));
         let mut entry = json!({
             "id": format!("{}:{}", device.backend, device.id),
             "name": device.name,
@@ -758,7 +758,7 @@ fn report(
         r.npu
             .as_ref()
             .err()
-            .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e))
+            .is_some_and(|e| disc_os_ffi::compute::is_npu_contention_error(e))
     });
     let (selected, reason) = if let Some(error) = invalid_pin {
         ("cpu", error)
@@ -1057,7 +1057,7 @@ fn process_frame(
         output.extend(result);
         receipts.push(receipt);
     }
-    // Release `Local\DiscLibraryHexagonHtpMutex` immediately after NPU tile
+    // Release `Local\DiscLibraryNpuMutex` immediately after NPU tile
     // execution before running any CPU comparison, full-frame reference, or I/O.
     if let Some(scope) = npu_scope.take() {
         scope.close()?;
@@ -1348,10 +1348,10 @@ fn process_plane_scoped(
     if let Some(report) = c {
         for device in &report.devices {
             let (engine, verified) = match device.backend.as_str() {
-                "npu" => (Engine::HexagonNpu, report.npu.is_ok()),
+                "npu" => (Engine::Npu, report.npu.is_ok()),
                 "gpu" => (
                     if cfg!(windows) {
-                        Engine::DirectMl
+                        Engine::Gpu
                     } else {
                         Engine::Graphics
                     },
@@ -1436,9 +1436,9 @@ fn process_plane_scoped(
         QuantizationDescriptor::float16(),
     );
     let requested_engine = match backend_name(&o.accelerator) {
-        "npu" => Some(Engine::HexagonNpu),
+        "npu" => Some(Engine::Npu),
         "gpu" => Some(if cfg!(windows) {
-            Engine::DirectMl
+            Engine::Gpu
         } else {
             Engine::Graphics
         }),
@@ -1554,7 +1554,7 @@ fn process_plane_scoped(
                         || r.npu
                             .as_ref()
                             .err()
-                            .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e))
+                            .is_some_and(|e| disc_os_ffi::compute::is_npu_contention_error(e))
                 }))
         {
             fallback_reason.get_or_insert(reason);
@@ -1807,7 +1807,7 @@ fn process_plane_scoped(
             } else {
                 json!(["bicubic"])
             };
-            device_operators.push(json!({"tile":actual_count,"backend":backend,"device_id":if backend == "dsp" { Some("dsp".to_owned()) } else { adapter.and_then(|d| compute_device_id(&d.backend, &d.id)) },"device":if backend == "dsp" { Some("Signal processor") } else { adapter.map(|d| d.name.as_str()) },"api":if backend == "npu" { "HTP" } else if backend == "dsp" { "FastRPC" } else if cfg!(windows) { "DirectML" } else { "GPU driver" },"operation":if scale == 1 { "denoise" } else { "bicubic" },"operator":if scale == 1 { "denoise" } else { "bicubic" },"operators":operator,"elapsed_us":actual_dispatch_ms * 1000.0,"max_pixel_error":max_pixel_error,"input_width":ow,"input_height":oh,"scale":scale}));
+            device_operators.push(json!({"tile":actual_count,"backend":backend,"device_id":if backend == "dsp" { Some("dsp".to_owned()) } else { adapter.and_then(|d| compute_device_id(&d.backend, &d.id)) },"device":if backend == "dsp" { Some("Signal processor") } else { adapter.map(|d| d.name.as_str()) },"api":if backend == "npu" { "NPU" } else if backend == "dsp" { "DSP RPC" } else if cfg!(windows) { "GPU" } else { "GPU driver" },"operation":if scale == 1 { "denoise" } else { "bicubic" },"operator":if scale == 1 { "denoise" } else { "bicubic" },"operators":operator,"elapsed_us":actual_dispatch_ms * 1000.0,"max_pixel_error":max_pixel_error,"input_width":ow,"input_height":oh,"scale":scale}));
         }
         actual_count += 1;
         common_backend = Some(match common_backend {
@@ -1872,7 +1872,7 @@ mod tests {
             DeviceProfile::accelerator(Engine::Graphics, FORMAT_FLOAT16, 16u64 << 30, false);
         large.device_id = Some("gpu:large".into());
         let mut neural = DeviceProfile::accelerator(
-            Engine::HexagonNpu,
+            Engine::Npu,
             crate::npu_scheduler::FORMAT_INT8,
             0,
             true,
@@ -1929,7 +1929,7 @@ mod tests {
         let mut second =
             DeviceProfile::accelerator(Engine::Graphics, FORMAT_FLOAT16, 8u64 << 30, false);
         second.device_id = Some("gpu:second".into());
-        let mut neural = DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_FLOAT16, 0, true);
+        let mut neural = DeviceProfile::accelerator(Engine::Npu, FORMAT_FLOAT16, 0, true);
         neural.device_id = Some("npu:one".into());
         let spec = TensorSpec::new(
             TensorShape::new(vec![64, 64]),

@@ -119,7 +119,10 @@ impl App {
         self.btn(c, x + 352, preset_y, 160, 26, "srcmgr:preset:lower_third", "Preset: Lower Third", 0);
 
         // Active scene layer list
-        let (_, _, layers) = self.mcp.studio_scenes_snapshot();
+        let (_, _, layers) = self.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+            self.status = error;
+            Default::default()
+        });
         let list_hdr_y = preset_y + 38;
         c.txt(
             x,

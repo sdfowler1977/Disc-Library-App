@@ -158,9 +158,15 @@ impl ScalingListData {
                         let delta = r.se()?;
                         next_coef = (next_coef + delta).rem_euclid(256);
                         let (x, y) = if size_id == 0 {
-                            (usize::from(DIAG_SCAN_4X4_X[i]), usize::from(DIAG_SCAN_4X4_Y[i]))
+                            (
+                                usize::from(DIAG_SCAN_4X4_X[i]),
+                                usize::from(DIAG_SCAN_4X4_Y[i]),
+                            )
                         } else {
-                            (usize::from(DIAG_SCAN_8X8_X[i]), usize::from(DIAG_SCAN_8X8_Y[i]))
+                            (
+                                usize::from(DIAG_SCAN_8X8_X[i]),
+                                usize::from(DIAG_SCAN_8X8_Y[i]),
+                            )
                         };
                         let stride = if size_id == 0 { 4 } else { 8 };
                         s.sl[size_id][matrix_id][y * stride + x] = next_coef as u8;
@@ -322,6 +328,8 @@ pub(crate) struct HevcSps {
     pub(crate) sps_max_dec_pic_buffering_minus1: u8,
     pub(crate) width: usize,
     pub(crate) height: usize,
+    pub(crate) bit_depth: u8,
+    pub(crate) color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
     pub(crate) crop_left: usize,
     pub(crate) crop_right: usize,
     pub(crate) crop_top: usize,
@@ -492,13 +500,15 @@ fn reduce_ratio(num: u64, den: u64) -> Option<(u32, u32)> {
         a = b;
         b = t;
     }
-    Some((
-        u32::try_from(num / a).ok()?,
-        u32::try_from(den / a).ok()?,
-    ))
+    Some((u32::try_from(num / a).ok()?, u32::try_from(den / a).ok()?))
 }
 
-fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
+fn parse_vui_frame_rate(
+    r: &mut RbspReader<'_>,
+) -> R<(
+    Option<(u32, u32)>,
+    (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+)> {
     if r.bit()? {
         let aspect_idc = r.bits(8)?;
         if aspect_idc == 255 {
@@ -508,10 +518,14 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
     if r.bit()? {
         r.skip(1)?;
     }
+    let mut color = (None, None, None, None);
     if r.bit()? {
-        r.skip(4)?;
+        r.skip(3)?;
+        color.3 = Some(r.bit()?);
         if r.bit()? {
-            r.skip(24)?;
+            color.0 = Some(r.bits(8)? as u16);
+            color.1 = Some(r.bits(8)? as u16);
+            color.2 = Some(r.bits(8)? as u16);
         }
     }
     if r.bit()? {
@@ -531,9 +545,9 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
         let poc_prop = r.bit()?;
         let ticks_per_pic = if poc_prop { u64::from(r.ue()?) + 1 } else { 1 };
         let units = num_units.saturating_mul(ticks_per_pic);
-        return Ok(reduce_ratio(time_scale, units));
+        return Ok((reduce_ratio(time_scale, units), color));
     }
-    Ok(None)
+    Ok((None, color))
 }
 
 pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
@@ -565,7 +579,9 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     let width = r.ue()? as usize;
     let height = r.ue()? as usize;
     if width == 0 || height == 0 || width > 8192 || height > 4320 {
-        return Err(format!("HEVC SPS dimensions {width}x{height} out of bounds"));
+        return Err(format!(
+            "HEVC SPS dimensions {width}x{height} out of bounds"
+        ));
     }
     let (crop_left, crop_right, crop_top, crop_bottom) = if r.bit()? {
         let l = (r.ue()? as usize) * 2;
@@ -583,7 +599,10 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     let bit_depth_chroma_minus8 = r.ue()?;
     let luma_bits = bit_depth_luma_minus8 + 8;
     let chroma_bits = bit_depth_chroma_minus8 + 8;
-    if luma_bits != chroma_bits || (luma_bits != 8 && luma_bits != 10) || luma_bits > u32::from(max_bit_depth) {
+    if bit_depth_luma_minus8 > 2
+        || bit_depth_chroma_minus8 != bit_depth_luma_minus8
+        || luma_bits > u32::from(max_bit_depth)
+    {
         return Err(format!(
             "HEVC decoder (max {max_bit_depth}-bit) does not support bit depth {luma_bits}/{chroma_bits}"
         ));
@@ -632,17 +651,25 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     let amp_enabled = r.bit()?;
     let sao_enabled = r.bit()?;
     let pcm_enabled = r.bit()?;
-    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, log2_min_pcm_cb_size, log2_max_pcm_cb_size, pcm_loop_filter_disabled) =
-        if pcm_enabled {
-            let bd_y = r.bits(4)? as u8 + 1;
-            let bd_c = r.bits(4)? as u8 + 1;
-            let min_p = r.ue()? as u8 + 3;
-            let diff_p = r.ue()? as u8;
-            let lf_dis = r.bit()?;
-            (bd_y, bd_c, min_p, min_p + diff_p, lf_dis)
-        } else {
-            (8, 8, 3, 3, false)
-        };
+    let (
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        log2_min_pcm_cb_size,
+        log2_max_pcm_cb_size,
+        pcm_loop_filter_disabled,
+    ) = if pcm_enabled {
+        let bd_y = r.bits(4)? as u8 + 1;
+        let bd_c = r.bits(4)? as u8 + 1;
+        if bd_y > (8 + bit_depth_luma_minus8) as u8 || bd_c > (8 + bit_depth_chroma_minus8) as u8 {
+            return Err("HEVC PCM bit depth exceeds sequence bit depth".into());
+        }
+        let min_p = r.ue()? as u8 + 3;
+        let diff_p = r.ue()? as u8;
+        let lf_dis = r.bit()?;
+        (bd_y, bd_c, min_p, min_p + diff_p, lf_dis)
+    } else {
+        (8, 8, 3, 3, false)
+    };
     let num_st_rps = r.ue()? as usize;
     if num_st_rps > 64 {
         return Err("HEVC num_short_term_ref_pic_sets exceeds 64".to_owned());
@@ -664,10 +691,10 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     }
     let temporal_mvp_enabled = r.bit()?;
     let strong_intra_smoothing_enabled = r.bit()?;
-    let frame_rate = if r.bit()? {
+    let (frame_rate, color) = if r.bit()? {
         parse_vui_frame_rate(&mut r)?
     } else {
-        None
+        (None, (None, None, None, None))
     };
 
     let ctb_size = 1usize << log2_ctb_size;
@@ -684,6 +711,8 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
         sps_max_dec_pic_buffering_minus1,
         width,
         height,
+        bit_depth: (8 + bit_depth_luma_minus8) as u8,
+        color,
         crop_left,
         crop_right,
         crop_top,
@@ -742,7 +771,11 @@ pub(crate) fn parse_pps(rbsp: &[u8], sps_map: &[Option<HevcSps>]) -> R<HevcPps> 
     let constrained_intra_pred = r.bit()?;
     let transform_skip_enabled = r.bit()?;
     let cu_qp_delta_enabled = r.bit()?;
-    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled { r.ue()? as u8 } else { 0 };
+    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled {
+        r.ue()? as u8
+    } else {
+        0
+    };
     let cb_qp_offset = r.se()?;
     let cr_qp_offset = r.se()?;
     let slice_chroma_qp_offsets_present = r.bit()?;
@@ -1048,7 +1081,10 @@ pub(crate) fn parse_slice_header(
                         };
                         (
                             sps.lt_ref_pic_poc_lsb_sps.get(idx).copied().unwrap_or(0),
-                            sps.used_by_curr_pic_lt_sps.get(idx).copied().unwrap_or(false),
+                            sps.used_by_curr_pic_lt_sps
+                                .get(idx)
+                                .copied()
+                                .unwrap_or(false),
                         )
                     } else {
                         let lsb = r.bits(usize::from(sps.log2_max_poc_lsb))?;
@@ -1209,7 +1245,8 @@ pub(crate) fn parse_slice_header(
             }
             hdr.entry_point_offsets.reserve(num_ep);
             for _ in 0..num_ep {
-                hdr.entry_point_offsets.push(r.bits(offset_len)? as usize + 1);
+                hdr.entry_point_offsets
+                    .push(r.bits(offset_len)? as usize + 1);
             }
         }
     }
