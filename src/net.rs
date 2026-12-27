@@ -385,6 +385,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "per_app_audio"
         ) {
             return;
         }
@@ -895,6 +896,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" => &["action"],
+        "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
     };
     for &key in folded {
