@@ -119,7 +119,7 @@ impl Request {
             }
         };
         if let (Some(rate), Some(ch)) = (capture_format.sample_rate, capture_format.channels) {
-            validate_format_compatibility(&format, rate, ch)?;
+            validate_format_compatibility(&format, rate, ch, depth as u16)?;
             if format == "aac" {
                 if let Some(kbps) = explicit_bitrate {
                     let (min_kbps, max_kbps) = aac_bitrate_bounds(rate, ch);
@@ -131,9 +131,9 @@ impl Request {
                 }
             }
         } else if let Some(rate) = capture_format.sample_rate {
-            validate_format_compatibility(&format, rate, 2)?;
+            validate_format_compatibility(&format, rate, 1, depth as u16)?;
         } else if let Some(ch) = capture_format.channels {
-            validate_format_compatibility(&format, 48_000, ch)?;
+            validate_format_compatibility(&format, 48_000, ch, depth as u16)?;
         }
         let label = text(input, "label")?.unwrap_or_else(|| {
             path.file_stem()
@@ -508,5 +508,71 @@ mod tests {
             );
         }
         assert!(duration(&json!({"duration_ms":0})).is_err());
+    }
+
+    #[test]
+    fn sample_rate_limits_follow_container_and_codec_specs() {
+        // WAV allows sample rates above FLAC's 655,350 Hz ceiling up to 32-bit byte-rate limit.
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "wav",
+            "output": "dxd.wav",
+            "bit_depth": 24,
+            "sample_rate": 768_000,
+            "channels": 6,
+        }))
+        .is_ok());
+        // WAV rejects rates whose byte rate overflows the 32-bit RIFF/RF64 fmt header.
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "wav",
+            "output": "overflow.wav",
+            "bit_depth": 32,
+            "sample_rate": 700_000_000,
+            "channels": 2,
+        }))
+        .is_err());
+        // FLAC keeps its RFC 9639 655,350 Hz maximum.
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "flac",
+            "output": "max.flac",
+            "sample_rate": 655_350,
+        }))
+        .is_ok());
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "flac",
+            "output": "over.flac",
+            "sample_rate": 655_351,
+        }))
+        .is_err());
+        // AAC keeps its ISO/IEC 14496-3 ADTS sample-rate table.
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "aac",
+            "output": "hi.aac",
+            "sample_rate": 96_000,
+        }))
+        .is_ok());
+        assert!(validate_request(&json!({
+            "action": "start",
+            "pid": 42,
+            "audio_source": "per_application",
+            "format": "aac",
+            "output": "over.aac",
+            "sample_rate": 192_000,
+        }))
+        .is_err());
     }
 }

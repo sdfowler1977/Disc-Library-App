@@ -499,8 +499,10 @@ impl AppStream {
         let mode = Mode::parse(input)?;
         let requested_format = parse_capture_format(input)?;
 
-        let mut last_error = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_error: Option<String> = None;
         let mut opened = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         for attempt in 0..3 {
             let active = Selection::current(&selector, mode, None)?;
             let selected = active.ok_or(

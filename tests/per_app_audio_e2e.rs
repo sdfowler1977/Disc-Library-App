@@ -109,6 +109,15 @@ impl Scratch {
             .env("DISC_LIBRARY_DATA", &self.data)
             .env("HOME", &self.data)
             .env("XDG_RUNTIME_DIR", runtime);
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+            command.env("USERPROFILE", &self.data);
+        }
         command.current_dir(&self.data);
         command
     }
@@ -214,9 +223,32 @@ fn live_audio_available(scratch: &Scratch) -> bool {
 fn assert_honest_error(stderr: &str) {
     assert!(
         stderr.contains("could not connect to a PipeWire server")
-            || stderr.contains("requires PipeWire"),
+            || stderr.contains("requires PipeWire")
+            || stderr.contains("Audio device enumerator")
+            || stderr.contains("Process loopback"),
         "the no-session error is honest: {stderr}"
     );
+}
+
+/// When live player synthesis (`pw-cat`) is unavailable on this host, verify
+/// that `list_sessions` either returns a valid session listing (e.g. Windows
+/// WASAPI without `pw-cat`) or fails with an honest unavailable-session error.
+fn verify_without_live_player(scratch: &Scratch) {
+    #[cfg(target_os = "linux")]
+    {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match scratch.try_operation(json!({"action": "list_sessions"})) {
+            Ok(value) => {
+                assert_eq!(value["status"], json!("ok"));
+                assert!(value["count"].as_u64().is_some());
+                assert!(value["sessions"].is_array());
+            }
+            Err(err) => assert_honest_error(&err),
+        }
+    }
 }
 
 /// A real stereo WAV file carrying one sine tone, written by this test for
@@ -559,6 +591,15 @@ impl LiveServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+            command.env("USERPROFILE", &data);
+        }
         #[cfg(unix)]
         reset_default_interrupt_signals(&mut command);
         let mut child = command.spawn().expect("the served process starts");
@@ -814,6 +855,7 @@ fn strict_validation_refuses_malformed_requests() {
 
 /// With no audio session answering, every surface of the operation reports
 /// the honest unavailable error and writes nothing at all.
+#[cfg(target_os = "linux")]
 #[test]
 fn without_an_audio_server_the_operation_reports_an_honest_error() {
     let scratch = Scratch::new();
@@ -860,7 +902,7 @@ fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
     let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -914,7 +956,7 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1022,7 +1064,7 @@ fn an_interrupt_finalizes_the_recording_early() {
     let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1109,7 +1151,7 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1229,7 +1271,7 @@ fn an_interrupt_ends_an_active_recording_without_a_request() {
     let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1297,7 +1339,7 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
     let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1376,7 +1418,7 @@ fn a_second_process_audio_is_excluded() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1446,7 +1488,7 @@ fn the_served_mcp_surface_runs_the_operation() {
     assert_eq!(properties["bit_depth"]["enum"], json!([16,24,32]));
     assert_eq!(properties["match_priority"]["enum"], json!(["class","executable","title"]));
     assert_eq!(properties["sample_rate"]["minimum"], 1);
-    assert_eq!(properties["sample_rate"]["maximum"], 655350);
+    assert_eq!(properties["sample_rate"]["maximum"], u32::MAX);
     assert_eq!(properties["channels"]["minimum"], 1);
     assert_eq!(properties["channels"]["maximum"], 64);
     assert_eq!(properties["bitrate_kbps"]["minimum"], 16);
@@ -1510,12 +1552,44 @@ fn the_served_mcp_surface_runs_the_operation() {
     );
 
     if !live_audio_available(&scratch) {
-        let refused = server.call_error(OPERATION, json!({"input": {"action": "list_sessions"}}));
-        assert_honest_error(
-            refused["result"]["content"][0]["text"]
+        #[cfg(target_os = "linux")]
+        {
+            let refused = server.call_error(OPERATION, json!({"input": {"action": "list_sessions"}}));
+            assert_honest_error(
+                refused["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("the refusal carries text"),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let sessions = server.call(OPERATION, json!({"action": "list_sessions"}));
+            assert_eq!(sessions["status"], json!("ok"));
+            assert!(sessions["count"].as_u64().is_some());
+
+            let idle = server.call(OPERATION, json!({"action": "status"}));
+            assert_eq!(idle["status"], json!("idle"));
+            assert_eq!(idle["recording"], json!(false));
+
+            let stop_refused = server.call_error(OPERATION, json!({"action": "stop"}));
+            assert!(
+                stop_refused["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("the refusal carries text")
+                    .contains("No per-app audio recording is active"),
+                "stopping an idle server is refused honestly: {stop_refused}"
+            );
+
+            let strict_refused =
+                server.call_error(OPERATION, json!({"input": {"action": "status", "bogus": 1}}));
+            let strict_text = strict_refused["result"]["content"][0]["text"]
                 .as_str()
-                .expect("the refusal carries text"),
-        );
+                .expect("the refusal carries text");
+            assert!(
+                strict_text.to_ascii_lowercase().contains("unknown") && strict_text.contains("bogus"),
+                "unknown fields are refused on the served surface: {strict_refused}"
+            );
+        }
         server.stop();
         scratch.cleanup();
         return;
@@ -1679,7 +1753,7 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1758,7 +1832,7 @@ fn include_tree_captures_a_child_processes_audio() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -1911,6 +1985,9 @@ fn destination_preflight_rejects_overwrite_traversal_and_symlinks_before_audio()
             reject(&parent.join(format!("escape.{format}")), true, "symlink");
         }
         // The duration makes it through to device discovery even beyond one hour.
+        #[cfg(windows)]
+        reject(&existing, true, "Cannot monitor the target audio process");
+        #[cfg(not(windows))]
         reject(&existing, true, "PipeWire");
     }
     assert!(!fs::read_dir(&scratch.recordings)
@@ -1928,7 +2005,7 @@ fn two_live_labels_are_independent_and_system_exclusion_omits_selected_tree() {
     let _live = live_graph_exclusive(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
     let mut server = LiveServer::start(&scratch.root);
@@ -1999,7 +2076,7 @@ fn an_executable_subscription_reattaches_after_a_player_restart() {
     let _live = live_graph_exclusive(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
     let mut server = LiveServer::start(&scratch.root);
@@ -2056,7 +2133,7 @@ fn recording_obeys_shared_memory_policy_and_streams_before_publication() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
     let tone = scratch.root.join("realtime.wav");
@@ -2156,7 +2233,7 @@ fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -2242,7 +2319,20 @@ fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
     assert_eq!(flac_report["sample_rate"], json!(96_000));
     assert_eq!(flac_report["channels"], json!(6));
     let flac_bytes = fs::read(&flac_path).unwrap();
-    let header_text = String::from_utf8_lossy(&flac_bytes[..200.min(flac_bytes.len())]);
+    assert_eq!(flac_bytes[42], 0x84, "FLAC multichannel stream must carry VORBIS_COMMENT");
+    let comment_len = ((flac_bytes[43] as usize) << 16)
+        | ((flac_bytes[44] as usize) << 8)
+        | (flac_bytes[45] as usize);
+    let comment_body = &flac_bytes[46..46 + comment_len];
+    let vendor_len = u32::from_le_bytes(comment_body[0..4].try_into().unwrap());
+    assert_eq!(vendor_len, 0, "FLAC VORBIS_COMMENT vendor string must be empty");
+    assert!(
+        !flac_bytes
+            .windows(b"disc-library".len())
+            .any(|w| w.eq_ignore_ascii_case(b"disc-library")),
+        "FLAC recording must not embed an encoder/vendor string"
+    );
+    let header_text = String::from_utf8_lossy(comment_body);
     assert!(
         header_text.contains("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0000060F"),
         "FLAC header missing multichannel mask"
@@ -2292,7 +2382,7 @@ fn configurable_sample_rate_and_channel_layout_work_via_cli_mcp_and_settings() {
     let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
-        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        verify_without_live_player(&scratch);
         return;
     }
 
@@ -2381,6 +2471,138 @@ fn configurable_sample_rate_and_channel_layout_work_via_cli_mcp_and_settings() {
     assert_eq!(quad_wav.pcm_format, 0xFFFE);
     assert_eq!((quad_wav.sample_rate, quad_wav.channels), (44_100, 4));
     assert_eq!(quad_wav.channel_mask, 0x0000_0033);
+}
+
+/// Settings, CLI, and served MCP accept WAV sample rates above FLAC's 655,350 Hz
+/// ceiling while retaining actual FLAC, AAC-LC ADTS, and WAV 32-bit byte-rate limits.
+#[test]
+fn sample_rate_settings_cli_and_mcp_enforce_actual_format_limits() {
+    let scratch = Scratch::new();
+
+    // 1. Settings accept sample rates above 655,350 Hz (no artificial ceiling).
+    let set_out = scratch
+        .command()
+        .args(["--settings-set", "capture.per_app_audio_sample_rate_hz=768000"])
+        .output()
+        .unwrap();
+    assert!(
+        set_out.status.success(),
+        "settings must accept 768000 Hz for WAV: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let get_out = scratch
+        .command()
+        .args(["--settings-get", "capture.per_app_audio_sample_rate_hz"])
+        .output()
+        .unwrap();
+    assert!(get_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&get_out.stdout).contains("768000"),
+        "saved 768000 Hz sample rate must persist: {}",
+        String::from_utf8_lossy(&get_out.stdout)
+    );
+
+    // 2. FLAC rejects 768,000 Hz at validation time with its actual 655,350 Hz limit.
+    let flac_err = scratch.operation_error(json!({
+        "action": "start",
+        "pid": 999_999,
+        "audio_source": "per_application",
+        "format": "flac",
+        "sample_rate": 768_000,
+        "output": scratch.recordings.join("too-high.flac").display().to_string(),
+        "mute_speakers": false,
+    }));
+    assert!(
+        flac_err.contains("655350"),
+        "FLAC must enforce its 655,350 Hz limit: {flac_err}"
+    );
+
+    // 3. AAC rejects 192,000 Hz at validation time with its ADTS table limit.
+    let aac_err = scratch.operation_error(json!({
+        "action": "start",
+        "pid": 999_999,
+        "audio_source": "per_application",
+        "format": "aac",
+        "sample_rate": 192_000,
+        "output": scratch.recordings.join("too-high.aac").display().to_string(),
+        "mute_speakers": false,
+    }));
+    assert!(
+        aac_err.contains("ADTS") || aac_err.contains("96000"),
+        "AAC must enforce its ADTS sample-rate table: {aac_err}"
+    );
+
+    // 4. WAV rejects rates that overflow the 32-bit RIFF/RF64 fmt header byte rate.
+    let wav_overflow_err = scratch.operation_error(json!({
+        "action": "start",
+        "pid": 999_999,
+        "audio_source": "per_application",
+        "format": "wav",
+        "bit_depth": 32,
+        "channels": 2,
+        "sample_rate": 700_000_000,
+        "output": scratch.recordings.join("overflow.wav").display().to_string(),
+        "mute_speakers": false,
+    }));
+    assert!(
+        wav_overflow_err.contains("byte rate") || wav_overflow_err.contains("32-bit"),
+        "WAV must enforce 32-bit fmt byte-rate range: {wav_overflow_err}"
+    );
+
+    // 5. Served MCP schema advertises full u32 sample_rate range and accepts 768,000 Hz WAV
+    //    past schema & format validation (failing only at process lookup, not sample-rate range).
+    let mut server = LiveServer::start(&scratch.root);
+    let listed = server.request("tools/list", json!({}));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some(OPERATION))
+        .unwrap();
+    assert_eq!(tool["inputSchema"]["properties"]["sample_rate"]["minimum"], 1);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["sample_rate"]["maximum"],
+        u32::MAX
+    );
+
+    let mcp_flac_err = server.call_error(
+        OPERATION,
+        json!({
+            "action": "start",
+            "pid": 999_999,
+            "audio_source": "per_application",
+            "format": "flac",
+            "sample_rate": 768_000,
+            "output": scratch.recordings.join("mcp-over.flac").display().to_string(),
+            "mute_speakers": false,
+        }),
+    );
+    let mcp_flac_text = mcp_flac_err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_flac_text.contains("655350"),
+        "MCP FLAC must retain 655,350 Hz limit: {mcp_flac_text}"
+    );
+
+    let mcp_wav_resp = server.call_error(
+        OPERATION,
+        json!({
+            "action": "start",
+            "pid": 999_999,
+            "audio_source": "per_application",
+            "format": "wav",
+            "bit_depth": 24,
+            "channels": 6,
+            "sample_rate": 768_000,
+            "output": scratch.recordings.join("mcp-dxd.wav").display().to_string(),
+            "mute_speakers": false,
+        }),
+    );
+    let mcp_wav_text = mcp_wav_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !mcp_wav_text.contains("655350") && !mcp_wav_text.contains("out of range"),
+        "MCP WAV must accept 768,000 Hz past schema and format checks: {mcp_wav_text}"
+    );
+    server.stop();
 }
 
 include!("support/application_recording.rs");

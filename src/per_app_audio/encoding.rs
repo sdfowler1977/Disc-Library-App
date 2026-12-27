@@ -54,6 +54,7 @@ pub(super) fn validate_format_compatibility(
     format: &str,
     sample_rate: u32,
     channels: u16,
+    bit_depth: u16,
 ) -> Result<(), String> {
     if sample_rate == 0 {
         return Err("sample_rate must be greater than zero.".into());
@@ -65,8 +66,12 @@ pub(super) fn validate_format_compatibility(
     }
     match format {
         "wav" => {
+            if !matches!(bit_depth, 16 | 24 | 32) {
+                return Err("Recording bit depth must be 16, 24 or 32.".into());
+            }
+            let bytes_per_sample = u64::from(bit_depth / 8);
             if u64::from(sample_rate)
-                .checked_mul(u64::from(channels) * 4)
+                .checked_mul(u64::from(channels).saturating_mul(bytes_per_sample))
                 .is_none_or(|b| b > u64::from(u32::MAX))
             {
                 return Err("WAV byte rate exceeds 32-bit RIFF/RF64 fmt header range.".into());
@@ -132,7 +137,7 @@ impl Encoder {
         bit_depth: u16,
         bitrate_kbps: u32,
     ) -> Result<Self, String> {
-        validate_format_compatibility(format, sample_rate, channels)?;
+        validate_format_compatibility(format, sample_rate, channels, bit_depth)?;
         if file.metadata().map_err(recording_error)?.len() != 0 {
             return Err("The recording needs an empty staging file.".into());
         }
@@ -532,6 +537,20 @@ mod tests {
             u32::from_le_bytes(bytes16[60..64].try_into().unwrap()),
             192_000
         );
+
+        // WAV above FLAC's 655,350 Hz limit (e.g. 768 kHz DXD 2x multichannel) succeeds.
+        let bytes768 = recording_with("wav", 768_000, 6, &map, 24, 192, &input, 6);
+        assert_eq!(
+            u32::from_le_bytes(bytes768[60..64].try_into().unwrap()),
+            768_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes768[64..68].try_into().unwrap()),
+            768_000 * 6 * 3
+        );
+        // WAV format limit is the actual 32-bit dwAvgBytesPerSec field, aware of bit depth.
+        assert!(validate_format_compatibility("wav", 700_000_000, 2, 16).is_ok());
+        assert!(validate_format_compatibility("wav", 700_000_000, 2, 32).is_err());
     }
 
     #[test]
@@ -566,14 +585,38 @@ mod tests {
             .map(|n| 0.25 * (((n / 6) as f32 * (n % 6 + 1) as f32 * 0.01).sin()))
             .collect();
         let bytes51 = recording_with("flac", 96_000, 6, &map51, 24, 192, &surround, 600);
-        let text = String::from_utf8_lossy(&bytes51[..200.min(bytes51.len())]);
+        // Verify VORBIS_COMMENT block carries empty vendor string (zero provenance)
+        // and preserves the multichannel speaker mask required for playback.
+        assert_eq!(bytes51[4] & 0x80, 0, "STREAMINFO must not be last when comment follows");
+        assert_eq!(bytes51[42], 0x84, "expected final VORBIS_COMMENT metadata block");
+        let comment_len = ((bytes51[43] as usize) << 16)
+            | ((bytes51[44] as usize) << 8)
+            | (bytes51[45] as usize);
+        let comment_body = &bytes51[46..46 + comment_len];
+        let vendor_len = u32::from_le_bytes(comment_body[0..4].try_into().unwrap());
+        assert_eq!(vendor_len, 0, "FLAC VORBIS_COMMENT vendor string must be empty");
+        let tag_count = u32::from_le_bytes(comment_body[4..8].try_into().unwrap());
+        assert_eq!(tag_count, 1);
+        let tag_len = u32::from_le_bytes(comment_body[8..12].try_into().unwrap()) as usize;
+        assert_eq!(
+            &comment_body[12..12 + tag_len],
+            b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0000060F"
+        );
         assert!(
-            text.contains("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0000060F"),
-            "expected multichannel mask comment in FLAC header"
+            !bytes51
+                .windows(b"disc-library".len())
+                .any(|w| w.eq_ignore_ascii_case(b"disc-library")),
+            "FLAC output must not embed an encoder/vendor string"
         );
         let decoded51 = disc_library::audio_codecs::flac::decode_flac(&bytes51).unwrap();
         assert_eq!((decoded51.sample_rate, decoded51.channels), (96_000, 6));
         assert_eq!(decoded51.samples.len(), surround.len());
+
+        // FLAC enforces its real RFC 9639 655,350 Hz maximum.
+        let bytes_max = recording_with("flac", FLAC_MAX_SAMPLE_RATE, 2, &default_channel_map(2), 16, 192, &input[..64], 64);
+        let decoded_max = disc_library::audio_codecs::flac::decode_flac(&bytes_max).unwrap();
+        assert_eq!(decoded_max.sample_rate, FLAC_MAX_SAMPLE_RATE);
+        assert!(validate_format_compatibility("flac", FLAC_MAX_SAMPLE_RATE + 1, 2, 16).is_err());
     }
 
     #[test]

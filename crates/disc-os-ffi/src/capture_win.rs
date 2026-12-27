@@ -162,6 +162,7 @@ pub(crate) struct WaveFormatEx {
 }
 
 impl WaveFormatEx {
+    #[cfg(test)]
     pub(crate) fn stereo_float(sample_rate: u32) -> Self {
         Self::pcm_float(sample_rate, 2)
     }
