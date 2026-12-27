@@ -1571,6 +1571,85 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
                 _ => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), 65_535]),
             }
         }
+    } else if bit_size == 12 {
+        if payload.len() < pixels * channels * 2 {
+            return Err("Truncated 12-bit DPX raster".into());
+        }
+        for i in 0..pixels {
+            let s = i * channels * 2;
+            let rd = |c: usize| -> u16 {
+                let container = if be {
+                    u16::from_be_bytes([payload[s + c * 2], payload[s + c * 2 + 1]])
+                } else {
+                    u16::from_le_bytes([payload[s + c * 2], payload[s + c * 2 + 1]])
+                };
+                // The sample fills the top twelve bits of its container.
+                let raw = container >> 4;
+                ((u32::from(raw) * 65_535 + 2_047) / 4_095) as u16
+            };
+            match descriptor {
+                6 => {
+                    let g = rd(0);
+                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
+                }
+                51 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), rd(3)]),
+                52 => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(3), rd(2), rd(1), rd(0)]),
+                _ => rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), 65_535]),
+            }
+        }
+    } else if bit_size == 10 {
+        if channels == 1 {
+            if payload.len() < pixels * 4 {
+                return Err("Truncated 10-bit DPX raster".into());
+            }
+            for i in 0..pixels {
+                let p = i * 4;
+                let word = if be {
+                    u32::from_be_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
+                } else {
+                    u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
+                };
+                // The luma sample occupies bits 22-31 of the word.
+                let g = ((u32::from((word >> 22) & 0x3FF) * 65_535 + 511) / 1_023) as u16;
+                rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
+            }
+        } else if channels == 4 {
+            if payload.len() < pixels * 5 {
+                return Err("Truncated 10-bit DPX raster".into());
+            }
+            for i in 0..pixels {
+                let p = i * 5;
+                // The four samples pack into one forty-bit group written in
+                // the file's byte order.
+                let group = if be {
+                    u64::from(payload[p]) << 32
+                        | u64::from(payload[p + 1]) << 24
+                        | u64::from(payload[p + 2]) << 16
+                        | u64::from(payload[p + 3]) << 8
+                        | u64::from(payload[p + 4])
+                } else {
+                    u64::from(payload[p + 4]) << 32
+                        | u64::from(payload[p + 3]) << 24
+                        | u64::from(payload[p + 2]) << 16
+                        | u64::from(payload[p + 1]) << 8
+                        | u64::from(payload[p])
+                };
+                let rd = |c: usize| -> u16 {
+                    let raw = ((group >> (30 - c * 10)) & 0x3FF) as u32;
+                    ((raw * 65_535 + 511) / 1_023) as u16
+                };
+                match descriptor {
+                    52 => {
+                        rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(3), rd(2), rd(1), rd(0)])
+                    }
+                    _ => {
+                        rgba16[i * 4..i * 4 + 4].copy_from_slice(&[rd(0), rd(1), rd(2), rd(3)])
+                    }
+                }
+            }
+        } else {
+            return Err(format!("Unsupported DPX bit depth {bit_size} / packing {packing}"));
+        }
     } else if bit_size == 8 {
         if payload.len() < pixels * channels {
             return Err("Truncated 8-bit DPX raster".into());
