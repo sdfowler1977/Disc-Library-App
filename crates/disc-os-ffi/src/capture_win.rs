@@ -66,6 +66,9 @@ const BITS: G = g(0xf2deb57f40fa4764aa33ed4f2d1ff669);
 const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
 const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 const MF_SINK_WRITER_D3D_MANAGER: G = g(0xec822da2e1e94b29a0d8563c719f5269);
+const GUID_NULL: G = g(0);
+const IID_ICODECAPI: G = g(0x901db4c731ce41a285dc8fa0bf41b8da);
+const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: G = g(0x398c1b988353475a9ef28f265d260345);
 const IID_ID3D10_MULTITHREAD: G = g(0x9b7e4e00342c4106a19f4f2704f689f0);
 const IID_IMF2DBUFFER: G = g(0x7dc9d5f99ed944ec9bbf0600bb589fbb);
 const VID: G = kind(0x73646976);
@@ -153,6 +156,98 @@ struct WaveFormatEx {
     block_align: u16,
     bits_per_sample: u16,
     cb_size: u16,
+}
+
+#[repr(C)]
+struct WaveFormatExtensible {
+    format: WaveFormatEx,
+    valid_bits_per_sample: u16,
+    channel_mask: u32,
+    sub_format: G,
+}
+
+/// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT `{00000003-0000-0010-8000-00aa00389b71}`
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = G(0x0000_0003, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+
+/// Inspect a WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer returned by
+/// `IAudioClient::GetMixFormat`, extracting `(channels, sample_rate, bits, is_float, channel_mask)`.
+unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
+    let w = &*(fmt_ptr as *const WaveFormatEx);
+    let (is_float, channel_mask) = if w.format_tag == 0xFFFE && w.cb_size >= 22 {
+        let ext = &*(fmt_ptr as *const WaveFormatExtensible);
+        let sub = ext.sub_format;
+        let is_f = sub.0 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.0
+            && sub.1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.1
+            && sub.2 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.2
+            && sub.3 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.3;
+        (is_f, ext.channel_mask)
+    } else {
+        (w.format_tag == 3, 0u32)
+    };
+    (w.channels.clamp(1, 8), w.samples_per_sec.max(8_000), w.bits_per_sample, is_float, channel_mask)
+}
+
+/// Decode one WASAPI capture packet of `frames` frames across ALL `1..=8` native
+/// device channels (supporting 32-bit IEEE float, 32-bit PCM, 24-bit packed PCM,
+/// and 16-bit PCM without folding surround channels to stereo).
+pub fn decode_wasapi_packet_multichannel(
+    raw: &[u8],
+    channels: usize,
+    bits: u16,
+    is_float: bool,
+    frames: usize,
+    silent: bool,
+    out: &mut Vec<i16>,
+) {
+    let ch = channels.clamp(1, 8);
+    let total_samples = frames.saturating_mul(ch);
+    if total_samples == 0 {
+        return;
+    }
+    if silent {
+        out.resize(out.len() + total_samples, 0i16);
+        return;
+    }
+    out.reserve(total_samples);
+    if is_float && bits == 32 {
+        for chunk in raw.chunks_exact(4).take(total_samples) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let scaled = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out.push(scaled);
+        }
+    } else if bits == 16 {
+        for chunk in raw.chunks_exact(2).take(total_samples) {
+            out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+    } else if bits == 24 {
+        for chunk in raw.chunks_exact(3).take(total_samples) {
+            // Top 16 bits of signed 24-bit little-endian sample.
+            out.push(i16::from_le_bytes([chunk[1], chunk[2]]));
+        }
+    } else if bits == 32 {
+        for chunk in raw.chunks_exact(4).take(total_samples) {
+            let s32 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push((s32 >> 16) as i16);
+        }
+    } else {
+        out.resize(out.len() + total_samples, 0i16);
+    }
+}
+
+fn fold_multichannel_to_stereo_i16(samples: &[i16], ch: usize) -> Vec<i16> {
+    let ch = ch.clamp(1, 8);
+    if ch == 2 {
+        return samples.to_vec();
+    }
+    let frames = samples.len() / ch;
+    let mut stereo = Vec::with_capacity(frames * 2);
+    for frame in samples.chunks_exact(ch) {
+        let l = frame[0];
+        let r = frame[1.min(ch - 1)];
+        stereo.push(l);
+        stereo.push(r);
+    }
+    stereo
 }
 
 #[repr(C)]
@@ -1222,6 +1317,7 @@ pub struct WasapiLoopback {
     sample_rate: u32,
     bits: u16,
     is_float: bool,
+    channel_mask: u32,
 }
 
 impl WasapiLoopback {
@@ -1253,13 +1349,10 @@ impl WasapiLoopback {
         if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
             return None;
         }
-        // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX that outlives this read
-        // (it is freed below after the format fields are copied out).
-        let (channels, sample_rate, bits, is_float) = unsafe {
-            let w = &*(fmt_ptr as *const WaveFormatEx);
-            let is_f = w.format_tag == 3 || (w.format_tag == 0xFFFE && w.bits_per_sample == 32);
-            (w.channels, w.samples_per_sec, w.bits_per_sample, is_f)
-        };
+        // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE
+        // that outlives this read (freed below after Initialize).
+        let (channels, sample_rate, bits, is_float, channel_mask) =
+            unsafe { parse_wasapi_mix_format(fmt_ptr) };
         let init_hr = vcall!(
             client,
             3,
@@ -1290,12 +1383,29 @@ impl WasapiLoopback {
             sample_rate,
             bits,
             is_float,
+            channel_mask,
         })
     }
 
-    /// Drain available WASAPI loopback audio and return stereo 16-bit PCM resampled to 48 kHz.
-    pub fn read_stereo_48k_pcm(&self, resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>) -> Vec<u8> {
-        let mut stereo_src: Vec<i16> = Vec::new();
+    /// Native captured channel count reported by the WASAPI device mix format (`1..=8`).
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Windows `WAVEFORMATEXTENSIBLE::dwChannelMask` speaker bitmask (0 when unspecified).
+    pub fn channel_mask(&self) -> u32 {
+        self.channel_mask
+    }
+
+    /// Native device sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn drain_native_i16(&self) -> Vec<i16> {
+        let mut native_src: Vec<i16> = Vec::new();
+        let ch = usize::from(self.channels.clamp(1, 8));
+        let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
             if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
@@ -1319,39 +1429,64 @@ impl WasapiLoopback {
                 break;
             }
             let silent = (flags & 2) != 0 || data_ptr.is_null();
-            let ch = self.channels.max(1) as usize;
-            if silent {
-                stereo_src.resize(stereo_src.len() + num_frames as usize * 2, 0i16);
-            } else if self.is_float && self.bits == 32 {
-                // SAFETY: data_ptr points at num_frames * ch contiguous f32 samples owned by
-                // the capture client for the duration of this packet read.
-                let floats = unsafe {
-                    std::slice::from_raw_parts(data_ptr as *const f32, num_frames as usize * ch)
-                };
-                for f in 0..num_frames as usize {
-                    let l = (floats[f * ch].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    let r = (floats[f * ch + (1.min(ch - 1))].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    stereo_src.push(l);
-                    stereo_src.push(r);
-                }
-            } else if self.bits == 16 {
-                // SAFETY: data_ptr points at num_frames * ch contiguous i16 samples owned by
-                // the capture client for the duration of this packet read.
-                let samples = unsafe {
-                    std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize * ch)
-                };
-                for f in 0..num_frames as usize {
-                    let l = samples[f * ch];
-                    let r = samples[f * ch + (1.min(ch - 1))];
-                    stereo_src.push(l);
-                    stereo_src.push(r);
-                }
+            let raw_len = (num_frames as usize)
+                .saturating_mul(ch)
+                .saturating_mul(bytes_per_sample);
+            if silent || raw_len == 0 {
+                decode_wasapi_packet_multichannel(
+                    &[],
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    true,
+                    &mut native_src,
+                );
+            } else {
+                // SAFETY: data_ptr points at num_frames * ch * (bits/8) contiguous bytes owned
+                // by the capture client until ReleaseBuffer below.
+                let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, raw_len) };
+                decode_wasapi_packet_multichannel(
+                    raw,
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    false,
+                    &mut native_src,
+                );
             }
             let _ = vcall!(self.capture, 4, u32 => num_frames);
         }
-        if stereo_src.is_empty() {
+        native_src
+    }
+
+    /// Drain available WASAPI loopback audio preserving ALL native device channels (`1..=8`)
+    /// resampled to 48 kHz 16-bit interleaved PCM. Returns `(captured_channels, pcm_le_bytes)`.
+    pub fn read_multichannel_48k_pcm(
+        &self,
+        resample_multi_i16: fn(&[i16], usize, u32, u32) -> Vec<i16>,
+    ) -> (u16, Vec<u8>) {
+        let ch = self.channels.clamp(1, 8);
+        let native_src = self.drain_native_i16();
+        if native_src.is_empty() {
+            return (ch, Vec::new());
+        }
+        let resampled = resample_multi_i16(&native_src, usize::from(ch), self.sample_rate, 48_000);
+        let mut out = Vec::with_capacity(resampled.len() * 2);
+        for s in resampled {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        (ch, out)
+    }
+
+    /// Drain available WASAPI loopback audio and return stereo 16-bit PCM resampled to 48 kHz.
+    pub fn read_stereo_48k_pcm(&self, resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>) -> Vec<u8> {
+        let native_src = self.drain_native_i16();
+        if native_src.is_empty() {
             return Vec::new();
         }
+        let stereo_src = fold_multichannel_to_stereo_i16(&native_src, usize::from(self.channels));
         let resampled = resample_stereo_i16(&stereo_src, self.sample_rate, 48000);
         let mut out = Vec::with_capacity(resampled.len() * 2);
         for s in resampled {
@@ -1367,8 +1502,8 @@ impl Drop for WasapiLoopback {
     }
 }
 
-/// Real Windows WASAPI default microphone capture (`eCapture` endpoint, shared mode,
-/// resampled to 48 kHz stereo i16 PCM with automatic mono-to-stereo duplication).
+/// Real Windows WASAPI default microphone / capture interface (`eCapture` endpoint, shared mode,
+/// capturing all `1..=8` native hardware channels resampled to 48 kHz i16 PCM).
 pub struct WasapiMicCapture {
     client: Com,
     capture: Com,
@@ -1376,12 +1511,13 @@ pub struct WasapiMicCapture {
     sample_rate: u32,
     bits: u16,
     is_float: bool,
+    channel_mask: u32,
 }
 
 impl WasapiMicCapture {
-    /// Open the system default capture (microphone) endpoint, trying `eCommunications`
-    /// first and falling back to `eConsole`. Returns `None` cleanly if no microphone
-    /// hardware is attached or permissions are denied.
+    /// Open the system default capture (microphone/multichannel interface) endpoint, trying
+    /// `eCommunications` first and falling back to `eConsole`. Returns `None` cleanly if no
+    /// capture hardware is attached or permissions are denied.
     pub fn open() -> Option<Self> {
         let mut enumerator = Com::default();
         // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
@@ -1419,13 +1555,11 @@ impl WasapiMicCapture {
         if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
             return None;
         }
-        // SAFETY: fmt_ptr points to a CoTaskMemAlloc'd WAVEFORMATEX freed immediately after Initialize.
-        let (channels, sample_rate, bits, is_float) = unsafe {
-            let w = &*(fmt_ptr as *const WaveFormatEx);
-            let is_f = w.format_tag == 3 || (w.format_tag == 0xFFFE && w.bits_per_sample == 32);
-            (w.channels, w.samples_per_sec, w.bits_per_sample, is_f)
-        };
-        // streamFlags = 0 (direct microphone capture, NOT loopback).
+        // SAFETY: fmt_ptr points to a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE
+        // freed immediately after Initialize.
+        let (channels, sample_rate, bits, is_float, channel_mask) =
+            unsafe { parse_wasapi_mix_format(fmt_ptr) };
+        // streamFlags = 0 (direct microphone/interface capture, NOT loopback).
         let init_hr = vcall!(
             client,
             3,
@@ -1456,15 +1590,29 @@ impl WasapiMicCapture {
             sample_rate,
             bits,
             is_float,
+            channel_mask,
         })
     }
 
-    /// Drain available WASAPI microphone audio and return stereo 16-bit PCM resampled to 48 kHz.
-    pub fn read_stereo_48k_pcm(
-        &self,
-        resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>,
-    ) -> Vec<u8> {
-        let mut stereo_src: Vec<i16> = Vec::new();
+    /// Native captured channel count reported by the WASAPI capture device mix format (`1..=8`).
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Windows `WAVEFORMATEXTENSIBLE::dwChannelMask` speaker bitmask (0 when unspecified).
+    pub fn channel_mask(&self) -> u32 {
+        self.channel_mask
+    }
+
+    /// Native device sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn drain_native_i16(&self) -> Vec<i16> {
+        let mut native_src: Vec<i16> = Vec::new();
+        let ch = usize::from(self.channels.clamp(1, 8));
+        let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
             if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
@@ -1488,37 +1636,66 @@ impl WasapiMicCapture {
                 break;
             }
             let silent = (flags & 2) != 0 || data_ptr.is_null();
-            let ch = self.channels.max(1) as usize;
-            if silent {
-                stereo_src.resize(stereo_src.len() + num_frames as usize * 2, 0i16);
-            } else if self.is_float && self.bits == 32 {
-                // SAFETY: data_ptr points at num_frames * ch contiguous f32 samples for this packet.
-                let floats = unsafe {
-                    std::slice::from_raw_parts(data_ptr as *const f32, num_frames as usize * ch)
-                };
-                for f in 0..num_frames as usize {
-                    let l = (floats[f * ch].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    let r = (floats[f * ch + (1.min(ch - 1))].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    stereo_src.push(l);
-                    stereo_src.push(r);
-                }
-            } else if self.bits == 16 {
-                // SAFETY: data_ptr points at num_frames * ch contiguous i16 samples for this packet.
-                let samples = unsafe {
-                    std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize * ch)
-                };
-                for f in 0..num_frames as usize {
-                    let l = samples[f * ch];
-                    let r = samples[f * ch + (1.min(ch - 1))];
-                    stereo_src.push(l);
-                    stereo_src.push(r);
-                }
+            let raw_len = (num_frames as usize)
+                .saturating_mul(ch)
+                .saturating_mul(bytes_per_sample);
+            if silent || raw_len == 0 {
+                decode_wasapi_packet_multichannel(
+                    &[],
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    true,
+                    &mut native_src,
+                );
+            } else {
+                // SAFETY: data_ptr points at num_frames * ch * (bits/8) contiguous bytes for this packet.
+                let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, raw_len) };
+                decode_wasapi_packet_multichannel(
+                    raw,
+                    ch,
+                    self.bits,
+                    self.is_float,
+                    num_frames as usize,
+                    false,
+                    &mut native_src,
+                );
             }
             let _ = vcall!(self.capture, 4, u32 => num_frames);
         }
-        if stereo_src.is_empty() {
+        native_src
+    }
+
+    /// Drain available WASAPI capture audio preserving ALL native device channels (`1..=8`)
+    /// resampled to 48 kHz 16-bit interleaved PCM. Returns `(captured_channels, pcm_le_bytes)`.
+    pub fn read_multichannel_48k_pcm(
+        &self,
+        resample_multi_i16: fn(&[i16], usize, u32, u32) -> Vec<i16>,
+    ) -> (u16, Vec<u8>) {
+        let ch = self.channels.clamp(1, 8);
+        let native_src = self.drain_native_i16();
+        if native_src.is_empty() {
+            return (ch, Vec::new());
+        }
+        let resampled = resample_multi_i16(&native_src, usize::from(ch), self.sample_rate, 48_000);
+        let mut out = Vec::with_capacity(resampled.len() * 2);
+        for s in resampled {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        (ch, out)
+    }
+
+    /// Drain available WASAPI microphone audio and return stereo 16-bit PCM resampled to 48 kHz.
+    pub fn read_stereo_48k_pcm(
+        &self,
+        resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>,
+    ) -> Vec<u8> {
+        let native_src = self.drain_native_i16();
+        if native_src.is_empty() {
             return Vec::new();
         }
+        let stereo_src = fold_multichannel_to_stereo_i16(&native_src, usize::from(self.channels));
         let resampled = resample_stereo_i16(&stereo_src, self.sample_rate, 48_000);
         let mut out = Vec::with_capacity(resampled.len() * 2);
         for s in resampled {
@@ -1760,6 +1937,18 @@ impl Mp4SinkWriter {
     /// constant frame rate recording an editor-safe one, and an H.264 stream
     /// is held at the High profile so an editor takes it without a transcode.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::ProResProxy
+                | EncodeVideoCodec::ProResLt
+                | EncodeVideoCodec::ProRes422
+                | EncodeVideoCodec::ProRes422Hq
+        ) {
+            return Err(format!(
+                "{} must be encoded through the QuickTime ProRes container writer, not the Media Foundation MP4 sink",
+                settings.codec.label()
+            ));
+        }
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
         set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
@@ -1769,25 +1958,30 @@ impl Mp4SinkWriter {
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
         // The rate control mode the runtime settings chose. The platform's
-        // H.264 encoder carries a constant or a variable mode; a quantizer
-        // or lossless target is carried as the variable mode at the rate the
-        // settings name, which is what the encoder can hold of it.
+        // H.264 encoder carries a constant or a variable mode; CRF, 2-pass VBR,
+        // quantizer, and lossless targets map to the variable rate envelope on MF.
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
+            | EncodeRateControl::VariableBitrate2Pass
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;
-        // The keyframe interval the runtime settings chose; zero leaves the
-        // interval to the encoder.
-        if settings.keyframe_interval_frames > 0 {
-            set_u32(&v_out, KEYFRAME, settings.keyframe_interval_frames)?;
+        // The keyframe interval the runtime settings chose; all-intra forces 1.
+        let kf = if settings.codec == EncodeVideoCodec::H264Intra {
+            1
+        } else {
+            settings.keyframe_interval_frames
+        };
+        if kf > 0 {
+            set_u32(&v_out, KEYFRAME, kf)?;
         }
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if settings.codec == EncodeVideoCodec::H264 {
+        if matches!(settings.codec, EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;
@@ -1928,6 +2122,54 @@ impl Mp4SinkWriter {
             )?;
         }
         Ok(())
+    }
+    /// Request an immediate IDR keyframe on the video encoder MFT via
+    /// `IMFSinkWriter::GetServiceForStream(..., IID_ICODECAPI)` and
+    /// `CODECAPI_AVEncVideoForceKeyFrame`.
+    pub fn request_keyframe(&self) -> bool {
+        if self.writer.0.is_null() {
+            return false;
+        }
+        let mut api = Com::default();
+        // SAFETY: slot 12 on IMFSinkWriter is GetServiceForStream.
+        let hr = vcall!(
+            self.writer,
+            12,
+            u32 => self.v_stream,
+            *const G => &GUID_NULL,
+            *const G => &IID_ICODECAPI,
+            *mut P => &mut api.0
+        );
+        if hr < 0 || api.0.is_null() {
+            return false;
+        }
+        #[repr(C)]
+        struct Variant {
+            vt: u16,
+            w1: u16,
+            w2: u16,
+            w3: u16,
+            val: u64,
+            #[cfg(target_pointer_width = "64")]
+            pad: u64,
+        }
+        let val = Variant {
+            vt: 19, // VT_UI4
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: 1,
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        };
+        // SAFETY: slot 9 on ICodecAPI is SetValue(const GUID*, VARIANT*).
+        let set_hr = vcall!(
+            api,
+            9,
+            *const G => &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+            *const Variant => &val
+        );
+        set_hr >= 0
     }
     pub fn finalize(&self) -> R<()> {
         ck(vcall!(self.writer, 11), "Finalize capture MP4")
@@ -2081,5 +2323,58 @@ mod tests {
         assert_eq!(round(1919), 1920);
         assert_eq!(round(1920), 1920);
         assert_eq!(round(1), 2);
+    }
+
+    #[test]
+    fn wasapi_extensible_7_1_float_and_pcm24_preserve_all_eight_discrete_channels() {
+        // Verify WaveFormatExtensible parsing for 7.1 (8-channel) 32-bit IEEE float.
+        let ext = WaveFormatExtensible {
+            format: WaveFormatEx {
+                format_tag: 0xFFFE,
+                channels: 8,
+                samples_per_sec: 48_000,
+                avg_bytes_per_sec: 48_000 * 8 * 4,
+                block_align: 32,
+                bits_per_sample: 32,
+                cb_size: 22,
+            },
+            valid_bits_per_sample: 32,
+            channel_mask: 0x063F, // 7.1 speaker mask
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        let (ch, rate, bits, is_float, mask) =
+            unsafe { parse_wasapi_mix_format(&ext as *const WaveFormatExtensible as P) };
+        assert_eq!((ch, rate, bits, is_float, mask), (8, 48_000, 32, true, 0x063F));
+
+        // Decode 2 frames of 8-channel 32-bit float with distinct values per channel.
+        let mut raw_f32 = Vec::new();
+        for _ in 0..2 {
+            for c in 0..8 {
+                let sample = ((c as f32) + 1.0) * 0.1;
+                raw_f32.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let mut decoded = Vec::new();
+        decode_wasapi_packet_multichannel(&raw_f32, 8, 32, true, 2, false, &mut decoded);
+        assert_eq!(decoded.len(), 16);
+        for c in 0..8 {
+            let expected = (((c as f32) + 1.0) * 0.1 * 32767.0).round() as i16;
+            assert!((decoded[c] - expected).abs() <= 1, "ch {c} mismatch");
+            assert_eq!(decoded[c], decoded[8 + c]);
+        }
+
+        // Decode 1 frame of 8-channel 24-bit packed integer PCM.
+        let mut raw_24 = Vec::new();
+        for c in 0..8 {
+            let hi = ((c as i16) + 1) * 1024;
+            let bytes = hi.to_le_bytes();
+            raw_24.extend_from_slice(&[0u8, bytes[0], bytes[1]]);
+        }
+        let mut decoded24 = Vec::new();
+        decode_wasapi_packet_multichannel(&raw_24, 8, 24, false, 1, false, &mut decoded24);
+        assert_eq!(decoded24.len(), 8);
+        for c in 0..8 {
+            assert_eq!(decoded24[c], ((c as i16) + 1) * 1024);
+        }
     }
 }

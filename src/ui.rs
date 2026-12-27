@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::dazzle_viewport::ViewportBridge,
+    viewport: crate::studio_viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -105,10 +108,10 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `dazzle_monitor_picker::validate_shipped_declaration()`.
-    cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
+    /// Validated declaration bound from `monitor_picker::load_runtime_declaration()`.
+    cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
-    cap_picker: crate::dazzle_monitor_picker::PickerState,
+    cap_picker: crate::monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
@@ -120,8 +123,12 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    /// The serve surface controls: the endpoint switches, the binding, the
+    /// port and the discovery, painted by the Connections Advanced panel.
+    serve_controls: crate::serve_controls::ServeControls,
     operation: OperationPanel,
     /// The tape restoration panel carries: the legacy intake source, the
     /// restoration preset plan and the VHS restoration settings.
@@ -130,11 +137,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -187,7 +194,7 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
-    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
@@ -219,6 +226,10 @@ struct App {
     pro_collections_synced: Option<Instant>,
     text_caret: Option<TextCaret>,
     text_cursor: Option<(String, usize)>,
+    /// Native DVD/Blu-ray remote window bound to live disc playback.
+    remote_window: Option<crate::dvd_remote_window::RemoteSession>,
+    /// Production background scheduler for persisted stream recordings and podcasts.
+    stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -244,8 +255,16 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Basic
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
+        let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
@@ -253,12 +272,27 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
+            .map_err(|e| format!("the capture monitor picker declaration is unreadable: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
-            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+            crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+        let stream_scheduler = if studio_settings
+            .get_bool("stream.scheduler_enabled")
+            .unwrap_or(true)
+        {
+            let poll_secs = studio_settings
+                .get_int("stream.scheduler_poll_secs")
+                .unwrap_or(15)
+                .max(1) as u64;
+            Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+                home(),
+                Duration::from_secs(poll_secs),
+            ))
+        } else {
+            None
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -284,7 +318,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            viewport: crate::studio_viewport::ViewportBridge::new(),
             crop: None,
             paused: false,
             ms: 0,
@@ -293,6 +327,7 @@ impl App {
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp,
+            serve_controls,
             network: String::new(),
             notice_tx,
             notice_rx,
@@ -310,6 +345,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -320,7 +358,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
-            cap_picker: crate::dazzle_monitor_picker::PickerState::default(),
+            cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
             cap_display_page: 0,
@@ -328,6 +366,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -404,6 +443,8 @@ impl App {
             pro_collections_synced: None,
             text_caret: None,
             text_cursor: None,
+            remote_window: None,
+            stream_scheduler,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -414,7 +455,10 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.reload_audio_mastering_target();
-        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
+        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+            a.status = error;
+            Default::default()
+        });
         a.pro_preview_scene = init_scenes
             .iter()
             .enumerate()
@@ -536,7 +580,9 @@ impl App {
                 Some(bridge::watch(self.search.clone(), self.watch_live.clone()))
             }
         }
-        self.network = self.mcp.configure(&self.cfg, self.tx.clone());
+        self.serve_controls = crate::serve_controls::ServeControls::load(&self.cfg);
+        self.mcp.set_config(&self.cfg, self.tx.clone());
+        self.network = self.serve_controls.apply(&mut self.mcp);
     }
     fn add(&mut self, p: PathBuf, d: Option<Drive>) {
         self.add_from(p,d,"button")
@@ -684,9 +730,9 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -725,6 +771,37 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if let Some(mut session) = self.remote_window.take() {
+            match session.step() {
+                Ok(None) => {
+                    change = true;
+                }
+                Ok(Some(stepped)) => {
+                    if stepped {
+                        if self.operation.kind == "dvd_remote" {
+                            self.operation.last_response = Some(session.last_report.clone());
+                            self.operation.result = format_remote_lines(&session.last_report).join("\n");
+                            if let Some(ref f) = session.last_frame {
+                                self.operation.menu_frame = Some(MenuFrame {
+                                    width: f.width,
+                                    height: f.height,
+                                    rgba: f.rgba.clone(),
+                                    _preview_lease: None,
+                                });
+                            }
+                        }
+                        change = true;
+                    }
+                    self.remote_window = Some(session);
+                }
+                Err(e) => {
+                    self.status = format!("Remote window: {e}");
+                    self.remote_window = Some(session);
+                    change = true;
+                }
+            }
+        }
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -748,8 +825,20 @@ impl App {
             change = true
         }
         if let Some(c) = self.mcp.changed() {
+            let serve_changed = self.cfg.mcp != c.mcp
+                || self.cfg.extra.serve_acp != c.extra.serve_acp
+                || self.cfg.extra.serve_a2a != c.extra.serve_a2a
+                || self.cfg.share != c.share
+                || self.cfg.advertise != c.advertise
+                || self.cfg.extra.serve_port != c.extra.serve_port
+                || self.cfg.watch != c.watch;
             self.cfg = c.clone();
             self.edit = c;
+            if serve_changed {
+                self.connect();
+            } else {
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.cfg);
+            }
             if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
@@ -936,7 +1025,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let luma = crate::studio_viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -965,11 +1054,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::studio_viewport::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+            .map(|monitor| crate::studio_viewport::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -1017,9 +1106,9 @@ impl App {
         }
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
-            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
+            | "mcp" | "acp" | "a2a" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "serve:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -1842,12 +1931,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1872,6 +1966,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -1936,12 +2031,14 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn hit_regions_and_settings() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dvd-menu-settings");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
         let w = start(true);
         let mut app = App::new(w);
-        app.edit.dest = std::env::temp_dir().to_string_lossy().to_string();
+        app.edit.dest = movies.display().to_string();
         app.edit.auto = false;
         for (width, height) in [(1200, 750), (920, 610), (1920, 1080), (1600, 1100)] {
             let mut c = Canvas::new(width, height);
@@ -2065,7 +2162,9 @@ mod ui_tests {
         app.selected = j.id.clone();
         j.phase = "Saved".into();
         j.name = "Recovered movie".into();
-        j.saved = home().join("recovered.mp4");
+        j.saved = movies.join("recovered.mp4");
+        // The library refresh prunes saved jobs whose delivered file is missing.
+        fs::write(&j.saved, b"recovered movie").unwrap();
         j.persist().unwrap();
         let mut active = vec![Job { id:j.id.clone(),phase:"Reading".into(),..Default::default() }];
         sync_saved(&mut active);
@@ -2234,6 +2333,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
     }
 
     #[test]
@@ -2507,9 +2632,11 @@ mod ui_tests {
             "restore:vhs:field:jitter_limit",
             "restore:vhs:field:workers",
             "restore:vhs:field:tune",
+            "restore:vhs:option:tbc:on",
         ] {
             assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
         }
+        a.action("restore:vhs:option:tbc:on").unwrap();
         a.restore.vhs_motion_text = 10.0f64.to_string();
         a.restore.vhs_luma_text = 0.4f64.to_string();
         a.restore.vhs_chroma_text = 0.5f64.to_string();
@@ -2528,6 +2655,7 @@ mod ui_tests {
             "restore:vhs:field:hum",
             "restore:vhs:option:hum_harmonics:3",
             "restore:vhs:field:hiss",
+            "restore:vhs:field:wow_flutter",
             "restore:vhs:field:click_threshold",
             "restore:vhs:option:clicks:on",
             "restore:vhs:option:dc:on",
@@ -2538,6 +2666,7 @@ mod ui_tests {
         a.action("restore:vhs:option:hum_harmonics:3").unwrap();
         a.restore.vhs_hiss_text = 0.35f64.to_string();
         a.restore.vhs_click_threshold_text = 4.5f64.to_string();
+        a.restore.vhs_wow_flutter_text = 0.4f64.to_string();
         a.restore.vhs_head_switch_text = "4".into();
 
         let tuned_out = data.path.join("gui_tuned.mp4");
@@ -2546,7 +2675,9 @@ mod ui_tests {
         assert!(
             a.restore.vhs_result.contains("advisor contributed")
                 && a.restore.vhs.settings().picture.jitter_limit == 12
-                && a.restore.vhs.settings().sound.hum_harmonics == 3,
+                && a.restore.vhs.settings().sound.hum_harmonics == 3
+                && a.restore.vhs.settings().picture.tbc
+                && (a.restore.vhs.settings().sound.wow_flutter - 0.4).abs() < 1e-9,
             "Deep picture/sound/tune settings must take effect: {}",
             a.restore.vhs_result
         );
@@ -2639,6 +2770,41 @@ mod ui_tests {
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
         assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
     }
 
     #[test]
@@ -2854,24 +3020,24 @@ mod ui_tests {
         app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         assert_eq!(
             app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Basic
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -2886,7 +3052,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -2927,13 +3093,13 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -2957,7 +3123,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saved_clip = None;
@@ -3005,7 +3171,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.
@@ -3059,6 +3225,50 @@ mod ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stream_stop_status_includes_chapter_results_for_both_outputs() {
+        let status = App::stream_stop_status(&serde_json::json!({
+            "frames": 120,
+            "warnings": ["Stream chapter write failed."],
+            "recording_stopped": {"chapters_sidecar": "show.chapters.json"}
+        }));
+        assert!(status.contains("120 frames"));
+        assert!(status.contains("Stream chapter write failed."));
+        assert!(status.contains("show.chapters.json"));
+    }
+
+    #[test]
+    fn unreadable_scenes_leave_desktop_and_studio_controls_available() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-scene-recovery");
+        let path = data.path.join("capture-scenes");
+        std::fs::write(&path, "not json at all").unwrap();
+        crate::engine_cli::operation(
+            "scene_collections",
+            r#"{"action":"create","name":"Standby"}"#,
+        ).unwrap();
+        let mut app = App::try_new(start(true)).expect("launch with unreadable scenes");
+        let error = app.mcp.studio_scenes_snapshot().unwrap_err();
+        assert!(error.contains("unreadable JSON"), "{error}");
+        assert_eq!(app.status, error);
+        assert!(!app.mcp.studio_audio_snapshot().1.is_empty());
+        assert!(app.mcp.studio_solo_tracks_snapshot().is_empty());
+        assert!(app.mcp.studio_live_telemetry().4.is_none());
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.status, error);
+        assert!(app.hits.iter().any(|hit| hit.action == "pro:collection_next"));
+        assert!(app.action("pro:scene_add").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json at all");
+        app.action("pro:collection_next").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 1);
+        app.action("pro:scene_add").unwrap();
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 2);
     }
 
     #[test]
@@ -3141,10 +3351,10 @@ mod ui_tests {
             );
         }
 
-        let before_scenes = app.mcp.studio_scenes_snapshot().0.len();
+        let before_scenes = app.mcp.studio_scenes_snapshot().unwrap().0.len();
         app.action("pro:scene_add").unwrap();
         assert!(
-            app.mcp.studio_scenes_snapshot().0.len() > before_scenes,
+            app.mcp.studio_scenes_snapshot().unwrap().0.len() > before_scenes,
             "pro:scene_add must add a scene"
         );
         app.action("pro:transition_exec").unwrap();
@@ -3336,10 +3546,10 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from dazzle_monitor_picker::validate_shipped_declaration().
+        // Bound declaration from monitor_picker::load_runtime_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
-            crate::dazzle_monitor_picker::WIDGET_ID,
+            crate::monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -3436,7 +3646,7 @@ mod ui_tests {
         assert!(a.cap_picks[2]);
         assert_eq!(
             a.cap_picker.focus,
-            crate::dazzle_monitor_picker::Focus::Single(2)
+            crate::monitor_picker::Focus::Single(2)
         );
         // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
         assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
@@ -3447,7 +3657,7 @@ mod ui_tests {
         assert!(a.cap_dpi_framing);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
-        // drive PickerState::{assist, max_shrink_percent} via dazzle_monitor_picker::set_assist
+        // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
         // and persist to studio.json.
         assert!(!a.cap_picker.assist);
         assert_eq!(a.cap_picker.max_shrink_percent, 50);
@@ -3479,7 +3689,7 @@ mod ui_tests {
         assert!(home().join("studio.json").is_file());
         assert!(!home().join("capture-settings.json").exists());
 
-        // Apply crop & Reset crop wire directly through dazzle_monitor_picker::{set_crop, reset_crop}.
+        // Apply crop & Reset crop wire directly through monitor_picker::{set_crop, reset_crop}.
         a.cap_region_text = "11,21,401,301".into();
         a.action("cap_crop_apply").unwrap();
         let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
@@ -3526,12 +3736,12 @@ mod ui_tests {
             a.action("cap_assist_toggle").unwrap();
             assert!(!a.cap_picker.assist);
             let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(det_src, crate::dazzle_monitor_picker::DecisionSource::Deterministic);
+            assert_eq!(det_src, crate::monitor_picker::DecisionSource::Deterministic);
             // With assist-toggle back on, the adviser refines within max_shrink_percent.
             a.action("cap_assist_toggle").unwrap();
             assert!(a.cap_picker.assist);
             let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(ref_src, crate::dazzle_monitor_picker::DecisionSource::Refined);
+            assert_eq!(ref_src, crate::monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);
@@ -3701,6 +3911,31 @@ mod ui_tests {
         )
         .unwrap();
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
+    }
+
+    /// True when a maximal run of digits and dots is a version rather than an
+    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
+    fn dotted_run_is_version(run: &[char]) -> bool {
+        let dotted = run
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+        if !dotted {
+            return false;
+        }
+        let text: String = run.iter().collect();
+        let parts: Vec<&str> = text.split('.').collect();
+        let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| numeric(p) && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            return false;
+        }
+        if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        true
     }
 
     /// The audio mastering panel drives the real engine over a real soundtrack
@@ -3941,21 +4176,44 @@ mod ui_tests {
         assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
-    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    /// True when s contains a version-like label: a lowercase `v<digit>`
+    /// sequence label on an authored name (e.g. harness-v2.key), or a
+    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// A letter before the v makes it part of a standard technical name
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-                let parts: Vec<&str> = s.split('.').collect();
-                let ipv4 = parts.len() == 4
-                    && parts.iter().all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 3
-                            && p.chars().all(|ch| ch.is_ascii_digit())
-                            && p.parse::<u8>().is_ok()
-                    });
-                return !ipv4;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != 'v' || !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            let tail: String = chars[i..].iter().collect();
+            if tail.starts_with("v4l2") {
+                continue;
+            }
+            return true;
+        }
+        let mut run_start: Option<usize> = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            let in_run = ch.is_ascii_digit() || ch == '.';
+            if in_run {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if dotted_run_is_version(&chars[start..i]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            return dotted_run_is_version(&chars[start..]);
         }
         false
     }
@@ -3963,12 +4221,15 @@ mod ui_tests {
     #[test]
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
-        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 8] = [
+        // literal in the UI sources; IPv4 quads are addresses, bare decimals are
+        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_operation_tab.rs", include_str!("ui_operation_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
             ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
@@ -3996,13 +4257,43 @@ mod ui_tests {
                     in_str = true;
                 }
             }
+            // A bounded legacy migration map may name the old state file once
+            // (R22); build the expected token at runtime so this file's own
+            // scan stays clean.
+            let legacy_state_name = format!("harness-v{}.key", 2);
             for lit in &literals {
+                if *lit == legacy_state_name {
+                    continue;
+                }
                 assert!(
                     !has_version_like_number(lit),
                     "{name}: UI text {lit:?} contains a version number"
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_scan_detector_catches_sequence_labels_and_spares_standards() {
+        // The detector must catch the `v<digit>` label class that the old
+        // digit-dot-digit-only scan missed (harness-v2.key) and multi-part
+        // dotted versions, while sparing addresses, measurements, and the
+        // standard technical names that carry digits.
+        // Built at runtime: this file is itself scanned, so the expected
+        // version-like literals must not appear as literals here.
+        assert!(has_version_like_number(&format!("harness-v{}.key", 2)));
+        assert!(has_version_like_number(&format!("studio {}.{}.{} settings", 1, 2, 3)));
+        assert!(has_version_like_number(&format!("widget {}.{}.{}", 0, 4, 10)));
+        assert!(!has_version_like_number("127.0.0.1"));
+        assert!(!has_version_like_number("127.0.0.1:{}\\n{key}"));
+        assert!(!has_version_like_number("actual 4.967 s"));
+        assert!(!has_version_like_number("pinned 2.0 on 2560x1440"));
+        assert!(!has_version_like_number("IPv4"));
+        assert!(!has_version_like_number("NV12"));
+        assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
+        assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("codec h264, hevc or av1"));
     }
 
     #[test]
@@ -4931,6 +5222,395 @@ audio_mute track=3 mute=true
 
         // Caret position check sanity: mid-string caret was strictly inside canvas.
         assert!(mid_caret_x > 0);
+    }
+
+    #[test]
+    fn connections_page_wires_serve_controls_acp_a2a_port_and_token() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-connections-serve-controls");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("connections").unwrap();
+        assert!(app.page == Page::Connections);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for required in ["mcp", "acp", "a2a", "announce", "serve:port_down", "serve:port_up", "serve:scan"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == required),
+                "Connections page must expose {required}"
+            );
+        }
+        // Enable ACP and A2A (leaving MCP off), step port up, apply, and confirm Copy token activates
+        // while live advertised address reports /acp (never /mcp) and studio.json syncs daemon.acp/a2a.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("serve:port_up").unwrap();
+        assert!(!app.edit.mcp);
+        assert!(app.edit.extra.serve_acp);
+        assert!(app.edit.extra.serve_a2a);
+        assert_eq!(app.edit.extra.serve_port, Some(crate::serve_controls::SERVE_PORT + 1));
+        app.action("apply").unwrap();
+        assert!(
+            app.network.ends_with("/acp"),
+            "with MCP off and ACP+A2A on, network must advertise /acp, got: {}",
+            app.network
+        );
+        assert!(!app.mcp.key.is_empty());
+        let saved_reg = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!saved_reg.get_bool("daemon.mcp").unwrap());
+        assert!(saved_reg.get_bool("daemon.acp").unwrap());
+        assert!(saved_reg.get_bool("daemon.a2a").unwrap());
+        app.action("connections").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "token"),
+            "Copy token must be enabled when ACP/A2A run even with MCP off"
+        );
+        // Turning MCP on then off must not drop share/advertise while ACP/A2A stay on,
+        // and turning off every endpoint stops the listener cleanly.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("apply").unwrap();
+        assert!(app.mcp.address().is_empty());
+    }
+
+    #[test]
+    fn gui_poll_reconciles_remote_daemon_changes_honest_pending_status_and_lan_binding() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-serve-remote-sync-lan");
+        let mut app = App::try_new(start(true)).unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Enable MCP and apply so only MCP is live.
+        app.action("connections").unwrap();
+        app.action("mcp").unwrap();
+        app.action("apply").unwrap();
+        assert_eq!(app.mcp.addresses().len(), 1);
+        assert!(app.mcp.addresses()[0].ends_with("/mcp"));
+
+        // 2. Toggle ACP on BEFORE Apply: status_detail must report Pending apply
+        // in AMBER (never a green /acp URL), and live addresses must stay MCP-only.
+        app.action("connections").unwrap();
+        app.action("acp").unwrap();
+        let live_before = app.mcp.addresses();
+        assert_eq!(live_before.len(), 1);
+        let (acp_line, acp_color) = app
+            .serve_controls
+            .status_detail(crate::serve_controls::Endpoint::Acp, &live_before);
+        assert_eq!(acp_line, "ACP  Pending apply");
+        assert_eq!(acp_color, crate::paint::AMBER);
+        assert!(!acp_line.contains("http"));
+
+        // 3. Binding::Lan (if present on host) must NOT have a clickable hit and
+        // must return an error if invoked programmatically instead of reverting silently.
+        app.draw(&mut canvas);
+        let options = app.serve_controls.binding_options();
+        for (idx, opt) in options.iter().enumerate() {
+            let hit_key = format!("serve:binding:{idx}");
+            if matches!(opt, crate::serve_controls::Binding::Lan(_)) {
+                assert!(
+                    !app.hits.iter().any(|h| h.action == hit_key),
+                    "non-bindable Local network choice must not expose a clickable hit"
+                );
+                assert!(
+                    app.action(&hit_key).is_err(),
+                    "programmatically selecting Local network must refuse instead of silently reverting"
+                );
+            }
+        }
+
+        // 4. Remote daemon.* config update arriving via self.mcp.changed() must
+        // reload self.serve_controls and reconcile the live listener + network text.
+        let mut remote_cfg = app.cfg.clone();
+        remote_cfg.mcp = false;
+        remote_cfg.extra.serve_acp = true;
+        remote_cfg.extra.serve_a2a = true;
+        remote_cfg.extra.serve_port = Some(crate::serve_controls::SERVE_PORT + 5);
+        app.mcp.inject_remote_config_for_test(remote_cfg);
+        assert!(app.poll());
+        assert_eq!(app.serve_controls.enabled, [false, true, true]);
+        assert_eq!(app.serve_controls.port, crate::serve_controls::SERVE_PORT + 5);
+        assert!(
+            app.network.ends_with("/acp"),
+            "remote daemon.* update must reconcile live listener/network, got: {}",
+            app.network
+        );
+        let live_after = app.mcp.addresses();
+        assert_eq!(live_after.len(), 2);
+        assert!(live_after.iter().any(|u| u.ends_with("/acp")));
+        assert!(live_after.iter().any(|u| u.ends_with("/a2a")));
+
+        // Clean stop.
+        let mut stop_cfg = app.cfg.clone();
+        stop_cfg.mcp = false;
+        stop_cfg.extra.serve_acp = false;
+        stop_cfg.extra.serve_a2a = false;
+        app.mcp.inject_remote_config_for_test(stop_cfg);
+        assert!(app.poll());
+        assert!(app.mcp.addresses().is_empty());
+    }
+
+    #[test]
+    fn connections_advanced_serve_controls_layout_tooltips_and_live_wiring() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("connections-adv-serve");
+        let mut app = App::new(start(true));
+        app.page = Page::Connections;
+        app.adv_open = true;
+
+        // 1. Layout & tooltip geometry: zero clipping and zero overlapping hit
+        // targets at 1280x720 (both 1:1 and auto-scaled), 1200x750, and 920x610.
+        for (label, mut canvas) in [
+            ("1280x720@1x", Canvas::new_scaled(1280, 720, 1.0)),
+            ("1280x720", Canvas::new(1280, 720)),
+            ("1200x750", Canvas::new(1200, 750)),
+            ("920x610", Canvas::new(920, 610)),
+        ] {
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, label);
+            for required in [
+                "adv:close",
+                "adv:serve:endpoint:0",
+                "adv:serve:endpoint:1",
+                "adv:serve:endpoint:2",
+                "adv:serve:binding:0",
+                "adv:serve:discovery",
+                "adv:serve:port_down",
+                "adv:serve:port_up",
+                "adv:serve:scan",
+                "adv:serve_port_auto",
+                "adv:serve_start",
+            ] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == required),
+                    "{label}: missing required Connections Advanced control {required}"
+                );
+            }
+            // Port tooltip hitbox must sit strictly below Discovery and stop
+            // strictly to the left of PortDown (never bleeding outside the panel).
+            let disc = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:discovery")
+                .unwrap();
+            let port_down = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_down")
+                .unwrap();
+            let port_up = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_up")
+                .unwrap();
+            let port_tips: Vec<&Hit> = app
+                .hits
+                .iter()
+                .filter(|h| {
+                    h.action == "adv:tip"
+                        && h.x >= 500
+                        && h.y < port_down.y + port_down.h
+                        && h.y + h.h > port_down.y
+                })
+                .collect();
+            assert_eq!(
+                port_tips.len(),
+                1,
+                "{label}: expected exactly one non-overlapping Port row tooltip"
+            );
+            let pt = port_tips[0];
+            assert!(
+                pt.y > disc.y + disc.h,
+                "{label}: Port tooltip ({}) bleeds into Discovery row (bottom {})",
+                pt.y,
+                disc.y + disc.h
+            );
+            assert!(
+                pt.x + pt.w <= port_down.x,
+                "{label}: Port tooltip right ({}) overlaps PortDown ({})",
+                pt.x + pt.w,
+                port_down.x
+            );
+            assert!(
+                port_up.x + port_up.w <= lw - 3,
+                "{label}: PortUp overflows canvas right edge"
+            );
+        }
+
+        // 2. Local network binding retention across frames (P1-3).
+        //
+        // The local network address names this machine for discovery and is
+        // never bound, so choosing it is refused rather than silently
+        // reverted; the binding the user holds stays selected across frames.
+        let lan_ip = std::net::Ipv4Addr::new(192, 168, 1, 42);
+        let lan_index = app
+            .serve_controls
+            .binding_options()
+            .iter()
+            .position(|b| matches!(b, crate::serve_controls::Binding::Lan(_)));
+        if let Some(idx) = lan_index {
+            assert!(
+                app.action(&format!("adv:serve:binding:{idx}")).is_err(),
+                "a discovery-only address must be refused instead of silently reverted"
+            );
+            assert!(
+                !app
+                    .hits
+                    .iter()
+                    .any(|h| h.action == format!("adv:serve:binding:{idx}")),
+                "a discovery-only address must not expose a clickable hit"
+            );
+        } else {
+            app.serve_controls
+                .set_binding(crate::serve_controls::Binding::Lan(lan_ip));
+            app.serve_commit();
+        }
+        let chosen_lan = app.serve_controls.binding;
+        let mut frame = Canvas::new(1200, 750);
+        app.draw(&mut frame);
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding, chosen_lan,
+            "Local network binding must stay selected across subsequent frames"
+        );
+        // Switching back to This machine (index 0) restores Loopback.
+        app.action("adv:serve:binding:0").unwrap();
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding,
+            crate::serve_controls::Binding::Loopback
+        );
+
+        // 3. Port stepper & Auto button live listener rebind (P1-2).
+        let (p1, p2) = (0..64)
+            .find_map(|_| {
+                let l1 = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+                let p1 = l1.local_addr().ok()?.port();
+                if p1 < 1025 || p1 >= 65534 {
+                    return None;
+                }
+                let l2 = std::net::TcpListener::bind(("127.0.0.1", p1 + 1)).ok()?;
+                drop(l2);
+                drop(l1);
+                Some((p1, p1 + 1))
+            })
+            .expect("find two adjacent free loopback ports");
+        app.serve_controls.set_port(p1).unwrap();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p1}/mcp"));
+        assert_eq!(app.edit.extra.serve_port, Some(p1));
+        assert_eq!(Config::load().extra.serve_port, Some(p1));
+
+        // Stepping port up must rebind the live listener to p2 and persist it.
+        app.action("adv:serve:port_up").unwrap();
+        assert_eq!(app.serve_controls.port, p2);
+        assert_eq!(app.edit.extra.serve_port, Some(p2));
+        assert_eq!(Config::load().extra.serve_port, Some(p2));
+        assert_eq!(app.mcp.bound_port(), Some(p2));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p2}/mcp"));
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", p2)).is_ok(),
+            "live listener must accept TCP connections on stepped port {p2}"
+        );
+
+        // Stepping port down must rebind back to p1.
+        app.action("adv:serve:port_down").unwrap();
+        assert_eq!(app.serve_controls.port, p1);
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+
+        // Clicking Auto clears serve_port on disk and commits to the live listener.
+        app.action("adv:serve_port_auto").unwrap();
+        assert_eq!(app.edit.extra.serve_port, None);
+        assert_eq!(Config::load().extra.serve_port, None);
+        assert_eq!(app.serve_controls.port, crate::serve_controls::SERVE_PORT);
+        assert!(app.mcp.bound_port().is_some());
+        assert_ne!(app.mcp.bound_port(), Some(p1));
+
+        // 4. Zero listener bounce + per-endpoint gating + Apply preservation (P2-1).
+        // Turn MCP off, then turn ACP on.
+        app.action("adv:serve:endpoint:0").unwrap();
+        assert!(app.mcp.bound_port().is_none());
+        app.action("adv:serve:endpoint:1").unwrap();
+        let acp_port = app.mcp.bound_port().expect("ACP listener must start");
+        assert_eq!(app.mcp.endpoint_mask(), crate::net::ENDPOINT_ACP);
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{acp_port}/acp"));
+
+        // Toggling A2A on while MCP is off must keep the exact same socket port
+        // (zero teardown/restart) and update the live mask in place.
+        app.action("adv:serve:endpoint:2").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "toggling A2A must not tear down or bounce the running listener"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+
+        // Verify live HTTP endpoints reflect the exact per-endpoint enablement.
+        let key_file = home().join("serve-test.peer");
+        fs::write(&key_file, format!("127.0.0.1:{acp_port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        let mcp_off: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp_off["error"]["code"], -32601);
+        assert!(
+            mcp_off["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("The MCP endpoint is switched off"),
+            "/mcp must refuse its own route when MCP is switched off"
+        );
+        let acp_resp: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp_resp["result"]["protocolVersion"], crate::net::ACP_VERSION);
+        let card: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", b"")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            card["url"].as_str().unwrap().ends_with("/a2a"),
+            "the agent card must name the A2A route, got: {}",
+            card["url"]
+        );
+
+        // Pressing Apply on Connections while MCP is off must NOT stop the
+        // live ACP + A2A listener.
+        app.page = Page::Connections;
+        app.action("apply").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "Apply must preserve active ACP/A2A listener without stopping or bouncing it"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
     }
 }
 

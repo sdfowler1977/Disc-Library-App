@@ -45,11 +45,8 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
                 usize::from(channels),
                 rate,
             )?;
-            let mut sound = crate::audio_mastering::Soundtrack::new(
-                rate,
-                usize::from(channels),
-                pcm,
-            );
+            let mut sound =
+                crate::audio_mastering::Soundtrack::new(rate, usize::from(channels), pcm);
             sound.language = track.language;
             sound.name = track.name.clone();
             return Ok(sound);
@@ -123,7 +120,7 @@ fn resize_clip(
     if target_width < 16 {
         return Err("render width would be below 16".into());
     }
-    let mem_policy = match crate::memory_budget::shared_policy().mode {
+    let mem_policy = match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => {
             crate::media_pipeline::types::MemoryPolicy::Standard
         }
@@ -180,6 +177,38 @@ impl JobHandler for MediaRender {
                 "render output already exists: {}",
                 output_path.display()
             ));
+        }
+        if let Some(settings) = job.preset.settings.get("color_scopes") {
+            let mut grade: Value = serde_json::from_str(settings).map_err(|e| e.to_string())?;
+            let fields = grade
+                .as_object_mut()
+                .ok_or("color_scopes must be an object")?;
+            fields.insert("action".into(), json!("grade"));
+            fields.insert("source".into(), json!(job.source));
+            fields.insert("output".into(), json!(output_path));
+            context.report_progress(0.05);
+            let result = crate::engine_cli::queued_grade(&grade, &|| context.is_cancelled())?;
+            context.record_publication();
+            // Publication is the commit point. A late cancellation or an
+            // unavailable descriptive manifest cannot undo a finished grade.
+            let frames = if result["output_format"] == "mov" {
+                result["frames"].as_u64().unwrap_or(1) as usize
+            } else {
+                1
+            };
+            context.report_frames(frames);
+            let manifest_path = crate::render_queue::manifest_path(&output_path);
+            if let Ok(text) = crate::render_queue::file_manifest(job, &output_path, frames) {
+                let _ = crate::render_queue::write_atomic(&manifest_path, &text);
+            }
+            context.report_progress(1.0);
+            return Ok(JobOutcome {
+                output: output_path,
+                manifest: manifest_path,
+                bytes: result["output_bytes"]
+                    .as_u64()
+                    .ok_or("missing published grade size")?,
+            });
         }
         if let Some(steps) = job.preset.settings.get("steps") {
             let mut steps: Value = serde_json::from_str(steps).map_err(|e| e.to_string())?;
@@ -448,6 +477,27 @@ fn number(input: &Value, key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+fn grade_settings(input: &Value) -> Result<Option<String>, String> {
+    let Some(value) = input.get("color_scopes") else {
+        return Ok(None);
+    };
+    let fields = value.as_object().ok_or("color_scopes must be an object")?;
+    let allowed = crate::color_scopes::allowed_fields_for_action("grade")?;
+    for key in fields.keys() {
+        if matches!(key.as_str(), "action" | "source" | "output" | "workers")
+            || !allowed.contains(&key.as_str())
+        {
+            return Err(format!("color_scopes setting {key:?} is not allowed"));
+        }
+    }
+    let mut request = value.clone();
+    request["action"] = json!("grade");
+    request["source"] = input["source"].clone();
+    request["output"] = input["output"].clone();
+    crate::color_scopes::validate_request(&request)?;
+    Ok(Some(value.to_string()))
+}
+
 struct WatchService {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Value>>,
@@ -587,7 +637,7 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
@@ -909,7 +959,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {
@@ -926,6 +976,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     let mut registry = HandlerRegistry::new();
     registry.register("video", Arc::new(MediaRender));
     registry.register("audio", Arc::new(MediaRender));
+    registry.register("grade", Arc::new(MediaRender));
     let path = crate::queue::home().join(CHECKPOINT_FILE);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1188,7 +1239,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     .map_err(|e| e.to_string())?
                     .join(output)
             };
-            if output.exists() {
+            if std::fs::symlink_metadata(&output).is_ok() {
                 return Err("render output already exists".into());
             }
             let source = fs::canonicalize(source).map_err(|e| format!("source: {e}"))?;
@@ -1198,20 +1249,46 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             if pool.pending().iter().any(|job| job.output_path() == output) {
                 return Err("an unfinished render already owns this output".into());
             }
+            let grade = grade_settings(input)?;
+            if grade.is_some()
+                && (input.get("steps").is_some()
+                    || input.get("height").is_some()
+                    || input.get("bitrate_kbps").is_some())
+            {
+                return Err("grade does not accept render steps, height or bitrate_kbps".into());
+            }
             let audio = output
                 .extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| x.eq_ignore_ascii_case("wav"));
-            if audio {
+            if grade.is_some() {
+                let extension = output
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or_default();
+                if !["ppm", "png", "mov", "bmp", "jpg", "jpeg"]
+                    .iter()
+                    .any(|x| extension.eq_ignore_ascii_case(x))
+                {
+                    return Err(
+                        "graded output must have a .ppm, .png, .bmp, .jpeg, .jpg or .mov extension"
+                            .into(),
+                    );
+                }
+                if !source.is_file() {
+                    return Err("grade source must be a file".into());
+                }
+            } else if audio {
                 read_audio(&source)?;
             } else if crate::footage::read(&source)?.frames.is_empty() {
                 return Err("source has no decodable pictures".into());
             }
             let expected = if audio { "wav" } else { "mp4" };
-            if output
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_none_or(|x| !x.eq_ignore_ascii_case(expected))
+            if grade.is_none()
+                && output
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_none_or(|x| !x.eq_ignore_ascii_case(expected))
             {
                 return Err(format!("output must have a .{expected} extension"));
             }
@@ -1224,8 +1301,24 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut preset = RenderPreset::new(
-                if audio { "audio" } else { "video" },
-                format!(".{expected}"),
+                if grade.is_some() {
+                    "grade"
+                } else if audio {
+                    "audio"
+                } else {
+                    "video"
+                },
+                format!(
+                    ".{}",
+                    if grade.is_some() {
+                        output
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or_default()
+                    } else {
+                        expected
+                    }
+                ),
             );
             preset
                 .settings
@@ -1234,6 +1327,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             preset
                 .settings
                 .insert("bitrate_kbps".into(), bitrate.to_string());
+            if let Some(grade) = grade {
+                preset.settings.insert("color_scopes".into(), grade);
+            }
             if let Some(steps) = input.get("steps") {
                 if !crate::planner::media_steps(steps)?.is_empty() {
                     preset.settings.insert("steps".into(), steps.to_string());

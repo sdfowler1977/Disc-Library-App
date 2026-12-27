@@ -518,6 +518,11 @@ impl Packetizer {
         self.audio_packets
     }
 
+    /// The last scheduled audio packet timestamp, once audio has started.
+    pub fn last_audio_pts(&self) -> Option<u64> {
+        self.audio_started.then_some(self.last_audio_pts)
+    }
+
     /// The kind of the next video packet at `pts_ms`.
     pub fn next_video(&mut self, pts_ms: u64) -> R<PacketKind> {
         if self.video_started && pts_ms <= self.last_video_pts {
@@ -582,6 +587,16 @@ pub trait PacketSink {
     /// Tell a sink how much wall time the recording has spent paused so a
     /// wall-clock stamped timeline can subtract it.
     fn set_paused_offset_ms(&mut self, _offset_ms: u64) {}
+    /// Notify a sink that a packet was dropped by an upstream gate (such as
+    /// recording pause or ad-skip) so any side-band queues paired with that
+    /// packet (e.g. isolated secondary audio tracks) are discarded identically.
+    fn discard_dropped_packet(&mut self, _kind: PacketKind) {}
+    /// Live measured wire telemetry counters from a network transport sink,
+    /// preserving unavailable metrics as `None` and distinguishing receiver
+    /// measurements from local estimates.
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        None
+    }
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of

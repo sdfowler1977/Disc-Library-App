@@ -46,6 +46,8 @@ pub mod analysis;
 
 mod media_pipeline {
     pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
+
+    /// A scratch directory for a test, emptied before the test uses it.
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -153,7 +155,7 @@ impl RpcServer {
             .read_line(&mut ready)
             .unwrap();
         assert!(ready.contains("/mcp"), "unexpected server banner: {ready}");
-        let token = fs::read_to_string(work.path("harness-v2.key"))
+        let token = fs::read_to_string(work.path("server.key"))
             .unwrap()
             .trim()
             .to_owned();

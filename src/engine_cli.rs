@@ -193,7 +193,7 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -413,7 +413,7 @@ pub fn disc_identify_operation(input: &Value) -> R<Value> {
 
 /// Measures one regular file as a drive read session and reports the drive health.
 fn drive_health_of_file(path: &Path) -> R<(Value, u64, Option<String>)> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::new();
+    let mut surface = crate::drive_widgets::DriveHealthSurface::new();
     surface.run("clear", None)?;
     let (sectors, size) = scan_as_read_session(&mut surface, path)?;
     let fault = if sectors == 0 {
@@ -446,7 +446,7 @@ fn drive_health_scan_optical(root: &Path, attempts: u64) -> R<crate::drive_healt
 
 /// The measurement of one drive as a JSON document.
 fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::from_scan(scan);
+    let mut surface = crate::drive_widgets::DriveHealthSurface::from_scan(scan);
     let mut document = health_document(&mut surface)?;
     if let Some(object) = document.as_object_mut() {
         object.insert("name".into(), json!(scan.device.name));
@@ -472,7 +472,7 @@ fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
 /// The document carries both the engine's raw figures and the drive widget
 /// view models derived from the same session, so the CLI, the RPC server and
 /// the GUI show the widget's own lines rather than restating a number.
-fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface) -> R<Value> {
+fn health_document(surface: &mut crate::drive_widgets::DriveHealthSurface) -> R<Value> {
     let report = surface.run("report", None)?;
     let status = surface.condition();
     let retry_rows = surface.retry_rows();
@@ -488,7 +488,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
     let heatmap = health.region_heatmap();
     let gaps = health.splice_gap_audit();
     let advice = health.care_advice();
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut widget_lines = status.lines();
     widget_lines.extend(rate_lines.iter().cloned());
     for row in &gap_rows {
@@ -575,8 +575,8 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
         "report": report,
         "widget": {
             "id": surface.declaration().id,
-            "file": crate::dazzle_drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
-            "contract": crate::dazzle_drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
+            "file": crate::drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
+            "contract": crate::drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
             "commands": declared.iter().map(|(node, command)| json!({
                 "node": node,
                 "command": command,
@@ -625,7 +625,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
 /// Read one file as a drive read session: every sector is one first-pass
 /// read and every group of sectors is one measured read window.
 fn scan_as_read_session(
-    surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface,
+    surface: &mut crate::drive_widgets::DriveHealthSurface,
     path: &Path,
 ) -> R<(u64, u64)> {
     let mut file =
@@ -721,7 +721,7 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -741,14 +741,14 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     // backoff and reserve, exactly as they do for --deliver-network.
     let resolved = operation_input("network_delivery", r#"{"action":"deliver"}"#, false)?;
     let options = delivery_options(&resolved)?;
-    let mut surface = crate::dazzle_drive_widgets::NetworkDeliverySurface::new();
+    let mut surface = crate::drive_widgets::NetworkDeliverySurface::new();
     let recover = json!({ "destination": destination.display().to_string() }).to_string();
     surface.run("recover", Some(&recover))?;
     let receipt = surface.deliver(source, destination, &file_name, Some(options))?;
     let rows = surface.delivery_rows();
     let recoveries = surface.recovery_rows();
     let geometry = surface.geometry()?;
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut lines = surface.status_lines();
     for row in &rows {
         lines.extend(row.lines());
@@ -759,8 +759,8 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     let mut document = delivery_receipt_json(&receipt);
     document["widget"] = json!({
         "id": surface.declaration().id,
-        "file": crate::dazzle_drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
-        "contract": crate::dazzle_drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
+        "file": crate::drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
+        "contract": crate::drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
         "commands": declared.iter().map(|(node, command)| json!({
             "node": node,
             "command": command,
@@ -1044,6 +1044,13 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
             crate::memory_budget::CeilingSource::Configured => "configured",
         },
         "ceiling_bytes": status.ceiling.bytes(),
+        "mode_clamped": !status.mode.is_yolo()
+            && status.measured_system_total != 0
+            && match status.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > status.system_ceiling,
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "reserve_bytes": status.reserve,
         "effective_reserve_bytes": status.effective_reserve,
         "system_ceiling": status.system_ceiling,
@@ -1357,7 +1364,9 @@ fn validate_strict_operation_fields(
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
-                "scan" => &["action", "root", "directory"],
+                // The scan module reads the digest flag and the interface
+                // refresh sends it, so the engine list carries it too.
+                "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
@@ -1367,6 +1376,237 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+        }
+        "output_projector" => {
+            crate::output_projector::validate_request_fields(fields)?;
+        }
+        "audio_track_splitter" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio track splitter action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "analyze" => &[
+                    "action",
+                    "input",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                ],
+                "split" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "output_format",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                    "name_template",
+                    "write_tags",
+                    "track_sheet",
+                ],
+                "tag" => &["action", "input", "output", "write_tags", "tags"],
+                "status" => &["action"],
+                other => return Err(format!("Unknown audio track splitter action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
+        "restore_presets" => {
+            if let Some(action_value) = fields.get("action") {
+                let action = action_value
+                    .as_str()
+                    .ok_or("The restore presets action must be text")?;
+                let allowed: &[&str] = match action {
+                    "list" => &["action"],
+                    "show" => &["action", "id", "preset"],
+                    "plan" => &[
+                        "action",
+                        "id",
+                        "preset",
+                        "source",
+                        "target_height",
+                        "default_preset",
+                        "ai_refine",
+                        "width",
+                        "height",
+                        "target",
+                        "ask",
+                        "field_order",
+                    ],
+                    "apply" => &[
+                        "action",
+                        "id",
+                        "preset",
+                        "source",
+                        "output",
+                        "target_height",
+                        "target",
+                        "container",
+                        "default_preset",
+                        "ai_refine",
+                        "ask",
+                        "field_order",
+                    ],
+                    "status" => &["action"],
+                    "save" => &[
+                        "action",
+                        "id",
+                        "label",
+                        "description",
+                        "class",
+                        "source_height",
+                        "default_height",
+                        "max_height",
+                        "recipe",
+                        "based_on",
+                        "tags",
+                        "overwrite",
+                    ],
+                    "duplicate" => &[
+                        "action",
+                        "id",
+                        "preset",
+                        "new_id",
+                        "label",
+                        "recipe",
+                        "overwrite",
+                    ],
+                    "delete" => &["action", "id", "preset"],
+                    "export" => &["action", "id", "preset", "output"],
+                    "import" => &["action", "source", "preset_data", "overwrite"],
+                    "preview" => &[
+                        "action",
+                        "id",
+                        "preset",
+                        "source",
+                        "output",
+                        "target_height",
+                        "target",
+                        "default_preset",
+                        "ai_refine",
+                        "ask",
+                        "field_order",
+                        "frame_index",
+                    ],
+                    other => {
+                        return Err(format!(
+                            "Unknown restore presets action {other}; the operation answers \
+list, show, plan, apply, status, save, duplicate, delete, import, export and preview"
+                        ))
+                    }
+                };
+                for key in fields.keys() {
+                    if !allowed.contains(&key.as_str()) {
+                        return Err(format!("Unknown restore_presets field {key:?}"));
+                    }
+                }
+                let named = |name: &str| {
+                    fields.get(name).is_some_and(|value| {
+                        value.is_string() && !value.as_str().unwrap_or("").trim().is_empty()
+                    })
+                };
+                match action {
+                    "show" => {
+                        if !named("id") && !named("preset") {
+                            return Err("The show action names the preset with id or preset".into());
+                        }
+                    }
+                    "plan" => {
+                        let has_dims = fields.contains_key("width")
+                            || fields.contains_key("height")
+                            || fields.contains_key("target");
+                        if !named("source") && !has_dims {
+                            return Err(
+                                "The plan action names the source file with source".into(),
+                            );
+                        }
+                    }
+                    "apply" => {
+                        if !named("source") {
+                            return Err(
+                                "The apply action names the source file with source".into(),
+                            );
+                        }
+                        if !named("output") {
+                            return Err(
+                                "The apply action names the output file with output".into(),
+                            );
+                        }
+                        if let Some(container) = fields.get("container") {
+                            let text = container
+                                .as_str()
+                                .ok_or("The container field must be a name")?
+                                .trim();
+                            if text.is_empty() {
+                                return Err("The container field is empty".into());
+                            }
+                        }
+                    }
+                    "save" => {
+                        if !named("id") {
+                            return Err("The save action names the custom preset with id".into());
+                        }
+                    }
+                    "duplicate" => {
+                        if !named("id") && !named("preset") {
+                            return Err(
+                                "The duplicate action names the source preset with id or preset"
+                                    .into(),
+                            );
+                        }
+                        if !named("new_id") {
+                            return Err(
+                                "The duplicate action names the new preset with new_id".into(),
+                            );
+                        }
+                    }
+                    "delete" => {
+                        if !named("id") && !named("preset") {
+                            return Err(
+                                "The delete action names the custom preset with id or preset"
+                                    .into(),
+                            );
+                        }
+                    }
+                    "import" => {
+                        if !named("source") && fields.get("preset_data").is_none() {
+                            return Err(
+                                "The import action provides a preset file with source or inline preset_data"
+                                    .into(),
+                            );
+                        }
+                    }
+                    "preview" => {
+                        if !named("source") {
+                            return Err(
+                                "The preview action names the source file with source".into(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                for key in fields.keys() {
+                    if !matches!(key.as_str(), "preset" | "width" | "height" | "target" | "ask") {
+                        return Err(format!("Unknown restore_presets field {key:?}"));
+                    }
+                }
+            }
         }
         "recording_pause" => {
             for key in fields.keys() {
@@ -1392,6 +1632,95 @@ fn validate_strict_operation_fields(
                     return Err("The recording pause connection must be a file path".into());
                 }
             }
+        }
+        "color_scopes" => {
+            crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
+        }
+        "captions" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "report",
+                Some(v) => v.as_str().ok_or("The captions action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "report" => &[
+                    "action",
+                    "source",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "max_chars_per_line",
+                    "max_lines",
+                ],
+                "convert" => &["action", "source", "output", "format", "overwrite"],
+                "conform" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "overwrite",
+                ],
+                "shift" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "timing_offset_ms",
+                    "overwrite",
+                ],
+                "fix_overlaps" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "overlap_policy",
+                    "overwrite",
+                ],
+                "layout" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "max_chars_per_line",
+                    "max_lines",
+                    "overwrite",
+                ],
+                "decode_cea" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "format",
+                    "cea_channel",
+                    "overwrite",
+                ],
+                other => return Err(format!("Unknown captions action {other}")),
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
+        }
+        "streaming_outputs" => {
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The streaming_outputs action must be text")?;
+            crate::streaming_outputs::validate_request(action, fields)?;
+        }
+        "stream_health" => {
+            // The stream health operation carries its own per-action field
+            // set, so the command line and the served tool refuse the same
+            // request for the same reason. When no action is given, still
+            // reject unknown keys before reporting the missing action.
+            if !fields.contains_key("action") {
+                crate::operation_contract::check(
+                    "stream_health",
+                    &Value::Object(fields.clone()),
+                    false,
+                )?;
+            }
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The stream_health action must be text")?;
+            crate::stream_health::validate_request(action, fields)?;
         }
         "whep_studio" => {
             let action = match fields.get("action") {
@@ -1758,9 +2087,9 @@ pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::Budget
         }
     };
     if use_shared {
-        Ok(crate::memory_budget::shared_policy())
+        Ok(crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached()))
     } else {
-        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
+        Ok(parsed.to_config().to_policy(crate::memory_budget::measure_cached()))
     }
 }
 
@@ -1813,6 +2142,18 @@ fn persist_memory_budget_changes(
         }
     }
     Ok(())
+}
+
+fn budget_module_name<'a>(input: &'a Value, action: &str) -> R<&'a str> {
+    input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            let label = if action == "unload" { "release" } else { action };
+            format!("The {label} names no module")
+        })
 }
 
 /// The memory budget operation: report the budget in force, configure the
@@ -1888,12 +2229,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "load" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The load names no module")?;
+            let name = budget_module_name(input, action)?;
             let system_bytes = match input.get("system_bytes") {
                 None | Some(Value::Null) => 0,
                 Some(value) => value
@@ -1930,12 +2266,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }
         }
         "unload" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The release names no module")?;
+            let name = budget_module_name(input, action)?;
             let released = crate::memory_budget::unload_shared(name);
             Ok(json!({
                 "name": name,
@@ -1944,12 +2275,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "touch" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The touch names no module")?;
+            let name = budget_module_name(input, action)?;
             let resident = crate::memory_budget::touch_shared(name);
             Ok(json!({
                 "name": name,
@@ -1969,6 +2295,13 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
         "mode": policy.mode.label(),
         "ceiling": policy.ceiling.label(),
         "ceiling_bytes": policy.ceiling.bytes(),
+        "mode_clamped": !policy.mode.is_yolo()
+            && policy.capacity.system_total != 0
+            && match policy.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > policy.system_ceiling(),
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "ceiling_source": match policy.ceiling_source() {
             crate::memory_budget::CeilingSource::Auto => "auto",
             crate::memory_budget::CeilingSource::Configured => "configured",
@@ -2139,34 +2472,13 @@ pub fn disc_fingerprint(a: &[String]) -> R<String> {
 /// identifier.
 pub fn preset_list(a: &[String]) -> R<String> {
     match a.first() {
-        None => {
-            let presets: Vec<Value> =
-                crate::restore_presets::CATALOG.iter().map(preset_json).collect();
-            Ok(json!({
-                "count": presets.len(),
-                "presets": presets,
-            })
-            .to_string())
-        }
+        None => Ok(crate::restore_presets::catalog_json().to_string()),
         Some(id) => {
             let preset =
                 crate::restore_presets::by_id(id).ok_or_else(|| format!("unknown preset '{id}'"))?;
-            Ok(preset_json(preset).to_string())
+            Ok(crate::restore_presets::preset_json(preset).to_string())
         }
     }
-}
-
-/// The answer of one preset of the catalog.
-fn preset_json(preset: &crate::restore_presets::Preset) -> Value {
-    json!({
-        "id": preset.id,
-        "label": preset.label,
-        "description": preset.description,
-        "class": preset.class.name(),
-        "source_height": preset.source_height,
-        "default_height": preset.default_height,
-        "max_height": preset.max_height,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2435,7 +2747,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
         Some(path) => PathBuf::from(path),
         None => crate::batch_queue::BatchQueue::default_path(),
     };
-    let surface = crate::dazzle_queue_widgets::BatchQueueSurface::bind(
+    let surface = crate::queue_widgets::BatchQueueSurface::bind(
         crate::batch_queue::BatchQueue::open(&path)?);
     let queue = surface.queue();
     let counts = queue.counts();
@@ -2478,7 +2790,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
 
 /// The answer of one item of the batch queue.
 fn item_json(item: &crate::batch_queue::Item) -> Value {
-    let row = crate::dazzle_queue_widgets::queue_row(item);
+    let row = crate::queue_widgets::queue_row(item);
     let origin = match &item.origin {
         crate::batch_queue::Origin::Disc { drive, volume } => json!({
             "kind": "disc",
@@ -2543,7 +2855,7 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         "size": [facts.width, facts.height],
         "frames": facts.frames,
         "receipt": receipt,
-        "flags": crate::dazzle_queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
+        "flags": crate::queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
             "defect": flag.defect, "receipt": flag.receipt,
             "first": flag.run.map(|run| run.first), "frames": flag.run.map(|run| run.frames),
         })).collect::<Vec<_>>(),
@@ -3551,6 +3863,62 @@ mod tests {
     /// rather than to this surface.
     fn fails<A: Answer + std::fmt::Debug>(result: R<A>) -> String {
         result.expect_err("the command fails")
+    }
+
+    /// Every field the operations widget declaration publishes is accepted by
+    /// the request table, so a GUI or MCP client can never declare a field the
+    /// engine then rejects. Declared `*_file` fields travel under their wire
+    /// name, and an operation that declares actions or roles must accept the
+    /// `action` or `role` key.
+    #[test]
+    fn the_operations_widget_declaration_and_the_request_table_agree() {
+        let document: Value = serde_json::from_str(include_str!(
+            "../design/widgets/widget.disc-library.operations.dzv3"
+        ))
+        .expect("the operations widget declaration parses");
+        let controls = document["controls"].as_object().expect("the controls object");
+        for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
+            let entry = crate::operation_contract::tool(operation, description, defaults);
+            let fields = entry["inputSchema"]["properties"].as_object().unwrap();
+            let control = controls
+                .get(operation)
+                .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
+            let specs = control["fields"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{operation} declares fields"));
+            assert!(!specs.is_empty(), "{operation} declares fields");
+            for spec in specs.iter().filter_map(Value::as_str) {
+                let key = spec.split(':').next().unwrap_or(spec);
+                if operation == "photo_slideshow" && key == "controls" {
+                    // This selects the panel layout. It is never sent to the movie engine.
+                    assert_eq!(spec, "controls:choice:auto|professional");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
+                let wire = match key {
+                    "text_file" => "text",
+                    "template_file" => "template",
+                    "bindings_file" => "bindings",
+                    other => other,
+                };
+                assert!(
+                    fields.contains_key(wire),
+                    "{operation} declares {key} but the request table rejects it"
+                );
+            }
+            if control.get("actions").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains_key("action"),
+                    "{operation} declares actions but the request table has no action key"
+                );
+            }
+            if control.get("roles").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains_key("role"),
+                    "{operation} declares roles but the request table has no role key"
+                );
+            }
+        }
     }
 
     /// The SHA-256 of bytes as lowercase hex, computed here independently of
@@ -4632,16 +5000,20 @@ pub fn help() -> String {
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
+         --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
+         --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -4664,15 +5036,43 @@ pub fn help() -> String {
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
+--captions report       '{"source":"captions.srt"}'
+--captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
+--captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
+--captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--dvd-remote inspect    '{"source":"disc"}'
+--dvd-remote press      '{"source":"disc","button":"next"}'
+--dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
+--dvd-remote keymap     '{"keymap":"apply","alias":"ok","button":"enter"}'
+--disc-mastering list_burners
+--disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
+--disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
+--disc-mastering author_dvd '{"source":"clip.m2v","output":"dvd_out","volume_label":"MOVIE"}'
+--disc-mastering author_bdmv '{"source":"clip.m2v","output":"bdmv_out","volume_label":"MOVIE_HD"}'
+--disc-mastering author_cdda '{"tracks":[{"source":"track1.wav","title":"Opening"}],"output":"album.cue"}'
+--disc-mastering author_mp3_cd '{"tracks":[{"source":"track1.flac","title":"Opening"}],"output":"mp3_cd.iso"}'
+--disc-mastering verify '{"path":"archive.iso"}'
+--disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
+--disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin.
+Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "photo_slideshow" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [folder, output] => Ok(json!({"folder":folder, "output":output}).to_string()),
+            [folder, output, flag, track] if flag == "--soundtrack" =>
+                Ok(json!({"folder":folder, "output":output, "soundtrack":track}).to_string()),
+            _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -4694,15 +5094,28 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         name,
         "transport_srt"
             | "render_queue"
+            | "dvd_remote"
             | "network_delivery"
             | "memory_budget"
+            | "output_projector"
+            | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
+            | "restore_presets"
             | "recording_pause"
+            | "color_scopes"
+            | "captions"
+            | "streaming_outputs"
+            | "stream_health"
             | "live_chapter_markers"
             | "scene_collections"
+            | "disc_mastering"
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
     }
+    reject_duplicate_json_keys(body)?;
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
     match values.remove("action") {
@@ -4857,6 +5270,94 @@ pub(crate) fn sync_encode_device_from_settings(
     );
 }
 
+pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "daemon.mcp"
+            | "daemon.acp"
+            | "daemon.a2a"
+            | "daemon.share"
+            | "daemon.advertise"
+            | "daemon.serve_port"
+    )
+}
+
+pub(crate) fn sync_daemon_endpoints_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    use crate::settings_registry::SettingValue;
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let cfg = crate::queue::Config::load();
+    let pairs: [(&str, SettingValue); 6] = [
+        ("daemon.mcp", SettingValue::Bool(cfg.mcp)),
+        ("daemon.acp", SettingValue::Bool(cfg.extra.serve_acp)),
+        ("daemon.a2a", SettingValue::Bool(cfg.extra.serve_a2a)),
+        ("daemon.share", SettingValue::Bool(cfg.share)),
+        ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
+        (
+            "daemon.serve_port",
+            SettingValue::Int(i64::from(
+                crate::overrides::resolve_serve_port(&cfg.extra)
+                    .value
+                    .unwrap_or(crate::serve_controls::SERVE_PORT),
+            )),
+        ),
+    ];
+    for (key, value) in pairs {
+        if settings.get(key).ok().as_ref() != Some(&value) {
+            let _ = settings.set_user(key, value);
+        }
+    }
+}
+
+pub(crate) fn save_daemon_setting_to_config(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if !is_daemon_endpoint_setting(key) {
+        return Ok(());
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cfg = crate::queue::Config::load();
+    match key {
+        "daemon.mcp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.mcp = v;
+            }
+        }
+        "daemon.acp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_acp = v;
+            }
+        }
+        "daemon.a2a" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_a2a = v;
+            }
+        }
+        "daemon.share" => {
+            if let Some(v) = value.as_bool() {
+                cfg.share = v;
+            }
+        }
+        "daemon.advertise" => {
+            if let Some(v) = value.as_bool() {
+                cfg.advertise = v;
+            }
+        }
+        "daemon.serve_port" => {
+            if let Some(v) = value.as_int().and_then(|p| u16::try_from(p).ok()) {
+                cfg.extra.serve_port = (v != crate::serve_controls::SERVE_PORT).then_some(v);
+            }
+        }
+        _ => {}
+    }
+    crate::queue::save(&dir.join("settings"), &cfg.data())
+}
+
 /// Content fingerprint of the shared `studio.json` document.
 ///
 /// The fingerprint is derived from the document bytes, so a same-second
@@ -4886,6 +5387,11 @@ impl StudioSettingsStamp {
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     use crate::settings_registry::{SettingValue, SettingsRegistry};
     let path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
     let mut reg = match std::fs::read_to_string(&path) {
         Ok(text) => {
             let mut document: Value = serde_json::from_str(&text)
@@ -4969,9 +5475,21 @@ pub(crate) fn reject_duplicate_json_keys(text: &str) -> R<()> {
 }
 
 pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+    operation_defaults_inner(name, text, false)
+}
+
+fn operation_defaults_inner(
+    name: &str,
+    text: &str,
+    strict_write: bool,
+) -> R<serde_json::Map<String, Value>> {
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "streaming_outputs" {
+        let _ = crate::streaming_outputs::OperationState::from_text(text)?;
+        return Ok(values);
+    }
     for field in [
         "source",
         "source_path",
@@ -5011,21 +5529,30 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "dvd_remote" {
+        crate::dvd_remote::validate_defaults(&values)?;
+    }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
             crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
         }
     }
     if name == "capture_studio_widgets" {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+        crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
+        if strict_write && values.get("commands").and_then(Value::as_array).is_some_and(|c| !c.is_empty()) {
+            return Err("Provide commands with the operation, not as a saved default".into());
+        }
     }
     if name == "drive_health" {
         validate_drive_health_input(&Value::Object(values.clone()))?;
     }
     if name == "drive_watch" {
         validate_drive_watch_input(&Value::Object(values.clone()))?;
+    }
+    if name == "audio_track_splitter" {
+        crate::audio_track_splitter::validate_defaults(&values)?;
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
@@ -5075,8 +5602,14 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "output_projector" {
+        crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "photo_slideshow" {
+        crate::photo_slideshow::validate_options(&values)?;
+    }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+        crate::scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
             false,
         )?;
@@ -5091,10 +5624,26 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "restore_presets" {
-        crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
+        if strict_write {
+            crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
+        } else {
+            crate::restore_presets::validate_persisted_defaults(&Value::Object(values.clone()))?;
+        }
+    }
+    if name == "color_scopes" {
+        crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
+    }
+    if name == "disc_mastering" {
+        crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
+    }
+    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
+        | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
+        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels")
+    {
+        crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
     Ok(values)
 }
@@ -5103,7 +5652,20 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
 /// to `studio.json` (shared across CLI `--settings-set`, MCP `settings_set`,
 /// and the Settings tab editor).
 pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
-    operation_defaults(name, text).map(|_| ())
+    operation_defaults_inner(name, text, true).map(|_| ())
+}
+
+/// Validate a dotted operation setting key (such as
+/// `audio_track_splitter.<field>`) against the same saved-default rules
+/// enforced on whole-JSON operation defaults.
+pub(crate) fn validate_dotted_operation_setting(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if let Some(field) = key.strip_prefix("audio_track_splitter.") {
+        crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    Ok(())
 }
 
 fn merge_widget_state_layer(
@@ -5227,38 +5789,90 @@ fn remote_recording_pause(
 }
 
 pub fn operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, false)
+    execute_operation(name, input, false, None)
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, true)
+    execute_operation(name, input, true, None)
+}
+
+pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
+    execute_operation("photo_slideshow", input, true, Some(progress))
+}
+
+pub fn gui_disc_mastering(
+    input: &str,
+    on_progress: &mut dyn FnMut(crate::disc_mastering::MasteringProgress),
+) -> R<Value> {
+    let x = operation_input("disc_mastering", input, true)?;
+    crate::disc_mastering::operation_with_progress(&x, on_progress)
+}
+
+fn request_value(name: &str, input: &str) -> R<Value> {
+    reject_duplicate_json_keys(input)?;
+    let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    crate::net::normalize_operation(name, &request)
 }
 
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
+    operation_fields(name, &request_value(name, input)?, gui)
+}
+
+/// Keep field paths and existing engine diagnostics together on every route.
+/// The rejected operation must never run to produce its refusal.
+pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> String {
+    let Some(fields) = request.as_object() else { return error };
+    let detail = match name {
+        "memory_budget" => match request["action"].as_str() {
+            Some(action @ ("load" | "touch" | "unload")) => {
+                budget_module_name(request, action).map(|_| ())
+            }
+            _ => Ok(()),
+        },
+        "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "audio_loudness" | "audio_mastering" | "audio_route" =>
+            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "restore_presets" => validate_strict_operation_fields(name, fields)
+            .and_then(|_| crate::restore_presets::validate_options(request)),
+        "captions" | "streaming_outputs" | "recording_pause" =>
+            validate_strict_operation_fields(name, fields),
+        _ => Ok(()),
+    };
+    match detail {
+        Err(reason) if reason != error => format!("{error}: {reason}"),
+        _ => error,
+    }
+}
+
+pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
-    let built_in = OPERATIONS
-        .iter()
-        .find(|op| op.0 == name)
-        .ok_or("Unknown operation")?;
-    let object = |text: &str| {
-        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())
-    };
-    if matches!(
-        name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
-    ) {
-        reject_duplicate_json_keys(input)?;
+    let built_in = OPERATIONS.iter().find(|op| op.0 == name).ok_or("Unknown operation")?;
+    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
+        .map_err(|e| e.to_string())?;
+    let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    // Report unknown keys even when an action-specific validator would
+    // otherwise stop at a missing discriminator.
+    if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
+        crate::operation_contract::check(name, request, false)?;
     }
-    let mut fields = object(built_in.2)?;
-    let mut explicit = object(input)?;
     if matches!(
         name,
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
+            | "output_projector"
+            | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
+            | "restore_presets"
             | "recording_pause"
+            | "color_scopes"
+            | "captions"
+            | "streaming_outputs"
+            | "stream_health"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -5269,10 +5883,34 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         validate_strict_operation_fields(name, &explicit)?;
     }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
+        crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
     }
+    crate::operation_contract::check(name, request, false)
+        .map_err(|error| operation_error(name, request, error))?;
+    if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
+        | "multicam_sync" | "scene_transitions")
+    {
+        if let Some(source) = explicit.remove("source_path") {
+            if explicit.get("source").is_some_and(|other| other != &source) {
+                return Err("Conflicting source and source_path".into());
+            }
+            explicit.insert("source".into(), source);
+        }
+    }
+    let color_scopes_allowed = if name == "color_scopes" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -5282,6 +5920,31 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
+    let output_projector_action = if name == "output_projector" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    // The request keys the caller named, kept because the GUI path consumes
+    // the request map before the settings merge: for an operation whose
+    // saved settings are defaults rather than redirects, a field the panel
+    // names itself must survive the merge.
+    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+        explicit.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let restore_presets_geometry_or_omitted = name == "restore_presets"
+        && (explicit.get("action").is_none()
+            || (explicit.get("action").and_then(Value::as_str) == Some("plan")
+                && !explicit.contains_key("source")
+                && (explicit.contains_key("width")
+                    || explicit.contains_key("height")
+                    || explicit.contains_key("target"))));
     let scene_collections_action = if name == "scene_collections" {
         Some(
             explicit
@@ -5294,10 +5957,17 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && name != "dvd_nav" {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
-        } else if name == "scene_collections" {
+        } else if name == "captions" {
+            // The captions panel outranks the saved captions.* settings: the
+            // request is kept alongside the built fields instead of being
+            // moved into them, so the saved settings below only fill what the
+            // panel left out and the panel's own values are re-applied over
+            // them at the end of the merge.
+            fields.extend(explicit.clone());
+        } else if name == "scene_collections" || name == "audio_track_splitter" {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -5308,10 +5978,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     // Actions and paths are request-specific. Persisted preferences must
     // never redirect a GUI run to another file or turn a query into a write.
+    // The streaming_outputs and stream_health settings each store the
+    // operation's own state document rather than request fields, so the
+    // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
-    if origin != Origin::BuiltInDefault {
+    if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
-        let saved_map =
+        let mut saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| {
                     let prefix = format!("{name}: ");
@@ -5320,26 +5993,53 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "restore_presets"
+                | "audio_track_splitter"
         ) {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else if name == "memory_budget" {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            } else {
-                &["directory"]
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "restore_presets" => &[
+                    "default_preset",
+                    "target_height",
+                    "ai_refine",
+                    "preset",
+                    "width",
+                    "height",
+                    "target",
+                    "ask",
+                ],
+                "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                _ => &["directory"],
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
                     return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
                 }
             }
+            if name == "audio_track_splitter" {
+                crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
+        if let Some(allowed) = color_scopes_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if gui && name == "restore_presets" {
+            for (k, v) in saved_map {
+                if !named_request_keys.iter().any(|named| named == &k) {
+                    fields.insert(k, v);
+                }
+            }
         } else if let Some(sc_action) = scene_collections_action {
             let allowed = crate::scene_collections::allowed_fields_for_action(sc_action);
             for (k, v) in saved_map {
@@ -5347,21 +6047,31 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     fields.insert(k, v);
                 }
             }
+        } else if name == "output_projector" && output_projector_action == "configure" {
+            // `configure` writes only the settings explicitly supplied in this request;
+            // prior persisted defaults must never masquerade as newly configured fields.
         } else {
             fields.extend(saved_map);
         }
     }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
+        "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "dvd_remote" => Some("dvd_remote."),
+        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
+        "captions" => Some("captions."),
+        "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        "disc_mastering" => Some("burn."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5369,6 +6079,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
+            if prefix == "render." && explicit.contains_key("color_scopes") &&
+                matches!(field, "height" | "bitrate_kbps") {
+                continue;
+            }
             if prefix == "audio." {
                 // Each audio operation reads only a subset of the shared
                 // audio.* sound settings; merging a field the operation never
@@ -5397,7 +6111,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     continue;
                 }
             }
-            if explicit.contains_key(field) || field == "passphrase_file" {
+            // A field the request names itself is left alone. On the GUI path
+            // the request has already been merged into `fields`, so a field the
+            // panel carries is recognised there instead.
+            if explicit.contains_key(field)
+                || named_request_keys.iter().any(|named| named == field)
+                || field == "passphrase_file"
+                || (name == "output_projector" && fields.contains_key(field))
+            {
                 continue;
             }
             if let Some(sc_action) = scene_collections_action {
@@ -5410,9 +6131,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 Some((variable, raw)) => {
                     let value = settings_registry::parse_text_value(descriptor.kind, &raw)
                         .map_err(|e| format!("{variable}: {e}"))?;
-                    descriptor
-                        .rule
-                        .check(descriptor.kind, &value)
+                    settings_registry::validate_descriptor_value(descriptor, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
@@ -5425,7 +6146,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
-                        || (name == "network_delivery" && field == "chunk_bytes")) =>
+                        || name == "output_projector"
+                        || (name == "network_delivery" && field == "chunk_bytes")
+                        || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
                     continue
                 }
@@ -5482,6 +6205,28 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
             }
             fields.insert(field.into(), value);
+        }
+    }
+    if name == "interchange_atoms" {
+        if explicit.contains_key("pixel_aspect_ratio") {
+            for key in crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS {
+                fields.remove(*key);
+            }
+        } else if crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS
+            .iter()
+            .any(|key| explicit.contains_key(*key))
+        {
+            fields.remove("pixel_aspect_ratio");
+        }
+        if explicit.contains_key("timecode") {
+            for key in crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS {
+                fields.remove(*key);
+            }
+        } else if crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS
+            .iter()
+            .any(|key| explicit.contains_key(*key))
+        {
+            fields.remove("timecode");
         }
     }
     if name == "capture_studio_widgets" {
@@ -5687,17 +6432,16 @@ pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
 /// window report identical geometry, scale, and physical metrics.
 fn live_layout_context(
     request: &Value,
-    raw_input: &str,
-) -> R<(Value, Vec<crate::dazzle_scaling_widgets::LiveMonitor>)> {
-    use crate::dazzle_scaling_widgets::LiveMonitor;
+    raw_input: &Value,
+) -> R<(Value, Vec<crate::scaling_widgets::LiveMonitor>)> {
+    use crate::scaling_widgets::LiveMonitor;
     use crate::layout_scaling::{
         DisplayScale, DPI_BASELINE, MAX_DISPLAY_DPI, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
         MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     };
     use crate::settings_registry::Origin;
 
-    let explicit_map =
-        serde_json::from_str::<serde_json::Map<String, Value>>(raw_input).unwrap_or_default();
+    let explicit_map = raw_input.as_object().ok_or("Expected layout fields")?;
 
     if request.get("displays").is_some() {
         // An explicit `displays` request describes monitors, not the single
@@ -5785,13 +6529,60 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+pub(crate) fn gui_dvd_remote_with_frame(
+    input: &str,
+) -> R<(Value, Option<crate::dvd_remote::DecodedFrame>)> {
+    let x = operation_input("dvd_remote", input, true)?;
+    if x["action"] == "window" {
+        let report = crate::dvd_remote_window::window_operation(&x, &crate::queue::home())?;
+        return Ok((report, None));
+    }
+    let (report, frame) = crate::dvd_remote::operation_with_frame(&x, &crate::queue::home())?;
+    if let Some(source) = report["source"].as_str() {
+        crate::dvd_remote_window::notify_window_update(Path::new(source), &report, frame.as_ref());
+    }
+    Ok((report, frame))
+}
+
+fn execute_operation(
+    name: &str,
+    input: &str,
+    gui: bool,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    let request = request_value(name, input)?;
+    let x = operation_fields(name, &request, gui)?;
+    run_operation(name, x, &request, movie)
+}
+
+pub(crate) fn run_operation(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
     use crate::*;
-    let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
+        "dvd_remote" => {
+            if x["action"] == "window" {
+                dvd_remote_window::window_operation(&x, &queue::home())
+            } else {
+                let (report, frame) = dvd_remote::operation_with_frame(&x, &queue::home())?;
+                if let Some(source) = report["source"].as_str() {
+                    dvd_remote_window::notify_window_update(
+                        Path::new(source),
+                        &report,
+                        frame.as_ref(),
+                    );
+                }
+                Ok(report)
+            }
+        }
         "render_queue" => render::operation(&x),
+        "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
+        "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
@@ -5811,20 +6602,28 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
-        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "capture_studio_widgets" => capture_studio_widgets::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
-                dazzle_scaling_widgets::operation(&resolved)
+                scaling_widgets::operation(&resolved)
             } else {
-                dazzle_scaling_widgets::operation_with_monitors(&resolved, &monitors)
+                scaling_widgets::operation_with_monitors(&resolved, &monitors)
             }
         }
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
+        "output_projector" => crate::output_projector::operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "audio_track_splitter" => {
+            sync_memory_budget_settings()?;
+            crate::audio_track_splitter::operation(&x)
+        }
+        "radio_hub" => crate::media_hub::radio_operation(&x),
+        "podcast_hub" => crate::media_hub::podcast_operation(&x),
+        "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
@@ -5832,14 +6631,22 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "codec_widgets" => {
-            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+            crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
+        "streaming_outputs" => streaming_outputs_operation(&x),
+        "stream_health" => stream_health_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "color_scopes" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            color_scopes::operation(&x)
+        }
+        "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
@@ -5882,6 +6689,521 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     result
 }
 
+#[path = "scope_movie.rs"]
+mod scope_movie;
+
+fn register_scope_codecs() {
+    let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
+    let _ = crate::color_scopes::MOVIE_WRITER.set(scope_movie::render);
+}
+
+pub(crate) fn color_preview(
+    input: &Value,
+) -> R<(crate::color_scopes::Frame, crate::color_scopes::Frame)> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = operation_input("color_scopes", &input.to_string(), true)?;
+    crate::color_scopes::preview(&request)
+}
+
+pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = operation_input("color_scopes", &input.to_string(), false)?;
+    crate::color_scopes::grade_with_cancel(&request, cancelled)
+}
+
+type SignalTags = (Option<u16>, Option<u16>, Option<u16>, Option<bool>);
+
+// Bitstream VUI travels with a lossless remux. Container metadata fills
+// unspecified fields independently; dimensions are the final matrix fallback.
+fn scope_signal<T: Copy + Into<u16>>(
+    width: usize,
+    height: usize,
+    y: &[T],
+    u: &[T],
+    v: &[T],
+    depth: u8,
+    vui: SignalTags,
+    container: SignalTags,
+) -> R<crate::color_scopes::Frame> {
+    let resolve = |a: Option<u16>, b: Option<u16>| a.filter(|&n| n != 2).or(b.filter(|&n| n != 2));
+    let primaries = resolve(vui.0, container.0);
+    let transfer = resolve(vui.1, container.1);
+    let matrix = resolve(vui.2, container.2).unwrap_or_else(|| {
+        if primaries == Some(9) {
+            9
+        } else if width >= 1280 || height >= 720 {
+            1
+        } else {
+            6
+        }
+    });
+    let (red, green, blue) = crate::media_pipeline::color::yuv420p_matrix_to_rgb16(
+        y,
+        u,
+        v,
+        width,
+        height,
+        depth,
+        matrix,
+        vui.3.or(container.3).unwrap_or(false),
+        transfer,
+    )?;
+    Ok(crate::color_scopes::Frame {
+        width,
+        height,
+        red,
+        green,
+        blue,
+        depth,
+        alpha: None,
+        primaries,
+        transfer,
+        matrix: Some(matrix),
+    })
+}
+
+fn scope_avc(
+    config: &[u8],
+    tags: SignalTags,
+    start: usize,
+    target: usize,
+    mut packet: impl FnMut(usize) -> R<Vec<u8>>,
+) -> R<crate::color_scopes::Frame> {
+    let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(config)?;
+    for index in start..target {
+        decoder.decode_avcc_sample_checked(&packet(index)?)?;
+    }
+    let p = decoder.decode_avcc_sample(&packet(target)?)?;
+    scope_avc_picture(&decoder, p, tags)
+}
+
+fn scope_avc_picture(
+    decoder: &crate::media_pipeline::h264::BaselineH264Decoder,
+    p: crate::media_pipeline::h264::DecodedYuvFrame,
+    tags: SignalTags,
+) -> R<crate::color_scopes::Frame> {
+    let vui = (
+        decoder.vui_primaries().map(u16::from),
+        decoder.vui_transfer().map(u16::from),
+        decoder.vui_matrix_coefficients().map(u16::from),
+        decoder.vui_full_range(),
+    );
+    scope_signal(p.width, p.height, &p.y, &p.u, &p.v, 8, vui, tags)
+}
+
+fn scope_hevc(
+    config: &[u8],
+    tags: SignalTags,
+    total: usize,
+    display: usize,
+    mut packet: impl FnMut(usize) -> R<Vec<u8>>,
+) -> R<crate::color_scopes::Frame> {
+    // Drain the decoded picture buffer exactly once, in display order.
+    // Discard preceding pictures at the point of emission, even on a long seek.
+    let mut decoder = crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(config)?;
+    let mut ordinal = 0;
+    for i in 0..=total {
+        let pictures = if i == total {
+            decoder.flush_signal()
+        } else {
+            let bytes = packet(i)?;
+            decoder.push_signal(&bytes)?
+        };
+        for p in pictures {
+            if ordinal == display {
+                return scope_signal(p.width, p.height, &p.y, &p.u, &p.v, p.depth, p.color, tags);
+            }
+            ordinal += 1;
+        }
+    }
+    Err("Missing HEVC presentation picture".into())
+}
+
+fn scope_decode_budget(width: u64, height: u64, hevc: bool) -> R<crate::color_scopes::BudgetLease> {
+    // Coexisting reference surfaces, block metadata, prediction scratch,
+    // selected RGB planes, and HEVC's display-ordered 16-bit 4:2:0 output.
+    let picture = width
+        .max(1)
+        .div_ceil(64)
+        .saturating_mul(height.max(1).div_ceil(64))
+        .saturating_mul(4096);
+    let output = if hevc { 16 * 3 } else { 0 };
+    crate::color_scopes::reserve_budget(picture.saturating_mul(128u64.saturating_add(output)))
+}
+
+fn color_scopes_frame_from_rgb24(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+) -> R<crate::color_scopes::Frame> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("Decoded video picture geometry overflows")?;
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or("Decoded video RGB byte count overflows")?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "Decoded video picture carries {} bytes, expected {} for {}x{}",
+            rgb.len(),
+            expected,
+            width,
+            height
+        ));
+    }
+    let mut red = Vec::new();
+    let mut green = Vec::new();
+    let mut blue = Vec::new();
+    red.try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded red plane: {e}"))?;
+    green
+        .try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded green plane: {e}"))?;
+    blue.try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded blue plane: {e}"))?;
+    for px in rgb.chunks_exact(3) {
+        red.push(px[0]);
+        green.push(px[1]);
+        blue.push(px[2]);
+    }
+    crate::color_scopes::Frame::from_eight_bit(width, height, &red, &green, &blue)
+}
+
+fn select_color_scopes_video_frame(
+    selection: crate::color_scopes::VideoSelection,
+    total_frames: usize,
+    pts_ns: &[u64],
+    duration_ns: u64,
+) -> R<(usize, u64)> {
+    if total_frames == 0 || pts_ns.len() != total_frames || !pts_ns.is_sorted() {
+        return Err("The video source contains no decodable picture frames".into());
+    }
+    let selected = match selection {
+        crate::color_scopes::VideoSelection::Default => 0,
+        crate::color_scopes::VideoSelection::Frame(index) => {
+            if index >= total_frames {
+                return Err(format!(
+                    "frame {index} is out of range for video source with {total_frames} frames \
+                     (0..={})",
+                    total_frames - 1
+                ));
+            }
+            index
+        }
+        crate::color_scopes::VideoSelection::TimestampNs(target_ns) => {
+            let max_ns = duration_ns.max(*pts_ns.last().unwrap_or(&0));
+            if target_ns > max_ns {
+                return Err(format!(
+                    "Requested timestamp ({} ms) exceeds video duration ({} ms)",
+                    target_ns / 1_000_000,
+                    max_ns / 1_000_000
+                ));
+            }
+            let mut chosen = 0usize;
+            for (idx, &pts) in pts_ns.iter().enumerate() {
+                if pts <= target_ns {
+                    chosen = idx;
+                } else {
+                    break;
+                }
+            }
+            chosen
+        }
+    };
+    let timestamp_ms = pts_ns[selected].saturating_add(500_000) / 1_000_000;
+    Ok((selected, timestamp_ms))
+}
+
+fn decode_color_scopes_video(
+    path: &std::path::Path,
+    selection: crate::color_scopes::VideoSelection,
+    preserve: bool,
+) -> R<crate::color_scopes::VideoSourceFrame> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let head_len = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("The video at {} could not be read: {e}", path.display()))?;
+    let probe = &head[..head_len];
+
+    let looks_iso_bmff = probe.len() >= 8
+        && matches!(
+            &probe[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"udta" | b"uuid"
+        );
+    let ext_mov = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("qt"));
+
+    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if looks_iso_bmff || ext_mov {
+        let _index = scope_movie::index_budget(path)?;
+        let format = if (probe.len() >= 12 && &probe[4..8] == b"ftyp" && &probe[8..12] == b"qt  ")
+            || (probe.len() >= 8 && matches!(&probe[4..8], b"wide" | b"pnot"))
+            || ext_mov
+        {
+            "mov"
+        } else {
+            "mp4"
+        };
+        let tracks = crate::media_pipeline::mp4::read_tracks(path)
+            .map_err(|e| format!("Cannot read {format} container at {}: {e}", path.display()))?;
+        let video = tracks.iter().find(|t| t.is_video()).ok_or_else(|| {
+            format!(
+                "The {format} container at {} has no video track",
+                path.display()
+            )
+        })?;
+        let total_frames = video.sizes.len();
+        if total_frames == 0 {
+            return Err(format!(
+                "The {format} video track at {} contains zero frames",
+                path.display()
+            ));
+        }
+        if video.timescale == 0
+            || video.sample_durations.len() != total_frames
+            || video.sample_durations.contains(&0)
+        {
+            return Err(format!(
+                "The {format} video track at {} has an invalid sample clock",
+                path.display()
+            ));
+        }
+
+        let _timeline =
+            crate::color_scopes::reserve_budget((total_frames as u64).saturating_mul(96))?;
+        let mut display_order = Vec::with_capacity(total_frames);
+        let mut decode_tick = 0i128;
+        for idx in 0..total_frames {
+            let offset = i128::from(video.composition_offsets.get(idx).copied().unwrap_or(0));
+            display_order.push((decode_tick + offset, idx));
+            decode_tick += i128::from(video.sample_durations[idx]);
+        }
+        display_order.sort_by_key(|&(tick, idx)| (tick, idx));
+        let first_tick = display_order[0].0;
+        let timescale = u128::from(video.timescale);
+        let pts_ns: Vec<u64> = display_order
+            .iter()
+            .map(|&(tick, _)| {
+                let rel = (tick - first_tick).max(0) as u128;
+                (rel * 1_000_000_000 / timescale) as u64
+            })
+            .collect();
+        let total_ticks = if video.duration_ticks > 0 {
+            u128::from(video.duration_ticks)
+        } else {
+            decode_tick.max(0) as u128
+        };
+        let duration_ns = (total_ticks * 1_000_000_000 / timescale) as u64;
+        let (selected_frame, timestamp_ms) =
+            select_color_scopes_video_frame(selection, total_frames, &pts_ns, duration_ns)?;
+        let target_decode_idx = display_order[selected_frame].1;
+
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let tags = video
+            .color_description
+            .map(|(p, t, m, f)| (Some(p), Some(t), Some(m), f))
+            .unwrap_or_default();
+        let hevc = matches!(video.codec.as_str(), "hvc1" | "hev1");
+        let _pictures = scope_decode_budget(video.width.into(), video.height.into(), hevc)?;
+        let largest = video.sizes.iter().copied().max().unwrap_or(0);
+        let _samples = crate::color_scopes::reserve_budget(u64::from(largest).saturating_mul(3))?;
+        let frame = match video.codec.as_str() {
+            "avc1" | "avc3" => {
+                let start = video
+                    .sync_samples
+                    .iter()
+                    .filter_map(|&s| (s as usize).checked_sub(1))
+                    .filter(|&idx| idx <= target_decode_idx)
+                    .max()
+                    .unwrap_or(0);
+                scope_avc(&video.avcc_record, tags, start, target_decode_idx, |idx| {
+                    crate::media_pipeline::mp4::read_sample(&mut file, video, idx)
+                })?
+            }
+            "hvc1" | "hev1" => scope_hevc(
+                &video.avcc_record,
+                tags,
+                total_frames,
+                selected_frame,
+                |i| crate::media_pipeline::mp4::read_sample(&mut file, video, i),
+            )?,
+            "jpeg" | "mjpg" | "png " => {
+                let sample =
+                    crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
+                crate::color_scopes::decode_still_picture(path, &sample, preserve)?.0
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported video codec '{other}' in {format} container {}",
+                    path.display()
+                ));
+            }
+        };
+
+        return Ok(crate::color_scopes::VideoSourceFrame {
+            frame,
+            format,
+            total_frames,
+            selected_frame,
+            timestamp_ms,
+        });
+    }
+
+    let format = match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
+        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
+        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
+        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
+        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
+        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
+        _ => "video",
+    };
+
+    let _container = crate::color_scopes::reserve_budget(file_len.saturating_mul(3))?;
+    if format == "mkv" {
+        let track = crate::legacy_footage::matroska_video_packets(path)?;
+        let total_frames = track.packets.len();
+        let pts = track
+            .display_to_decode
+            .iter()
+            .map(|&i| {
+                u64::try_from(track.pts_ns[i]).map_err(|_| "Negative relative Matroska timestamp")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (selected_frame, timestamp_ms) = select_color_scopes_video_frame(
+            selection,
+            total_frames,
+            &pts,
+            track.duration_ns.unwrap_or_default(),
+        )?;
+        let code = |v: Option<u64>| {
+            v.map(u16::try_from)
+                .transpose()
+                .map_err(|_| "Invalid Matroska colour code")
+        };
+        let c = track.colour;
+        let tags = (
+            code(c.primaries)?,
+            code(c.transfer)?,
+            code(c.matrix)?,
+            match c.range {
+                Some(1) => Some(false),
+                Some(2) => Some(true),
+                _ => None,
+            },
+        );
+        let hevc = track.codec == "V_MPEGH/ISO/HEVC";
+        let _pictures = scope_decode_budget(track.width as u64, track.height as u64, hevc)?;
+        let frame = if hevc {
+            scope_hevc(&track.config, tags, total_frames, selected_frame, |i| {
+                Ok(track.packets[i].clone())
+            })?
+        } else {
+            scope_avc(
+                &track.config,
+                tags,
+                0,
+                track.display_to_decode[selected_frame],
+                |i| Ok(track.packets[i].clone()),
+            )?
+        };
+        return Ok(crate::color_scopes::VideoSourceFrame {
+            frame,
+            format,
+            total_frames,
+            selected_frame,
+            timestamp_ms,
+        });
+    }
+
+    // The remaining legacy readers return a complete RGB clip. Charge their
+    // decoded timeline before asking for it, independently of compression.
+    let estimate = match crate::media_pipeline::source::probe(path) {
+        Ok(info) => {
+            let pixels = u64::from(info.size.0).saturating_mul(u64::from(info.size.1));
+            let frames = u128::from(info.ticks)
+                .saturating_mul(u128::from(info.fps.0))
+                .div_ceil(10_000_000 * u128::from(info.fps.1.max(1)));
+            let frames = if format == "mpeg2" && frames == 0 {
+                // Elementary video has no duration table. Count picture headers
+                // incrementally, including prefixes that straddle a read.
+                let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut buf = [0u8; 16384];
+                let mut window = u32::MAX;
+                let mut count = 0u64;
+                loop {
+                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    for &byte in &buf[..n] {
+                        window = (window << 8) | u32::from(byte);
+                        if window == 0x100 {
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            } else {
+                u64::try_from(frames).unwrap_or(u64::MAX)
+            };
+            pixels
+                .saturating_mul(3)
+                .saturating_mul(frames.max(1).saturating_add(8))
+                .saturating_add(frames.saturating_mul(64))
+        }
+        Err(_) => file_len.saturating_mul(8),
+    };
+    let _decoded = crate::color_scopes::reserve_budget(estimate)?;
+    let clip = crate::footage::read_picture_only(path).map_err(|e| {
+        format!(
+            "The source at {} could not be decoded as a supported image or video: {e}",
+            path.display()
+        )
+    })?;
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err(format!(
+            "The source at {} contains no decodable video frames",
+            path.display()
+        ));
+    }
+    let backing = clip
+        .frames
+        .iter()
+        .fold(0u64, |n, f| {
+            n.saturating_add(f.capacity() as u64).saturating_add(64)
+        })
+        .saturating_add(
+            (clip.width as u64)
+                .saturating_mul(clip.height as u64)
+                .saturating_mul(9),
+        );
+    let _extra = crate::color_scopes::reserve_budget(backing.saturating_sub(estimate))?;
+    let total_frames = clip.frames.len();
+    let fps_num = u128::from(clip.fps.0.max(1));
+    let fps_den = u128::from(clip.fps.1.max(1));
+    let pts_ns: Vec<u64> = (0..total_frames)
+        .map(|idx| ((idx as u128) * 1_000_000_000 * fps_den / fps_num) as u64)
+        .collect();
+    let duration_ns = ((total_frames as u128) * 1_000_000_000 * fps_den / fps_num) as u64;
+    let (selected_frame, timestamp_ms) =
+        select_color_scopes_video_frame(selection, total_frames, &pts_ns, duration_ns)?;
+    let frame =
+        color_scopes_frame_from_rgb24(clip.width, clip.height, &clip.frames[selected_frame])?;
+    Ok(crate::color_scopes::VideoSourceFrame {
+        frame,
+        format,
+        total_frames,
+        selected_frame,
+        timestamp_ms,
+    })
+}
+
 /// The configuration the local media library catalog runs with: the
 /// directory its state and its journal live in, and what a scan reads.
 ///
@@ -5908,6 +7230,481 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
             .get_bool("library.digest_content")
             .unwrap_or(true),
     }
+}
+/// Run one streaming_outputs action over the persisted state under `studio.lock`
+/// (with lock-free network fan-out + atomic locked merge) and store secrets in
+/// an owner-only local secret store (`secrets/streaming_outputs.keys`) so
+/// plaintext stream keys never enter `studio.json`.
+fn streaming_outputs_operation(input: &Value) -> R<Value> {
+    streaming_outputs_operation_with_studio(input, None)
+}
+
+pub(crate) fn streaming_outputs_operation_with_studio(
+    input: &Value,
+    live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
+) -> R<Value> {
+    let action = input
+        .as_object()
+        .and_then(|obj| obj.get("action"))
+        .and_then(Value::as_str);
+
+    if action == Some("fanout") {
+        // 1. Snapshot selected targets + hydrated secrets + stream_health monitors
+        //    under studio.lock.
+        let plan = {
+            let _lock = lock_studio_settings()?;
+            let mut state = load_streaming_outputs_state_unlocked()?;
+            let secrets = load_streaming_outputs_secrets()?;
+            state.hydrate_secrets(&secrets);
+            let mut health = load_stream_health_state_unlocked()?;
+            apply_stream_health_settings(&mut health)?;
+            crate::streaming_outputs::prepare_fanout_with_health(input, &state, &health)?
+        };
+        // 2. Execute parallel network connects + parallel multicore encode/send
+        //    with live transport telemetry -> ABR ladder -> live encoder bitrate
+        //    adaptation without holding studio.lock.
+        let runtime =
+            crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
+        let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
+        // 3. Re-acquire studio.lock, reload latest studio.json, merge streaming
+        //    outputs AND stream_health telemetry/ABR deltas atomically.
+        let _lock = lock_studio_settings()?;
+        let mut latest = load_streaming_outputs_state_unlocked()?;
+        let secrets = load_streaming_outputs_secrets()?;
+        latest.hydrate_secrets(&secrets);
+        let mut latest_health = load_stream_health_state_unlocked()?;
+        apply_stream_health_settings(&mut latest_health)?;
+        crate::streaming_outputs::merge_fanout_health(&mut latest_health, &execution);
+        let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
+        persist_streaming_outputs_state_unlocked(&latest, false)?;
+        persist_stream_health_state_unlocked(&latest_health)?;
+        return Ok(response);
+    }
+
+    // Fast local mutations hold studio.lock across the complete read-modify-write
+    // cycle, eliminating TOCTOU clobbering between CLI, --serve, and GUI.
+    let _lock = lock_studio_settings()?;
+    let mut state = load_streaming_outputs_state_unlocked()?;
+    let mut secrets = load_streaming_outputs_secrets()?;
+    state.hydrate_secrets(&secrets);
+    let runtime = crate::streaming_backend::ProductStreamingRuntime::new(live_studio, 1);
+    let output = crate::streaming_outputs::operation_with_runtime(input, &state, &runtime)?;
+    let vcam_published = action == Some("vcam")
+        && input
+            .get("publish")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && output
+            .response
+            .get("published")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if output.state != state || vcam_published {
+        let next_secrets = output.state.extract_secrets();
+        if next_secrets != secrets {
+            save_streaming_outputs_secrets(&next_secrets)?;
+            secrets = next_secrets;
+            let _ = secrets;
+        }
+        persist_streaming_outputs_state_unlocked(&output.state, vcam_published)?;
+    }
+    Ok(output.response)
+}
+
+fn lock_studio_settings() -> R<File> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock_path = dir.join("studio.lock");
+    let studio_path = dir.join("studio.json");
+    for guarded in [&lock_path, &studio_path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+/// Load the streaming_outputs state from `studio.json` (caller holds `studio.lock`).
+fn load_streaming_outputs_state_unlocked() -> R<crate::streaming_outputs::OperationState> {
+    use crate::settings_registry::Origin;
+    let studio_path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&studio_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("streaming_outputs")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: streaming_outputs: expected text".to_owned())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok(crate::streaming_outputs::OperationState::default());
+    }
+    crate::streaming_outputs::OperationState::from_text(raw)
+        .map_err(|e| format!("studio.json: streaming_outputs: {e}"))
+}
+
+/// Persist the secret-free streaming_outputs state into `studio.json`
+/// (caller holds `studio.lock`).
+fn persist_streaming_outputs_state_unlocked(
+    state: &crate::streaming_outputs::OperationState,
+    enable_vcam_setting: bool,
+) -> R<()> {
+    let text = state.to_text();
+    // Verify the serialized document parses back cleanly and carries zero raw stream keys.
+    crate::streaming_outputs::OperationState::from_text(&text)?;
+    let dir = crate::queue::home();
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "streaming_outputs",
+            crate::settings_registry::SettingValue::Text(text),
+        )
+        .map_err(|e| e.to_string())?;
+    if enable_vcam_setting {
+        let _ = settings.set_user(
+            "output.virtual_camera_enabled",
+            crate::settings_registry::SettingValue::Bool(true),
+        );
+    }
+    save_studio_settings_unlocked(&settings, &dir)
+}
+
+fn streaming_outputs_secrets_dir() -> PathBuf {
+    crate::queue::home().join("secrets")
+}
+
+/// Run one stream health operation against the persisted health record.
+///
+/// The record is read, mutated and written back under `studio.lock`, so the
+/// CLI, the `--serve` RPC surface and the operations panel cannot clobber
+/// each other. Every level the ladder moves against and the ring depth come
+/// from the settings registry unless the request carries its own, so an
+/// operator can change any of them from the CLI, the RPC surface, the
+/// settings file or the panel without rebuilding.
+fn stream_health_operation(input: &Value) -> R<Value> {
+    let _lock = lock_studio_settings()?;
+    let mut state = load_stream_health_state_unlocked()?;
+    apply_stream_health_settings(&mut state)?;
+    let action = input
+        .as_object()
+        .and_then(|o| o.get("action"))
+        .and_then(Value::as_str);
+    let output = crate::stream_health::operation_with_state(input, &mut state)
+        .map_err(|e| e.to_string())?;
+    // Read-only queries (status, evaluate, window, protocol) never mutate
+    // persisted state.
+    if !matches!(action, Some("status" | "evaluate" | "window" | "protocol")) {
+        persist_stream_health_state_unlocked(&output.state)?;
+    }
+    Ok(output.response)
+}
+
+/// Read the persisted health record (caller holds `studio.lock`).
+fn load_stream_health_state_unlocked() -> R<crate::stream_health::StreamHealthState> {
+    use crate::settings_registry::Origin;
+    let studio_path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&studio_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("stream_health")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: stream_health: expected text".to_owned())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok(crate::stream_health::StreamHealthState::default());
+    }
+    crate::stream_health::StreamHealthState::from_text(raw)
+        .map_err(|e| format!("studio.json: stream_health: {e}"))
+}
+
+/// Persist the secret-free health record into `studio.json`
+/// (caller holds `studio.lock`).
+fn persist_stream_health_state_unlocked(state: &crate::stream_health::StreamHealthState) -> R<()> {
+    let text = state.to_text();
+    // Verify the serialized document parses back cleanly before it lands.
+    crate::stream_health::StreamHealthState::from_text(&text)?;
+    let dir = crate::queue::home();
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "stream_health",
+            crate::settings_registry::SettingValue::Text(text),
+        )
+        .map_err(|e| e.to_string())?;
+    save_studio_settings_unlocked(&settings, &dir)
+}
+
+/// Carry the settings-registry levels into the health record before an
+/// operation runs, so a level an operator changed in the settings file, the
+/// RPC surface or the panel reaches the ladder that uses it.
+fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthState) -> R<()> {
+    let settings = runtime_settings()?;
+    // A level the operator set is a number the settings store holds as an
+    // Int, a Float or a Text depending on the field it was entered in, so
+    // the reader takes whichever form it arrives in and refuses one it
+    // cannot read rather than silently falling back to a default.
+    let read = |key: &str| -> R<Option<f64>> {
+        let (value, _) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+        let number = match value.to_json() {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                Some(
+                    trimmed
+                        .parse::<f64>()
+                        .map_err(|_| format!("{key} must be a number"))?,
+                )
+            }
+            Value::Null => return Ok(None),
+            other => {
+                return Err(format!(
+                    "{key} must be a number, got {other}"
+                ))
+            }
+        };
+        Ok(number)
+    };
+    if let Some(capacity) = read("stream_health.ring_capacity")? {
+        if capacity.is_finite() && capacity >= 0.0 {
+            state.ring_capacity = capacity as usize;
+        }
+    }
+    if let Some(capacity) = read("stream_health.decision_capacity")? {
+        if capacity.is_finite() && capacity >= 0.0 {
+            state.decision_capacity = capacity as usize;
+        }
+    }
+    if let Some(step) = read("stream_health.rungs_per_step")? {
+        if !step.is_finite() || step < 1.0 {
+            return Err("stream_health.rungs_per_step must be at least 1".into());
+        }
+        state.rungs_per_step = step as u32;
+    }
+    let (rungs_value, _) = settings
+        .get_with_origin("stream_health.ladder_rungs")
+        .map_err(|e| e.to_string())?;
+    if let Some(text) = rungs_value.as_text() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let parsed: R<Vec<u32>> = trimmed
+                .split([',', ';', ' '])
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| {
+                    part.trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("stream_health.ladder_rungs carries invalid rung '{part}'"))
+                })
+                .collect();
+            let rungs = parsed?;
+            let ladder = crate::streaming_outputs::BitrateLadder::new(rungs)?;
+            state.default_rungs = ladder.rungs().to_vec();
+        }
+    }
+    let thresholds = crate::stream_health::AbrThresholds::new(
+        read("stream_health.rtt_step_down_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_RTT_STEP_DOWN_MS),
+        read("stream_health.rtt_step_up_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_RTT_STEP_UP_MS),
+        read("stream_health.jitter_step_down_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_JITTER_STEP_DOWN_MS),
+        read("stream_health.jitter_step_up_ms")?
+            .unwrap_or(crate::stream_health::DEFAULT_JITTER_STEP_UP_MS),
+        read("stream_health.packet_loss_step_down_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT),
+        read("stream_health.packet_loss_step_up_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_PACKET_LOSS_STEP_UP_PERCENT),
+        read("stream_health.dropped_frames_step_down")?
+            .map(|value| value as u64)
+            .unwrap_or(crate::stream_health::DEFAULT_DROPPED_FRAMES_STEP_DOWN),
+        read("stream_health.dropped_frames_step_up")?
+            .map(|value| value as u64)
+            .unwrap_or(crate::stream_health::DEFAULT_DROPPED_FRAMES_STEP_UP),
+        read("stream_health.send_buffer_step_down_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_SEND_BUFFER_STEP_DOWN_PERCENT),
+        read("stream_health.send_buffer_step_up_percent")?
+            .unwrap_or(crate::stream_health::DEFAULT_SEND_BUFFER_STEP_UP_PERCENT),
+        read("stream_health.stable_samples_before_step_up")?
+            .map(|value| value as u32)
+            .unwrap_or(crate::stream_health::DEFAULT_STABLE_SAMPLES_BEFORE_STEP_UP),
+    )?;
+    state.thresholds = thresholds;
+
+    // The destinations an operator listed in the settings file are watched
+    // before any action runs, so the settings registry decides what the
+    // program reports on and not only the CLI.
+    let (watch_value, _) = settings
+        .get_with_origin("stream_health.watch")
+        .map_err(|e| e.to_string())?;
+    if let Some(text) = watch_value.as_text() {
+        for entry in text.split([';', ',']) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (name, protocol) = entry
+                .split_once('=')
+                .ok_or_else(|| {
+                    format!(
+                        "stream_health.watch entry '{entry}' must read name=protocol"
+                    )
+                })?;
+            let name = name.trim();
+            let protocol = crate::streaming_outputs::StreamProtocol::parse(protocol.trim())
+                .ok_or_else(|| {
+                    format!(
+                        "stream_health.watch names the unknown protocol '{}'",
+                        protocol.trim()
+                    )
+                })?;
+            if name.is_empty() {
+                return Err("stream_health.watch carries an empty destination name".into());
+            }
+            state.watch(name, protocol, "", None, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn streaming_outputs_secrets_path() -> PathBuf {
+    streaming_outputs_secrets_dir().join("streaming_outputs.keys")
+}
+
+fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, String>> {
+    let dir = streaming_outputs_secrets_dir();
+    let path = streaming_outputs_secrets_path();
+    for guarded in [&dir, &path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
+    let raw_bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(e) => return Err(format!("read streaming_outputs secret store: {e}")),
+    };
+    if raw_bytes.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    #[cfg(windows)]
+    let plain_bytes = disc_os_ffi::platform_win::dpapi_unprotect(&raw_bytes)?;
+    #[cfg(not(windows))]
+    let plain_bytes = raw_bytes;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(&plain_bytes)
+        .map_err(|e| format!("parse streaming_outputs secret store: {e}"))?;
+    Ok(map)
+}
+
+fn save_streaming_outputs_secrets(
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> R<()> {
+    use std::io::Write;
+    let dir = streaming_outputs_secrets_dir();
+    let path = streaming_outputs_secrets_path();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", dir.display()));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create secrets directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", path.display()));
+    }
+    let plain = serde_json::to_vec(secrets)
+        .map_err(|e| format!("serialize streaming_outputs secret store: {e}"))?;
+    #[cfg(windows)]
+    let payload = disc_os_ffi::platform_win::dpapi_protect(&plain)?;
+    #[cfg(not(windows))]
+    let payload = plain;
+
+    let tmp_path = dir.join(format!(
+        "streaming_outputs.keys.tmp.{}",
+        std::process::id()
+    ));
+    if std::fs::symlink_metadata(&tmp_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", tmp_path.display()));
+    }
+    let mut opts = File::options();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open secret temp file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write streaming_outputs secret store: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("commit streaming_outputs secret store: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn prune_streaming_outputs_secrets(state: &crate::streaming_outputs::OperationState) -> R<()> {
+    let mut secrets = load_streaming_outputs_secrets()?;
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let before = secrets.len();
+    secrets.retain(|id, _| state.targets.iter().any(|t| &t.id == id));
+    if secrets.len() != before {
+        save_streaming_outputs_secrets(&secrets)?;
+    }
+    Ok(())
+}
+
+/// Prune orphaned destination stream keys under `studio.lock` after a
+/// `streaming_outputs` settings write from MCP `settings_set` or GUI settings.
+pub(crate) fn prune_streaming_outputs_secrets_for_text(raw: &str) -> R<()> {
+    let _lock = lock_studio_settings()?;
+    let parsed = crate::streaming_outputs::OperationState::from_text(raw)?;
+    prune_streaming_outputs_secrets(&parsed)
 }
 
 /// Persist scene-collections preferences into studio.json under the settings lock.
@@ -6632,7 +8429,7 @@ fn persist_widget_state(
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    crate::capture_studio_widgets::validate_persisted_document(&wrapped)?;
     // If the widget operation explicitly executed a `mode_set` command,
     // propagate the new product mode to `capture.mode` in `studio.json` and
     // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
@@ -6680,8 +8477,8 @@ pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
 /// returning built-in defaults only when no override has been saved, and
 /// failing explicitly if saved state is corrupt.
 pub(crate) fn load_capture_studio_widgets() -> R<(
-    crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    crate::capture_studio_widgets::CaptureStudioState,
+    crate::capture_studio_widgets::StreamDeckPadState,
 )> {
     use crate::settings_registry::Origin;
     let settings = runtime_settings()?;
@@ -6694,19 +8491,19 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     if origin == Origin::BuiltInDefault {
-        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+        crate::capture_studio_widgets::states_from_document(&document)
     } else {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+        crate::capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
     }
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
-    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    studio: &crate::capture_studio_widgets::CaptureStudioState,
+    pad: &crate::capture_studio_widgets::StreamDeckPadState,
 ) -> R<()> {
-    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    use crate::capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
         "state": {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),
@@ -6956,6 +8753,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
             if let Some(key) = args.get(1) {
@@ -6963,6 +8761,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if is_daemon_endpoint_setting(key) {
+                    sync_daemon_endpoints_from_settings(&mut settings);
                 }
             }
         }
@@ -6985,7 +8785,21 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let raw = settings.get_text(key).map_err(|e| e.to_string())?;
                 operation_defaults(key, &raw).map_err(|e| format!("studio.json: {key}: {e}"))?;
             }
-            Value::Array(rows.iter().map(view_to_json).collect())
+            Value::Array(
+                rows.iter()
+                    .map(|row| {
+                        let mut j = view_to_json(row);
+                        if row.key == "streaming_outputs" {
+                            if let Some(text) = j.get("value").and_then(Value::as_str) {
+                                j["value"] = Value::String(
+                                    crate::streaming_outputs::sanitize_state_text(text),
+                                );
+                            }
+                        }
+                        j
+                    })
+                    .collect(),
+            )
         }
         CliOutcome::Got(row) => {
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
@@ -6993,7 +8807,15 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 operation_defaults(row.key, &raw)
                     .map_err(|e| format!("studio.json: {}: {e}", row.key))?;
             }
-            view_to_json(&row)
+            let mut j = view_to_json(&row);
+            if row.key == "streaming_outputs" {
+                if let Some(text) = j.get("value").and_then(Value::as_str) {
+                    j["value"] = Value::String(
+                        crate::streaming_outputs::sanitize_state_text(text),
+                    );
+                }
+            }
+            j
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
@@ -7014,8 +8836,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
-                operation_defaults(row.key, &defaults)?;
+                validate_operation_defaults(row.key, &defaults)?;
             }
+            validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
@@ -7043,10 +8866,20 @@ pub fn settings_command(args: &[String]) -> R<String> {
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             save_settings_store(&settings, &dir)?;
+            if final_row.key == "streaming_outputs" {
+                if let Some(raw) = final_row.value.as_text() {
+                    if let Ok(parsed) = crate::streaming_outputs::OperationState::from_text(raw) {
+                        let _ = prune_streaming_outputs_secrets(&parsed);
+                    }
+                }
+            }
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
                 }
+            }
+            if is_daemon_endpoint_setting(final_row.key) {
+                save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;

@@ -10,35 +10,9 @@
 //! it to H.264 and writes the result into an MP4 with playback-only metadata.
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
-pub mod aac;
-pub mod aac_lc;
-pub mod ac3;
-pub mod analysis;
-pub mod audio_sync;
-pub mod cleanup;
-pub mod color;
-pub mod compute;
-pub mod containers;
-pub mod deinterlace;
-pub mod h264;
-mod h264_cabac;
-mod h264_deblock;
-pub mod legacy;
-pub mod metadata;
-pub mod mkv;
-pub mod mp2;
-pub mod mp4;
-pub mod mpeg2;
-pub mod mux;
-pub mod opus_celt;
-pub mod picture_clock;
-pub mod profile;
-pub mod ps;
-pub mod quality;
-pub mod scale;
-pub mod source;
-pub mod transport;
-pub mod types;
+// The codec, container and scaler modules live in the library crate so the
+// library and the three binaries in this package share one implementation.
+pub use disc_library::media_pipeline::*;
 
 #[cfg(test)]
 mod tests;
@@ -75,19 +49,9 @@ use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
 
-/// The active media-pipeline memory policy matching the shared R16 resource mode.
-pub fn active_memory_policy() -> MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    }
-}
-
-/// Discover the host compute topology under the active R16 resource mode.
-pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
-}
+#[path = "media_pipeline/topology.rs"]
+mod topology;
+pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -214,11 +178,12 @@ fn padded_size(
 }
 
 /// The state the picture clean-up carries between pictures.
-struct PictureState<'a> {
+pub struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
+    preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
@@ -227,18 +192,27 @@ struct PictureState<'a> {
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
             grain,
+            preserve_source_color: false,
             neural,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Preserve source colour matrix unchanged (for sources already tagged
+    /// BT.709 or BT.2020 even when below 720 lines) instead of running the
+    /// SD BT.601 -> BT.709 matrix transform.
+    pub fn with_preserve_source_color(mut self, preserve: bool) -> Self {
+        self.preserve_source_color = preserve;
+        self
     }
 }
 
@@ -383,7 +357,7 @@ fn apply_mixed_ntsc_field_clock(
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare<'s>(
+pub fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
@@ -482,12 +456,12 @@ fn prepare<'s>(
         return Ok((&state.out_y, &state.out_u, &state.out_v));
     }
     // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
-    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
-    if source_height < 720 && final_h >= 720 {
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI,
+    // unless the source already carries explicit BT.709/BT.2020 colourimetry.
+    if !state.preserve_source_color && source_height < 720 && final_h >= 720 {
         color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
     }
-    let grain_settings = state.grain.take();
-    if let Some(settings) = grain_settings {
+    if let Some(settings) = state.grain.clone() {
         // The precision-domain band breaker runs on the delivered picture
         // before it is fitted into its frame. This is not the path a film
         // without the setting takes, so it keeps the straightforward
@@ -864,7 +838,7 @@ fn encode_with_pool_inner(
 ) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
-        SourceKind::ProgramStream => encode_program_stream(request, pool),
+        SourceKind::ProgramStream => encode_program_stream(request, pool, None),
         SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => {
@@ -993,7 +967,7 @@ fn transcode_with_pool_inner(
     match kind {
         SourceKind::Mp4 => encode_movie(request, pool),
         SourceKind::Matroska => encode_matroska(request, pool),
-        SourceKind::ProgramStream => encode_program_stream(request, pool),
+        SourceKind::ProgramStream => encode_program_stream(request, pool, None),
         SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Avi | SourceKind::Asf => {
@@ -1099,10 +1073,19 @@ fn frame_rate(fps: (u32, u32)) -> u32 {
         rate.round() as u32
     }
 }
+/// Optional sound restoration for a home DVD. AC-3 is also kept bit exact
+/// on its own track. MP2 is already decoded for the MP4 writer.
+#[derive(Clone, Copy)]
+pub(crate) struct DvdSound {
+    pub ac3: fn(&mut Mp4Writer, &[Vec<u8>]) -> R<()>,
+    pub pcm: fn(&mut [f32], u32, usize) -> R<()>,
+}
+
 /// Encode an MPEG-2 program stream, the shape a DVD video is stored in.
-fn encode_program_stream(
+pub(crate) fn encode_program_stream(
     request: &mut EncodeRequest,
     neural_pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+    sound: Option<DvdSound>,
 ) -> R<String> {
     let stream_info = PsDemuxer::probe(request.source)?;
     let (audio_info, effective_audio_stream) = match request.audio_stream {
@@ -1231,7 +1214,19 @@ fn encode_program_stream(
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
-    let (audio_track, mut mp2_transcode) = if audio_info.has_ac3 {
+    let mut pre_synced_ac3 = false;
+    if let Some(restore) = sound.filter(|_| audio_info.has_ac3) {
+        let synced = ps::extract_synced_ac3_stream_opt(
+            request.source, effective_audio_stream, None, false,
+        )?;
+        let split = ac3::split_syncframes(&synced.bytes);
+        drop(synced);
+        (restore.ac3)(&mut writer, &split.frames)?;
+        pre_synced_ac3 = true;
+    }
+    let (audio_track, mut mp2_transcode) = if pre_synced_ac3 {
+        (None, None)
+    } else if audio_info.has_ac3 {
         (
             Some(writer.add_audio(AudioTrackSpec::ac3(
                 "English",
@@ -1278,7 +1273,6 @@ fn encode_program_stream(
     // initial A/V offsets and mid-movie VOBID/cell silent gaps never cause drift.
     // (When `request.audio_out.is_some()`, `original.ac3` stays raw for disc
     // SHA-256 verification and `planner::verify` applies PTS sync during mux.)
-    let mut pre_synced_ac3 = false;
     if let Some(track) = audio_track {
         if audio_info.has_ac3 && request.audio_out.is_none() {
             if let Ok(synced) = ps::extract_synced_ac3_stream_opt(
@@ -1603,6 +1597,9 @@ fn encode_program_stream(
                                         pcm_buf.clear();
                                         let info = mp2_dec.decode_frame(frame, pcm_buf)?;
                                         let in_ch = usize::from(info.channels).max(1);
+                                        if let Some(restore) = sound {
+                                            (restore.pcm)(pcm_buf, info.sample_rate, in_ch)?;
+                                        }
                                         let mut pcm_i16 =
                                             Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
                                         for sample_frame in pcm_buf.chunks_exact(in_ch) {
@@ -2109,6 +2106,9 @@ fn encode_program_stream(
                                     pcm_buf.clear();
                                     let info = mp2_dec.decode_frame(frame, pcm_buf)?;
                                     let in_ch = usize::from(info.channels).max(1);
+                                    if let Some(restore) = sound {
+                                        (restore.pcm)(pcm_buf, info.sample_rate, in_ch)?;
+                                    }
                                     let mut pcm_i16 =
                                         Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
                                     for sample_frame in pcm_buf.chunks_exact(in_ch) {
@@ -2317,6 +2317,9 @@ fn encode_program_stream(
                             pcm_buf.clear();
                             let info = mp2_dec.decode_frame(frame, pcm_buf)?;
                             let in_ch = usize::from(info.channels).max(1);
+                            if let Some(restore) = sound {
+                                (restore.pcm)(pcm_buf, info.sample_rate, in_ch)?;
+                            }
                             let mut pcm_i16 =
                                 Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
                             for sample_frame in pcm_buf.chunks_exact(in_ch) {
@@ -2405,6 +2408,9 @@ fn encode_program_stream(
             pcm_buf.clear();
             if let Ok(info) = mp2_dec.decode_frame(frame, pcm_buf) {
                 let in_ch = usize::from(info.channels).max(1);
+                if let Some(restore) = sound {
+                    (restore.pcm)(pcm_buf, info.sample_rate, in_ch)?;
+                }
                 let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
                 for sample_frame in pcm_buf.chunks_exact(in_ch) {
                     if in_ch == *out_ch {
@@ -3387,7 +3393,7 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
 #[cfg(test)]
 mod active_topology_tests {
     use super::*;
-    use crate::memory_budget::{BudgetConfig, ResourceMode};
+    use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
 
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
@@ -3403,23 +3409,48 @@ mod active_topology_tests {
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
         let std_topo = active_topology(false);
+        let std_policy = crate::memory_budget::shared_config()
+            .to_policy(crate::memory_budget::measure_cached());
         assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
+        assert_eq!(std_topo.memory.total_system_bytes, std_policy.capacity.system_total);
+        assert_eq!(std_topo.memory.unified_memory, std_policy.capacity.unified);
         assert_eq!(
             std_topo.memory.resident_ceiling_bytes,
-            std_topo.memory.total_system_bytes / 2
+            std_policy.system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
+        let total = perf_topo.memory.total_system_bytes;
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            if total == 0 {
+                u64::MAX
+            } else {
+                total
+                    .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+                    .max(total / 2)
+            }
         );
+
+        crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: Ceiling::Bytes(1 << 30),
+            reserve: None,
+        });
+        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 1 << 30);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
         assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
         assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+
+        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
+        let restored_policy = crate::memory_budget::shared_system_policy();
+        assert_eq!(
+            active_topology(false).memory.resident_ceiling_bytes,
+            restored_policy.system_ceiling()
+        );
     }
 }

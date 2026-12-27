@@ -181,7 +181,7 @@ fn serve(dir: &Path) -> Endpoint {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(endpoint_line.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     Endpoint {
         addr,
         key,
@@ -2610,7 +2610,7 @@ fn relocated_binary_works_without_source_design_directory() {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(line.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
     let ep = Endpoint {
         addr,
         key,
@@ -3233,7 +3233,10 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             .unwrap_or_else(|| panic!("missing tool {tool_name}"));
         let schema = &t["inputSchema"];
         assert_eq!(schema["additionalProperties"], json!(false), "{tool_name}");
-        assert_eq!(schema["required"], json!(exp_req), "{tool_name} required");
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["oneOf"][0]["required"], json!(exp_req), "{tool_name} direct requirements");
+        assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+        assert_eq!(schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"], json!(exp_req));
         assert_eq!(
             schema["properties"]["bitrate_kbps"],
             json!({"type": "integer", "minimum": 16, "maximum": 2304}),

@@ -83,14 +83,15 @@ impl LiveLink {
     }
 
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
-        // Pump acknowledgements and loss requests even on a one-way output.
-        self.socket.receive(Duration::from_millis(1))?;
+        // Pump acknowledgements and loss requests even on a one-way output
+        // without blocking or starving behind heavy retransmission flushes.
+        self.socket.pump_nonblocking()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
         bytes.extend_from_slice(&packet.payload);
         let sent = self.socket.send_message(&bytes)?;
-        self.socket.receive(Duration::from_millis(1))?;
+        self.socket.pump_nonblocking()?;
         Ok(sent)
     }
 
@@ -116,8 +117,14 @@ impl LiveLink {
     pub fn local_addr(&self) -> Result<SocketAddr, String> {
         self.socket.local_addr()
     }
+    pub fn drain(&mut self, timeout: Duration) -> Result<(), String> {
+        self.socket.drain_unacknowledged(timeout)
+    }
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
+    }
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        self.socket.wire_telemetry()
     }
 }
 
@@ -372,13 +379,25 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         .ok_or("datagram too small")?;
     if action == "send" {
         let path = field(x, "source")?;
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("source path must not traverse '..'".into());
+        }
         let media = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
         if !media.is_file() || media.len() == 0 {
             return Err("source must be a nonempty file".into());
         }
     } else {
         let path = field(x, "output")?;
-        if std::path::Path::new(path).exists() {
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("output path must not traverse '..'".into());
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
             return Err("output already exists".into());
         }
         if bind.port() == 0 && role != PeerRole::Caller {
@@ -452,21 +471,18 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
     if passphrase.is_empty() {
         return Err("SRT passphrase is not configured".into());
     }
-    let timeout_ms = x
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(30_000);
+    let number = |name: &str, default: u64| -> Result<u64, String> {
+        match x.get(name) {
+            None => Ok(default),
+            Some(v) => v.as_u64().ok_or_else(|| format!("invalid {name}")),
+        }
+    };
+    let timeout_ms = number("timeout_ms", 30_000)?;
     let timeout = Duration::from_millis(timeout_ms);
-    let latency = u32::try_from(x.get("latency_ms").and_then(Value::as_u64).unwrap_or(200))
-        .map_err(|_| "invalid latency_ms")?;
-    let mtu = usize::try_from(x.get("mtu").and_then(Value::as_u64).unwrap_or(1400))
-        .map_err(|_| "invalid mtu")?;
-    let window = usize::try_from(
-        x.get("window_packets")
-            .and_then(Value::as_u64)
-            .unwrap_or(256),
-    )
-    .map_err(|_| "invalid window_packets")?;
+    let latency = u32::try_from(number("latency_ms", 200)?).map_err(|_| "invalid latency_ms")?;
+    let mtu = usize::try_from(number("mtu", 1400)?).map_err(|_| "invalid mtu")?;
+    let window =
+        usize::try_from(number("window_packets", 256)?).map_err(|_| "invalid window_packets")?;
     let config = TransportConfig::new(latency, timeout_ms, mtu, 0, FecMatrix::new(2, 2)?, window)?;
     let mut link = LiveLink::open(role, bind, peer, passphrase, config, timeout)?;
     if action == "live-send" {
@@ -514,7 +530,18 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
         while packets.len() < count {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("live receive timed out".into());
+                return Err(format!(
+                    "live receive timed out (got={}/{count}, rx_dgrams={}, tx_dgrams={}, discarded={}, base_seq={}, highest_seq={}, buf_len={}, missing={:?}, peer={:?})",
+                    packets.len(),
+                    link.socket.datagrams_received(),
+                    link.socket.datagrams_sent(),
+                    link.socket.discarded_datagrams(),
+                    link.socket.link().receiver().base_sequence(),
+                    link.socket.link().receiver().highest_sequence(),
+                    link.socket.link().receiver().len(),
+                    link.socket.link().receiver().missing_ranges(),
+                    link.socket.peer_addr(),
+                ));
             }
             for packet in link.receive(left.min(Duration::from_millis(20)))? {
                 packets.push(json!({"kind": packet.kind, "pts_ms": packet.pts_ms,

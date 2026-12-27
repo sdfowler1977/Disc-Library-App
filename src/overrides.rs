@@ -225,6 +225,10 @@ pub struct ExtraSettings {
     pub node_advertise: bool,
     // Row 64: Headless MCP server port (--serve [port])
     pub serve_port: Option<u16>,
+    // The ACP agent endpoint switch on the serve surface (adv.serve_acp)
+    pub serve_acp: bool,
+    // The A2A task exchange endpoint switch on the serve surface (adv.serve_a2a)
+    pub serve_a2a: bool,
     // Row 65: Import action source path (--import)
     pub import_source: String,
     // Row 66: Guided DVD action source path (--queen-dvd)
@@ -328,6 +332,8 @@ impl Default for ExtraSettings {
             node_ip: String::new(),
             node_advertise: false,
             serve_port: None,
+            serve_acp: false,
+            serve_a2a: false,
             import_source: String::new(),
             queen_dvd_source: String::new(),
             library_scan_queen: false,
@@ -442,6 +448,8 @@ impl ExtraSettings {
                 "adv.node_ip" => self.node_ip = v.to_owned(),
                 "adv.node_advertise" => self.node_advertise = parse_truthy(v),
                 "adv.serve_port" => self.serve_port = v.parse::<u16>().ok(),
+                "adv.serve_acp" => self.serve_acp = parse_truthy(v),
+                "adv.serve_a2a" => self.serve_a2a = parse_truthy(v),
                 "adv.import_source" => self.import_source = v.to_owned(),
                 "adv.queen_dvd_source" => self.queen_dvd_source = v.to_owned(),
                 "adv.library_scan_queen" => self.library_scan_queen = parse_truthy(v),
@@ -535,6 +543,12 @@ impl ExtraSettings {
         }
         if let Some(p) = self.serve_port {
             out.push_str(&format!("adv.serve_port={p}\n"));
+        }
+        if self.serve_acp {
+            out.push_str("adv.serve_acp=true\n");
+        }
+        if self.serve_a2a {
+            out.push_str("adv.serve_a2a=true\n");
         }
         push_str(&mut out, "adv.import_source", &self.import_source);
         push_str(&mut out, "adv.queen_dvd_source", &self.queen_dvd_source);
@@ -851,6 +865,20 @@ pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
     Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
 }
 
+/// Whether hardware accelerators are enabled under the active CLI override
+/// (`--accelerator`) or persisted `adv.accelerator` setting.
+///
+/// Enabled by default (R20) unless explicitly disabled with `"cpu"`.
+pub fn accelerators_enabled() -> bool {
+    if let Some((_, value)) = get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    !load_extra_settings()
+        .accelerator
+        .trim()
+        .eq_ignore_ascii_case("cpu")
+}
+
 /// Saved grain handling for the local picture path.
 pub fn denoise_grain_mode() -> Result<String, String> {
     if let Some(value) = get_cli_override("denoise_grain_mode").map(|(_, value)| value) {
@@ -1002,7 +1030,7 @@ fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
 
 /// The data directory that holds the unified settings file, resolved the way
 /// queue::home resolves it, so the folded cap.* rows sit beside the base rows.
-fn unified_data_dir() -> PathBuf {
+pub(crate) fn unified_data_dir() -> PathBuf {
     let mut seed = ExtraSettings::default();
     if env::var_os("DISC_LIBRARY_DATA").is_none() {
         if let Ok(text) = fs::read_to_string(default_data_dir().join("settings")) {
@@ -1645,28 +1673,27 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
 /// tests that only read environment-backed settings hold a concurrent read
 /// guard via `test_env_read_lock()` so parallel readers never race with
 /// temporary `TestDataDir` / env overrides.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+///
+/// The guard and the temporary data directory live in the library crate
+/// because the library and the binaries compile the same settings module:
+/// one guard keeps every writer in one process on the same lock.
+pub static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
     TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
-pub(crate) fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+pub fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
     TEST_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
-#[cfg(test)]
-pub(crate) struct TestDataDir {
+pub struct TestDataDir {
     previous: Option<std::ffi::OsString>,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
 }
-#[cfg(test)]
 impl TestDataDir {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let path = env::temp_dir().join(format!(
             "disc-library-test-{tag}-{}-{}",
             std::process::id(),
@@ -1681,7 +1708,6 @@ impl TestDataDir {
         Self { previous, path }
     }
 }
-#[cfg(test)]
 impl Drop for TestDataDir {
     fn drop(&mut self) {
         match &self.previous {
@@ -1801,6 +1827,8 @@ mod tests {
             node_ip: "127.0.0.1".into(),
             node_advertise: true,
             serve_port: Some(18770),
+            serve_acp: true,
+            serve_a2a: true,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
@@ -2010,6 +2038,8 @@ mod tests {
             node_ip: "10.0.0.2".into(),
             node_advertise: true,
             serve_port: Some(18777),
+            serve_acp: false,
+            serve_a2a: false,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,

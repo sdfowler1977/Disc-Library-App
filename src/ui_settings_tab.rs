@@ -3,29 +3,67 @@
 // Broadcast & Output, Audio & Video, NLE & Color, Disc/Tape/Compute and Studio JSON
 // editors in one cohesive pro studio design language (zero blocky pill buttons).
 // Included inside ui.rs.
+struct EncoderSelection {
+    requested: String,
+    prior: String,
+    inventory: Receiver<Vec<crate::settings_registry::ComputeDevice>>,
+}
+
 impl App {
+    // Only the UI thread commits a selection. A slow or disconnected device
+    // cannot hold a redraw, or overwrite a newer choice when it responds.
+    fn finish_encoder_selection(&mut self) {
+        let Some(pending) = &self.encoder_selection else { return };
+        let inventory = match pending.inventory.try_recv() {
+            Ok(inventory) => inventory,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = "Encoder device discovery failed".into();
+                self.encoder_selection = None;
+                return;
+            }
+        };
+        let pending = self.encoder_selection.take().unwrap();
+        if self.studio_settings.get_text("enc.device").ok().as_ref() != Some(&pending.prior) {
+            return;
+        }
+        if let Err(error) = self.apply_studio_setting_with_inventory(
+            "enc.device", &pending.requested, Some(inventory)
+        ) {
+            self.status = error;
+        }
+    }
+
     fn start_settings_accelerator_probe(&mut self) {
         // Never spawn a contending NPU/HTP hardware probe while a local job
         // is actively rendering on the accelerator.
         if self.jobs.iter().any(|j| j.active()) {
             return;
         }
-        let requested = crate::accelerator::options().accelerator;
-        let status = crate::dazzle_viewport::accelerator_status();
-        let pending_compute = status
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .is_some_and(|reason| reason.contains("probe pending"));
-        let pending_dsp =
-            requested == "dsp" && status.get("unsigned").is_none_or(serde_json::Value::is_null);
-        if (pending_compute || pending_dsp) && self.accel_probe_started.insert(requested.clone()) {
-            std::thread::spawn(move || {
-                if requested == "dsp" {
-                    let _ = crate::accelerator::probe();
-                } else {
-                    let _ = crate::accelerator::hardware_selected();
-                }
-            });
+        let requested = &self.edit.extra.accelerator;
+        if requested == "cpu" {
+            return;
+        }
+        let compute = disc_os_ffi::compute::probe_snapshot();
+        let memory = disc_os_ffi::accel::accelerator_snapshot();
+        if memory.age.is_none_or(|age| age.as_secs() >= 2) && !memory.refreshing {
+            let _ = disc_os_ffi::accel::request_accelerator_refresh();
+        }
+        if requested != "dsp"
+            && !compute.refreshing
+            && compute.age.is_none_or(|age| age.as_secs() >= 30)
+        {
+            let _ = disc_os_ffi::compute::request_probe_refresh();
+        }
+        if matches!(requested.as_str(), "auto" | "dsp")
+            && self.accel_probe_started.insert(requested.clone())
+        {
+            if std::thread::Builder::new()
+                .spawn(crate::accelerator::refresh_signal)
+                .is_err()
+            {
+                self.accel_probe_started.remove(requested);
+            }
         }
     }
 
@@ -85,6 +123,15 @@ impl App {
     }
 
     fn apply_studio_json_setting(&mut self, key: &str, raw: &str) -> R<()> {
+        self.apply_studio_setting_with_inventory(key, raw, None)
+    }
+
+    fn apply_studio_setting_with_inventory(
+        &mut self,
+        key: &str,
+        raw: &str,
+        inventory: Option<Vec<crate::settings_registry::ComputeDevice>>,
+    ) -> R<()> {
         if self.locked("apply") {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -129,12 +176,31 @@ impl App {
             if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
-            if changing_encode_device
-                && !matches!(raw, "cpu" | "auto")
-                && crate::settings_registry::is_valid_compute_device_id(raw)
-            {
-                self.studio_settings
-                    .set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw));
+            crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
+            if changing_encode_device {
+                if let Some(devices) = inventory {
+                    self.studio_settings.set_compute_devices(devices);
+                } else if !matches!(raw, "cpu" | "auto")
+                    && crate::settings_registry::is_valid_compute_device_id(raw)
+                {
+                    if self.encoder_selection.is_some() {
+                        return Err("Encoder device discovery is already running".into());
+                    }
+                    let prior = self.studio_settings.get_text(key).map_err(|err| err.to_string())?;
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let requested = raw.to_owned();
+                    std::thread::Builder::new().spawn(move || {
+                        let devices = crate::engine_cli::compute_device_inventory_for(&requested);
+                        let _ = sender.send(devices);
+                    }).map_err(|err| format!("Encoder discovery could not start: {err}"))?;
+                    self.encoder_selection = Some(EncoderSelection {
+                        requested: raw.to_owned(), prior, inventory: receiver,
+                    });
+                    self.status = "Checking encoder device availability".into();
+                    return Ok(());
+                } else {
+                    self.encoder_selection = None;
+                }
             }
             let set_res = self
                 .studio_settings
@@ -152,6 +218,11 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
+        if key == "streaming_outputs" {
+            if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
+                let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
+            }
+        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;
@@ -228,6 +299,7 @@ impl App {
     }
 
     fn draw_settings_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.finish_encoder_selection();
         self.start_settings_accelerator_probe();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -382,7 +454,7 @@ impl App {
             c.fill_rect(x, lb + 204, sw, 1, LINE);
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
-            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            let mut choices: Vec<String> = crate::catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
             let devices = crate::accelerator::cached_devices();
             for device in &devices {
                 if device["available"] == true {
@@ -394,8 +466,8 @@ impl App {
             if !choices.contains(&requested) { choices.push(requested.clone()); }
             let accel_y = lb + 236;
             c.seg_track(x, accel_y, sw, 30);
-            let count = crate::dazzle_catalog_widgets::accelerator_choices().len().max(1) as i32;
-            for (i, value) in crate::dazzle_catalog_widgets::accelerator_choices().iter().enumerate() {
+            let count = crate::catalog_widgets::accelerator_choices().len().max(1) as i32;
+            for (i, value) in crate::catalog_widgets::accelerator_choices().iter().enumerate() {
                 let label = if *value == "auto" { "Auto".into() } else { value.to_uppercase() };
                 let sx = x + (i as i32 * sw) / count;
                 let nx = x + ((i as i32 + 1) * sw) / count;
@@ -407,9 +479,16 @@ impl App {
                 .and_then(|device| device["name"].as_str()).unwrap_or("");
             c.txt(x + 48, lb + 277, sw - 96, &format!("{}  {}  ({}/{})", requested, device_name, device_index + 1, choices.len()), 12, true, WHITE);
             self.btn(c, x + sw - 40, lb + 272, 40, 26, "accel:next", "›", 0);
-            let status = crate::dazzle_viewport::accelerator_status();
-            let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
-            let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
+            let status = crate::studio_viewport::accelerator_status();
+            let actual = status
+                .get("selected")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let reason = status
+                .pointer("/discovery/error")
+                .and_then(|v| v.as_str())
+                .or_else(|| status.get("reason").and_then(|v| v.as_str()))
+                .unwrap_or("No probe result");
             let busy_reason = active > 0 && reason.contains("probe pending");
             let engine_line = if busy_reason {
                 "Current engine: active render".to_owned()
@@ -548,7 +627,7 @@ impl App {
             let um_items = [
                 ("auto", "Auto"),
                 ("fast", "Fast ~20m"),
-                ("temporal_ai", "Smart AI ~35m"),
+                ("temporal_ai", "Temporal AI ~35m"),
                 ("deep_ai", "Max AI"),
             ];
             for (i, (value, label)) in um_items.iter().enumerate() {
@@ -567,10 +646,10 @@ impl App {
                 );
             }
             let um_desc = match self.edit.extra.upscale_mode.as_str() {
-                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
-                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on RTX/Spark).",
-                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on RTX/Spark, full neural on NPU.",
-                _ => "Auto: Recurrent NPU-VSR on Hexagon, Deform+Mamba / FlashVSR on RTX/Spark, Fast on CPU.",
+                "fast" => "Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
+                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on NPU or GPU).",
+                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on GPU, full neural on NPU.",
+                _ => "Auto: Recurrent NPU-VSR, Deform+Mamba / FlashVSR on GPU, Fast on CPU.",
             };
             c.txt(x2, rb1 + 272, sw2, um_desc, 11, false, MUTED);
 
@@ -750,7 +829,7 @@ impl App {
                 "All Settings",
                 1,
             );
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let budget_line_1 = format!(
                 "Mode: {}  ·  Ceiling: {}  ·  Reserve: {}",
@@ -1077,19 +1156,27 @@ impl App {
                     }
                     crate::settings_registry::Rule::Positive
                     | crate::settings_registry::Rule::PositiveU32
+                    | crate::settings_registry::Rule::NonNegativeU32
+                    | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::SilenceThresholdDb
+                    | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
                     | crate::settings_registry::Rule::PixelExtent { .. }
                     | crate::settings_registry::Rule::AudioBitrate
                     | crate::settings_registry::Rule::LimiterAttackMs
                     | crate::settings_registry::Rule::LimiterReleaseMs
-                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
+                    | crate::settings_registry::Rule::LimiterLookaheadMs
+                    | crate::settings_registry::Rule::HoldTimeMs
+                    | crate::settings_registry::Rule::GainDb => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1129,9 +1216,14 @@ impl App {
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
                     }
                     crate::settings_registry::Rule::Text
+                    | crate::settings_registry::Rule::OutputFolder
                     | crate::settings_registry::Rule::Accelerator
                     | crate::settings_registry::Rule::ComputeDevice
-                    | crate::settings_registry::Rule::LayoutScalePreference => {
+                    | crate::settings_registry::Rule::LayoutScalePreference
+                    | crate::settings_registry::Rule::WhipAudioTracks
+                    | crate::settings_registry::Rule::EqBandsJson
+                    | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::AudioTrackLanguages => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1201,7 +1293,7 @@ impl App {
             let jx = x + list_w + gap;
             let jw = w - list_w - gap;
             let jb = c.dock_pane(jx, y, jw, h, "CONFIGURATION SUMMARY", "VALIDATED", GREEN);
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let mut summary_lines: Vec<(String, u32, bool)> = vec![
                 (
@@ -1481,6 +1573,20 @@ impl App {
             let next_str = match (desc.kind, desc.rule, val) {
                 (
                     crate::settings_registry::ValueType::Int,
+                    _,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) if setting_key == "restore_presets.target_height" => {
+                    let next = if inc {
+                        if n < 16 { 16 } else { (n + 16).min(4320) }
+                    } else if n <= 16 {
+                        0
+                    } else {
+                        n - 16
+                    };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
@@ -1500,6 +1606,21 @@ impl App {
                 }
                 (
                     crate::settings_registry::ValueType::Int,
+                    crate::settings_registry::Rule::Mpeg1Layer3Bitrate,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    const RATES: [i64; 14] =
+                        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+                    let pos = RATES.iter().position(|&r| r >= n).unwrap_or(10);
+                    let next_idx = if inc {
+                        (pos + 1).min(RATES.len() - 1)
+                    } else {
+                        pos.saturating_sub(1)
+                    };
+                    RATES[next_idx].to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     rule,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
@@ -1509,21 +1630,39 @@ impl App {
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
-                        crate::settings_registry::Rule::NonNegative => 0,
+                        crate::settings_registry::Rule::NonNegative
+                        | crate::settings_registry::Rule::NonNegativeU32
+                        | crate::settings_registry::Rule::MonitorIndex => 0,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc {
+                    let mut next = if inc {
                         let next = n.saturating_add(step);
-                        if rule == crate::settings_registry::Rule::PositiveU32 {
+                        if matches!(
+                            rule,
+                            crate::settings_registry::Rule::PositiveU32
+                                | crate::settings_registry::Rule::NonNegativeU32
+                        ) {
                             next.min(i64::from(u32::MAX))
                         } else if rule == crate::settings_registry::Rule::AudioBitrate {
                             next.min(2304)
+                        } else if let crate::settings_registry::Rule::BoundedInt { max, .. } = rule
+                        {
+                            next.min(max)
+                        } else if rule == crate::settings_registry::Rule::MonitorIndex {
+                            next.min(
+                                disc_library::projector_limits::live_display_count()
+                                    .saturating_sub(1) as i64,
+                            )
                         } else {
                             next
                         }
                     } else {
                         (n - step).max(floor)
                     };
+                    if setting_key == "audio_track_splitter.padding_ms" {
+                        next = next.clamp(0, 10_000);
+                    }
                     next.to_string()
                 }
                 (
@@ -1531,16 +1670,24 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
-                        crate::settings_registry::Rule::DisplayDpi => 24.0,
-                        _ => 1.0,
+                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        if f < 2.0 { 0.1 } else { 0.5 }
+                    } else {
+                        match rule {
+                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::DisplayDpi => 24.0,
+                            _ => 1.0,
+                        }
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
                         next = next.clamp(-70.0, 0.0);
+                    } else if rule == crate::settings_registry::Rule::SilenceThresholdDb {
+                        next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::Percentage {
+                        next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
                         next = next.clamp(48.0, 384.0);
                     } else if rule == crate::settings_registry::Rule::LimiterAttackMs {
@@ -1551,6 +1698,11 @@ impl App {
                         next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
+                    }
+                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                        next = next.clamp(-120.0, 0.0);
+                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        next = next.clamp(0.1, 30.0);
                     }
                     format!("{next:.2}")
                 }

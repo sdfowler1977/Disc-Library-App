@@ -82,16 +82,41 @@ pub struct ComputeTopology {
 
 impl ComputeTopology {
     pub fn discover(policy: MemoryPolicy, accelerators_enabled: bool) -> Self {
+        let total_mem = detect_total_memory_bytes();
+        Self::discover_with_memory(total_mem, None, policy, accelerators_enabled)
+    }
+
+    /// Discover compute topology with explicit measured host system memory and
+    /// optional configured resident ceiling override (honoring R16 Standard,
+    /// Performance, and YOLO budgets).
+    pub fn discover_with_memory(
+        total_mem_bytes: u64,
+        ceiling_override: Option<u64>,
+        policy: MemoryPolicy,
+        accelerators_enabled: bool,
+    ) -> Self {
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .max(1);
-        let total_mem = detect_total_memory_bytes();
-        let unified = cfg!(target_arch = "aarch64");
+        let total_mem = if total_mem_bytes > 0 {
+            total_mem_bytes
+        } else {
+            detect_total_memory_bytes()
+        };
+        // CPU architecture does not establish the physical backing of an
+        // accelerator heap. Callers with measured topology may set this flag
+        // from that report; discovery without one must leave it unknown.
+        let mut memory = MemoryBudget::compute(total_mem, false, policy);
+        if policy != MemoryPolicy::Yolo {
+            if let Some(ceiling) = ceiling_override {
+                memory.resident_ceiling_bytes = ceiling;
+            }
+        }
         Self {
             cpu_cores,
             default_workers: cpu_cores,
-            memory: MemoryBudget::compute(total_mem, unified, policy),
+            memory,
             accelerators_enabled,
         }
     }
@@ -466,6 +491,19 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn discovery_does_not_infer_shared_backing_from_cpu_architecture() {
+        let topology = ComputeTopology::discover_with_memory(
+            32 << 30,
+            Some(12 << 30),
+            MemoryPolicy::Performance,
+            true,
+        );
+        assert!(!topology.memory.unified_memory);
+        assert_eq!(topology.memory.total_system_bytes, 32 << 30);
+        assert_eq!(topology.memory.resident_ceiling_bytes, 12 << 30);
+    }
 
     #[test]
     fn parallel_for_recovers_after_task_panic() {

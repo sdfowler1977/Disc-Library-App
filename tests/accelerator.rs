@@ -368,7 +368,7 @@ impl Server {
             panic!("--serve failed to print loopback address: {line:?} stderr={err:?}");
         };
         let stdout_drain = Some(drain_pipe(stdout_reader));
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .unwrap()
             .trim()
             .to_string();
@@ -1114,10 +1114,10 @@ fn backend_overrides_are_scoped_and_report_measured_output() {
                     );
                     assert!(op["elapsed_us"].as_f64().is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0), "{op}");
                     if op["backend"] == "npu" {
-                        assert_eq!(op["api"], "HTP", "{op}");
+                        assert_eq!(op["api"], "NPU", "{op}");
                         assert_eq!(op["operators"], if scale == 1 { json!(["Conv2d"]) } else { json!(["Conv2d", "DepthToSpace"]) }, "{op}");
                     } else if op["backend"] == "gpu" && cfg!(windows) {
-                        assert_eq!(op["api"], "DirectML", "{op}");
+                        assert_eq!(op["api"], "GPU", "{op}");
                     }
                 }
                 let (width, height, actual) = ppm(&dir.join("frame.ppm"));

@@ -28,6 +28,8 @@ use std::{
 pub mod memory_budget;
 #[path = "../src/overrides.rs"]
 pub mod overrides;
+#[path = "../src/hw_encoder_tuning.rs"]
+pub mod hw_encoder_tuning;
 
 pub mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
@@ -44,6 +46,8 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
+    #[path = "../../src/media_pipeline/ffv1.rs"]
+    pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
@@ -64,6 +68,8 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
@@ -72,6 +78,10 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vorbis.rs"]
+    pub mod vorbis;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
@@ -90,9 +100,11 @@ pub mod media_pipeline {
     }
 }
 
+#[path = "../src/output_audit.rs"]
+pub mod output_audit;
+
 pub use disc_library::live_chapter_markers;
 pub use disc_library::recording_pause;
-
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
@@ -353,7 +365,7 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
         | RecordingContainer::QuickTime => {
             assert_eq!(&bytes[4..8], b"ftyp", "{} is an ISO BMFF file", path.display());
         }
-        RecordingContainer::Matroska => {
+        RecordingContainer::Matroska | RecordingContainer::WebM => {
             assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{} is EBML", path.display());
         }
         RecordingContainer::MpegTs => {
@@ -828,7 +840,7 @@ impl Serve {
             assert!(Instant::now() < deadline, "server did not announce its address");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("server.key");
         let deadline = Instant::now() + Duration::from_secs(10);
         let key = loop {
             if let Ok(key) = fs::read_to_string(&key_path) {
@@ -1432,8 +1444,8 @@ fn operations_ui_formatter_and_widget_control() {
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 47,
-        "44 existing controls plus recording_pause, scene_collections, live_chapter_markers, and whep_studio, got {}",
+        controls.len() >= 48,
+        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, whep_studio, and color_scopes, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1443,12 +1455,18 @@ fn operations_ui_formatter_and_widget_control() {
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
+        "captions",
+        "streaming_outputs",
         "scene_collections",
+        "disc_mastering",
         "live_chapter_markers",
         "whep_studio",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
+    let scopes = &controls["color_scopes"];
+    assert_eq!(scopes["label"], json!("Colour grading"));
+    assert_eq!(scopes["actions"], json!(["measure", "grade", "export_lut"]));
     let control = &controls["recording_pause"];
     assert_eq!(control["label"], json!("Recording pause"));
     assert_eq!(control["actions"], json!(["pause", "resume", "toggle", "status"]));

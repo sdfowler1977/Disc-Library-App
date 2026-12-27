@@ -1,8 +1,16 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audio_track_splitter;
+pub use disc_library::media_hub;
+
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
+
+#[path = "../src/projector_limits.rs"]
+mod projector_limits;
+#[path = "../src/disc_filesystem.rs"]
+mod disc_filesystem;
 
 use serde_json::{json, Value};
 use settings_registry::{
@@ -1175,4 +1183,528 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     }
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
+}
+
+#[test]
+fn output_projector_settings_bounds_match_projector_limits() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(projector_limits::MAX_PICTURE_EDGE, 16_384);
+    assert_eq!(projector_limits::MAX_BADGE_LEN, 64);
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE)
+        )
+        .is_ok());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE + 1)
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_height",
+            SettingValue::Int(0)
+        )
+        .is_err());
+}
+
+#[test]
+fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
+    use std::collections::BTreeSet;
+
+    let allowlist: BTreeSet<&str> = audio_track_splitter::SAVED_DEFAULT_FIELDS
+        .iter()
+        .copied()
+        .collect();
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("audio_track_splitter."))
+        .collect();
+    assert_eq!(
+        registry_fields, allowlist,
+        "audio_track_splitter.* registry keys must match SAVED_DEFAULT_FIELDS"
+    );
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "audio_track_splitter")
+        .expect("audio_track_splitter registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    audio_track_splitter::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, allowlist,
+        "built-in audio_track_splitter defaults keys must match SAVED_DEFAULT_FIELDS"
+    );
+}
+
+#[test]
+fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_choices() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every OUTPUT_FORMAT_CHOICES value is accepted by OutputFormat::from_option and the registry.
+    for choice in audio_track_splitter::OUTPUT_FORMAT_CHOICES {
+        audio_track_splitter::stream::OutputFormat::from_option(choice)
+            .unwrap_or_else(|e| panic!("OUTPUT_FORMAT_CHOICES {choice:?} must parse: {e}"));
+        registry
+            .set_user(
+                "audio_track_splitter.output_format",
+                SettingValue::Text((*choice).to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept output_format={choice:?}: {e}"));
+    }
+
+    // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
+    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+        assert!(
+            audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
+            "{bad_fmt} is unsupported by OutputFormat::from_option"
+        );
+        assert!(
+            registry
+                .set_user(
+                    "audio_track_splitter.output_format",
+                    SettingValue::Text(bad_fmt.to_owned()),
+                )
+                .is_err(),
+            "set_user must refuse unsupported output_format {bad_fmt:?}"
+        );
+        let doc = json!({"overrides": {"audio_track_splitter.output_format": bad_fmt}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse unsupported output_format {bad_fmt:?}"
+        );
+    }
+
+    // Full -120..=0 dBFS range works for silence_threshold_db while EBU R128 SoundLevel stays -70..=0 dB.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-120.0),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(),
+        -120.0
+    );
+    assert!(
+        registry
+            .set_user("audio.target_lufs", SettingValue::Float(-70.1))
+            .is_err(),
+        "audio.target_lufs must keep EBU R128 -70 dB floor"
+    );
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-48.5),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.5),
+        )
+        .unwrap();
+    registry
+        .set_user("audio_track_splitter.padding_ms", SettingValue::Int(250))
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.output_format",
+            SettingValue::Text("flac".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:03} - {title}".to_owned()),
+        )
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(reloaded.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(reloaded.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(reloaded.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        reloaded.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+
+    // Invalid dotted values are refused by set_user, from_json, cli_dispatch, and rpc_dispatch.
+    let invalid_cases: Vec<(&str, SettingValue, Value, &str)> = vec![
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(50.0),
+            json!(50.0),
+            "50",
+        ),
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.0),
+            json!(0.0),
+            "0",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(20_000),
+            json!(20_000),
+            "20000",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(-5),
+            json!(-5),
+            "-5",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-150.0),
+            json!(-150.0),
+            "-150",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(1.0),
+            json!(1.0),
+            "1",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("mkv".to_owned()),
+            json!("mkv"),
+            "mkv",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("ac3".to_owned()),
+            json!("ac3"),
+            "ac3",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{bad}".to_owned()),
+            json!("{bad}"),
+            "{bad}",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index".to_owned()),
+            json!("{index"),
+            "{index",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:09}".to_owned()),
+            json!("{index:09}"),
+            "{index:09}",
+        ),
+    ];
+
+    for (key, typed, raw_json, cli_text) in invalid_cases {
+        assert!(
+            registry.set_user(key, typed).is_err(),
+            "set_user must refuse {key}={cli_text}"
+        );
+        let doc = json!({"overrides": {key: raw_json}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {key}={cli_text}"
+        );
+        let cli_args = vec!["--settings-set".to_owned(), format!("{key}={cli_text}")];
+        assert!(
+            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            "cli_dispatch must refuse {key}={cli_text}"
+        );
+        let rpc_req = json!({"method": "settings.set", "key": key, "value": raw_json}).to_string();
+        let rpc_resp: Value = serde_json::from_str(&rpc_dispatch(&mut registry, &rpc_req)).unwrap();
+        assert_eq!(
+            rpc_resp["ok"],
+            json!(false),
+            "rpc_dispatch must refuse {key}={cli_text}: {rpc_resp}"
+        );
+    }
+
+    // Previously saved valid values remained completely intact after all rejected writes.
+    assert_eq!(registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(registry.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(registry.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(registry.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        registry.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+}
+
+#[test]
+fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict() {
+    // Loading studio.json when a previously saved custom default preset no
+    // longer exists in restore-presets.json must not brick registry load,
+    // audit, or unrelated settings writes.
+    let stale_doc = json!({
+        "mode": "professional",
+        "overrides": {
+            "restore_presets.default_preset": "removed-custom-preset",
+            "memory_budget.mode": "yolo",
+        }
+    })
+    .to_string();
+    let mut loaded = SettingsRegistry::from_json(&stale_doc)
+        .expect("persisted syntactically valid custom preset slug must load");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "removed-custom-preset"
+    );
+    assert_eq!(loaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert!(
+        loaded.audit().is_empty(),
+        "persisted custom preset slug must not trigger audit failure: {:?}",
+        loaded.audit()
+    );
+
+    // Unrelated writes and repairing default_preset back to a built-in both succeed.
+    loaded
+        .set_user("memory_budget.mode", SettingValue::Text("performance".into()))
+        .expect("unrelated setting write must succeed");
+    assert_eq!(
+        loaded.get_text("memory_budget.mode").unwrap(),
+        "performance"
+    );
+    loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("dvd-480-to-1080".into()),
+        )
+        .expect("repairing default_preset to a built-in must succeed");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "dvd-480-to-1080"
+    );
+
+    // Writing a nonexistent preset id remains strictly refused.
+    let write_err = loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("removed-custom-preset".into()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        write_err.contains("use one of:"),
+        "write of nonexistent preset must be refused with choices: {write_err:?}"
+    );
+
+    // Malformed / non-slug values remain refused even on load.
+    for bad_persisted in [
+        json!({"overrides": {"restore_presets.default_preset": ""}}),
+        json!({"overrides": {"restore_presets.default_preset": "../evil"}}),
+        json!({"overrides": {"restore_presets.default_preset": "UPPER_BAD"}}),
+        json!({"overrides": {"restore_presets.default_preset": "a".repeat(65)}}),
+        json!({"overrides": {"restore_presets.default_preset": 42}}),
+    ] {
+        assert!(
+            SettingsRegistry::from_json(&bad_persisted.to_string()).is_err(),
+            "malformed restore_presets.default_preset must fail load: {bad_persisted}"
+        );
+    }
+}
+
+#[test]
+fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_in_both_modes() {
+    let required_both_mode_keys = [
+        // Streaming / Broadcast Studio floor
+        "studio.studio_mode",
+        "studio.auto_record_when_streaming",
+        "studio.snapping_enabled",
+        "stream.protocol",
+        "stream.service",
+        "stream.server",
+        "stream.extra_endpoints",
+        "stream.whip_bearer_token",
+        "stream.auto_reconnect",
+        "stream.dynamic_bitrate",
+        "stream.vod_track_enabled",
+        "output.container",
+        "output.video_encoder",
+        "output.rate_control",
+        "output.video_bitrate_kbps",
+        "output.video_max_bitrate_kbps",
+        "output.qp_crf",
+        "output.multipass",
+        "output.keyframe_interval_sec",
+        "output.bframes",
+        "output.replay_buffer_enabled",
+        "output.virtual_camera_enabled",
+        "output.record_audio_tracks",
+        "recording.pause_enabled",
+        "recording.chapter_markers_enabled",
+        "audio.sample_rate_hz",
+        "audio.bit_depth",
+        "audio.sync_offset_ms",
+        "audio.auto_sync_enabled",
+        "audio.sync_reference_path",
+        "audio.noise_gate_enabled",
+        "audio.compressor_enabled",
+        "audio.limiter_enabled",
+        "audio.eq_enabled",
+        "video.canvas_width",
+        "video.canvas_height",
+        "video.fps_num",
+        "video.fps_den",
+        "video.transition_duration_ms",
+        "nle.write_nclx_colr_atom",
+        "nle.gop_aligned_render",
+        // Stream capture / Scheduler / Radio & Podcast discovery floor
+        "stream.scheduler_enabled",
+        "stream.scheduler_poll_secs",
+        "stream.podcast_auto_sync",
+        "stream.wishlist_auto_match",
+        "capture.auto_skip_ads",
+        "capture.auto_chapter_markers",
+        // Optical & legacy tape preservation floor
+        "disc.multi_language_audio",
+        "disc.keep_subtitles",
+        "vhs.tbc_enabled",
+        "vhs.dropout_concealment",
+    ];
+
+    for mode in [Mode::Basic, Mode::Professional] {
+        let mut reg = SettingsRegistry::new();
+        reg.set_mode(mode);
+        let visible: std::collections::HashSet<&str> = reg
+            .descriptors()
+            .iter()
+            .filter(|d| d.visible_modes.contains(&mode))
+            .map(|d| d.key)
+            .collect();
+        for key in required_both_mode_keys {
+            assert!(
+                visible.contains(key),
+                "setting {key} must be accessible in {mode:?} mode"
+            );
+            // Verify the key is genuinely tunable in this mode by writing back its own default.
+            let default_val = reg.get(key).unwrap().clone();
+            reg.set_user(key, default_val).unwrap_or_else(|e| {
+                panic!("setting {key} must be tunable in {mode:?} mode: {e}")
+            });
+        }
+        assert!(
+            reg.audit().is_empty(),
+            "registry must remain audit-clean in {mode:?}: {:?}",
+            reg.audit()
+        );
+    }
+}
+
+#[test]
+fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
+    let mut registry = SettingsRegistry::new();
+
+    for bad_eq in [
+        "not-json",
+        "{}",
+        "[]",
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"bogus":true}]"#,
+        r#"[{"filter_type":"unknown","freq_hz":1000.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":-10.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"gain_db":40.0}]"#,
+        r#"[{"filter_type":"peaking","freq_hz":1000.0,"q":-1.0}]"#,
+    ] {
+        assert!(
+            registry
+                .set_user("audio.eq_bands_json", SettingValue::Text(bad_eq.into()))
+                .is_err(),
+            "audio.eq_bands_json must reject {bad_eq:?}"
+        );
+    }
+
+    for bad_filters in [
+        "not-json",
+        "[]",
+        r#"{"": {"gain_db": 0.0}}"#,
+        r#"{"desktop": {"unknown": 1}}"#,
+        r#"{"desktop": {"gain_db": 99.0}}"#,
+        r#"{"mic": {"noise_suppression_method": "invalid"}}"#,
+        r#"{"mic": {"expander_preset": "invalid"}}"#,
+        r#"{"mic": {"expander_detector": "invalid"}}"#,
+        r#"{"mic": {"eq_bands": [{"filter_type": "peaking", "freq_hz": 0.0}]}}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.source_filters_json",
+                    SettingValue::Text(bad_filters.into())
+                )
+                .is_err(),
+            "audio.source_filters_json must reject {bad_filters:?}"
+        );
+    }
+
+    for bad_whip in ["0", "7", "foo", "1,foo", "1,", ",2", "1,,3", "3,3"] {
+        assert!(
+            registry
+                .set_user(
+                    "stream.whip_audio_tracks",
+                    SettingValue::Text(bad_whip.into())
+                )
+                .is_err(),
+            "stream.whip_audio_tracks must reject {bad_whip:?}"
+        );
+    }
+
+    for bad_langs in ["123", "english", "7:eng", "2:zz", "1:eng,1:fra", "1:eng,fra", "eng,"] {
+        assert!(
+            registry
+                .set_user(
+                    "output.audio_track_languages",
+                    SettingValue::Text(bad_langs.into())
+                )
+                .is_err(),
+            "output.audio_track_languages must reject {bad_langs:?}"
+        );
+    }
+
+    // Valid values must be accepted.
+    registry
+        .set_user(
+            "audio.eq_bands_json",
+            SettingValue::Text(
+                r#"[{"enabled":true,"filter_type":"high_pass","freq_hz":90.0,"gain_db":0.0,"q":0.707}]"#
+                    .into(),
+            ),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio.source_filters_json",
+            SettingValue::Text(r#"{"desktop":{"gain_db":-3.0,"limiter_enabled":true}}"#.into()),
+        )
+        .unwrap();
+    registry
+        .set_user("stream.whip_audio_tracks", SettingValue::Text("1, 2, 4".into()))
+        .unwrap();
+    registry
+        .set_user(
+            "output.audio_track_languages",
+            SettingValue::Text("1:eng,2:ja,3:fra".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 1, *b"und"),
+        *b"eng"
+    );
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 2, *b"und"),
+        *b"jpn"
+    );
+    assert_eq!(
+        settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
+        *b"fra"
+    );
 }
