@@ -1608,11 +1608,11 @@ pub fn package_m4b_bytes(
     tags: &TrackTags,
     chapters: &[MediaChapter],
 ) -> R<Vec<u8>> {
-    let base_m4a = render_output(OutputFormat::M4a, pcm, tags, 128)?;
+    let base_m4b = render_output(OutputFormat::M4b, pcm, tags, 128)?;
     if chapters.is_empty() {
-        return Ok(base_m4a);
+        return Ok(base_m4b);
     }
-    inject_chpl_into_mp4(&base_m4a, chapters)
+    inject_chpl_into_mp4(&base_m4b, chapters)
 }
 
 /// Append a Nero/QuickTime `chpl` chapter atom inside `moov/udta` of an ISO BMFF `.m4a`/`.m4b`

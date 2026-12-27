@@ -615,19 +615,8 @@ impl ContainerEncodeOptions {
         }
         if let Ok(mp) = reg.get_text("output.multipass") {
             self.multipass = mp;
-            if matches!(
-                self.multipass.to_ascii_lowercase().as_str(),
-                "two_pass" | "full_res" | "quarter_res"
-            ) {
-                self.two_pass = true;
-            }
         }
-        if matches!(
-            self.rate_control.to_ascii_lowercase().as_str(),
-            "vbr_2pass" | "2pass" | "two_pass"
-        ) {
-            self.two_pass = true;
-        }
+        self.two_pass = self.is_two_pass();
         if let Ok(sm) = reg.get_text("output.split_mode") {
             self.split_mode = sm;
         }
@@ -2183,26 +2172,16 @@ impl ContainerMediaSink {
                         }
                     }
                 }
-                hcfg.multipass = if is_intra || hcfg.rate_control == RateControlMode::Lossless {
+                let use_two_pass_h264 =
+                    two_pass_req && hcfg.rate_control == RateControlMode::Vbr2Pass;
+                hcfg.multipass = if !use_two_pass_h264 {
                     MultipassMode::Single
                 } else {
+                    hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
+                    hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     match options.multipass.trim().to_ascii_lowercase().as_str() {
-                        "quarter_res" => {
-                            hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                            hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                            MultipassMode::QuarterRes
-                        }
-                        "full_res" | "two_pass" | "2pass" => {
-                            hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                            hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                            MultipassMode::FullRes
-                        }
-                        _ if two_pass_req => {
-                            hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                            hcfg.enhancement_mode = EnhancementMode::Adaptive;
-                            MultipassMode::FullRes
-                        }
-                        _ => MultipassMode::Single,
+                        "quarter_res" => MultipassMode::QuarterRes,
+                        _ => MultipassMode::FullRes,
                     }
                 };
                 if options.write_colr_nclx {
@@ -2462,7 +2441,7 @@ impl ContainerMediaSink {
             audio_channels,
         )?;
 
-        let shared_mem = crate::memory_budget::shared_policy();
+        let shared_mem = crate::memory_budget::shared_system_policy();
         let mem_policy = match shared_mem.mode {
             crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
             crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
@@ -2490,7 +2469,7 @@ impl ContainerMediaSink {
         let multipass_staging = match &video_coder {
             VideoCoder::H264(enc)
                 if enc.config.multipass != MultipassMode::Single
-                    && enc.config.rate_control != RateControlMode::Lossless =>
+                    && enc.config.rate_control == RateControlMode::Vbr2Pass =>
             {
                 let ram_cap = if mem_policy == MemoryPolicy::Yolo {
                     256 * 1024 * 1024
@@ -7433,6 +7412,170 @@ mod tests {
         sink_ffv1.finish().unwrap();
         let ffv1_bytes = std::fs::read(&out_ffv1).unwrap();
         assert!(ffv1_bytes.windows(6).any(|w| w == b"V_FFV1"), "MKV must declare official V_FFV1 CodecID");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crf_cqp_and_cbr_with_multipass_two_pass_run_single_pass_with_immediate_fragment_flushing() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-crf-cqp-cbr-single-pass-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (64usize, 48usize);
+        let frames: Vec<Vec<u8>> = (0..8usize)
+            .map(|i| {
+                if i < 4 {
+                    vec![96u8; w * h * 4]
+                } else {
+                    test_frame_bgra(w, h, i * 11)
+                }
+            })
+            .collect();
+
+        for (rc_name, expected_rc) in [
+            ("crf", RateControlMode::Crf { crf: 26 }),
+            ("cqp", RateControlMode::Cqp { qp: 34 }),
+            ("cbr", RateControlMode::Cbr),
+        ] {
+            // Baseline single-pass run to confirm exact QP / bitstream identity.
+            let baseline_path = dir.join(format!("{rc_name}_single.mp4"));
+            let mut base_opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::HybridMp4,
+                w,
+                h,
+                (30, 1),
+                12_000,
+                None,
+            );
+            base_opts.rate_control = rc_name.to_owned();
+            base_opts.qp_crf = match expected_rc {
+                RateControlMode::Crf { crf } => crf,
+                RateControlMode::Cqp { qp } => qp,
+                _ => 22,
+            };
+            base_opts.multipass = "single".to_owned();
+            base_opts.keyframe_interval_frames = 4;
+            let mut base_sink = ContainerMediaSink::create(&baseline_path, base_opts).unwrap();
+            for frame in &frames {
+                base_sink.push_bgra(frame).unwrap();
+            }
+            let base_tel = base_sink.finish_with_telemetry().unwrap();
+            assert_eq!(base_tel.passes_executed, 1);
+            assert_eq!(base_tel.rate_control, expected_rc);
+            let baseline_bytes = std::fs::read(&baseline_path).unwrap();
+
+            for mp_mode in ["two_pass", "full_res", "quarter_res"] {
+                let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+                reg.set_user(
+                    "output.rate_control",
+                    disc_library::settings_registry::SettingValue::Text(rc_name.to_owned()),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.multipass",
+                    disc_library::settings_registry::SettingValue::Text(mp_mode.to_owned()),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.qp_crf",
+                    disc_library::settings_registry::SettingValue::Int(match expected_rc {
+                        RateControlMode::Crf { crf } => i64::from(crf),
+                        RateControlMode::Cqp { qp } => i64::from(qp),
+                        _ => 22,
+                    }),
+                )
+                .unwrap();
+                reg.set_user(
+                    "output.video_bitrate_kbps",
+                    disc_library::settings_registry::SettingValue::Int(12_000),
+                )
+                .unwrap();
+
+                let out_path = dir.join(format!("{rc_name}_{mp_mode}.mp4"));
+                let mut opts = ContainerEncodeOptions::basic_default(
+                    RecordingContainer::HybridMp4,
+                    w,
+                    h,
+                    (30, 1),
+                    12_000,
+                    None,
+                );
+                opts.apply_registry(&reg).unwrap();
+                opts.keyframe_interval_frames = 4;
+
+                assert!(
+                    !opts.is_two_pass(),
+                    "{rc_name} with multipass={mp_mode} must not activate two-pass"
+                );
+                assert!(
+                    !opts.two_pass,
+                    "{rc_name} with multipass={mp_mode} must keep two_pass=false"
+                );
+
+                let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+                assert!(
+                    sink.multipass_staging.is_none(),
+                    "{rc_name} with multipass={mp_mode} must not allocate MultipassStaging"
+                );
+
+                for frame in &frames {
+                    sink.push_bgra(frame).unwrap();
+                }
+
+                // Before finish(): fragments must ALREADY be flushed live to disk
+                // for crash-safe hybrid MP4 durability.
+                assert_eq!(
+                    sink.segment_frames, 8,
+                    "{rc_name}/{mp_mode}: frames must encode live rather than waiting for finish()"
+                );
+                let live_bytes = std::fs::read(&out_path).unwrap();
+                assert!(
+                    live_bytes.windows(4).any(|w| w == b"moof"),
+                    "{rc_name}/{mp_mode}: hybrid MP4 must flush moof fragments before finish()"
+                );
+                assert!(
+                    live_bytes.windows(4).any(|w| w == b"mdat"),
+                    "{rc_name}/{mp_mode}: hybrid MP4 must flush mdat payloads before finish()"
+                );
+
+                // Simulate mid-recording crash by recovering a snapshot taken BEFORE finish().
+                let crash_copy = dir.join(format!("{rc_name}_{mp_mode}_crash.mp4"));
+                std::fs::write(&crash_copy, &live_bytes).unwrap();
+                let recovered = crate::crash_safe_mp4::recover(&crash_copy).unwrap();
+                assert!(
+                    recovered.fragments >= 1 && !recovered.tracks.is_empty() && recovered.tracks[0].samples >= 4,
+                    "{rc_name}/{mp_mode}: mid-recording crash snapshot must recover flushed video fragments: {recovered:?}"
+                );
+
+                let tel = sink.finish_with_telemetry().unwrap();
+                assert_eq!(
+                    tel.passes_executed, 1,
+                    "{rc_name}/{mp_mode}: must execute single-pass, not 2-pass"
+                );
+                assert_eq!(
+                    tel.pass1_frames_analyzed, 0,
+                    "{rc_name}/{mp_mode}: must not run pass-1 VBR analysis"
+                );
+                assert_eq!(
+                    tel.rate_control, expected_rc,
+                    "{rc_name}/{mp_mode}: rate_control mode must be preserved"
+                );
+
+                let final_bytes = std::fs::read(&out_path).unwrap();
+                assert_eq!(
+                    final_bytes, baseline_bytes,
+                    "{rc_name}/{mp_mode}: bitstream must match single-pass {rc_name} byte-for-byte"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2637,6 +2637,12 @@ impl RealH264Encoder {
             config.qp_min = 0;
             config.b_frames = 0;
         }
+        if !matches!(
+            config.rate_control,
+            RateControlMode::Vbr | RateControlMode::Vbr2Pass
+        ) {
+            config.multipass = MultipassMode::Single;
+        }
         // A picture that waits for a later picture is predicted from the
         // picture before it and from the picture after it, so the buffer the
         // sequence declares has to hold both of them.
@@ -2980,6 +2986,15 @@ impl RealH264Encoder {
     {
         if p1_stats.is_empty() {
             return Ok(Vec::new());
+        }
+        if !matches!(
+            self.rate_ctrl.mode,
+            RateControlMode::Vbr | RateControlMode::Vbr2Pass | RateControlMode::Lossless
+        ) {
+            return Err(format!(
+                "Two-pass VBR encoding is only valid for VBR rate-control modes, not {:?}",
+                self.rate_ctrl.mode
+            ));
         }
         self.multipass_stats.mode = mode;
         self.multipass_stats.pass1_width = pass1_dims.0;

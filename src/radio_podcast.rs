@@ -91,8 +91,8 @@ pub const PODCAST_ACTIONS: [&str; 9] = [
 ];
 
 /// Supported output audio format options for radio and podcast capture.
-pub const AUDIO_OUTPUT_FORMATS: [&str; 10] = [
-    "source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff",
+pub const AUDIO_OUTPUT_FORMATS: [&str; 11] = [
+    "source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "m4b", "alac", "aiff",
 ];
 
 /// Supported radio schedule recurrence rules.

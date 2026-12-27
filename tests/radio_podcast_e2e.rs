@@ -921,3 +921,174 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
     drop(mcp);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operations() {
+    let dir = scratch("radio-podcast-m4b-e2e");
+    let server = MockMediaServer::start();
+
+    // Persist `m4b` through the shared radio/podcast settings that engine_cli injects
+    // into `radio_recorder` and `podcast_manager`.
+    let set_radio = process(&dir)
+        .args(["--settings-set", "radio.output_format=m4b"])
+        .output()
+        .unwrap();
+    assert!(
+        set_radio.status.success(),
+        "--settings-set radio.output_format=m4b failed: {}",
+        String::from_utf8_lossy(&set_radio.stderr)
+    );
+    let set_podcast = process(&dir)
+        .args(["--settings-set", "podcast.output_format=m4b"])
+        .output()
+        .unwrap();
+    assert!(
+        set_podcast.status.success(),
+        "--settings-set podcast.output_format=m4b failed: {}",
+        String::from_utf8_lossy(&set_podcast.stderr)
+    );
+
+    // 1. Radio status reports `m4b` as both active output_format and supported_formats.
+    let r_status = cli(&dir, &["--radio-recorder", "status"]);
+    assert_eq!(r_status["output_format"], "m4b", "{r_status}");
+    assert!(
+        r_status["supported_formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "m4b"),
+        "radio supported_formats must include m4b: {r_status}"
+    );
+
+    // 2. Radio station_add, schedule_add, and record_station inherit `radio.output_format=m4b`
+    // and emit a real M4B (`ftyp` + `M4B ` major brand) container with decodable AAC-LC audio.
+    cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "station_add",
+            &json!({
+                "id": "m4b-jazz",
+                "name": "M4B Jazz FM",
+                "url": format!("{}/radio1", server.base_url),
+                "genre": "Jazz"
+            })
+            .to_string(),
+        ],
+    );
+    let r_sched = cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "schedule_add",
+            &json!({
+                "name": "Morning M4B",
+                "station_id": "m4b-jazz",
+                "start_utc": "2026-12-27T08:00:00Z",
+                "duration_seconds": 10
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_sched["schedule"]["output_format"], "m4b", "{r_sched}");
+
+    let radio_out_dir = dir.join("radio_m4b");
+    let rec = cli(
+        &dir,
+        &[
+            "--radio-recorder",
+            "record_station",
+            &json!({
+                "station_id": "m4b-jazz",
+                "output_dir": radio_out_dir,
+                "duration_seconds": 2
+            })
+            .to_string(),
+        ],
+    );
+    let radio_files = rec["files"].as_array().expect("radio files array");
+    assert!(!radio_files.is_empty(), "radio m4b capture must write files: {rec}");
+    for entry in radio_files {
+        let p = PathBuf::from(entry["path"].as_str().unwrap());
+        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("m4b"), "{entry}");
+        assert_eq!(entry["format"], "m4b", "{entry}");
+        let bytes = fs::read(&p).unwrap();
+        assert!(bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"M4B ");
+        let in_fmt = disc_library::audio_track_splitter::stream::detect_format(&bytes)
+            .expect("rendered m4b must be recognized");
+        let pcm = disc_library::audio_track_splitter::stream::decode_input(in_fmt, &bytes, &p)
+            .expect("rendered radio m4b must decode cleanly");
+        assert!(pcm.frames() > 0);
+    }
+
+    // 3. Podcast status, subscribe, schedule_set, and download_episode inherit
+    // `podcast.output_format=m4b` and produce a real decodable M4B file.
+    let p_status = cli(&dir, &["--podcast-manager", "status"]);
+    assert_eq!(p_status["output_format"], "m4b", "{p_status}");
+    assert!(
+        p_status["supported_formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "m4b"),
+        "podcast supported_formats must include m4b: {p_status}"
+    );
+
+    let pod_out_dir = dir.join("podcast_m4b");
+    let sub = cli(
+        &dir,
+        &[
+            "--podcast-manager",
+            "subscribe",
+            &json!({
+                "feed_url": format!("{}/podcast.xml", server.base_url),
+                "output_dir": pod_out_dir
+            })
+            .to_string(),
+        ],
+    );
+    let sub_id = sub["subscription_id"].as_str().unwrap().to_owned();
+    assert_eq!(sub["subscription"]["output_format"], "m4b", "{sub}");
+
+    let p_sched = cli(
+        &dir,
+        &[
+            "--podcast-manager",
+            "schedule_set",
+            &json!({
+                "subscription_id": sub_id,
+                "poll_interval_minutes": 15,
+                "auto_download": false,
+                "schedule_enabled": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(p_sched["output_format"], "m4b", "{p_sched}");
+
+    let dl = cli(
+        &dir,
+        &[
+            "--podcast-manager",
+            "download_episode",
+            &json!({
+                "subscription_id": sub_id,
+                "guid": "ep-001"
+            })
+            .to_string(),
+        ],
+    );
+    let ep_path = PathBuf::from(dl["path"].as_str().unwrap());
+    assert_eq!(ep_path.extension().and_then(|e| e.to_str()), Some("m4b"), "{dl}");
+    assert_eq!(dl["format"], "m4b", "{dl}");
+    let ep_bytes = fs::read(&ep_path).unwrap();
+    assert!(ep_bytes.len() >= 12 && &ep_bytes[4..8] == b"ftyp" && &ep_bytes[8..12] == b"M4B ");
+    let ep_in_fmt = disc_library::audio_track_splitter::stream::detect_format(&ep_bytes)
+        .expect("rendered podcast m4b must be recognized");
+    let ep_pcm =
+        disc_library::audio_track_splitter::stream::decode_input(ep_in_fmt, &ep_bytes, &ep_path)
+            .expect("rendered podcast m4b must decode cleanly");
+    assert!(ep_pcm.frames() > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

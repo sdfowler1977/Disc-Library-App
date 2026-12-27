@@ -49,32 +49,9 @@ use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
 
-/// The active media-pipeline memory policy matching the shared R16 resource mode.
-pub fn active_memory_policy() -> MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    }
-}
-
-/// Discover the host compute topology under the active R16 resource mode,
-/// honoring measured host RAM and any explicit user-configured ceiling.
-pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    let shared = crate::memory_budget::shared_policy();
-    let policy = active_memory_policy();
-    let ceiling_override = if policy == MemoryPolicy::Yolo {
-        None
-    } else {
-        Some(shared.system_ceiling())
-    };
-    ComputeTopology::discover_with_memory(
-        shared.capacity.system_total,
-        ceiling_override,
-        policy,
-        accelerators_enabled,
-    )
-}
+#[path = "media_pipeline/topology.rs"]
+mod topology;
+pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -3416,7 +3393,7 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
 #[cfg(test)]
 mod active_topology_tests {
     use super::*;
-    use crate::memory_budget::{BudgetConfig, ResourceMode};
+    use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
 
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
@@ -3432,23 +3409,48 @@ mod active_topology_tests {
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
         let std_topo = active_topology(false);
+        let std_policy = crate::memory_budget::shared_config()
+            .to_policy(crate::memory_budget::measure_cached());
         assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
+        assert_eq!(std_topo.memory.total_system_bytes, std_policy.capacity.system_total);
+        assert_eq!(std_topo.memory.unified_memory, std_policy.capacity.unified);
         assert_eq!(
             std_topo.memory.resident_ceiling_bytes,
-            std_topo.memory.total_system_bytes / 2
+            std_policy.system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
+        let total = perf_topo.memory.total_system_bytes;
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            if total == 0 {
+                u64::MAX
+            } else {
+                total
+                    .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+                    .max(total / 2)
+            }
         );
+
+        crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: Ceiling::Bytes(1 << 30),
+            reserve: None,
+        });
+        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 1 << 30);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
         assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
         assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+
+        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
+        let restored_policy = crate::memory_budget::shared_system_policy();
+        assert_eq!(
+            active_topology(false).memory.resident_ceiling_bytes,
+            restored_policy.system_ceiling()
+        );
     }
 }

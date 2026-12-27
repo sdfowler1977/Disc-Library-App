@@ -1259,7 +1259,7 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
     }
 
     // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
-    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+    for bad_fmt in ["wave", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
         assert!(
             audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
             "{bad_fmt} is unsupported by OutputFormat::from_option"
