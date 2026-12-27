@@ -407,10 +407,20 @@ pub fn frame_rate_catalog() -> Value {
 /// The picture times come from the container's own tables, so the answer
 /// costs no decoding.
 pub fn analyze_source(path: &Path) -> R<SourceTiming> {
+    let limit = super::resolve_mkv_metadata_limit(crate::memory_budget::shared_mode(), None);
+    analyze_source_with_limit(path, limit)
+}
+
+/// Read the timing of a source file with an explicit Matroska metadata read
+/// limit (`None` lifts the software limit, e.g. in YOLO mode).
+pub fn analyze_source_with_limit(
+    path: &Path,
+    mkv_metadata_limit_bytes: Option<u64>,
+) -> R<SourceTiming> {
     let kind = detect_ingest_kind(path)?;
     match kind {
         IngestSourceKind::Mp4 => analyze_mp4(path, &read_tracks(path)?).map(|(timing, _)| timing),
-        IngestSourceKind::Matroska => analyze_matroska(path),
+        IngestSourceKind::Matroska => analyze_matroska(path, mkv_metadata_limit_bytes),
         legacy => analyze_legacy(path, legacy),
     }
 }
@@ -492,8 +502,8 @@ pub(super) fn analyze_mp4(
 }
 
 /// Read the timing of a Matroska source via streaming EBML indexing.
-fn analyze_matroska(path: &Path) -> R<SourceTiming> {
-    let index = MkvIndex::open(path)?;
+fn analyze_matroska(path: &Path, metadata_limit_bytes: Option<u64>) -> R<SourceTiming> {
+    let index = MkvIndex::open_with_limit(path, metadata_limit_bytes)?;
     analyze_matroska_index(path, &index)
 }
 

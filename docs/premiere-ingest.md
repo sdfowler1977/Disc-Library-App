@@ -32,6 +32,10 @@ the JSON object as one argument. The command already supplies the action.
 - `frame_rate` accepts any positive finite decimal or rational `num/den` rate
   (for example `12.5` or `24000/1001`) as well as the named preset rates
   (`23.976`, `24`, `25`, `29.97`, `30`, `48`, `50`, `59.94`, `60`, `120`).
+- `mkv_metadata_limit_bytes` configures the per-element Matroska metadata read
+  limit in bytes (default `67108864` / 64 MiB; `0` lifts the limit; YOLO
+  resource mode lifts it automatically) across CLI, MCP, settings
+  (`premiere_ingest.mkv_metadata_limit_bytes`), and GUI.
 - Use different paths for the source, master and proxy. The returned
   `proxy.relink.master` identifies the full-resolution file.
 - For a standalone job, `proxy` uses `output` and `split` uses `output_dir`.

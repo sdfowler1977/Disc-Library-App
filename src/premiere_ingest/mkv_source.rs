@@ -69,7 +69,15 @@ pub(crate) struct MkvIndex {
 
 impl MkvIndex {
     /// Scan a Matroska file sequentially from disk without buffering media payloads.
+    #[allow(dead_code)]
     pub fn open(path: &Path) -> R<Self> {
+        let limit = super::resolve_mkv_metadata_limit(crate::memory_budget::shared_mode(), None);
+        Self::open_with_limit(path, limit)
+    }
+
+    /// Scan a Matroska file sequentially from disk with an explicit per-element
+    /// metadata read limit (`None` lifts the software limit, e.g. in YOLO mode).
+    pub fn open_with_limit(path: &Path, metadata_limit_bytes: Option<u64>) -> R<Self> {
         let file =
             File::open(path).map_err(|e| format!("Cannot open Matroska {}: {e}", path.display()))?;
         let file_len = file
@@ -123,7 +131,8 @@ impl MkvIndex {
                         let cend = csize
                             .map(|s| cdata.saturating_add(s).min(elem_end))
                             .unwrap_or(elem_end);
-                        let body = read_exact_bounded(&mut reader, cend - cdata)?;
+                        let body =
+                            read_exact_bounded(&mut reader, cend - cdata, metadata_limit_bytes)?;
                         parse_info(&body, &mut timestamp_scale_ns, &mut duration_raw);
                         cur = cend;
                     }
@@ -131,7 +140,8 @@ impl MkvIndex {
                         let cend = csize
                             .map(|s| cdata.saturating_add(s).min(elem_end))
                             .unwrap_or(elem_end);
-                        let body = read_exact_bounded(&mut reader, cend - cdata)?;
+                        let body =
+                            read_exact_bounded(&mut reader, cend - cdata, metadata_limit_bytes)?;
                         tracks = parse_tracks(&body);
                         cur = cend;
                     }
@@ -145,6 +155,7 @@ impl MkvIndex {
                             cluster_limit,
                             csize.is_none(),
                             timestamp_scale_ns,
+                            metadata_limit_bytes,
                             &mut frames_by_track,
                         )?;
                         cur = next_pos;
@@ -733,25 +744,38 @@ fn read_vint_size_stream(
     )))
 }
 
-fn read_exact_bounded(reader: &mut BufReader<File>, len: u64) -> R<Vec<u8>> {
+fn read_exact_bounded(
+    reader: &mut BufReader<File>,
+    len: u64,
+    limit_bytes: Option<u64>,
+) -> R<Vec<u8>> {
+    if let Some(limit) = limit_bytes {
+        if len > limit {
+            return Err(format!(
+                "Matroska metadata element ({len} bytes) exceeds configured {limit}-byte limit (raise mkv_metadata_limit_bytes, set it to 0, or use yolo mode)"
+            ));
+        }
+    }
     let size = usize::try_from(len)
         .map_err(|_| "Matroska metadata element size overflow".to_owned())?;
-    if size > 64 * 1024 * 1024 {
-        return Err("Matroska metadata element exceeds 64 MiB limit".to_owned());
-    }
-    let mut buf = vec![0u8; size];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| format!("Matroska metadata element ({size} bytes) could not be allocated"))?;
+    buf.resize(size, 0);
     reader
         .read_exact(&mut buf)
         .map_err(|e| format!("Read Matroska metadata: {e}"))?;
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_cluster(
     reader: &mut BufReader<File>,
     start: u64,
     limit: u64,
     unknown_size: bool,
     timestamp_scale_ns: u64,
+    metadata_limit_bytes: Option<u64>,
     frames_by_track: &mut BTreeMap<u64, Vec<IndexedMkvFrame>>,
 ) -> R<u64> {
     let mut cur = start;
@@ -772,7 +796,7 @@ fn scan_cluster(
         let end = data_pos.saturating_add(sz).min(limit);
         match id {
             0xE7 => {
-                let raw = read_exact_bounded(reader, end - data_pos)?;
+                let raw = read_exact_bounded(reader, end - data_pos, metadata_limit_bytes)?;
                 cluster_ts_ticks = read_be_uint(&raw);
             }
             0xA3 => {
@@ -808,7 +832,8 @@ fn scan_cluster(
                     match gid {
                         0xA1 => block_span = Some((gdata, gend)),
                         0x9B => {
-                            let raw = read_exact_bounded(reader, gend - gdata)?;
+                            let raw =
+                                read_exact_bounded(reader, gend - gdata, metadata_limit_bytes)?;
                             block_dur_ticks = Some(read_be_uint(&raw));
                         }
                         0xFB => has_ref = true,

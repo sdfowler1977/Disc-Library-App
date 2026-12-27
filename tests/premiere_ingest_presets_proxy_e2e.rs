@@ -1312,6 +1312,7 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
         "proxy_scale",
         "resource_mode",
         "workers",
+        "mkv_metadata_limit_bytes",
     ] {
         assert!(
             named.contains(expected),
@@ -3007,9 +3008,11 @@ fn h264_transport_stream_preserves_frame_cadence_pts_and_audio_offset() {
 fn transport_stream_streams_m2ts_and_reserves_budget_before_decoding() {
     use disc_library::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
     use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
-    use disc_library::memory_budget::{self, BudgetConfig, ResourceMode};
 
     let dir = scratch("ts-stream-budget");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).expect("isolated data dir");
+    let exe = binary();
     let m2ts_path = dir.join("clip.m2ts");
     let video_es = generate_mpeg2_clip(&Mpeg2ClipSpec {
         width: 160,
@@ -3049,33 +3052,30 @@ fn transport_stream_streams_m2ts_and_reserves_budget_before_decoding() {
     assert_eq!(audio_tracks(&out_mov).len(), 1);
 
     // 2. Verify resource budget reservation runs BEFORE opening/decoding video
-    //    (using an impossibly tiny Standard ceiling that cannot fit even 1 frame).
-    let prev = memory_budget::shared_config();
-    memory_budget::set_shared_config(BudgetConfig {
-        mode: ResourceMode::Standard,
-        ceiling: memory_budget::Ceiling::Bytes(1_024),
-        reserve: None,
-    });
-    let tiny_err = premiere_ingest::operation(&json!({
-        "action": "render",
-        "input": m2ts_path,
-        "output": dir.join("should_refuse.mov"),
-        "codec": "prores_422",
-        "resource_mode": "standard",
-    }));
-    // YOLO mode must still succeed uncapped even when Standard limit is tiny!
-    let yolo_out = dir.join("yolo_m2ts.mov");
-    let yolo_ok = premiere_ingest::operation(&json!({
-        "action": "render",
-        "input": m2ts_path,
-        "output": yolo_out,
-        "codec": "prores_422",
-        "resource_mode": "yolo",
-        "workers": 3,
-    }));
-    memory_budget::set_shared_config(prev);
-
-    let err_msg = tiny_err.expect_err("tiny Standard budget must refuse before decoding");
+    //    in an isolated child process (using an impossibly tiny Standard
+    //    ceiling via DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES so parallel tests
+    //    in this process never see a mutated global budget).
+    let tiny_out = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024")
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": m2ts_path,
+                "output": dir.join("should_refuse.mov"),
+                "codec": "prores_422",
+                "resource_mode": "standard",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("isolated tiny-budget CLI runs");
+    assert!(
+        !tiny_out.status.success(),
+        "tiny Standard budget must refuse before decoding"
+    );
+    let err_msg = String::from_utf8_lossy(&tiny_out.stderr);
     assert!(
         err_msg.contains("memory ceiling") || err_msg.contains("memory budget"),
         "unexpected budget error: {err_msg}"
@@ -3084,7 +3084,33 @@ fn transport_stream_streams_m2ts_and_reserves_budget_before_decoding() {
         !dir.join("should_refuse.mov").exists(),
         "refused render must not create an output file before budget check"
     );
-    let yolo_report = yolo_ok.expect("YOLO mode remains uncapped");
+
+    // YOLO mode must still succeed uncapped even when Standard limit is tiny!
+    let yolo_out = dir.join("yolo_m2ts.mov");
+    let yolo_cli = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024")
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": m2ts_path,
+                "output": yolo_out,
+                "codec": "prores_422",
+                "resource_mode": "yolo",
+                "workers": 3,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("isolated YOLO CLI runs");
+    assert!(
+        yolo_cli.status.success(),
+        "YOLO mode remains uncapped: {}",
+        String::from_utf8_lossy(&yolo_cli.stderr)
+    );
+    let yolo_report: Value =
+        serde_json::from_slice(&yolo_cli.stdout).expect("YOLO report JSON");
     assert_eq!(yolo_report["output_frames"], json!(8));
     assert_eq!(yolo_report["workers"], json!(3));
 
@@ -3121,21 +3147,27 @@ fn transport_stream_streams_m2ts_and_reserves_budget_before_decoding() {
     assert_eq!(corrupt_info["frames"], json!(2));
     assert_eq!(corrupt_info["nominal_frame_rate"], json!("24000/1001"));
 
-    let prev2 = memory_budget::shared_config();
-    memory_budget::set_shared_config(BudgetConfig {
-        mode: ResourceMode::Standard,
-        ceiling: memory_budget::Ceiling::Bytes(1_024),
-        reserve: None,
-    });
-    let budget_first_err = premiere_ingest::operation(&json!({
-        "action": "render",
-        "input": corrupt_ts,
-        "output": dir.join("corrupt_refused.mov"),
-        "codec": "prores_422",
-        "resource_mode": "standard",
-    }))
-    .expect_err("tiny Standard budget must refuse BEFORE decoding H.264 TS");
-    memory_budget::set_shared_config(prev2);
+    let budget_first_cli = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024")
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": corrupt_ts,
+                "output": dir.join("corrupt_refused.mov"),
+                "codec": "prores_422",
+                "resource_mode": "standard",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("isolated H.264 tiny-budget CLI runs");
+    assert!(
+        !budget_first_cli.status.success(),
+        "tiny Standard budget must refuse BEFORE decoding H.264 TS"
+    );
+    let budget_first_err = String::from_utf8_lossy(&budget_first_cli.stderr);
     assert!(
         budget_first_err.contains("memory ceiling") || budget_first_err.contains("memory budget"),
         "expected budget refusal before H.264 decode, got: {budget_first_err}"
@@ -4000,4 +4032,319 @@ fn arbitrary_valid_rational_target_frame_rates_work_across_core_cli_and_settings
         .expect_err(&format!("invalid rate {invalid_rate} must be refused"));
         assert!(refused.contains("frame rate"), "{invalid_rate}: {refused}");
     }
+}
+
+#[test]
+fn matroska_metadata_limit_is_configurable_across_core_cli_mcp_settings_and_lifted_in_yolo() {
+    use disc_library::media_pipeline::mkv::{write_mkv, MkvAudioTrack, MkvPacket, MkvVideoTrack};
+    use disc_library::memory_budget::ResourceMode;
+
+    let dir = scratch("mkv-meta-limit");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).expect("isolated data dir");
+    let exe = binary();
+    let source = dir.join("real_meta.mkv");
+
+    // Build a real H.264 + 16-bit PCM Matroska clip whose Tracks metadata
+    // element is well above 64 bytes (using a realistic multi-track header).
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(WIDTH, HEIGHT, SOURCE_RATE, 2_000);
+    cfg.keyframe_interval = SOURCE_RATE;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut video_packets = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let (y, u, v) = picture(i);
+        let ts_ms = i as u64 * 40;
+        let (coded, _) = enc.encode_yuv420p(&topology, &y, &u, &v, ts_ms * 1_000, i == 0);
+        video_packets.push(MkvPacket {
+            timestamp_ms: ts_ms,
+            duration_ms: 40,
+            keyframe: coded.keyframe,
+            data: coded.avcc_sample,
+        });
+    }
+    let pcm_samples = tone(SAMPLE_RATE, 160, 440.0, 0.0);
+    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
+    for s in &pcm_samples {
+        let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        pcm_bytes.extend_from_slice(&q.to_le_bytes());
+    }
+    let audio_track = MkvAudioTrack {
+        codec_id: "A_PCM/INT/LIT".to_owned(),
+        codec_private: Vec::new(),
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        bit_depth: 16,
+        language: *b"eng",
+        name: format!("Studio Dialogue {}", "A".repeat(256)),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: vec![MkvPacket {
+            timestamp_ms: 0,
+            duration_ms: 160,
+            keyframe: true,
+            data: pcm_bytes,
+        }],
+    };
+    let video_track_spec = MkvVideoTrack {
+        codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        codec_private: enc.avcc_record(),
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        fps: (SOURCE_RATE, 1),
+        packets: video_packets,
+    };
+    write_mkv(&source, Some(&video_track_spec), &[audio_track]).expect("write real mkv");
+
+    // 1. Core resolution semantics (default 64 MiB, custom uncapped, 0 = lifted, YOLO = lifted).
+    assert_eq!(
+        premiere_ingest::resolve_mkv_metadata_limit(ResourceMode::Standard, None),
+        Some(premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES)
+    );
+    assert_eq!(
+        premiere_ingest::resolve_mkv_metadata_limit(ResourceMode::Standard, Some(0)),
+        None
+    );
+    assert_eq!(
+        premiere_ingest::resolve_mkv_metadata_limit(
+            ResourceMode::Standard,
+            Some(256 * 1024 * 1024)
+        ),
+        Some(256 * 1024 * 1024)
+    );
+    assert_eq!(
+        premiere_ingest::resolve_mkv_metadata_limit(ResourceMode::Yolo, Some(64)),
+        None
+    );
+
+    let status_default = run(json!({"action": "status", "resource_mode": "standard"}));
+    assert_eq!(
+        status_default["mkv_metadata_limit_bytes"],
+        json!(premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES)
+    );
+    assert_eq!(status_default["mkv_metadata_limit_lifted"], json!(false));
+
+    let status_yolo = run(json!({
+        "action": "status",
+        "resource_mode": "yolo",
+        "mkv_metadata_limit_bytes": 64
+    }));
+    assert_eq!(status_yolo["mkv_metadata_limit_bytes"], json!(0));
+    assert_eq!(status_yolo["mkv_metadata_limit_lifted"], json!(true));
+
+    // 2. Core actions enforce configured limit in Standard mode and lift it when
+    //    raised, set to 0, or run in YOLO mode.
+    for (action, extra) in [
+        ("analyze", json!({})),
+        ("plan", json!({"frame_rate": "25"})),
+        (
+            "render",
+            json!({"output": dir.join("refused_render.mov"), "codec": "prores_422"}),
+        ),
+        (
+            "proxy",
+            json!({"output": dir.join("refused_proxy.mov"), "proxy_scale": "half"}),
+        ),
+        ("split", json!({"output_dir": dir.join("refused_stems")})),
+    ] {
+        let mut req = extra;
+        req["action"] = json!(action);
+        req["input"] = json!(source);
+        req["resource_mode"] = json!("standard");
+        req["mkv_metadata_limit_bytes"] = json!(64);
+        let err = premiere_ingest::operation(&req)
+            .expect_err(&format!("{action} must refuse 64-byte limit on real MKV"));
+        assert!(
+            err.contains("64-byte limit") && err.contains("mkv_metadata_limit_bytes"),
+            "{action} unexpected error: {err}"
+        );
+    }
+    assert!(!dir.join("refused_render.mov").exists());
+    assert!(!dir.join("refused_proxy.mov").exists());
+
+    // Raising the limit or setting 0 succeeds on the exact same real Matroska file.
+    let ok_raised = run(json!({
+        "action": "analyze",
+        "input": source,
+        "resource_mode": "standard",
+        "mkv_metadata_limit_bytes": 65_536,
+    }));
+    assert_eq!(ok_raised["frames"], json!(4));
+    let ok_zero = run(json!({
+        "action": "analyze",
+        "input": source,
+        "resource_mode": "standard",
+        "mkv_metadata_limit_bytes": 0,
+    }));
+    assert_eq!(ok_zero["frames"], json!(4));
+
+    // YOLO mode lifts even a 64-byte configured limit across analyze, render, and split.
+    let ok_yolo_analyze = run(json!({
+        "action": "analyze",
+        "input": source,
+        "resource_mode": "yolo",
+        "mkv_metadata_limit_bytes": 64,
+    }));
+    assert_eq!(ok_yolo_analyze["frames"], json!(4));
+    let yolo_render_out = dir.join("yolo_lifted.mov");
+    let ok_yolo_render = run(json!({
+        "action": "render",
+        "input": source,
+        "output": yolo_render_out,
+        "codec": "prores_422",
+        "resource_mode": "yolo",
+        "mkv_metadata_limit_bytes": 64,
+    }));
+    assert_eq!(ok_yolo_render["output_frames"], json!(4));
+    assert!(yolo_render_out.is_file());
+
+    // 3. CLI + persisted settings: setting premiere_ingest.mkv_metadata_limit_bytes=64
+    //    is enforced by CLI, lifted by setting 0, and lifted by global memory_budget.mode=yolo.
+    let set_64 = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "premiere_ingest.mkv_metadata_limit_bytes=64"])
+        .output()
+        .expect("settings-set 64 runs");
+    assert!(set_64.status.success(), "{}", String::from_utf8_lossy(&set_64.stderr));
+
+    let cli_refused = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--premiere-ingest",
+            "analyze",
+            &json!({"input": source}).to_string(),
+        ])
+        .output()
+        .expect("CLI analyze with 64-byte setting runs");
+    assert!(!cli_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_refused.stderr).contains("64-byte limit"),
+        "{}",
+        String::from_utf8_lossy(&cli_refused.stderr)
+    );
+
+    // Global YOLO mode via settings lifts the saved 64-byte limit automatically.
+    let cli_global_yolo = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_MEMORY_BUDGET_MODE", "yolo")
+        .args([
+            "--premiere-ingest",
+            "analyze",
+            &json!({"input": source}).to_string(),
+        ])
+        .output()
+        .expect("CLI analyze in global YOLO mode runs");
+    assert!(
+        cli_global_yolo.status.success(),
+        "global YOLO must lift saved MKV limit: {}",
+        String::from_utf8_lossy(&cli_global_yolo.stderr)
+    );
+    let global_yolo_json: Value =
+        serde_json::from_slice(&cli_global_yolo.stdout).expect("CLI JSON");
+    assert_eq!(global_yolo_json["frames"], json!(4));
+
+    // Setting 0 via CLI lifts the limit in Standard mode too.
+    let set_0 = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "premiere_ingest.mkv_metadata_limit_bytes=0"])
+        .output()
+        .expect("settings-set 0 runs");
+    assert!(set_0.status.success());
+    let cli_zero = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--premiere-ingest",
+            "analyze",
+            &json!({"input": source}).to_string(),
+        ])
+        .output()
+        .expect("CLI analyze with 0 setting runs");
+    assert!(
+        cli_zero.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_zero.stderr)
+    );
+
+    // Negative values are rejected by settings-set.
+    let set_neg = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "premiere_ingest.mkv_metadata_limit_bytes=-1"])
+        .output()
+        .expect("settings-set -1 runs");
+    assert!(!set_neg.status.success());
+
+    // 4. MCP server: advertises mkv_metadata_limit_bytes, refuses scoped 64-byte
+    //    limit without breaking server health, and lifts it via 0 or YOLO mode.
+    let mcp_data = dir.join("mcp-data");
+    fs::create_dir_all(&mcp_data).expect("mcp data dir");
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        listener.local_addr().expect("local addr").port()
+    };
+    fs::write(
+        mcp_data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\nnormal\noff\n",
+    )
+    .expect("settings written");
+    let server = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &mcp_data)
+        .args(["--serve", &port.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("mcp server starts");
+    struct ServerGuard(Child);
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = ServerGuard(server);
+    let key = wait_for_key(&mcp_data, &mut server.0);
+    wait_for_mcp_ready(port, &key, &mut server.0);
+
+    let mcp_refused = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({
+            "action": "analyze",
+            "input": source,
+            "resource_mode": "standard",
+            "mkv_metadata_limit_bytes": 64
+        }),
+    );
+    assert_eq!(mcp_refused["result"]["isError"], true, "{mcp_refused}");
+    // Scoped failure leaves unrelated operations healthy.
+    let health_after = call(port, &key, "stream_health", json!({"action": "status"}));
+    assert_eq!(health_after["result"]["isError"], false, "{health_after}");
+
+    let mcp_zero = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({
+            "action": "analyze",
+            "input": source,
+            "resource_mode": "standard",
+            "mkv_metadata_limit_bytes": 0
+        }),
+    );
+    assert_eq!(mcp_zero["result"]["isError"], false, "{mcp_zero}");
+    assert_eq!(mcp_zero["result"]["structuredContent"]["frames"], json!(4));
+
+    let mcp_yolo = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({
+            "action": "analyze",
+            "input": source,
+            "resource_mode": "yolo",
+            "mkv_metadata_limit_bytes": 64
+        }),
+    );
+    assert_eq!(mcp_yolo["result"]["isError"], false, "{mcp_yolo}");
+    assert_eq!(mcp_yolo["result"]["structuredContent"]["frames"], json!(4));
 }

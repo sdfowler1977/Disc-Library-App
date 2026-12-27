@@ -418,6 +418,17 @@ pub fn decode_tracks(path: &Path) -> R<Vec<DecodedTrack>> {
 /// `BudgetPolicy`, refusing cleanly if full-track materialization would exceed
 /// the policy's ceiling.
 pub fn decode_tracks_with_policy(path: &Path, policy: &BudgetPolicy) -> R<Vec<DecodedTrack>> {
+    let mkv_limit = super::resolve_mkv_metadata_limit(policy.mode, None);
+    decode_tracks_with_policy_and_limit(path, policy, mkv_limit)
+}
+
+/// Decode every sound track of a source file into memory against an explicit
+/// `BudgetPolicy` and Matroska metadata read limit.
+pub fn decode_tracks_with_policy_and_limit(
+    path: &Path,
+    policy: &BudgetPolicy,
+    mkv_metadata_limit_bytes: Option<u64>,
+) -> R<Vec<DecodedTrack>> {
     let kind = detect_ingest_kind(path)?;
     match kind {
         IngestSourceKind::Mp4 => {
@@ -439,7 +450,7 @@ pub fn decode_tracks_with_policy(path: &Path, policy: &BudgetPolicy) -> R<Vec<De
             Ok(decoded)
         }
         IngestSourceKind::Matroska => {
-            let index = MkvIndex::open(path)?;
+            let index = MkvIndex::open_with_limit(path, mkv_metadata_limit_bytes)?;
             let mut file =
                 File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
             let mut decoded = Vec::new();
@@ -1994,6 +2005,7 @@ pub fn split(request: &IngestRequest) -> R<Value> {
     let input = super::input_path(request)?;
     let layout = resolve_layout(request.stem_layout.as_deref())?.unwrap_or(StemLayout::Track);
     let mode = super::resolve_resource_mode(request.resource_mode.as_deref())?;
+    let mkv_limit = super::resolve_mkv_metadata_limit(mode, request.mkv_metadata_limit_bytes);
     let policy = crate::memory_budget::system_policy_for(mode);
     let directory = output_directory(request, &input)?;
     let kind = detect_ingest_kind(&input)?;
@@ -2022,7 +2034,7 @@ pub fn split(request: &IngestRequest) -> R<Value> {
             Ok(stems)
         }
         IngestSourceKind::Matroska => {
-            let index = MkvIndex::open(&input)?;
+            let index = MkvIndex::open_with_limit(&input, mkv_limit)?;
             let timing = cfr::analyze_matroska_index(&input, &index)?;
             let rate = match request.frame_rate.as_deref() {
                 Some(raw) => cfr::resolve_rate(raw)?,

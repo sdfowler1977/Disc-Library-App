@@ -70,6 +70,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     };
     let mode = super::resolve_resource_mode(request.resource_mode.as_deref())?;
     let workers = super::resolve_worker_count(mode, request.workers);
+    let mkv_limit = super::resolve_mkv_metadata_limit(mode, request.mkv_metadata_limit_bytes);
     let policy = crate::memory_budget::system_policy_for(mode);
 
     let kind = detect_ingest_kind(&input)?;
@@ -94,7 +95,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             )
         }
         IngestSourceKind::Matroska => {
-            let index = MkvIndex::open(&input)?;
+            let index = MkvIndex::open_with_limit(&input, mkv_limit)?;
             let timing = cfr::analyze_matroska_index(&input, &index)?;
             (timing, PreparedSource::Matroska { index })
         }

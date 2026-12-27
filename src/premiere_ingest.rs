@@ -71,6 +71,10 @@ pub const MAX_BITRATE_KBPS: u32 = u32::MAX;
 pub const MIN_CRF: u8 = 0;
 /// The largest H.264 CRF / CQP value accepted across all surfaces.
 pub const MAX_CRF: u8 = 51;
+/// Default per-element Matroska metadata read limit in bytes (64 MiB).
+/// Set `mkv_metadata_limit_bytes` to `0` (or select YOLO resource mode)
+/// to lift this software limit.
+pub const DEFAULT_MKV_METADATA_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Enforce the advertised MCP schema numeric bounds (`target_bitrate >= 1`,
 /// `max_bitrate >= 1`, `crf` in `0..=51`) across CLI, core, preset, and
@@ -172,8 +176,14 @@ ingest_request! {
     preset: String, json!({"type":"string", "enum":PRESET_CHOICES}), "render",
     stem_layout: String, json!({"type":"string", "enum":STEM_LAYOUT_CHOICES}), "render" | "split",
     proxy_scale: String, json!({"type":"string", "enum":PROXY_SCALE_CHOICES}), "render" | "proxy",
-    resource_mode: String, json!({"type":"string", "enum":RESOURCE_MODE_CHOICES}), "render" | "proxy" | "split" | "status",
+    resource_mode: String, json!({"type":"string", "enum":RESOURCE_MODE_CHOICES}), _,
     workers: u32, json!({"type":"integer", "minimum":0, "maximum":u32::MAX}), "render" | "proxy" | "split" | "status",
+    mkv_metadata_limit_bytes: u64, json!({
+        "type": "integer",
+        "minimum": 0,
+        "default": DEFAULT_MKV_METADATA_LIMIT_BYTES,
+        "description": "Maximum Matroska metadata element size in bytes (0 = uncapped; lifted automatically in yolo mode)."
+    }), _,
 }
 
 impl IngestRequest {
@@ -248,6 +258,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "proxy_scale",
     "resource_mode",
     "workers",
+    "mkv_metadata_limit_bytes",
 ];
 
 /// Validate one saved operation document against this operation's saved
@@ -350,6 +361,25 @@ pub fn resolve_worker_count(
     resolve_worker_count_for_cores(mode, crate::memory_budget::host_cpu_cores(), requested)
 }
 
+/// Resolve the effective per-element Matroska metadata read limit in bytes.
+///
+/// Returns `None` (uncapped) when YOLO mode is active or when the caller
+/// explicitly sets `0`. Otherwise returns `Some(limit)` using the configured
+/// byte limit or [`DEFAULT_MKV_METADATA_LIMIT_BYTES`] when unset.
+pub fn resolve_mkv_metadata_limit(
+    mode: crate::memory_budget::ResourceMode,
+    requested: Option<u64>,
+) -> Option<u64> {
+    if mode.is_yolo() {
+        return None;
+    }
+    match requested {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(DEFAULT_MKV_METADATA_LIMIT_BYTES),
+    }
+}
+
 /// The path the request works on.
 pub fn input_path(request: &IngestRequest) -> R<PathBuf> {
     let raw = request
@@ -389,6 +419,7 @@ pub fn output_path(request: &IngestRequest, suffix: &str) -> R<PathBuf> {
 fn status(request: &IngestRequest) -> R<Value> {
     let mode = resolve_resource_mode(request.resource_mode.as_deref())?;
     let workers = resolve_worker_count(mode, request.workers);
+    let mkv_limit = resolve_mkv_metadata_limit(mode, request.mkv_metadata_limit_bytes);
     Ok(json!({
         "action": "status",
         "actions": ACTIONS,
@@ -400,6 +431,8 @@ fn status(request: &IngestRequest) -> R<Value> {
         "proxy_scales": proxy::scale_catalog(),
         "resource_mode": mode.key(),
         "workers": workers,
+        "mkv_metadata_limit_bytes": mkv_limit.unwrap_or(0),
+        "mkv_metadata_limit_lifted": mkv_limit.is_none(),
         "host_cpu_cores": crate::memory_budget::host_cpu_cores(),
         "note": "The resource mode changes how much work runs at once; the pictures and the sound it writes are the same in every mode.",
     }))
@@ -408,7 +441,9 @@ fn status(request: &IngestRequest) -> R<Value> {
 /// The report the analyze action returns.
 fn analyze(request: &IngestRequest) -> R<Value> {
     let input = input_path(request)?;
-    let timing = cfr::analyze_source(&input)?;
+    let mode = resolve_resource_mode(request.resource_mode.as_deref())?;
+    let mkv_limit = resolve_mkv_metadata_limit(mode, request.mkv_metadata_limit_bytes);
+    let timing = cfr::analyze_source_with_limit(&input, mkv_limit)?;
     Ok(json!({
         "action": "analyze",
         "input": input.display().to_string(),
@@ -436,7 +471,9 @@ fn analyze(request: &IngestRequest) -> R<Value> {
 /// The report the plan action returns.
 fn plan(request: &IngestRequest) -> R<Value> {
     let input = input_path(request)?;
-    let timing = cfr::analyze_source(&input)?;
+    let mode = resolve_resource_mode(request.resource_mode.as_deref())?;
+    let mkv_limit = resolve_mkv_metadata_limit(mode, request.mkv_metadata_limit_bytes);
+    let timing = cfr::analyze_source_with_limit(&input, mkv_limit)?;
     // A request that names no frame rate is locking the picture to the
     // rate it was shot at, which is what the mezzanine is written with.
     let rate = match request.frame_rate.as_deref() {
