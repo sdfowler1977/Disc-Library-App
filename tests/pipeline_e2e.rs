@@ -3590,11 +3590,12 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
+
+#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
-#[path = "../src/streaming_backend.rs"]
-mod streaming_backend;
 #[cfg(windows)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;

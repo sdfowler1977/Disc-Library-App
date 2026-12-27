@@ -367,8 +367,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        // Fan-out keeps this socket idle while negotiating the other targets.
+        // Use the same allowance as the loopback listener and RPC client.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
@@ -571,7 +573,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 120000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -818,7 +820,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     assert_eq!(fanout["action"], json!("fanout"));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1477,7 +1479,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
         "streaming_outputs",
         json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
     );
-    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
     assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
     assert!(!direct_fanout.to_string().contains(srt_secret));

@@ -9,7 +9,7 @@ use disc_library::capture_studio_widgets;
 use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
-    SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
+    SceneTransition, SourceEntry, SourceKind, StreamDeckPadState, StudioCommandOutcome, TallyState,
     VideoCodec, CAPTURE_STUDIO_COMMANDS, CAPTURE_STUDIO_DOCUMENT_PATH, CAPTURE_STUDIO_FIELDS,
     CAPTURE_STUDIO_SOURCE, CAPTURE_STUDIO_WIDGET, CONTROL_VALUES, FORBIDDEN_USER_TOKENS,
     NODE_TYPES, REPLAY_INITIAL_RETENTION_SECONDS, REPLAY_WINDOW_DEFAULT_SECONDS,
@@ -95,6 +95,54 @@ fn capture_studio_declaration_validates_against_the_binding() {
 }
 
 #[test]
+fn neutral_declaration_and_macro_pad_state_remain_compatible() {
+    fn normalize_nodes(node: &mut Value) {
+        if let Some(kind) = node.get("type").and_then(Value::as_str).map(str::to_owned) {
+            if let Some(rest) = kind.strip_prefix("component.v3.") {
+                node["type"] = json!(format!("component.{rest}"));
+            }
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            for child in children {
+                normalize_nodes(child);
+            }
+        }
+    }
+    let mut neutral: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).unwrap();
+    neutral["format"] = json!("widget.declaration");
+    neutral["host_contract"]["format"] = json!("widget.host");
+    neutral["host_contract"]["host_id"] = json!("host.widget");
+    neutral["host_contract"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host_version");
+    neutral["host_contract"]["slot_catalog"]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version");
+    normalize_nodes(&mut neutral["object_tree"]);
+    neutral["content_digest"] = json!(canonical_digest(&neutral.to_string()));
+    assert!(validate_declaration(
+        &neutral.to_string(),
+        CAPTURE_STUDIO_WIDGET,
+        &CAPTURE_STUDIO_COMMANDS
+    )
+    .is_ok());
+    neutral["host_contract"]["host_id"] = json!("invalid.host");
+    neutral["content_digest"] = json!(canonical_digest(&neutral.to_string()));
+    assert!(validate_declaration(
+        &neutral.to_string(),
+        CAPTURE_STUDIO_WIDGET,
+        &CAPTURE_STUDIO_COMMANDS
+    )
+    .is_err());
+
+    let mut state = json!({"state": {}});
+    state["state"][capture_studio_widgets::MACRO_PAD_WIDGET] = json!({});
+    assert!(capture_studio_widgets::states_from_document(&state).is_ok());
+}
+
+#[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
     let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
@@ -122,12 +170,8 @@ fn a_tampered_digest_is_refused() {
         serde_json::from_str(CAPTURE_STUDIO_SOURCE).expect("the declaration parses");
     document["content_digest"] = Value::from(format!("sha256:{}", "0".repeat(64)));
     let tampered = serde_json::to_string(&document).expect("the tampered body serializes");
-    let error = validate_declaration(
-        &tampered,
-        CAPTURE_STUDIO_WIDGET,
-        &CAPTURE_STUDIO_COMMANDS,
-    )
-    .expect_err("the tampered digest is refused");
+    let error = validate_declaration(&tampered, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS)
+        .expect_err("the tampered digest is refused");
     assert!(
         matches!(error, BindingError::Digest { .. }),
         "the refusal names the digest: {error}"
@@ -147,12 +191,8 @@ fn a_tampered_body_breaks_the_digest() {
             .expect("carries a digest"),
         "the canonical digest binds the whole body"
     );
-    let error = validate_declaration(
-        &tampered,
-        CAPTURE_STUDIO_WIDGET,
-        &CAPTURE_STUDIO_COMMANDS,
-    )
-    .expect_err("the tampered body is refused");
+    let error = validate_declaration(&tampered, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS)
+        .expect_err("the tampered body is refused");
     assert!(
         matches!(error, BindingError::Digest { .. }),
         "the refusal names the digest: {error}"
@@ -171,7 +211,11 @@ fn both_declarations_carry_the_five_positional_slots() {
             .get("slots")
             .and_then(|v| v.as_array())
             .unwrap_or_else(|| panic!("{widget} carries a slots array"));
-        assert_eq!(slots.len(), WIDGET_SLOT_CATALOG.len(), "{widget} slot count");
+        assert_eq!(
+            slots.len(),
+            WIDGET_SLOT_CATALOG.len(),
+            "{widget} slot count"
+        );
         for (index, want) in WIDGET_SLOT_CATALOG.iter().enumerate() {
             let got = &slots[index];
             assert_eq!(
@@ -228,7 +272,10 @@ fn both_declarations_carry_the_five_positional_slots() {
             catalog.get("catalog").and_then(|v| v.as_str()),
             Some("slot_catalog.widget")
         );
-        assert_eq!(catalog.get("schema_version").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(
+            catalog.get("schema_version").and_then(|v| v.as_u64()),
+            Some(2)
+        );
         // The host contract binds the catalog's five slots, in order.
         let bound: Vec<String> = catalog
             .get("slots")
@@ -265,7 +312,10 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .iter()
             .filter_map(|state| state.as_str())
             .collect();
-        assert!(matrix.contains(&"basic"), "{widget} state matrix carries basic");
+        assert!(
+            matrix.contains(&"basic"),
+            "{widget} state matrix carries basic"
+        );
         assert!(
             matrix.contains(&"professional"),
             "{widget} state matrix carries professional"
@@ -285,7 +335,8 @@ fn both_declarations_carry_basic_and_professional_mode_states() {
             .expect("the mode state carries toggles");
         for mode in ["basic", "professional"] {
             let carried = children.iter().any(|child| {
-                child.get("properties")
+                child
+                    .get("properties")
                     .and_then(|properties| properties.get("mode"))
                     .and_then(|v| v.as_str())
                     == Some(mode)
@@ -325,7 +376,10 @@ fn every_declared_command_is_one_the_binding_answers() {
                 declared.push(command);
             }
         }
-        assert!(!declared.is_empty(), "{widget} declares at least one command");
+        assert!(
+            !declared.is_empty(),
+            "{widget} declares at least one command"
+        );
     }
     // The capture studio's live buttons are the record, the stream and the
     // replay save.
@@ -397,7 +451,11 @@ fn every_declared_data_contract_is_one_the_declaration_carries() {
                     .and_then(|v| v.as_str())
             })
             .collect();
-        assert_eq!(status_contract.len(), 1, "the status slot holds one surface");
+        assert_eq!(
+            status_contract.len(),
+            1,
+            "the status slot holds one surface"
+        );
         let contract = status_contract[0];
         assert!(
             contract.ends_with(".status"),
@@ -503,12 +561,22 @@ fn the_version_rule_finds_versions_and_leaves_labels_alone() {
 
 #[test]
 fn the_stable_identifier_rule_accepts_well_formed_identifiers() {
-    assert!(well_formed_stable_id("0aa33812-d2fb-5cda-9c7c-0f8f1c698666"));
-    assert!(well_formed_stable_id("4e968ffe-3bec-50f6-b17b-bc09fffe12f7"));
+    assert!(well_formed_stable_id(
+        "0aa33812-d2fb-5cda-9c7c-0f8f1c698666"
+    ));
+    assert!(well_formed_stable_id(
+        "4e968ffe-3bec-50f6-b17b-bc09fffe12f7"
+    ));
     assert!(!well_formed_stable_id("not-an-identifier"));
-    assert!(!well_formed_stable_id("0aa33812-d2fb-5cda-9c7c-0f8f1c69866"));
-    assert!(!well_formed_stable_id("0aa33812d2fb-5cda-9c7c-0f8f1c698666"));
-    assert!(!well_formed_stable_id("0aa33812-d2fb-5cda-9c7c-0f8f1c6986666"));
+    assert!(!well_formed_stable_id(
+        "0aa33812-d2fb-5cda-9c7c-0f8f1c69866"
+    ));
+    assert!(!well_formed_stable_id(
+        "0aa33812d2fb-5cda-9c7c-0f8f1c698666"
+    ));
+    assert!(!well_formed_stable_id(
+        "0aa33812-d2fb-5cda-9c7c-0f8f1c6986666"
+    ));
 }
 
 #[test]
@@ -558,7 +626,9 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     let mut studio = CaptureStudioState::new();
     assert_eq!(studio.source_count(), 7);
     assert_eq!(studio.selected_source().name, "Screen");
-    studio.select_source_named("Camera").expect("the source is taken");
+    studio
+        .select_source_named("Camera")
+        .expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Camera");
     studio.select_source(5).expect("the source is taken");
     assert_eq!(studio.selected_source().name, "SDI");
@@ -567,7 +637,9 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
     assert_eq!(studio.selected_source().name, "Color");
     studio.select_next_source().expect("the source wraps");
     assert_eq!(studio.selected_source().name, "Screen");
-    studio.select_previous_source().expect("the source is taken");
+    studio
+        .select_previous_source()
+        .expect("the source is taken");
     assert_eq!(studio.selected_source().name, "Color");
     let error = studio.select_source(99).expect_err("the index is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
@@ -580,7 +652,9 @@ fn the_source_selector_selects_by_name_index_and_wraps() {
 #[test]
 fn the_rescan_keeps_the_selection_by_name() {
     let mut studio = CaptureStudioState::new();
-    studio.select_source_named("Camera").expect("the source is taken");
+    studio
+        .select_source_named("Camera")
+        .expect("the source is taken");
     // The re-discovery keeps the selection by name while it still reports it.
     studio.rescan();
     assert_eq!(studio.selected_source().name, "Camera");
@@ -594,9 +668,7 @@ fn the_rescan_keeps_the_selection_by_name() {
             name: "SDI 2".to_owned(),
         },
     ];
-    studio
-        .rescan_sources(discovered)
-        .expect("the rescan lands");
+    studio.rescan_sources(discovered).expect("the rescan lands");
     assert_eq!(studio.source_count(), 2);
     assert_eq!(
         studio.selected_source().name,
@@ -698,7 +770,9 @@ fn basic_mode_holds_the_capture_controls() {
     // Professional mode carries the controls again.
     studio.set_mode(ProductMode::Professional);
     studio.set_frame_rate(60).expect("the rate is accepted");
-    studio.set_codec(VideoCodec::Av1).expect("the codec is accepted");
+    studio
+        .set_codec(VideoCodec::Av1)
+        .expect("the codec is accepted");
     studio.select_source(2).expect("the source is taken");
     assert_eq!(studio.frame_rate(), 60);
     assert_eq!(studio.codec(), VideoCodec::Av1);
@@ -766,14 +840,18 @@ fn the_record_and_stream_buttons_drive_the_state_machine() {
     let mut studio = CaptureStudioState::new();
     assert!(!studio.recording());
     assert!(!studio.streaming());
-    studio.select_source_named("Camera").expect("the source is taken");
+    studio
+        .select_source_named("Camera")
+        .expect("the source is taken");
     studio.set_frame_rate(60).expect("the rate is accepted");
     studio
         .set_multi_track_audio(true)
         .expect("the toggle moves");
     studio.start_recording().expect("the capture starts");
     assert!(studio.recording());
-    let error = studio.start_recording().expect_err("the double start is refused");
+    let error = studio
+        .start_recording()
+        .expect_err("the double start is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
     let receipt = studio.stop_recording().expect("the capture stops");
     assert!(!studio.recording());
@@ -781,17 +859,23 @@ fn the_record_and_stream_buttons_drive_the_state_machine() {
     assert_eq!(receipt.codec, VideoCodec::Hevc);
     assert_eq!(receipt.frame_rate, 60);
     assert!(receipt.multi_track_audio);
-    let error = studio.stop_recording().expect_err("the double stop is refused");
+    let error = studio
+        .stop_recording()
+        .expect_err("the double stop is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
 
     studio.start_streaming().expect("the stream starts");
     assert!(studio.streaming());
-    let error = studio.start_streaming().expect_err("the double start is refused");
+    let error = studio
+        .start_streaming()
+        .expect_err("the double start is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
     let receipt = studio.stop_streaming().expect("the stream stops");
     assert!(!studio.streaming());
     assert_eq!(receipt.source, "Camera");
-    let error = studio.stop_streaming().expect_err("the double stop is refused");
+    let error = studio
+        .stop_streaming()
+        .expect_err("the double stop is refused");
     assert!(matches!(error, BindingError::Engine { .. }));
     // Record and stream run independently.
     studio.start_recording().expect("the capture starts");
@@ -816,7 +900,9 @@ fn the_replay_clip_window_is_uncapped_and_the_empty_ring_is_honest() {
         studio.save_replay_clip(0),
         Err(BindingError::Engine { .. })
     ));
-    let short = studio.save_replay_clip(5).expect("short clip window accepted");
+    let short = studio
+        .save_replay_clip(5)
+        .expect("short clip window accepted");
     assert_eq!(short.requested_seconds, 5);
     assert!(!short.retention_grown);
     assert!(short.empty);
@@ -872,7 +958,9 @@ fn the_studio_binding_answers_every_command_it_declares() {
         }
     );
     assert!(matches!(
-        studio.run_command("rescan_sources", None).expect("the command lands"),
+        studio
+            .run_command("rescan_sources", None)
+            .expect("the command lands"),
         StudioCommandOutcome::SourcesRescanned { count: 7 }
     ));
     assert_eq!(
@@ -904,19 +992,27 @@ fn the_studio_binding_answers_every_command_it_declares() {
         }
     );
     assert_eq!(
-        studio.run_command("start_capture", None).expect("the command lands"),
+        studio
+            .run_command("start_capture", None)
+            .expect("the command lands"),
         StudioCommandOutcome::RecordingStarted
     );
     assert!(matches!(
-        studio.run_command("stop_capture", None).expect("the command lands"),
+        studio
+            .run_command("stop_capture", None)
+            .expect("the command lands"),
         StudioCommandOutcome::RecordingStopped { .. }
     ));
     assert_eq!(
-        studio.run_command("start_stream", None).expect("the command lands"),
+        studio
+            .run_command("start_stream", None)
+            .expect("the command lands"),
         StudioCommandOutcome::StreamingStarted
     );
     assert!(matches!(
-        studio.run_command("stop_stream", None).expect("the command lands"),
+        studio
+            .run_command("stop_stream", None)
+            .expect("the command lands"),
         StudioCommandOutcome::StreamingStopped { .. }
     ));
     studio.retain(10, 500);
@@ -991,7 +1087,8 @@ fn the_macro_grid_is_configurable_without_a_cap() {
         .expect("the key is assigned");
     pad.assign(4, "Clip", "save_replay_clip")
         .expect("the key is assigned");
-    pad.set_tally(4, TallyState::OnAir).expect("the tally moves");
+    pad.set_tally(4, TallyState::OnAir)
+        .expect("the tally moves");
     pad.configure_grid(5, 3).expect("the grid is configured");
     assert_eq!(pad.key_count(), 15);
     assert_eq!(pad.key(0).expect("the key exists").label, "Record");
@@ -1033,12 +1130,14 @@ fn the_macro_key_assignment_and_press_fire_the_binding() {
     // A key beyond the grid is refused.
     assert!(matches!(pad.press(99), Err(BindingError::Engine { .. })));
     // A pad command fires through the press.
-    pad.register_playbook("Live Op").expect("the playbook is registered");
+    pad.register_playbook("Live Op")
+        .expect("the playbook is registered");
     pad.assign(1, "Playbook", "run_playbook")
         .expect("the key is assigned");
     // The trigger refuses while no playbook is selected.
     assert!(matches!(pad.press(1), Err(BindingError::Engine { .. })));
-    pad.select_playbook("Live Op").expect("the playbook is selected");
+    pad.select_playbook("Live Op")
+        .expect("the playbook is selected");
     match pad.press(1).expect("the key fires") {
         PadCommandOutcome::PlaybookRun { receipt } => {
             assert_eq!(receipt.name, "Live Op");
@@ -1090,7 +1189,8 @@ fn the_playbook_trigger_runs_the_registered_playbook() {
     let mut pad = StreamDeckPadState::new();
     assert!(pad.playbooks().is_empty());
     assert_eq!(pad.selected_playbook(), None);
-    pad.register_playbook("Live Op").expect("the playbook is registered");
+    pad.register_playbook("Live Op")
+        .expect("the playbook is registered");
     pad.register_playbook("Replay Review")
         .expect("the playbook is registered");
     assert_eq!(pad.playbooks(), ["Live Op", "Replay Review"]);
@@ -1148,7 +1248,8 @@ fn the_instant_clip_trigger_saves_the_configured_window() {
     ));
     pad.set_clip_window(5).expect("5s window is accepted");
     assert_eq!(pad.clip_window_seconds(), 5);
-    pad.set_clip_window(100_000).expect("100,000s window is accepted");
+    pad.set_clip_window(100_000)
+        .expect("100,000s window is accepted");
     assert_eq!(pad.clip_window_seconds(), 100_000);
     pad.set_clip_window(300).expect("the window moves");
     // An empty ring saves an empty clip and says so honestly.
@@ -1209,7 +1310,8 @@ fn the_pad_binding_answers_its_commands_and_forwards_the_studios() {
         "stop_stream",
     ] {
         assert_eq!(
-            pad.run_command(command, None).expect("the command forwards"),
+            pad.run_command(command, None)
+                .expect("the command forwards"),
             PadCommandOutcome::CommandForwarded {
                 command: command.to_owned()
             },
@@ -1248,7 +1350,10 @@ fn the_product_modes_parse_and_label() {
 #[test]
 fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(CAPTURE_STUDIO_WIDGET, "widget.disc-library.capture-studio");
-    assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
+    assert_eq!(
+        STREAM_DECK_PAD_WIDGET,
+        "widget.disc-library.stream-deck-pad"
+    );
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
         "design/widgets/widget.disc-library.capture-studio.dzv3"
@@ -1271,8 +1376,10 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
         }
     }
     fields.sort();
-    let mut declared_fields: Vec<String> =
-        CAPTURE_STUDIO_FIELDS.iter().map(|field| field.to_string()).collect();
+    let mut declared_fields: Vec<String> = CAPTURE_STUDIO_FIELDS
+        .iter()
+        .map(|field| field.to_string())
+        .collect();
     declared_fields.sort();
     assert_eq!(
         fields, declared_fields,
@@ -1354,8 +1461,12 @@ fn enable_mcp_settings(data_dir: &std::path::Path) {
     std::fs::write(data_dir.join("settings"), rows.join("\n")).unwrap();
 }
 
-fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
-    assert!(path.is_file(), "media output does not exist: {}", path.display());
+fn verify_mp4_playback(path: &std::path::Path) {
+    assert!(
+        path.is_file(),
+        "media output does not exist: {}",
+        path.display()
+    );
     assert!(
         std::fs::metadata(path).unwrap().len() > 0,
         "media output is empty: {}",
@@ -1391,49 +1502,14 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         path.display()
     );
 
-    // Optional external ffprobe/ffmpeg cross-check when installed on host PATH.
-    if let Ok(probe) = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=format_name,nb_streams:stream=codec_type,codec_name,width,height",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-    {
-        assert!(
-            probe.status.success(),
-            "ffprobe failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&probe.stderr)
-        );
-        let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-        let streams = info["streams"].as_array().expect("streams array");
-        let ext_video = streams
-            .iter()
-            .find(|s| s["codec_type"] == "video")
-            .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-        assert!(
-            ext_video["width"].as_u64().unwrap_or(0) > 0
-                && ext_video["height"].as_u64().unwrap_or(0) > 0,
-            "invalid video dimensions: {ext_video}"
-        );
-    }
-    if let Ok(decode) = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "null", "-"])
-        .output()
-    {
-        assert!(
-            decode.status.success(),
-            "ffmpeg decode failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&decode.stderr)
-        );
+    let mut decoder = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+        &video.avcc_record,
+    ).expect("initialize clip decoder");
+    for index in 0..video.sizes.len() {
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, index)
+            .expect("read saved clip sample");
+        decoder.decode_avcc_sample_checked(&sample)
+            .unwrap_or_else(|e| panic!("clip sample {index} failed to decode: {e}"));
     }
 }
 
@@ -1654,7 +1730,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 }
 
 #[test]
-fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
+fn serve_binds_all_outcomes_surfaces_errors_and_saves_verified_clip() {
     let dir = scratch_dir("serve-e2e");
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
@@ -1668,7 +1744,12 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let (server1, port1, key1) = start_serve_process(bin, &dir, None, &[]);
     let call1 = |name: &str, args: Value| {
-        rpc_call(port1, &key1, "tools/call", json!({"name": name, "arguments": args}))
+        rpc_call(
+            port1,
+            &key1,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        )
     };
 
     // Create a small even Color scene so headless Linux records real frames quickly.
@@ -1741,7 +1822,10 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "capture_studio_widgets",
         json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 0}]}),
     );
-    assert_eq!(started["isError"], false, "press_key start_capture failed: {started}");
+    assert_eq!(
+        started["isError"], false,
+        "press_key start_capture failed: {started}"
+    );
     assert_eq!(started["structuredContent"]["live"]["recording"], true);
     assert_eq!(
         started["structuredContent"]["state"][STREAM_DECK_PAD_WIDGET]["keys"][0]["tally"],
@@ -1770,19 +1854,25 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
             break;
         }
     }
-    assert_eq!(saved_clip["isError"], false, "press_key clip save failed: {saved_clip}");
+    assert_eq!(
+        saved_clip["isError"], false,
+        "press_key clip save failed: {saved_clip}"
+    );
     let clip_path = saved_clip["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
         ["saved"]
         .as_str()
         .expect("saved clip path");
-    verify_mp4_with_ffprobe_and_ffmpeg(std::path::Path::new(clip_path));
+    verify_mp4_playback(std::path::Path::new(clip_path));
 
     // Stop capture via Macro Pad press_key (key 1 -> stop_capture) on next call.
     let stopped = call1(
         "capture_studio_widgets",
         json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 1}]}),
     );
-    assert_eq!(stopped["isError"], false, "press_key stop_capture failed: {stopped}");
+    assert_eq!(
+        stopped["isError"], false,
+        "press_key stop_capture failed: {stopped}"
+    );
     assert_eq!(stopped["structuredContent"]["live"]["recording"], false);
     assert_eq!(
         stopped["structuredContent"]["state"][STREAM_DECK_PAD_WIDGET]["keys"][0]["tally"],
@@ -1794,14 +1884,20 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "capture_studio_widgets",
         json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 3}]}),
     );
-    assert_eq!(pb_run["isError"], false, "press_key playbook failed: {pb_run}");
+    assert_eq!(
+        pb_run["isError"], false,
+        "press_key playbook failed: {pb_run}"
+    );
     assert_eq!(
         pb_run["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]["actions_run"],
         1
     );
-    let muted = call1("studio_status", json!({}))["structuredContent"]["audio_tracks"][0]["muted"]
-        .clone();
-    assert_eq!(muted, true, "playbook must have mutated live studio track 1");
+    let muted =
+        call1("studio_status", json!({}))["structuredContent"]["audio_tracks"][0]["muted"].clone();
+    assert_eq!(
+        muted, true,
+        "playbook must have mutated live studio track 1"
+    );
 
     // 4. Restart --serve (Process 2) on same data dir and verify state restoration + SRT streaming.
     let udp = std::net::UdpSocket::bind("127.0.0.1:0")
@@ -1822,7 +1918,12 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         ],
     );
     let call2 = |name: &str, args: Value| {
-        rpc_call(port2, &key2, "tools/call", json!({"name": name, "arguments": args}))
+        rpc_call(
+            port2,
+            &key2,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        )
     };
     let after_restart = call2("capture_studio_widgets", json!({}));
     assert_eq!(after_restart["isError"], false, "{after_restart}");
@@ -1859,7 +1960,10 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
     );
-    assert_eq!(stream_start["isError"], false, "start_stream failed: {stream_start}");
+    assert_eq!(
+        stream_start["isError"], false,
+        "start_stream failed: {stream_start}"
+    );
     assert_eq!(stream_start["structuredContent"]["live"]["streaming"], true);
     let recv_out = receiver.wait_with_output().unwrap();
     let recv_err = receiver_stderr
@@ -1880,7 +1984,10 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "capture_studio_widgets",
         json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
     );
-    assert_eq!(stream_stop["isError"], false, "stop_stream failed: {stream_stop}");
+    assert_eq!(
+        stream_stop["isError"], false,
+        "stop_stream failed: {stream_stop}"
+    );
     assert_eq!(stream_stop["structuredContent"]["live"]["streaming"], false);
 
     drop(server2);
@@ -1899,18 +2006,41 @@ fn assert_widget_entrypoints(
         .args(["--capture-studio-widgets", "{}"])
         .output()
         .unwrap();
-    assert!(cli.status.success(), "CLI in {cwd:?}: {}", String::from_utf8_lossy(&cli.stderr));
+    assert!(
+        cli.status.success(),
+        "CLI in {cwd:?}: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
     let report: Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert!(report["state"][CAPTURE_STUDIO_WIDGET].is_object());
     assert!(report["state"][STREAM_DECK_PAD_WIDGET].is_object());
 
     let (server, port, key) = start_serve_process(binary, data, Some(cwd), &[]);
     let tools = rpc_call(port, &key, "tools/list", json!({}));
-    assert!(tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "dvd_remote"));
-    let keymap = rpc_call(port, &key, "tools/call", json!({
-        "name":"dvd_remote", "arguments":{"action":"keymap"}
-    }));
-    assert_eq!(keymap["structuredContent"]["keymap"]["select"], "enter", "{keymap}");
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "dvd_remote"));
+    let keymap = rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({
+            "name":"dvd_remote", "arguments":{"action":"keymap"}
+        }),
+    );
+    assert_eq!(
+        keymap["structuredContent"]["keymap"]["select"], "enter",
+        "{keymap}"
+    );
+    let settings = rpc_call(
+        port,
+        &key,
+        "settings.get",
+        json!({"key": "audio.attack_ms"}),
+    );
+    assert_eq!(settings["value"], 1.0, "{settings}");
     drop(server);
 
     let gui = std::process::Command::new(binary)
@@ -1921,7 +2051,11 @@ fn assert_widget_entrypoints(
         .arg("capture")
         .output()
         .unwrap();
-    assert!(gui.status.success(), "GUI in {cwd:?}: {}", String::from_utf8_lossy(&gui.stderr));
+    assert!(
+        gui.status.success(),
+        "GUI in {cwd:?}: {}",
+        String::from_utf8_lossy(&gui.stderr)
+    );
     assert!(std::fs::metadata(snapshot).unwrap().len() > 0);
 }
 
@@ -1951,7 +2085,12 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
     )
     .unwrap();
 
-    assert_widget_entrypoints(&reloc_bin, &data, &outside_cwd, &root.join("capture-ok.png"));
+    assert_widget_entrypoints(
+        &reloc_bin,
+        &data,
+        &outside_cwd,
+        &root.join("capture-ok.png"),
+    );
 
     let document = widgets_dir.join("widget.disc-library.capture-studio.dzv3");
     std::fs::write(&document, "{corrupt-widget-json").unwrap();
@@ -1959,8 +2098,14 @@ fn relocated_binary_uses_built_in_controls_when_the_local_widget_audit_fails() {
         &std::fs::read_to_string(document).unwrap(),
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
-    ).is_err());
-    assert_widget_entrypoints(&reloc_bin, &data, &outside_cwd, &root.join("capture-fallback.png"));
+    )
+    .is_err());
+    assert_widget_entrypoints(
+        &reloc_bin,
+        &data,
+        &outside_cwd,
+        &root.join("capture-fallback.png"),
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2060,7 +2205,10 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
         .args(["--capture-studio-widgets", &mixed.to_string()])
         .output()
         .unwrap();
-    assert!(!mixed_out.status.success(), "mixed batch must fail non-zero");
+    assert!(
+        !mixed_out.status.success(),
+        "mixed batch must fail non-zero"
+    );
 
     // 4. Non-live press_key (key 6 -> select_next_source) works cleanly and persists,
     // while frame_rate remains 60 (untouched by the failed mixed batch).
@@ -2081,7 +2229,10 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
     );
     let press_json: Value = serde_json::from_slice(&press_out.stdout).unwrap();
     assert_eq!(press_json["state"][CAPTURE_STUDIO_WIDGET]["frame_rate"], 60);
-    assert_eq!(press_json["state"][CAPTURE_STUDIO_WIDGET]["source"], "Window");
+    assert_eq!(
+        press_json["state"][CAPTURE_STUDIO_WIDGET]["source"],
+        "Window"
+    );
     assert_eq!(press_json["live"]["recording"], false);
     assert_eq!(press_json["live"]["streaming"], false);
 

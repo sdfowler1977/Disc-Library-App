@@ -117,6 +117,9 @@ impl LiveLink {
     pub fn local_addr(&self) -> Result<SocketAddr, String> {
         self.socket.local_addr()
     }
+    pub fn drain(&mut self, timeout: Duration) -> Result<(), String> {
+        self.socket.drain_unacknowledged(timeout)
+    }
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
