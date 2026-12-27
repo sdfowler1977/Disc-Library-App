@@ -1112,7 +1112,9 @@ impl App {
                     | crate::settings_registry::Rule::AudioBitrate
                     | crate::settings_registry::Rule::LimiterAttackMs
                     | crate::settings_registry::Rule::LimiterReleaseMs
-                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
+                    | crate::settings_registry::Rule::LimiterLookaheadMs
+                    | crate::settings_registry::Rule::HoldTimeMs
+                    | crate::settings_registry::Rule::GainDb => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1138,7 +1140,11 @@ impl App {
                     | crate::settings_registry::Rule::OutputFolder
                     | crate::settings_registry::Rule::Accelerator
                     | crate::settings_registry::Rule::ComputeDevice
-                    | crate::settings_registry::Rule::LayoutScalePreference => {
+                    | crate::settings_registry::Rule::LayoutScalePreference
+                    | crate::settings_registry::Rule::WhipAudioTracks
+                    | crate::settings_registry::Rule::EqBandsJson
+                    | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::AudioTrackLanguages => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing

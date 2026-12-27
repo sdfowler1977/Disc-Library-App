@@ -170,6 +170,10 @@ pub trait App: Send + Sync + 'static {
     fn tools_for_command(&self, _method: &str, _args: &V) -> Vec<V> {
         self.tools()
     }
+    /// Add operation-specific detail to a rejected request without dispatch.
+    fn operation_error(&self, _name: &str, _request: &V, error: String) -> String {
+        error
+    }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
@@ -230,13 +234,60 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(app_tools);
+    for entry in &mut t {
+        if !entry["inputSchema"]["oneOf"].is_array() {
+            enrich_tool(entry);
+        }
+    }
+    t
+}
+
+pub(crate) const INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS: &[&str] = &["horizontal", "vertical"];
+pub(crate) const INTERCHANGE_FLAT_TIMECODE_FIELDS: &[&str] = &[
+    "timecode_rate",
+    "timecode_hours",
+    "timecode_minutes",
+    "timecode_seconds",
+    "timecode_frames",
+    "timecode_drop_frame",
+    "rate",
+    "drop_frame",
+];
+
+pub(crate) fn interchange_atoms_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    json!([
+        {
+            "description": "Use either pixel_aspect_ratio or flat spacing fields",
+            "not": {
+                "type": "object",
+                "required": ["pixel_aspect_ratio"],
+                "anyOf": any_of(INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS)
+            }
+        },
+        {
+            "description": "Use either timecode or flat timecode fields",
+            "not": {
+                "type": "object",
+                "required": ["timecode"],
+                "anyOf": any_of(INTERCHANGE_FLAT_TIMECODE_FIELDS)
+            }
+        }
+    ])
+}
+
+pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
     let form = FORM.get_or_init(|| serde_json::from_str(
         include_str!("../design/widgets/widget.disc-library.operations.dzv3")
     ).expect("Operations form"));
-    for entry in &mut t {
+    {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
         let fields = &form["controls"][&name];
         let props = &mut entry["inputSchema"]["properties"];
@@ -268,9 +319,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_mastering"
                 | "audio_route"
         ) {
-            continue;
+            return;
         }
-        if props.get("input").is_none() { continue; }
+        if props.get("input").is_none() { return; }
         for (key, options) in [("action","actions"), ("role","roles")] {
             if let Some(choices) = fields[options].as_array() {
                 props[key] = json!({"type":"string","enum":choices});
@@ -310,6 +361,21 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         match name.as_str() {
+            "dvd_remote" => {
+                props["button"]["description"] = json!(format!(
+                    "A saved alias, one of {}, or extended buttons {}",
+                    disc_library::dvd_remote::BUTTONS.join(", "),
+                    disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
+                ));
+                for key in ["default_audio_language", "default_subtitle_language"] {
+                    props[key]["minLength"] = json!(0);
+                }
+                props["subtitle"]["description"] = json!("Stream number, or zero for off");
+                props["contract_version"]["description"] = json!(format!(
+                    "Negotiated remote contract revision ({:?})",
+                    disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
+                ));
+            }
             "dvd_nav" => {
                 props["action"] = json!({"type":"string","enum":[
                     "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
@@ -469,8 +535,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
             _ => {}
         }
+        if name == "interchange_atoms" {
+            entry["inputSchema"]["allOf"] = interchange_atoms_constraints();
+        }
     }
-    t
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
     let dir = root.join("uploads").join(uid(id)?);
@@ -587,10 +655,16 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 Some(min) => v.as_i64().is_some_and(|n| n >= min) || v.as_u64().is_some(),
                 None => v.is_i64() || v.is_u64(),
             };
-            let max_ok = match d.get("maximum").and_then(V::as_u64) {
+            let max_ok = match d.get("maximum") {
                 Some(max) => {
-                    v.as_u64().is_some_and(|n| n <= max)
-                        || v.as_i64().is_some_and(|n| n >= 0 && (n as u64) <= max)
+                    if let Some(max) = max.as_u64() {
+                        v.as_u64().is_some_and(|n| n <= max)
+                            || v.as_i64().is_some_and(|n| n < 0 || (n as u64) <= max)
+                    } else if let Some(max) = max.as_i64() {
+                        v.as_i64().is_some_and(|n| n <= max)
+                    } else {
+                        true
+                    }
                 }
                 None => true,
             };
@@ -746,6 +820,60 @@ pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "operation_contract/validation.rs"]
+pub(crate) mod validation;
+
+/// The splitter and audiobook reader accept path-valued input. JSON envelopes
+/// must stand alone, and the decoded value is never unwrapped recursively.
+pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
+    let mut request = operation_payload(name, args)?;
+    let folded: &[&str] = match name {
+        "vhs_restore" => &["field_order", "deinterlace"],
+        "vhs_calibration" => &["levels"],
+        "library_catalog" | "whep_studio" => &["action"],
+        _ => &[],
+    };
+    for &key in folded {
+        if let Some(text) = request[key].as_str() {
+            request[key] = V::String(text.trim().to_ascii_lowercase());
+        }
+    }
+    if name == "hotkey_macros" {
+        if let Some(encoded) = request["bindings"].as_str() {
+            check_no_duplicate_keys(encoded.as_bytes())?;
+            let bindings: V = serde_json::from_str(encoded)
+                .map_err(|e| format!("Invalid hotkey_macros.bindings: {e}"))?;
+            if !(bindings.is_object() || bindings.is_array()) {
+                return Err("Expected an object or array in hotkey_macros.bindings".into());
+            }
+            request["bindings"] = bindings;
+        }
+    }
+    Ok(request)
+}
+
+fn operation_payload(name: &str, args: &V) -> R<V> {
+    let object = args.as_object().ok_or("Expected an argument object")?;
+    let Some(input) = object.get("input") else { return Ok(args.clone()) };
+    if matches!(name, "audio_track_splitter" | "audiobook_hub")
+        && input.as_str().is_some_and(|s| !s.trim_start().starts_with('{'))
+    {
+        return Ok(args.clone());
+    }
+    if object.len() != 1 {
+        return Err("Use either input or direct operation arguments".into());
+    }
+    match input {
+        V::Object(_) => Ok(input.clone()),
+        V::String(text) => {
+            check_no_duplicate_keys(text.as_bytes())?;
+            serde_json::from_str::<serde_json::Map<String,V>>(text)
+                .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
+        }
+        _ => Err("Operation input must be a JSON object or JSON text".into()),
+    }
+}
+
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     command_checked(a, k, x).map_err(|(_, message)| message)
 }
@@ -768,60 +896,25 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     let is_operation = disc_library::settings_registry::OPERATIONS
         .iter()
         .any(|(name, _, _)| *name == k);
-    let wrapped_strict_op = is_operation && args.contains_key("input");
-    if !wrapped_strict_op {
-        for r in schema["required"].as_array().unwrap() {
-            if x[r.as_str().unwrap()].is_null() {
-                return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
-            }
+    if is_operation {
+        let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+        let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        let contract = if direct.is_object() { direct } else { schema };
+        validation::validate(contract, &request, k)
+            .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+        return a.dispatch(k, &request).map_err(|e| (-32603, e));
+    }
+    for r in schema["required"].as_array().unwrap() {
+        if x[r.as_str().unwrap()].is_null() {
+            return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
         }
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
-        // File operations accept either their native argument object or a
-        // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            // The audio track splitter carries its own `input` field - the
-            // audio file it reads - so the envelope rule would refuse the
-            // direct form this operation is named by. Every other operation
-            // has no `input` field of its own, so `input` there is always
-            // the envelope and must stand alone.
-            if key == "input"
-                && k != "audio_track_splitter"
-                && (args.len() != 1 || !(v.is_string() || v.is_object()))
-            {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
             continue;
         }
-        let strict_vhs_op = matches!(
-            k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake"
-        );
-        if k == "audio_track_splitter" && key == "input" {
-            let is_envelope = v.is_object()
-                || v.as_str()
-                    .is_some_and(|s| s.trim_start().starts_with('{'));
-            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-        } else if is_operation && key == "input" {
-            if args.len() != 1 || !(v.is_string() || v.is_object()) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-            continue;
-        }
-        if strict_vhs_op && key != "input" {
-            if d.is_null() {
-                return Err((-32602, format!("Unknown {k} field {key:?}")));
-            }
-            if v.is_null() {
-                return Err((-32602, format!("{key} must not be null")));
-            }
-            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                return Err((-32602, format!("{key} must not be empty")));
-            }
-        } else if d.is_null() {
+        if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
         let ok = matches_schema_type(d, v);
@@ -2152,8 +2245,23 @@ fn interop_run(
 }
 
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
-    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
-    s.write_all(b).s()
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",
+        b.len()
+    );
+    let mut frame = Vec::with_capacity(header.len() + b.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(b);
+    s.write_all(&frame).s()?;
+    let _ = s.flush();
+    // RFC 7230 §6.6 graceful teardown: send FIN first and wait briefly for the
+    // peer to drain and close before closesocket(), avoiding Windows loopback
+    // WSAECONNRESET (10054) races under concurrent RPC traffic.
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 64];
+    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
+    Ok(())
 }
 type Subs = Mutex<std::collections::HashSet<String>>;
 /// Whether an endpoint is served right now.

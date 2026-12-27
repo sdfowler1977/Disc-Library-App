@@ -785,6 +785,8 @@ impl Recording {
                     }
                     let (decode_ticks, times) =
                         track_clock(t, orig_media_start, orig_delay_movie, movie_clock)?;
+                    let track_end_ms =
+                        track_duration_ms(t, orig_media_start, orig_delay_movie, movie_clock)?;
                     let mut kept = Vec::new();
                     let mut cuts_before_first: Vec<Cut> = Vec::new();
                     let mut start = 0usize;
@@ -835,12 +837,12 @@ impl Recording {
                         } else {
                             cut.end_ms
                         };
-                        let mut b = if cut.end_ms == self.duration {
+                        let mut b = if cut.end_ms >= track_end_ms {
                             times.len()
                         } else {
                             sample_index_at(t, &times, target_ms, a)
                         };
-                        if cut.end_ms != self.duration
+                        if cut.end_ms < track_end_ms
                             && t.is_audio()
                             && b > a
                             && b < times.len()

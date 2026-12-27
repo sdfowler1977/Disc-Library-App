@@ -1425,3 +1425,181 @@ fn ad_break_beyond_3600000_ms_is_accepted_and_detected_e2e() {
         "explicit max_ad_ms beyond 3,600,000 ms must be accepted and honored: {explicit}"
     );
 }
+
+#[test]
+fn mp4_final_cut_ending_at_video_duration_preserves_longer_audio_tail() {
+    let job = Job::new("mp4-audio-tail");
+    let source = job.0.join("long_tail.mp4");
+    let (w, h) = (80, 48);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(w, h, 4, 500);
+    let mut writer = Mp4Writer::create(
+        &source,
+        w as u32,
+        h as u32,
+        4,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_video_config(enc.avcc_record());
+
+    // Video: 88 frames @ 4 fps = 22,000 ms.
+    // Audio: 1172 AAC packets @ 48 kHz (1024 samples/packet) = ~25,003 ms
+    // (~3,003 ms audio tail extending beyond the 22,000 ms video duration).
+    let audio = disc_library::media_pipeline::aac::AacEncoder::new(48000, 1, 96);
+    let total_packets = 1172usize;
+    let pcm: Vec<i16> = (0..total_packets * 1024)
+        .map(|i| {
+            let ms = i * 1000 / 48000;
+            if ms < 16000 {
+                if i % 64 < 32 { 2500 } else { -2500 }
+            } else if ms < 22000 {
+                0
+            } else if i % 16 < 8 {
+                12000
+            } else {
+                -12000
+            }
+        })
+        .collect();
+    let packets = audio.encode_pcm(&pcm, 0);
+    assert_eq!(packets.len(), total_packets);
+    let aid = writer.add_audio(mp4::AudioTrackSpec::aac(
+        "Main",
+        *b"eng",
+        48000,
+        1,
+        audio.audio_specific_config(),
+    ));
+    for packet in &packets {
+        writer
+            .write_audio_sample_with_duration(aid, &packet.data, packet.samples_per_channel)
+            .unwrap();
+    }
+    let uv = vec![128; w * h / 4];
+    for i in 0..88 {
+        let y = vec![if i < 64 { 115 } else { 40 }; w * h];
+        let (sample, _) = enc.encode_yuv420p(&cpu, &y, &uv, &uv, i as u64 * 250000, i % 2 == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    // Cut the final 6 seconds of video: half-open [16000, 22000).
+    // Audio beyond 22000 ms is outside [16000, 22000) and must be preserved.
+    let out = job.0.join("long_tail.clean.mp4");
+    let resp = job.operation(
+        "export",
+        json!({"source": source, "output": out, "cuts": [{"start_ms": 16000, "end_ms": 22000}]}),
+    );
+    assert_eq!(resp["source_ms"], 22000, "{resp}");
+    assert_eq!(resp["duration_ms"], 16000, "{resp}");
+
+    let src_tracks = mp4::read_tracks(&source).unwrap();
+    let dst_tracks = mp4::read_tracks(&out).unwrap();
+    assert_eq!(dst_tracks.len(), 2);
+
+    let (src_v, dst_v) = (&src_tracks[0], &dst_tracks[0]);
+    let (src_a, dst_a) = (&src_tracks[1], &dst_tracks[1]);
+
+    // Video trimmed to 64 frames (16,000 ms), decodable and byte-exact.
+    assert_eq!(dst_v.sizes.len(), 64);
+    let v_dur_ms = dst_v.duration_ticks * 1000 / u64::from(dst_v.timescale);
+    assert_eq!(v_dur_ms, 16000);
+    let mut src_file = File::open(&source).unwrap();
+    let mut dst_file = File::open(&out).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&dst_v.avcc_record).unwrap();
+    for i in 0..64 {
+        let frame = mp4::read_sample(&mut dst_file, dst_v, i).unwrap();
+        assert_eq!(frame, mp4::read_sample(&mut src_file, src_v, i).unwrap());
+        let decoded = decoder.decode_avcc_sample(&frame).unwrap();
+        assert_eq!((decoded.width, decoded.height), (w, h));
+    }
+
+    // Audio preserves 0..16000 ms (750 packets) plus the ~3003 ms tail past 22000 ms (~140 packets).
+    let src_a_ms = src_a.duration_ticks * 1000 / u64::from(src_a.timescale);
+    let dst_a_ms = dst_a.duration_ticks * 1000 / u64::from(dst_a.timescale);
+    assert!(
+        dst_a_ms.abs_diff(src_a_ms - 6000) <= 32,
+        "final cut ending at video duration must preserve ~3s audio tail: src_a={src_a_ms}ms dst_a={dst_a_ms}ms"
+    );
+    let pre_count = (16000usize * 48).div_ceil(1024); // 750 exact packets at 16,000 ms
+    let tail_count = dst_a.sizes.len() - pre_count;
+    assert!(
+        tail_count >= 138,
+        "expected ~140 tail AAC packets beyond 22000ms, got {tail_count} (total={})",
+        dst_a.sizes.len()
+    );
+    for i in 0..pre_count {
+        assert_eq!(
+            mp4::read_sample(&mut dst_file, dst_a, i).unwrap(),
+            mp4::read_sample(&mut src_file, src_a, i).unwrap(),
+            "pre-cut audio sample {i} mismatch"
+        );
+    }
+    let tail_src_start = src_a.sizes.len() - tail_count;
+    for j in 0..tail_count {
+        assert_eq!(
+            mp4::read_sample(&mut dst_file, dst_a, pre_count + j).unwrap(),
+            mp4::read_sample(&mut src_file, src_a, tail_src_start + j).unwrap(),
+            "post-video audio tail sample {j} mismatch"
+        );
+    }
+
+    // Also verify audio extending past video duration via elst lead delay survives a final cut.
+    let lead_src = job.0.join("lead_tail.mp4");
+    let mut enc2 = RealH264Encoder::new(w, h, 4, 500);
+    let mut writer2 = Mp4Writer::create(
+        &lead_src,
+        w as u32,
+        h as u32,
+        4,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer2.set_video_config(enc2.avcc_record());
+    let aid2 = writer2.add_audio(mp4::AudioTrackSpec::aac(
+        "Lead",
+        *b"eng",
+        48000,
+        1,
+        audio.audio_specific_config(),
+    ));
+    writer2.set_audio_lead_ms(aid2, 500);
+    for packet in &packets[..1032] {
+        writer2
+            .write_audio_sample_with_duration(aid2, &packet.data, packet.samples_per_channel)
+            .unwrap();
+    }
+    for i in 0..88 {
+        let y = vec![115; w * h];
+        let (sample, _) = enc2.encode_yuv420p(&cpu, &y, &uv, &uv, i as u64 * 250000, i % 2 == 0);
+        writer2
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer2.finish().unwrap();
+
+    let lead_out = job.0.join("lead_tail.clean.mp4");
+    job.operation(
+        "export",
+        json!({"source": lead_src, "output": lead_out, "cuts": [{"start_ms": 16000, "end_ms": 22000}]}),
+    );
+    let lead_tracks = mp4::read_tracks(&lead_out).unwrap();
+    let (mclock, edits) = mp4::read_track_edits(&lead_out).unwrap();
+    let (a_start, a_delay_ticks) = edits[1];
+    let a_delay_ms = a_delay_ticks * 1000 / mclock;
+    let lead_v_ms = lead_tracks[0].duration_ticks * 1000 / u64::from(lead_tracks[0].timescale);
+    let lead_a_play_ms =
+        (lead_tracks[1].duration_ticks - a_start) * 1000 / u64::from(lead_tracks[1].timescale)
+            + a_delay_ms;
+    // Original audio ran 500..22516 ms; removing [16000, 22000) keeps 500..16516 ms (516 ms tail).
+    assert_eq!(lead_v_ms, 16000);
+    assert!(
+        lead_a_play_ms.abs_diff(16516) <= 32,
+        "elst-delayed audio tail beyond video duration must survive final cut: v={lead_v_ms}ms a={lead_a_play_ms}ms"
+    );
+}
