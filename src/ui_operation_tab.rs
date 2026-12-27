@@ -6188,7 +6188,76 @@ impl OperationPanel {
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
+fn ab_compare_effective_bool_default(
+    settings: &crate::settings_registry::SettingsRegistry,
+    field: &str,
+    builtin: bool,
+) -> bool {
+    let mut effective = builtin;
+    if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(raw) = defaults.as_text() {
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                    if let Some(flag) = parsed[field].as_bool() {
+                        effective = flag;
+                    }
+                }
+            }
+        }
+    }
+    let dotted = format!("ab_compare.{field}");
+    if let Ok((saved, origin)) = settings.get_with_origin(&dotted) {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(flag) = saved.to_json().as_bool() {
+                effective = flag;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment(&dotted) {
+        if let Ok(crate::settings_registry::SettingValue::Bool(parsed)) =
+            crate::settings_registry::parse_text_value(
+                crate::settings_registry::ValueType::Bool,
+                &raw,
+            )
+        {
+            effective = parsed;
+        }
+    }
+    effective
+}
+
 impl App {
+    fn sync_ab_compare_bool_defaults(&mut self) {
+        if self.operation.kind != "ab_compare" {
+            return;
+        }
+        let effective_metrics =
+            ab_compare_effective_bool_default(&self.studio_settings, "metrics", false);
+        let effective_cfr = ab_compare_effective_bool_default(&self.studio_settings, "cfr", true);
+        self.operation
+            .bool_defaults
+            .insert("metrics".into(), effective_metrics);
+        self.operation
+            .bool_defaults
+            .insert("cfr".into(), effective_cfr);
+    }
+
+    fn refresh_ab_compare_bool_defaults(&mut self) {
+        if self.operation.kind != "ab_compare" {
+            return;
+        }
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            let effective_metrics = ab_compare_effective_bool_default(&settings, "metrics", false);
+            let effective_cfr = ab_compare_effective_bool_default(&settings, "cfr", true);
+            self.operation
+                .bool_defaults
+                .insert("metrics".into(), effective_metrics);
+            self.operation
+                .bool_defaults
+                .insert("cfr".into(), effective_cfr);
+        }
+    }
+
     fn ab_preview_refresh(&mut self) -> R<()> {
         self.operation.ab_pair = None;
         let index = self.operation.ab_view.as_ref().map_or(0, |view| view.transport.position.frame as usize);
@@ -6352,6 +6421,7 @@ impl App {
         }
         if key == "operations_page" {
             self.page = Page::Operations;
+            self.refresh_ab_compare_bool_defaults();
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
@@ -6828,7 +6898,6 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let mut effective_alignment = "frame".to_owned();
                 let mut effective_reference = "first".to_owned();
-                let mut effective_metrics = false;
                 if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
                     if origin != crate::settings_registry::Origin::BuiltInDefault {
                         if let Some(raw) = defaults.as_text() {
@@ -6844,9 +6913,6 @@ impl App {
                                     .filter(|v| matches!(*v, "first" | "second"))
                                 {
                                     effective_reference = r.to_owned();
-                                }
-                                if let Some(m) = parsed["metrics"].as_bool() {
-                                    effective_metrics = m;
                                 }
                             }
                         }
@@ -6872,13 +6938,6 @@ impl App {
                         }
                     }
                 }
-                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.metrics") {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault {
-                        if let Some(m) = saved.to_json().as_bool() {
-                            effective_metrics = m;
-                        }
-                    }
-                }
                 if let Ok(Some((_, raw))) =
                     crate::overrides::studio_environment("ab_compare.alignment")
                 {
@@ -6895,13 +6954,9 @@ impl App {
                         effective_reference = trimmed.to_owned();
                     }
                 }
-                if let Ok(Some((_, raw))) =
-                    crate::overrides::studio_environment("ab_compare.metrics")
-                {
-                    if let Ok(parsed) = raw.trim().parse::<bool>() {
-                        effective_metrics = parsed;
-                    }
-                }
+                let effective_metrics =
+                    ab_compare_effective_bool_default(&settings, "metrics", false);
+                let effective_cfr = ab_compare_effective_bool_default(&settings, "cfr", true);
                 self.operation
                     .fields
                     .insert("alignment".into(), effective_alignment);
@@ -6911,7 +6966,9 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("metrics".into(), effective_metrics);
-                self.operation.bool_defaults.insert("cfr".into(), true);
+                self.operation
+                    .bool_defaults
+                    .insert("cfr".into(), effective_cfr);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "dvd_remote" {
@@ -7080,6 +7137,9 @@ impl App {
                 self.operation.last_response = None;
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
+            }
+            if self.operation.kind == "ab_compare" {
+                self.refresh_ab_compare_bool_defaults();
             }
             let next = if self.operation.effective_bool(field) {
                 "false"
@@ -8130,6 +8190,7 @@ impl App {
                 }
             });
         }
+        self.refresh_ab_compare_bool_defaults();
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
@@ -13399,6 +13460,212 @@ mod operation_tests {
         assert!(
             !data.path.join("gui_override.metrics.json").exists(),
             "sidecar must not be written when GUI explicitly turned metrics off"
+        );
+    }
+
+    #[test]
+    fn ab_compare_gui_cfr_toggle_reflects_saved_and_live_defaults() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _env_guard = EnvGuard("DISC_LIBRARY_AB_COMPARE_CFR");
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_CFR");
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-cfr-toggle");
+
+        // Build two real VFR MP4 clips so GUI execution validates actual video export CFR/VFR behavior.
+        let write_vfr_mp4 = |path: &std::path::Path, shade: u8| {
+            let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                crate::container_recording::RecordingContainer::Mp4,
+                32,
+                32,
+                (25, 1),
+                1200,
+                None,
+            );
+            opts.cfr = false;
+            let mut writer =
+                crate::container_recording::ContainerMediaSink::create(path, opts).unwrap();
+            let mut frame = vec![0u8; 32 * 32 * 4];
+            for px in frame.chunks_exact_mut(4) {
+                px[0] = shade;
+                px[1] = shade.saturating_add(24);
+                px[2] = shade.saturating_add(48);
+                px[3] = 255;
+            }
+            writer.push_bgra_vfr(&frame, 0, 20_000).unwrap();
+            writer.push_bgra_vfr(&frame, 20_000, 100_000).unwrap();
+            writer.finish().unwrap();
+        };
+        let first = data.path.join("first_vfr.mp4");
+        let second = data.path.join("second_vfr.mp4");
+        let out_inherited = data.path.join("inherited_vfr.mp4");
+        let out_overridden = data.path.join("overridden_cfr.mp4");
+        write_vfr_mp4(&first, 64);
+        write_vfr_mp4(&second, 112);
+
+        let sample_cfr_button_bg = |app: &mut App, canvas: &mut Canvas| -> u32 {
+            app.draw(canvas);
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "op:toggle:cfr")
+                .expect("ab_compare page 1 must render op:toggle:cfr button");
+            let x = (hit.x + 6).clamp(0, canvas.w - 1) as usize;
+            let y = (hit.y + 6).clamp(0, canvas.h - 1) as usize;
+            canvas.flush();
+            let stride = canvas.w as usize;
+            canvas.data()[y * stride + x] & 0x00ff_ffff
+        };
+
+        // 1. Saved ab_compare.cfr=false before selecting ab_compare must initialize the toggle to false.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("save ab_compare.cfr=false");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.action("op:fields:1").unwrap();
+
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "GUI must initialize cfr from saved ab_compare.cfr=false"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "cfr toggle must render inactive when saved ab_compare.cfr=false"
+        );
+
+        // Executing without toggling cfr inherits saved ab_compare.cfr=false on real VFR video export.
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_inherited.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let resp_vfr = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare VFR run should succeed: {}", app.operation.result));
+        assert_eq!(
+            resp_vfr["encode"]["cfr"],
+            serde_json::json!(false),
+            "untouched GUI cfr must inherit saved ab_compare.cfr=false: {resp_vfr}"
+        );
+
+        // 2. Live default changes while ab_compare stays open (via Settings tab actions & external CLI writes).
+        app.action("cfg:toggle:ab_compare.cfr").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "cfg:toggle:ab_compare.cfr must update open ab_compare cfr default live to true"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "cfr toggle must render active after live change to true"
+        );
+
+        // External write (CLI/MCP) while ab_compare stays open updates on draw.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("external update ab_compare.cfr=false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "external ab_compare.cfr=false write must reflect in rendered button live"
+        );
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "external ab_compare.cfr=false write must update effective_bool live"
+        );
+
+        // 3. Precedence: composite ab_compare < child ab_compare.cfr < DISC_LIBRARY_AB_COMPARE_CFR env.
+        app.action(r#"cfg:set:ab_compare:{"cfr":false}"#).unwrap();
+        app.action("cfg:clear:ab_compare.cfr").unwrap();
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "clearing child ab_compare.cfr falls back to saved composite cfr=false"
+        );
+        app.action("cfg:set:ab_compare.cfr:true").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "child ab_compare.cfr=true overrides composite cfr=false"
+        );
+        std::env::set_var("DISC_LIBRARY_AB_COMPARE_CFR", "false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "DISC_LIBRARY_AB_COMPARE_CFR=false must override saved settings in rendered toggle"
+        );
+        assert!(!app.operation.effective_bool("cfr"));
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_CFR");
+
+        // Clearing both reverts to built-in default true.
+        app.action("cfg:clear:ab_compare.cfr").unwrap();
+        app.action("cfg:clear:ab_compare").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "clearing composite and child ab_compare.cfr reverts live to built-in default true"
+        );
+
+        // 4. Single toggle click flips live false default to explicit true, survives later default changes,
+        //    and exports real CFR video.
+        app.action("cfg:set:ab_compare.cfr:false").unwrap();
+        assert!(!app.operation.effective_bool("cfr"));
+        app.action("op:toggle:cfr").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "single toggle click on live cfr=false default must turn cfr explicitly true"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "explicitly toggled cfr=true must render active"
+        );
+        // Subsequent live default change must not clobber the explicit GUI toggle.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("rewrite ab_compare.cfr=false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "live default change must not overwrite explicit GUI cfr toggle"
+        );
+
+        app.operation.output = out_overridden.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_cfr = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare CFR override run should succeed: {}", app.operation.result));
+        assert_eq!(
+            resp_cfr["encode"]["cfr"],
+            serde_json::json!(true),
+            "explicit GUI cfr=true must override saved ab_compare.cfr=false: {resp_cfr}"
         );
     }
 
