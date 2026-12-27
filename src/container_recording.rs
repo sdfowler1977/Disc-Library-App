@@ -31,6 +31,7 @@ use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, 
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
     ac3,
+    av1::RealAv1Encoder,
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
     ffv1::Ffv1Encoder,
@@ -38,11 +39,13 @@ use crate::media_pipeline::{
         EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig, RateControlMode,
         RealH264Encoder, TextureCleanup, TwoPassTelemetry,
     },
+    hevc::RealHevcEncoder,
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     prores::{ProResColorInfo, ProResEncoder, ProResProfile},
     types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
     vorbis::VorbisStreamEncoder,
     vp8::Vp8Encoder,
+    vp9::RealVp9Encoder,
 };
 
 type R<T> = Result<T, String>;
@@ -174,6 +177,8 @@ pub enum RecordingVideoCodec {
     Hevc,
     /// Pure-Rust lossless AOMedia AV1 intraframe (`av01` / `av1C`).
     Av1,
+    /// Pure-Rust VP9 keyframe codec (`vp09`), the WebM/Matroska software encoder.
+    Vp9,
     /// SMPTE RDD 36 ProRes 422 Proxy (`apco`) in QuickTime `.mov`.
     ProResProxy,
     /// SMPTE RDD 36 ProRes 422 LT (`apcs`) in QuickTime `.mov`.
@@ -200,6 +205,7 @@ impl RecordingVideoCodec {
             "avc_intra" | "avc-intra" | "avcintra" | "avci" => Ok(Self::AvcIntra),
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
             "av1" | "av01" => Ok(Self::Av1),
+            "vp9" | "vp09" => Ok(Self::Vp9),
             "prores_proxy" | "prores-proxy" | "apco" => Ok(Self::ProResProxy),
             "prores_lt" | "prores-lt" | "apcs" => Ok(Self::ProResLt),
             "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Ok(Self::ProRes422),
@@ -209,7 +215,7 @@ impl RecordingVideoCodec {
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp9, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, or mjpeg)"
             )),
         }
     }
@@ -222,6 +228,7 @@ impl RecordingVideoCodec {
                 | Self::AvcIntra
                 | Self::Hevc
                 | Self::Av1
+                | Self::Vp9
                 | Self::ProResProxy
                 | Self::ProResLt
                 | Self::ProRes422
@@ -3376,11 +3383,14 @@ fn flac_crc16(data: &[u8]) -> u16 {
 enum VideoCoder {
     H264(RealH264Encoder),
     Hevc(HevcIntraEncoder),
+    HevcReal(RealHevcEncoder),
     Av1(Av1IntraEncoder),
+    Av1Real(RealAv1Encoder),
     ProRes(ProResEncoder),
     Ffv1(Ffv1Encoder),
     Mjpeg(MjpegIntraEncoder),
     Vp8(Vp8Encoder),
+    Vp9(RealVp9Encoder),
 }
 
 enum AudioCoder {
@@ -3592,6 +3602,34 @@ impl ContainerMediaSink {
         }
         reject_symlink_ancestors(path)?;
 
+        // The compute topology is discovered before the video coder is built so
+        // the software HEVC/AV1/VP9 encoders can spread their analysis passes
+        // across the worker pool from the moment they are constructed.
+        let shared_mem = crate::memory_budget::shared_system_policy();
+        let mem_policy = match shared_mem.mode {
+            crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+            crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+            crate::memory_budget::ResourceMode::Standard => {
+                if options.memory_budget_mb >= 4096 {
+                    MemoryPolicy::Performance
+                } else {
+                    MemoryPolicy::Standard
+                }
+            }
+        };
+        let accelerators_enabled = crate::overrides::accelerators_enabled();
+        let ceiling_override = if mem_policy == MemoryPolicy::Yolo {
+            None
+        } else {
+            Some(shared_mem.system_ceiling())
+        };
+        let topology = ComputeTopology::discover_with_memory(
+            shared_mem.capacity.system_total,
+            ceiling_override,
+            mem_policy,
+            accelerators_enabled,
+        );
+
         let rounded_fps = ((u64::from(options.fps.0) + u64::from(options.fps.1) / 2)
             / u64::from(options.fps.1.max(1)))
         .max(1) as u32;
@@ -3599,7 +3637,23 @@ impl ContainerMediaSink {
         let mut pass2_h264_config: Option<H264EncoderConfig> = None;
         let video_coder = if options.container == RecordingContainer::WebM {
             match options.video_codec {
-                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
+                RecordingVideoCodec::Av1 if options.rate_control.eq_ignore_ascii_case("lossless") => {
+                    VideoCoder::Av1(Av1IntraEncoder::new(&options)?)
+                }
+                RecordingVideoCodec::Av1 => VideoCoder::Av1Real(RealAv1Encoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.qp_crf,
+                    &topology,
+                )),
+                RecordingVideoCodec::Vp9 => VideoCoder::Vp9(RealVp9Encoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.qp_crf,
+                    &topology,
+                )),
                 _ => VideoCoder::Vp8(Vp8Encoder::new(
                     options.width,
                     options.height,
@@ -3719,9 +3773,42 @@ impl ContainerMediaSink {
                     VideoCoder::H264(RealH264Encoder::with_config(hcfg))
                 }
                 RecordingVideoCodec::Hevc => {
-                    VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
+                    if options.rate_control.eq_ignore_ascii_case("lossless") {
+                        VideoCoder::Hevc(HevcIntraEncoder::new(
+                            options.width,
+                            options.height,
+                            options.fps,
+                        ))
+                    } else {
+                        VideoCoder::HevcReal(RealHevcEncoder::new(
+                            options.width,
+                            options.height,
+                            options.fps,
+                            options.qp_crf,
+                            &topology,
+                        ))
+                    }
                 }
-                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
+                RecordingVideoCodec::Av1 => {
+                    if options.rate_control.eq_ignore_ascii_case("lossless") {
+                        VideoCoder::Av1(Av1IntraEncoder::new(&options)?)
+                    } else {
+                        VideoCoder::Av1Real(RealAv1Encoder::new(
+                            options.width,
+                            options.height,
+                            options.fps,
+                            options.qp_crf,
+                            &topology,
+                        ))
+                    }
+                }
+                RecordingVideoCodec::Vp9 => VideoCoder::Vp9(RealVp9Encoder::new(
+                    options.width,
+                    options.height,
+                    options.fps,
+                    options.qp_crf,
+                    &topology,
+                )),
                 RecordingVideoCodec::ProResProxy
                 | RecordingVideoCodec::ProResLt
                 | RecordingVideoCodec::ProRes422
@@ -3990,31 +4077,6 @@ impl ContainerMediaSink {
             audio_channels,
         )?;
 
-        let shared_mem = crate::memory_budget::shared_system_policy();
-        let mem_policy = match shared_mem.mode {
-            crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-            crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-            crate::memory_budget::ResourceMode::Standard => {
-                if options.memory_budget_mb >= 4096 {
-                    MemoryPolicy::Performance
-                } else {
-                    MemoryPolicy::Standard
-                }
-            }
-        };
-        let accelerators_enabled = crate::overrides::accelerators_enabled();
-        let ceiling_override = if mem_policy == MemoryPolicy::Yolo {
-            None
-        } else {
-            Some(shared_mem.system_ceiling())
-        };
-        let topology = ComputeTopology::discover_with_memory(
-            shared_mem.capacity.system_total,
-            ceiling_override,
-            mem_policy,
-            accelerators_enabled,
-        );
-
         Ok(Self {
             base_path: path.to_path_buf(),
             segment_index: 1,
@@ -4233,11 +4295,14 @@ impl ContainerMediaSink {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
+            VideoCoder::HevcReal(enc) => (*b"hvc1", enc.hvcc()),
             VideoCoder::Av1(enc) => (*b"av01", enc.av1c.clone()),
+            VideoCoder::Av1Real(enc) => (*b"av01", enc.av1c()),
             VideoCoder::ProRes(enc) => (enc.fourcc(), Vec::new()),
             VideoCoder::Ffv1(enc) => (*b"FFV1", enc.codec_private.clone()),
             VideoCoder::Mjpeg(_) => (*b"jpeg", Vec::new()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
+            VideoCoder::Vp9(_) => (*b"vp09", Vec::new()),
         };
 
         match options.container {
@@ -4518,6 +4583,9 @@ impl ContainerMediaSink {
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(y, u, v), true),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(y, u, v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(y, u, v), true),
+            VideoCoder::HevcReal(enc) => (enc.encode_keyframe(y, u, v), true),
+            VideoCoder::Av1Real(enc) => (enc.encode_keyframe(y, u, v), true),
+            VideoCoder::Vp9(enc) => (enc.encode_keyframe(y, u, v), true),
         };
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
@@ -4709,6 +4777,27 @@ impl ContainerMediaSink {
                     .ok_or("No encoded VP8 picture available to hold")?;
                 (sample, true)
             }
+            VideoCoder::HevcReal(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded HEVC picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Av1Real(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded AV1 picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Vp9(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded VP9 picture available to hold")?;
+                (sample, true)
+            }
         };
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
@@ -4798,6 +4887,9 @@ impl ContainerMediaSink {
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
+            VideoCoder::HevcReal(enc) => (enc.encode_keyframe(&y, &u, &v), true),
+            VideoCoder::Av1Real(enc) => (enc.encode_keyframe(&y, &u, &v), true),
+            VideoCoder::Vp9(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         self.vfr_durations.push(duration_90k);
         self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
@@ -7070,6 +7162,8 @@ impl MatroskaWriter {
         ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
         let (codec_id, mkv_private): (&[u8], Vec<u8>) = if v_fourcc == *b"vp08" {
             (b"V_VP8", v_config.to_vec())
+        } else if v_fourcc == *b"vp09" {
+            (b"V_VP9", v_config.to_vec())
         } else if v_fourcc == *b"av01" {
             (b"V_AV1", v_config.to_vec())
         } else if v_fourcc == *b"hvc1" {
@@ -7512,11 +7606,11 @@ impl MpegTsWriter {
     ) -> R<Self> {
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
-            VideoCoder::Hevc(_) => 0x24, // HEVC
-            VideoCoder::Av1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
+            VideoCoder::Hevc(_) | VideoCoder::HevcReal(_) => 0x24, // HEVC
+            VideoCoder::Av1(_) | VideoCoder::Av1Real(_) => 0x06, // Private data / AV1-in-MPEG-TS descriptor
             VideoCoder::ProRes(_) => return Err("MPEG-TS does not carry ProRes video; use MOV or MKV".into()),
             VideoCoder::Ffv1(_) => return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into()),
-            VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
+            VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) | VideoCoder::Vp9(_) => {
                 return Err("MPEG-TS carries H.264, HEVC, or AV1; use MOV, MP4, or MKV for mezzanine codecs".into());
             }
         };
@@ -7666,7 +7760,17 @@ impl MpegTsWriter {
                     }
                 }
             }
-            VideoCoder::Av1(_) => {
+            VideoCoder::HevcReal(enc) => {
+                // HEVC AUD (NAL type 35) + VPS/SPS/PPS on keyframes
+                annex_b.extend_from_slice(&[0, 0, 0, 1, 35 << 1, 1, 0x80]);
+                if keyframe {
+                    for ps in [enc.vps(), enc.sps(), enc.pps()] {
+                        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                        annex_b.extend_from_slice(ps);
+                    }
+                }
+            }
+            VideoCoder::Av1(_) | VideoCoder::Av1Real(_) => {
                 let pts_90k = (pts_us.saturating_mul(90)) / 1_000;
                 let pes = build_pes_packet(0xE0, pts_90k, length_prefixed_sample, true);
                 return self.packetize_pes(TS_PID_VIDEO, true, keyframe, Some(pts_90k), &pes);
@@ -7677,7 +7781,7 @@ impl MpegTsWriter {
             VideoCoder::Ffv1(_) => {
                 return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into());
             }
-            VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
+            VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) | VideoCoder::Vp9(_) => {
                 return Err("MPEG-TS does not carry this video codec".into());
             }
         }

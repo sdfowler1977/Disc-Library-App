@@ -5157,6 +5157,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "avc_intra",
                 "hevc",
                 "av1",
+                "vp9",
                 "prores",
                 "prores_proxy",
                 "prores_lt",
