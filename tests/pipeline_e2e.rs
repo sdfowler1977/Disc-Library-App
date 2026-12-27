@@ -3535,8 +3535,7 @@ mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
-#[path = "../src/replay_buffer.rs"]
-mod replay_buffer;
+use disc_library::replay_buffer;
 #[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
 mod streaming_backend;
@@ -3632,7 +3631,7 @@ mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{monitor_picker, streaming_outputs, transport_rist, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3755,6 +3754,36 @@ mod engine_cli {
         input
             .read_to_string(&mut text)
             .map_err(|_| "Unable to read the stream passphrase")?;
+        Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rist_passphrase() -> Result<Option<String>, String> {
+        use std::io::Read;
+        if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+            return Ok(Some(value));
+        }
+        let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+            Some((_, value)) => value,
+            None => runtime_settings()?
+                .get_text("rist.passphrase_file")
+                .map_err(|e| e.to_string())?,
+        };
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let mut input =
+            std::fs::File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+        let meta = input
+            .metadata()
+            .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+        if !meta.is_file() {
+            return Err("Expected a regular RIST passphrase file".into());
+        }
+        let mut text = String::new();
+        input
+            .read_to_string(&mut text)
+            .map_err(|_| "Unable to read the RIST passphrase")?;
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 

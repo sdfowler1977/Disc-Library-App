@@ -375,6 +375,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "recording_pause"
                 | "color_scopes"
                 | "streaming_outputs"
+                | "transport_rist"
                 | "stream_health"
                 | "jpeg2000"
                 | "live_chapter_markers"
