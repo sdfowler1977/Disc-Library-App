@@ -217,7 +217,7 @@ pub const VIDEO_HIGH: f64 = 940.0 / 1023.0;
 pub const MID_GREY: f64 = 0.5;
 
 /// Carries a sample of the internal plane into the normalised range.
-fn unit(sample: u16) -> f64 {
+pub fn unit(sample: u16) -> f64 {
     sample as f64 / PEAK as f64
 }
 
@@ -241,7 +241,7 @@ fn sample_of(value: f64) -> u16 {
 }
 
 /// The number of workers to use for a job of the given size.
-fn worker_count(asked: usize) -> usize {
+pub fn worker_count(asked: usize) -> usize {
     let available = crate::memory_budget::host_cpu_cores();
     if asked == 0 {
         available
@@ -327,7 +327,8 @@ impl Frame {
         Ok(frame)
     }
 
-    fn weights(&self) -> [f64; 3] {
+    /// The luma coefficients the picture's own matrix asks for.
+    pub fn weights(&self) -> [f64; 3] {
         match self
             .matrix
             .filter(|&code| code != 0 && code != 2)
@@ -2842,7 +2843,7 @@ fn refuse_unknown_keys(
 }
 
 /// The non-empty text a request carries for a field, when it carries one.
-fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+pub(crate) fn text_of(input: &Value, key: &str) -> R<Option<String>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not text")),
@@ -2860,12 +2861,12 @@ fn text_of(input: &Value, key: &str) -> R<Option<String>> {
 }
 
 /// The path a request carries for a field, when it carries one.
-fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+pub(crate) fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
     Ok(text_of(input, key)?.map(PathBuf::from))
 }
 
 /// The path a request must carry for a field.
-fn required_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_path(input: &Value, key: &str) -> R<PathBuf> {
     path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
@@ -2888,7 +2889,7 @@ fn refuse_parent_traversal(path: &Path, key: &str) -> R<()> {
 }
 
 /// The destination path a request carries for a write field, refusing `..`.
-fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+pub(crate) fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
     let Some(path) = path_of(input, key)? else {
         return Ok(None);
     };
@@ -2897,14 +2898,14 @@ fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
 }
 
 /// The destination path a request must carry for a write field, refusing `..`.
-fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
     write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
 /// Enforces one of `allowed` case-insensitive file extensions on a destination
 /// path before any file is created or written, returning the matched lowercase
 /// extension name from `allowed`.
-fn require_named_extensions<'a>(
+pub(crate) fn require_named_extensions<'a>(
     path: &Path,
     key: &str,
     allowed: &[&'a str],
@@ -2953,7 +2954,7 @@ fn require_named_extensions<'a>(
 
 /// Refuses to overwrite any existing regular file, directory, or symlink
 /// (including broken symlinks) by inspecting `symlink_metadata` directly.
-fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
+pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Err(format!(
             "The {key} at {} already exists; existing files and symlinks are never overwritten",
@@ -3025,7 +3026,7 @@ fn validate_scope_output_path(path: &Path) -> R<&'static str> {
 
 /// Refuses parent-directory traversal and enforces `.cube` (case-insensitive)
 /// on an exported Cube LUT destination path.
-fn validate_cube_output_path(path: &Path) -> R<()> {
+pub(crate) fn validate_cube_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "output")?;
     let _ = require_named_extensions(
         path,
@@ -3038,7 +3039,7 @@ fn validate_cube_output_path(path: &Path) -> R<()> {
 
 /// Refuses parent-directory traversal and enforces `.json` (case-insensitive)
 /// on a JSON report destination path (R5 anti-spoofing).
-fn validate_report_output_path(path: &Path) -> R<()> {
+pub(crate) fn validate_report_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "report")?;
     let _ = require_named_extensions(path, "report", &["json"], "JSON operation reports")?;
     Ok(())
@@ -3061,7 +3062,7 @@ fn report_output_path_of(input: &Value) -> R<Option<PathBuf>> {
 }
 
 /// The finite number a request carries for a field, when it carries one.
-fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+pub(crate) fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not a number")),
@@ -3082,7 +3083,7 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
 
 /// The non-negative whole count a request carries for a field, when it carries
 /// one. Rejects floats, negative numbers, booleans, strings, and null.
-fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
+pub(crate) fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
     match input.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("{key} carries null, which is not a whole count")),
@@ -3709,7 +3710,11 @@ pub(crate) fn decode_still_picture(
 
 /// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
 /// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
-fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<VideoSourceFrame> {
+pub(crate) fn read_source(
+    path: &Path,
+    selection: VideoSelection,
+    preserve: bool,
+) -> R<VideoSourceFrame> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|error| {
         format!(
@@ -3826,7 +3831,7 @@ fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<Vide
 
 /// Staging and publication share a filesystem. Only a complete, synced
 /// inode is ever bound to the requested name, without replacing a racer.
-struct Staged {
+pub(crate) struct Staged {
     temporary: PathBuf,
     destination: PathBuf,
 }
@@ -3838,7 +3843,11 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Self> {
+    pub(crate) fn new(
+        path: &Path,
+        key: &str,
+        write: impl FnOnce(&mut std::fs::File) -> R<()>,
+    ) -> R<Self> {
         refuse_existing_destination(path, key)?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
@@ -3860,7 +3869,7 @@ impl Staged {
         Ok(stage)
     }
 
-    fn publish(self) -> R<()> {
+    pub(crate) fn publish(self) -> R<()> {
         std::fs::hard_link(&self.temporary, &self.destination).map_err(|e| {
             format!(
                 "Cannot publish {} without overwriting: {e}",

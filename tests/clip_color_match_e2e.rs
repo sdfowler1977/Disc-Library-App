@@ -1,0 +1,932 @@
+//! End-to-end coverage of the clip colour match operation.
+//!
+//! Every leg here runs the shipped binary over real pictures written into an
+//! isolated temporary folder - no mocks, and no program outside the package
+//! is started. The measurements are checked against the numbers the
+//! fixtures' own samples produce, the matched pictures are read back off the
+//! disk the operation wrote them to, the exported table is read back and
+//! carried through the product's own colour operation again, and the served
+//! surface is driven over the product's own MCP endpoint.
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// The width of the fixture pictures.
+const WIDTH: usize = 4;
+
+/// The height of the fixture pictures.
+const HEIGHT: usize = 2;
+
+/// The luma coefficients the standard publishes for the range.
+const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
+/// The reference picture: warm and bright.
+///
+/// The eight pixels carry two warm greys and their darker neighbours, so the
+/// picture has a cast to correct and a spread of luma to hold.
+const REFERENCE: [(u8, u8, u8); 8] = [
+    (220, 205, 185),
+    (200, 185, 165),
+    (170, 155, 135),
+    (140, 125, 105),
+    (230, 215, 195),
+    (185, 170, 150),
+    (160, 145, 125),
+    (110, 95, 75),
+];
+
+/// The target picture: cool and dark.
+///
+/// The picture carries the same spread of luma as the reference at a lower
+/// level and with the cast the other way round, so a match has both an
+/// exposure and a white balance to correct.
+const TARGET: [(u8, u8, u8); 8] = [
+    (70, 85, 110),
+    (60, 75, 100),
+    (80, 95, 120),
+    (50, 65, 90),
+    (90, 105, 130),
+    (55, 70, 95),
+    (75, 90, 115),
+    (45, 60, 85),
+];
+
+/// Unique per-test temporary directory cleaned up automatically on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "disc-library-e2e-{name}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> ScratchDir {
+    ScratchDir::new(name)
+}
+
+fn process(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.env("DISC_LIBRARY_DATA", dir);
+    command
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Value {
+    let output = process(dir).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{args:?} gave no JSON receipt: {error}"))
+}
+
+/// Runs one operation request over the command line and answers with the
+/// refusal the product gave.
+fn refused(dir: &Path, request: Value) -> String {
+    let output = process(dir)
+        .args(["--clip-color-match", &request.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the product must refuse {request}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn operation(dir: &Path, request: Value) -> Value {
+    cli(dir, &["--clip-color-match", &request.to_string()])
+}
+
+/// Writes a picture in the plain sample format and answers with its path.
+fn write_picture(dir: &Path, name: &str, pixels: &[(u8, u8, u8)]) -> PathBuf {
+    let path = dir.join(name);
+    let mut bytes = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for (red, green, blue) in pixels {
+        bytes.push(*red);
+        bytes.push(*green);
+        bytes.push(*blue);
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Reads a picture the product wrote back off the disk.
+fn read_picture(path: &Path) -> (usize, usize, Vec<(u8, u8, u8)>) {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut at = 0usize;
+    let mut tokens = Vec::new();
+    while tokens.len() < 4 {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        tokens.push(String::from_utf8(bytes[start..at].to_vec()).unwrap());
+    }
+    assert_eq!(
+        tokens[0], "P6",
+        "the operation did not write a picture in the plain sample format"
+    );
+    let width: usize = tokens[1].parse().unwrap();
+    let height: usize = tokens[2].parse().unwrap();
+    assert_eq!(tokens[3], "255", "the operation wrote a picture at another peak");
+    at += 1;
+    let need = width * height;
+    assert_eq!(
+        bytes.len() - at,
+        need * 3,
+        "the picture carries the wrong number of samples"
+    );
+    let pixels = (0..need)
+        .map(|index| {
+            (
+                bytes[at + index * 3],
+                bytes[at + index * 3 + 1],
+                bytes[at + index * 3 + 2],
+            )
+        })
+        .collect();
+    (width, height, pixels)
+}
+
+/// The mean luma of a set of samples, worked out from the samples themselves
+/// and the coefficients the standard publishes.
+fn mean_luma(pixels: &[(u8, u8, u8)]) -> f64 {
+    let count = pixels.len().max(1) as f64;
+    let total: f64 = pixels
+        .iter()
+        .map(|(red, green, blue)| {
+            (LUMA_WEIGHTS[0] * *red as f64
+                + LUMA_WEIGHTS[1] * *green as f64
+                + LUMA_WEIGHTS[2] * *blue as f64)
+                / 255.0
+        })
+        .sum();
+    total / count
+}
+
+/// The white balance of a set of samples: the mean of each channel over the
+/// mean luma.
+fn white_balance(pixels: &[(u8, u8, u8)]) -> [f64; 3] {
+    let count = pixels.len().max(1) as f64;
+    let level = mean_luma(pixels).max(1e-9);
+    let mut means = [0.0f64; 3];
+    for (red, green, blue) in pixels {
+        means[0] += *red as f64 / 255.0;
+        means[1] += *green as f64 / 255.0;
+        means[2] += *blue as f64 / 255.0;
+    }
+    [
+        means[0] / count / level,
+        means[1] / count / level,
+        means[2] / count / level,
+    ]
+}
+
+/// The distance between two white balances, measured on the cast alone.
+fn cast_distance(one: [f64; 3], other: [f64; 3]) -> f64 {
+    let blue_over_red = |balance: [f64; 3]| balance[2] / balance[0].max(1e-9);
+    (blue_over_red(one) - blue_over_red(other)).abs()
+}
+
+#[test]
+fn the_operation_measures_the_reference_and_the_target() {
+    let dir = scratch("clip-color-match-measure");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let result = operation(
+        &dir,
+        json!({
+            "action": "analyze",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+        }),
+    );
+
+    assert_eq!(result["action"], json!("analyze"));
+    assert_eq!(result["operation"], json!("clip_color_match"));
+    assert_eq!(result["reference"]["path"], json!(reference.to_str().unwrap()));
+    assert_eq!(result["attributes"].as_array().unwrap().len(), 5);
+
+    // The exposure the operation reports is the mean luma of the samples.
+    let reported = result["reference"]["signature"]["exposure"].as_f64().unwrap();
+    let expected = mean_luma(&REFERENCE);
+    assert!(
+        (reported - expected).abs() < 1e-3,
+        "the reported exposure {reported} is not the mean luma {expected} of the fixture"
+    );
+
+    // The shot carries the measurement of the target before the match.
+    let shots = result["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 1);
+    let before = shots[0]["before"]["exposure"].as_f64().unwrap();
+    assert!(
+        (before - mean_luma(&TARGET)).abs() < 1e-3,
+        "the reported exposure {before} is not the mean luma {} of the target",
+        mean_luma(&TARGET)
+    );
+    assert!(
+        before < reported,
+        "the target {before} must sit below the reference {reported}"
+    );
+
+    // The white balance the operation reports is the cast of the samples.
+    let balance = result["reference"]["signature"]["white_balance"].clone();
+    let expected_balance = white_balance(&REFERENCE);
+    for (channel, value) in ["red", "green", "blue"].iter().enumerate() {
+        let reported = balance[value].as_f64().unwrap();
+        assert!(
+            (reported - expected_balance[channel]).abs() < 1e-3,
+            "the reported {value} balance {reported} is not the {expected_balance:?} of the fixture"
+        );
+    }
+}
+
+#[test]
+fn the_match_carries_the_target_onto_the_reference() {
+    let dir = scratch("clip-color-match-match");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let output = dir.join("matched.ppm");
+    let result = operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": output.to_str().unwrap(),
+        }),
+    );
+
+    assert_eq!(result["action"], json!("match"));
+    let outputs = result["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["target"], json!(target.to_str().unwrap()));
+    assert_eq!(outputs[0]["output"], json!(output.to_str().unwrap()));
+
+    // The picture the operation wrote is a real picture on the disk.
+    let (width, height, pixels) = read_picture(&output);
+    assert_eq!((width, height), (WIDTH, HEIGHT));
+
+    // The written picture sits closer to the reference than the target did.
+    let reference_level = mean_luma(&REFERENCE);
+    let target_level = mean_luma(&TARGET);
+    let matched_level = mean_luma(&pixels);
+    assert!(
+        (matched_level - reference_level).abs() < (target_level - reference_level).abs(),
+        "the matched picture at {matched_level} is no closer to the reference {reference_level} \
+         than the target at {target_level}"
+    );
+
+    // The cast the target carried is carried onto the reference too.
+    let reference_cast = white_balance(&REFERENCE);
+    let target_cast = white_balance(&TARGET);
+    let matched_cast = white_balance(&pixels);
+    assert!(
+        cast_distance(matched_cast, reference_cast) < cast_distance(target_cast, reference_cast),
+        "the matched cast {matched_cast:?} is no closer to the reference {reference_cast:?} \
+         than the target cast {target_cast:?}"
+    );
+
+    // The report the operation writes carries the same measurement.
+    let report = dir.join("match.json");
+    let reported = operation(
+        &dir,
+        json!({
+            "action": "analyze",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "report": report.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(reported["report"], json!(report.to_str().unwrap()));
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        written["shots"][0]["before"]["exposure"],
+        reported["shots"][0]["before"]["exposure"],
+        "the written report must carry the measurement the receipt carries"
+    );
+    assert_eq!(
+        written["report"],
+        json!(report.to_str().unwrap()),
+        "the written report must name the report it is"
+    );
+}
+
+#[test]
+fn the_match_strength_scales_the_correction() {
+    let dir = scratch("clip-color-match-strength");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+
+    // A strength of nothing leaves the picture alone.
+    let untouched = dir.join("untouched.ppm");
+    operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": untouched.to_str().unwrap(),
+            "match_strength": 0.0,
+        }),
+    );
+    let (_, _, pixels) = read_picture(&untouched);
+    for (index, pixel) in TARGET.iter().enumerate() {
+        assert_eq!(
+            pixels[index], *pixel,
+            "a match of no strength must leave the picture alone"
+        );
+    }
+
+    // A strength of everything takes the whole correction.
+    let full = dir.join("full.ppm");
+    operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": full.to_str().unwrap(),
+            "match_strength": 1.0,
+        }),
+    );
+    let (_, _, pixels) = read_picture(&full);
+    assert_ne!(
+        pixels, TARGET.to_vec(),
+        "a match of full strength must move the picture"
+    );
+}
+
+#[test]
+fn the_attributes_choose_what_is_matched() {
+    let dir = scratch("clip-color-match-attributes");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+
+    // With the exposure alone the cast of the target stays where it was.
+    let exposure_only = dir.join("exposure.ppm");
+    operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": exposure_only.to_str().unwrap(),
+            "attributes": ["exposure"],
+        }),
+    );
+    let (_, _, pixels) = read_picture(&exposure_only);
+    let target_cast = white_balance(&TARGET);
+    let matched_cast = white_balance(&pixels);
+    assert!(
+        cast_distance(matched_cast, target_cast) < 0.05,
+        "a match of the exposure alone must leave the cast alone: {matched_cast:?}"
+    );
+
+    // With the white balance as well the cast moves onto the reference.
+    let with_cast = dir.join("cast.ppm");
+    operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": with_cast.to_str().unwrap(),
+            "attributes": ["exposure", "white_balance"],
+        }),
+    );
+    let (_, _, pixels) = read_picture(&with_cast);
+    let matched_cast = white_balance(&pixels);
+    let reference_cast = white_balance(&REFERENCE);
+    assert!(
+        cast_distance(matched_cast, reference_cast) < cast_distance(matched_cast, target_cast),
+        "a match of the white balance must carry the cast onto the reference"
+    );
+}
+
+#[test]
+fn the_preview_reports_the_frame_before_and_after() {
+    let dir = scratch("clip-color-match-preview");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let result = operation(
+        &dir,
+        json!({
+            "action": "preview",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "frame": 0,
+        }),
+    );
+
+    assert_eq!(result["action"], json!("preview"));
+    let shots = result["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 1);
+    let before = shots[0]["before"]["exposure"].as_f64().unwrap();
+    let after = shots[0]["after"]["exposure"].as_f64().unwrap();
+    assert!(
+        (before - mean_luma(&TARGET)).abs() < 1e-3,
+        "the preview must report the frame as it was"
+    );
+    assert!(
+        (after - mean_luma(&REFERENCE)).abs() < (before - mean_luma(&REFERENCE)).abs(),
+        "the preview must report the frame closer to the reference: {after} against {before}"
+    );
+}
+
+#[test]
+fn the_export_writes_a_table_the_product_reads_back() {
+    let dir = scratch("clip-color-match-lut");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let table = dir.join("match.cube");
+    let result = operation(
+        &dir,
+        json!({
+            "action": "export_lut",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": table.to_str().unwrap(),
+        }),
+    );
+
+    assert_eq!(result["action"], json!("export_lut"));
+    assert_eq!(result["lut"], json!(table.to_str().unwrap()));
+    let text = fs::read_to_string(&table).unwrap();
+    assert!(
+        text.contains("LUT_3D_SIZE"),
+        "the exported table must carry a three dimensional size: {text}"
+    );
+
+    // The table the operation wrote is carried through the product's own
+    // colour operation.
+    let graded = dir.join("through-the-table.ppm");
+    let receipt = cli(
+        &dir,
+        &[
+            "--color-scopes",
+            &json!({
+                "action": "grade",
+                "source": target.to_str().unwrap(),
+                "output": graded.to_str().unwrap(),
+                "lut": table.to_str().unwrap(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(receipt["action"], json!("grade"));
+    let (_, _, pixels) = read_picture(&graded);
+    assert_eq!(pixels.len(), TARGET.len());
+}
+
+#[test]
+fn the_operation_refuses_what_it_cannot_do() {
+    let dir = scratch("clip-color-match-refusals");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let path = |name: &str| reference.to_str().unwrap().to_string();
+
+    for (request, needle) in [
+        (
+            json!({"action": "no_such_action", "reference": path("reference")}),
+            "no_such_action",
+        ),
+        (
+            json!({
+                "action": "analyze",
+                "reference": path("reference"),
+                "attributes": ["no_such_attribute"],
+            }),
+            "no_such_attribute",
+        ),
+        (
+            json!({
+                "action": "analyze",
+                "reference": path("reference"),
+                "no_such_setting": 1,
+            }),
+            "no_such_setting",
+        ),
+        (
+            json!({"action": "analyze"}),
+            "reference",
+        ),
+        (
+            json!({
+                "action": "match",
+                "reference": path("reference"),
+                "targets": [target.to_str().unwrap()],
+                "match_strength": 2.0,
+            }),
+            "match_strength",
+        ),
+        (
+            json!({
+                "action": "match",
+                "reference": path("reference"),
+                "targets": [target.to_str().unwrap()],
+                "output": dir.join("both.ppm").to_str().unwrap(),
+                "output_dir": dir.to_str().unwrap(),
+            }),
+            "output",
+        ),
+    ] {
+        let refusal = refused(&dir, request.clone());
+        assert!(
+            refusal.contains(needle),
+            "the refusal of {request} must name {needle}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn the_operation_writes_into_a_directory() {
+    let dir = scratch("clip-color-match-directory");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let outputs = dir.join("written");
+    fs::create_dir_all(&outputs).unwrap();
+    let result = operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output_dir": outputs.to_str().unwrap(),
+        }),
+    );
+
+    let written = result["outputs"].as_array().unwrap()[0]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        written.ends_with("target.matched.png"),
+        "the matched clip must carry the name the operation gives it: {written}"
+    );
+    let bytes = fs::read(&written).unwrap();
+    assert_eq!(
+        &bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        "the matched clip must be a real picture"
+    );
+}
+
+#[test]
+fn the_settings_registry_carries_the_runtime_controls() {
+    let dir = scratch("clip-color-match-settings");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    let output = dir.join("matched.ppm");
+
+    // A saved setting reaches the operation.
+    let saved = operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": output.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(saved["match_strength"], json!(1.0));
+
+    let set = process(&dir)
+        .args([
+            "--settings-set",
+            r#"clip_color_match={"match_strength":0.0,"consistency":"off","consistency_window":2,"distribution_bins":8,"analysis_frames":2,"iterations":4,"workers":1}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "the setting must be accepted: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let saved = operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": dir.join("saved.ppm").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(saved["match_strength"], json!(0.0));
+    assert_eq!(saved["consistency"], json!("off"));
+    assert_eq!(saved["distribution_bins"], json!(8));
+    assert_eq!(saved["analysis_frames"], json!(2));
+    assert_eq!(saved["iterations"], json!(4));
+
+    // A request still outranks the saved setting.
+    let explicit = operation(
+        &dir,
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": dir.join("explicit.ppm").to_str().unwrap(),
+            "match_strength": 1.0,
+        }),
+    );
+    assert_eq!(explicit["match_strength"], json!(1.0));
+
+    // Invalid saved settings are refused and never poison the store.
+    let before = fs::read_to_string(dir.join("studio.json")).unwrap();
+    for bad in [
+        r#"clip_color_match={broken"#,
+        r#"clip_color_match={"no_such_setting":1}"#,
+        r#"clip_color_match={"reference":"/tmp/a.ppm"}"#,
+        r#"clip_color_match={"output":"/tmp/b.ppm"}"#,
+        r#"clip_color_match={"report":"/tmp/r.json"}"#,
+        r#"clip_color_match={"action":"analyze"}"#,
+        r#"clip_color_match={"match_strength":2.0}"#,
+        r#"clip_color_match={"consistency":"sometimes"}"#,
+        r#"clip_color_match={"consistency_window":0}"#,
+        r#"clip_color_match={"distribution_bins":1}"#,
+        r#"clip_color_match={"analysis_frames":0}"#,
+        r#"clip_color_match={"iterations":0}"#,
+        r#"clip_color_match={"attributes":null}"#,
+        r#"clip_color_match={"attributes":["no_such_attribute"]}"#,
+    ] {
+        let out = process(&dir).args(["--settings-set", bad]).output().unwrap();
+        assert!(!out.status.success(), "CLI --settings-set must refuse {bad}");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("studio.json")).unwrap(),
+        before,
+        "refused --settings-set calls must not modify studio.json"
+    );
+}
+
+#[test]
+fn the_operation_form_carries_the_controls() {
+    let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
+    let controls = widget["controls"].as_object().unwrap();
+    let control = &controls["clip_color_match"];
+    assert_eq!(control["label"], json!("Clip colour match"));
+    assert_eq!(
+        control["actions"],
+        json!(["analyze", "preview", "match", "export_lut"])
+    );
+    let fields = control["fields"].as_array().unwrap();
+    for field in [
+        "reference:path",
+        "targets:list:path.path",
+        "output:path",
+        "match_strength:float",
+        "attributes:text",
+        "consistency:choice:off|sequence|smoothed",
+        "consistency_window:uint",
+        "distribution_bins:uint",
+        "analysis_frames:uint",
+        "iterations:uint",
+        "workers:uint",
+    ] {
+        assert!(
+            fields.contains(&json!(field)),
+            "the operation form must carry the {field} control: {fields:?}"
+        );
+    }
+}
+
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl Serve {
+    fn start_in(data: &Path, cwd: Option<&Path>) -> Self {
+        fs::create_dir_all(data).unwrap();
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "unexpected serve output: {address:?}"
+        );
+        let key = fs::read_to_string(data.join("server.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn raw_rpc(&self, request: Value) -> Value {
+        let body = request.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        serde_json::from_slice(&response[split + 4..]).unwrap()
+    }
+
+    fn rpc(&self, request: Value) -> Value {
+        let reply = self.raw_rpc(request);
+        assert!(reply.get("error").is_none(), "RPC protocol error: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }))
+    }
+
+    fn structured(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(name, arguments);
+        assert_eq!(result["isError"], false, "RPC {name} failed: {result}");
+        result["structuredContent"].clone()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_operation_is_served_over_rpc() {
+    let dir = scratch("clip-color-match-rpc");
+    let isolated_cwd = scratch("clip-color-match-no-design-cwd");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let target = write_picture(&dir, "target.ppm", &TARGET);
+    // Start the server from a working directory with no design/ folder to
+    // prove the embedded form's independence.
+    let server = Serve::start_in(&dir, Some(isolated_cwd.path()));
+
+    let listed = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == json!("clip_color_match"))
+        .unwrap_or_else(|| panic!("the operation is not served: {listed}"));
+    assert!(
+        tool["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("Clip colour matching")),
+        "the served tool must carry the operation's description: {tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["additionalProperties"],
+        json!(false),
+        "clip_color_match MCP schema must forbid additionalProperties: {tool}"
+    );
+    assert!(
+        tool["inputSchema"]["properties"]["input"].is_object(),
+        "the served tool must take an input: {tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["analyze", "preview", "match", "export_lut"]),
+        "the served tool must declare its actions: {tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["match_strength"]["maximum"],
+        json!(1),
+        "the served tool must bound the match strength: {tool}"
+    );
+
+    // The served measurement is the measurement the command line gave.
+    let served = server.structured(
+        "clip_color_match",
+        json!({
+            "action": "analyze",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+        }),
+    );
+    assert_eq!(served["action"], json!("analyze"));
+    assert_eq!(served["operation"], json!("clip_color_match"));
+    let reference_level = mean_luma(&REFERENCE);
+    let reported = served["reference"]["signature"]["exposure"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (reported - reference_level).abs() < 1e-3,
+        "the served exposure {reported} is not the mean luma {reference_level} of the fixture"
+    );
+
+    // The served match writes the same picture the command line wrote.
+    let served_picture = dir.join("served.ppm");
+    let receipt = server.structured(
+        "clip_color_match",
+        json!({
+            "action": "match",
+            "reference": reference.to_str().unwrap(),
+            "targets": [target.to_str().unwrap()],
+            "output": served_picture.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(receipt["action"], json!("match"));
+    assert_eq!(
+        receipt["outputs"][0]["output"],
+        json!(served_picture.to_str().unwrap())
+    );
+    let (_, _, pixels) = read_picture(&served_picture);
+    assert_eq!(pixels.len(), TARGET.len());
+
+    // The served surface refuses a request the operation does not read.
+    let bad_args = json!({
+        "action": "analyze",
+        "reference": reference.to_str().unwrap(),
+        "no_such_setting": 1,
+    });
+    let reply = server.call("clip_color_match", bad_args);
+    assert_eq!(
+        reply["isError"], true,
+        "the served surface must refuse an unknown field: {reply}"
+    );
+}

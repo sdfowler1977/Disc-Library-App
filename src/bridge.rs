@@ -6224,6 +6224,76 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "clip_color_match" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::ACTIONS}),
+                );
+                for path_key in ["reference", "output", "output_dir", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "targets".into(),
+                    json!({"type": "array", "items": {"oneOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object", "required": ["path"], "additionalProperties": false,
+                         "properties": {"path": {"type": "string", "minLength": 1}}}
+                    ]}}),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
+                props.insert(
+                    "match_strength".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "attributes".into(),
+                    json!({
+                        "type": ["array", "string"],
+                        "items": {"type": "string", "enum": crate::clip_color_match::ATTRIBUTES}
+                    }),
+                );
+                props.insert(
+                    "consistency".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::CONSISTENCY_MODES}),
+                );
+                props.insert("consistency_window".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert(
+                    "distribution_bins".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": crate::clip_color_match::MAX_DISTRIBUTION_BINS
+                    }),
+                );
+                props.insert(
+                    "analysis_frames".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::clip_color_match::MAX_ANALYSIS_FRAMES
+                    }),
+                );
+                props.insert(
+                    "iterations".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::clip_color_match::MAX_ITERATIONS
+                    }),
+                );
+                let mut workers = json!({"type":"integer","minimum":0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
+                }
+                props.insert("workers".into(), workers);
+                props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
+                props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

@@ -1636,6 +1636,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "clip_color_match" => {
+            crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -5169,6 +5172,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "clip_color_match"
             | "captions"
             | "streaming_outputs"
             | "stream_health"
@@ -5702,6 +5706,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "clip_color_match" {
+        crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -6014,6 +6021,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "clip_color_match"
             | "captions"
             | "streaming_outputs"
             | "stream_health"
@@ -6045,17 +6053,24 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.insert("source".into(), source);
         }
     }
-    let color_scopes_allowed = if name == "color_scopes" {
+    let action_allowed = if name == "color_scopes" {
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
-        let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
-        fields.retain(|key, _| allowed.contains(&key.as_str()));
-        Some(allowed)
+        Some(crate::color_scopes::allowed_fields_for_action(action)?)
+    } else if name == "clip_color_match" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        Some(crate::clip_color_match::allowed_fields_for_action(action)?)
     } else {
         None
     };
+    if let Some(allowed) = action_allowed {
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+    }
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -6176,7 +6191,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = color_scopes_allowed {
+        if let Some(allowed) = action_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
@@ -6844,6 +6859,11 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "clip_color_match" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            crate::clip_color_match::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the

@@ -3268,6 +3268,104 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One measurement as a labeled line: the level, the spread, the colour and
+/// the cast the samples carry.
+fn clip_color_match_signature_line(signature: &OperationValue) -> String {
+    let exposure = signature["exposure"].as_f64().unwrap_or(0.0);
+    let contrast = signature["contrast"].as_f64().unwrap_or(0.0);
+    let saturation = signature["saturation"].as_f64().unwrap_or(0.0);
+    let balance = signature["white_balance"]
+        .as_array()
+        .map(|rows| rows.as_slice())
+        .unwrap_or(&[]);
+    let red = balance.first().and_then(OperationValue::as_f64).unwrap_or(0.0);
+    let green = balance.get(1).and_then(OperationValue::as_f64).unwrap_or(0.0);
+    let blue = balance.get(2).and_then(OperationValue::as_f64).unwrap_or(0.0);
+    format!(
+        "Exposure {exposure:.3}  ·  Contrast {contrast:.3}  ·  Saturation {saturation:.3}  ·  \
+         Balance R {red:.3} G {green:.3} B {blue:.3}"
+    )
+}
+
+/// The lines the operations panel shows for a clip colour match receipt.
+///
+/// Every line names what was measured and what was written, so the panel
+/// never has to show the receipt's own JSON.
+fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("analyze");
+    let strength = response["match_strength"].as_f64().unwrap_or(1.0);
+    let consistency = response["consistency"].as_str().unwrap_or("sequence");
+    let attributes = response["attributes"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    let names = attributes
+        .iter()
+        .filter_map(OperationValue::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Clip colour match  ·  Action: {action}  ·  Strength: {strength:.2}  ·  \
+             Consistency: {consistency}  ·  Matched: {names}"
+        ),
+    );
+    if let Some(reference) = response.get("reference").filter(|value| value.is_object()) {
+        if let Some(path) = reference["path"].as_str() {
+            push_wrapped(&mut lines, format!("Reference: {path}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!("  {}", clip_color_match_signature_line(&reference["signature"])),
+        );
+    }
+    // A preview carries the frame it looked at, so the panel shows that
+    // frame rather than the whole sequence.
+    let preview = response["preview"]
+        .as_array()
+        .map(|rows| rows.as_slice())
+        .unwrap_or(&[]);
+    let shots = if preview.is_empty() {
+        response["shots"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[])
+    } else {
+        preview
+    };
+    for shot in shots {
+        let target = shot["target"].as_str().unwrap_or_default();
+        push_wrapped(&mut lines, format!("Target: {target}"));
+        push_wrapped(
+            &mut lines,
+            format!("  Before  {}", clip_color_match_signature_line(&shot["before"])),
+        );
+        push_wrapped(
+            &mut lines,
+            format!("  After   {}", clip_color_match_signature_line(&shot["after"])),
+        );
+        let exposure = shot["residual"]["exposure"].as_f64().unwrap_or(0.0);
+        let contrast = shot["residual"]["contrast"].as_f64().unwrap_or(0.0);
+        let saturation = shot["residual"]["saturation"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "  Left    Exposure {exposure:.4}  ·  Contrast {contrast:.4}  ·  \
+                 Saturation {saturation:.4}"
+            ),
+        );
+    }
+    let outputs = response["outputs"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    for output in outputs {
+        if let Some(path) = output["output"].as_str() {
+            push_wrapped(&mut lines, format!("Matched clip: {path}"));
+        }
+    }
+    if let Some(path) = response["lut"].as_str() {
+        push_wrapped(&mut lines, format!("Look up table: {path}"));
+    }
+    if let Some(path) = response["report"].as_str() {
+        push_wrapped(&mut lines, format!("Report: {path}"));
+    }
+    lines
+}
+
 /// One destination as a labeled line. The stream key never appears: the
 /// operation redacts it and the line says only whether a key is held.
 fn streaming_target_line(target: &OperationValue) -> String {
@@ -5020,6 +5118,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "clip_color_match" {
+            let lines = format_clip_color_match_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Match"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -5112,6 +5216,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "color_scopes"
+                | "clip_color_match"
                 | "streaming_outputs"
                 | "stream_health"
                 | "recording_pause"
@@ -5367,6 +5472,13 @@ impl OperationPanel {
                     _ => matches!(key, "source" | "auto_skip_warnings" | "resume_last_position"),
                 }
             });
+        } else if self.kind == "clip_color_match" {
+            if let Ok(allowed) = crate::clip_color_match::allowed_fields_for_action(self.action) {
+                fields.retain(|field| {
+                    let key = field.split(':').next().unwrap_or_default();
+                    allowed.contains(&key)
+                });
+            }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -5789,6 +5901,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "clip_color_match"
                 | "captions"
                 | "streaming_outputs"
                 | "stream_health"
@@ -5834,7 +5947,7 @@ impl OperationPanel {
                 continue;
             }
             let value = match kind {
-                "choice" if self.kind == "color_scopes" && key == "output_depth" => OperationValue::from(
+                "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
                 "int" => OperationValue::from(
@@ -6142,6 +6255,12 @@ impl OperationPanel {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "clip_color_match"
+                && !crate::clip_color_match::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -6718,6 +6837,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "clip_color_match" {
+                "analyze"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -8168,6 +8289,10 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("clip_color_match", "analyze") => "Analyse",
+                ("clip_color_match", "preview") => "Preview",
+                ("clip_color_match", "match") => "Match",
+                ("clip_color_match", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
@@ -8986,6 +9111,7 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "clip_color_match"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
@@ -15840,6 +15966,117 @@ mod operation_tests {
         assert!(
             err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn clip_color_match_ui_controls_and_readable_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("clip-color-match-ui");
+        let reference = data.path.join("reference.ppm");
+        let target = data.path.join("target.ppm");
+        let matched = data.path.join("matched.ppm");
+        let mut warm = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (220u8, 205u8, 185u8),
+            (200, 185, 165),
+            (170, 155, 135),
+            (140, 125, 105),
+            (230, 215, 195),
+            (185, 170, 150),
+            (160, 145, 125),
+            (110, 95, 75),
+        ] {
+            warm.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&reference, warm).unwrap();
+        let mut cool = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (70u8, 85u8, 110u8),
+            (60, 75, 100),
+            (80, 95, 120),
+            (50, 65, 90),
+            (90, 105, 130),
+            (55, 70, 95),
+            (75, 90, 115),
+            (45, 60, 85),
+        ] {
+            cool.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&target, cool).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:clip_color_match").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "analyze");
+        for action in [
+            "op:action:analyze",
+            "op:action:preview",
+            "op:action:match",
+            "op:action:export_lut",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing action button {action}"
+            );
+        }
+
+        // The panel's request carries the reference and the target the user named.
+        app.action("op:field:reference").unwrap();
+        app.input(reference.to_str().unwrap());
+        app.action("op:list:targets").unwrap();
+        app.action("op:cell:path").unwrap();
+        app.input(target.to_str().unwrap());
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "analyze");
+        assert_eq!(payload["reference"], reference.to_str().unwrap());
+        assert_eq!(payload["targets"][0]["path"], target.to_str().unwrap());
+
+        // The panel runs the real operation over the real pictures.
+        execute(&mut app, &mut canvas);
+        let (lines, label) = operation_result_lines(
+            "clip_color_match",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the match formats readable lines");
+        assert_eq!(label, "Match");
+        assert!(lines[0].starts_with("Clip colour match"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Reference:")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("Exposure")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never render raw JSON: {lines:?}"
+        );
+
+        // The match action carries the output the user named and writes the picture.
+        app.action("op:action:match").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(matched.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "match");
+        assert_eq!(payload["output"], matched.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(matched.exists(), "the panel's match must write the picture");
+        let (lines, _) = operation_result_lines(
+            "clip_color_match",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the match formats readable lines");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Matched clip:")),
+            "{lines:?}"
         );
     }
 
