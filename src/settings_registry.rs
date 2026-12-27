@@ -923,6 +923,8 @@ pub enum Rule {
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
+    /// Zero (automatic) or at least `min` (e.g., minimum pixel stride in bytes).
+    ZeroOrAtLeast(i64),
     /// A whole number inside a fixed range, where the range names a fact
     /// about what carries the value.
     BoundedInt {
@@ -1050,6 +1052,14 @@ impl Rule {
                     Err("the value must be a finite number of zero or more".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::ZeroOrAtLeast(min) => match value {
+                SettingValue::Int(0) => Ok(()),
+                SettingValue::Int(v) if *v >= *min => Ok(()),
+                SettingValue::Int(_) => Err(format!(
+                    "the value must be 0 (automatic) or at least {min}"
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::BoundedInt { min, max } => match value {
                 SettingValue::Int(v) if *v < *min => Err(format!(
@@ -4348,6 +4358,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "radio_recorder",
+        "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
+        r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4386,6 +4401,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "codec_widgets",
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
+    ),
+    (
+        "preview_viewport",
+        "Preview viewport media/image framing, colour management, alpha compositing, safe-area guides, compare and broadcast scopes (action inspect|transform|compare|guides|scopes, source, source_a, source_b, output, frame, time_ms, timecode, fit, resampler, zoom, pan_x, pan_y, compare_mode, compare_align, tone_map, accelerator)",
+        r#"{}"#,
     ),
     (
         "dvd_remote",
@@ -4715,6 +4735,118 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The preview viewport reads these five when the engine assembles an
+    // operation request, so each is a live setting rather than a frozen default.
+    entries.push(descriptor(
+        "preview_viewport.default_fit_mode",
+        "Default fit mode for preview viewport framing",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("fit".into()),
+        Rule::Choice(&["fit", "fill", "actual", "aspect"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.show_safe_guides",
+        "Draw title-safe and action-safe guides in preview output",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.split_compare_ratio",
+        "Split position for a compare output as a fraction of the width",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.5),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.zoom_step_percent",
+        "Zoom percent added or removed per zoom step",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(25),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.checkerboard_alpha",
+        "Composite transparent alpha and uncovered pixels over a checkerboard grid",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.resampler",
+        "Default resampling filter for preview viewport scaling",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("lanczos".into()),
+        Rule::Choice(&["lanczos", "bicubic", "bilinear", "nearest"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.tone_map",
+        "Default HDR tone mapping policy for preview viewport display conversion",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "bt2390", "hable", "reinhard", "none"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.accelerator",
+        "Compute accelerator preference for preview viewport processing with deterministic CPU fallback",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "simd", "cpu"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_frames",
+        "Maximum cached preview frames in Standard and Performance modes (0 for byte-budget only)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(240),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.cache_max_bytes",
+        "Maximum retained bytes for the preview frame cache (0 for automatic R16 memory budget)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.decode_chunk_bytes",
+        "Streaming decode I/O chunk size in bytes in Standard and Performance modes (0 for automatic headroom, or >= 6 bytes; lifted in YOLO)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(262_144),
+        Rule::ZeroOrAtLeast(6),
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "dvd_remote.auto_skip_warnings",
@@ -5764,6 +5896,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_422",
                 "prores_422_hq",
                 "prores_hq",
+                "prores_4444",
+                "dnxhr_lb",
+                "dnxhr_sq",
+                "dnxhr_hq",
+                "dnxhr_hqx",
+                "dnxhr_444",
+                "dnxhd",
                 "ffv1",
                 "mjpeg",
             ],
@@ -5851,6 +5990,78 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Live 5-stage broadcast audio restoration",
             "off",
             &["off", "voice", "broadcast", "vinyl_tape", "aggressive"],
+        ),
+        (
+            "audio.app_capture_mode",
+            "Application audio capture isolation mode",
+            "include_tree",
+            &["include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_1_source",
+            "Recording audio track 1 source",
+            "mix_program",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_2_source",
+            "Recording audio track 2 source",
+            "desktop_loopback",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_3_source",
+            "Recording audio track 3 source",
+            "microphone",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_4_source",
+            "Recording audio track 4 source",
+            "application",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_5_source",
+            "Recording audio track 5 source",
+            "disabled",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_6_source",
+            "Recording audio track 6 source",
+            "disabled",
+            &["disabled", "mix_program", "desktop_loopback", "microphone", "application", "input_device"],
+        ),
+        (
+            "audio.track_2_app_mode",
+            "Track 2 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_3_app_mode",
+            "Track 3 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_4_app_mode",
+            "Track 4 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_5_app_mode",
+            "Track 5 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
+        ),
+        (
+            "audio.track_6_app_mode",
+            "Track 6 application audio capture isolation mode",
+            "inherit",
+            &["inherit", "include_tree", "exclude_tree"],
         ),
         (
             "video.filter_preset",
@@ -6152,6 +6363,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("audio.app_capture_enabled", "Isolate audio from a specific application process", false),
         ("audio.auto_sync_enabled", "Waveform auto-sync against reference file", false),
         ("capture.auto_grab", "Find the playing window or game", false),
         ("capture.auto_crop", "Remove black bars on every edge", false),
@@ -6238,6 +6450,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
         ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("audio.app_capture_pid", "Application audio capture target process ID (zero uses window)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_2_app_pid", "Track 2 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_3_app_pid", "Track 3 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_4_app_pid", "Track 4 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_5_app_pid", "Track 5 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
+        ("audio.track_6_app_pid", "Track 6 application audio target process ID (zero inherits global)", 0, Unit::Count, Rule::NonNegative),
         ("audio.compressor_sidechain_track", "Compressor sidechain ducking track (zero off)", 0, Unit::Count, Rule::NonNegative),
         ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
         ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
@@ -6343,6 +6561,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.app_capture_name", "Application audio capture target title or process name", ""),
+        ("audio.track_2_app_name", "Track 2 application audio target title or process name", ""),
+        ("audio.track_3_app_name", "Track 3 application audio target title or process name", ""),
+        ("audio.track_4_app_name", "Track 4 application audio target title or process name", ""),
+        ("audio.track_5_app_name", "Track 5 application audio target title or process name", ""),
+        ("audio.track_6_app_name", "Track 6 application audio target title or process name", ""),
         ("audio.sync_reference_path", "Waveform auto-sync reference media path", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
@@ -6568,6 +6792,7 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key.starts_with("audio.") || key.starts_with("video.") {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("preview_viewport.")
         || key.starts_with("slideshow.")
         || key == "photo_slideshow"
         || key == "interchange_atoms"
@@ -6577,6 +6802,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
+        || key == "preview_viewport"
         || key.starts_with("timecode_slate.")
     {
         "nle_color"

@@ -7990,6 +7990,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
     let _stream_scheduler = if reg.get_bool("stream.scheduler_enabled").unwrap_or(true) {
         let poll_secs = reg.get_int("stream.scheduler_poll_secs").unwrap_or(15).max(1) as u64;

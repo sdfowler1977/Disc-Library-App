@@ -262,6 +262,15 @@ impl App {
         }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
+            self.enforce_preview_cache_budget();
+        }
+        if key.starts_with("preview_viewport.cache_") {
+            self.enforce_preview_cache_budget();
+        }
+        if key == "preview_viewport.decode_chunk_bytes" {
+            disc_library::preview_media_io::set_preview_decode_chunk_bytes(
+                self.preview_decode_chunk_bytes(),
+            );
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
@@ -1159,6 +1168,7 @@ impl App {
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
+                    | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
@@ -1498,6 +1508,7 @@ impl App {
                 return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reloaded settings configuration from disk.".into();
@@ -1537,6 +1548,7 @@ impl App {
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
@@ -1631,13 +1643,17 @@ impl App {
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
                         crate::settings_registry::Rule::NonNegative
+                        | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                         | crate::settings_registry::Rule::NonNegativeU32
                         | crate::settings_registry::Rule::MonitorIndex => 0,
                         crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
                     let mut next = if inc {
-                        let next = n.saturating_add(step);
+                        let next = match rule {
+                            crate::settings_registry::Rule::ZeroOrAtLeast(min) if n < min => min,
+                            _ => n.saturating_add(step),
+                        };
                         if matches!(
                             rule,
                             crate::settings_registry::Rule::PositiveU32
@@ -1658,7 +1674,14 @@ impl App {
                             next
                         }
                     } else {
-                        (n - step).max(floor)
+                        match rule {
+                            crate::settings_registry::Rule::ZeroOrAtLeast(min)
+                                if n > 0 && n - step < min =>
+                            {
+                                0
+                            }
+                            _ => (n - step).max(floor),
+                        }
                     };
                     if setting_key == "audio_track_splitter.padding_ms" {
                         next = next.clamp(0, 10_000);
@@ -1749,6 +1772,10 @@ impl App {
                 }
                 if setting_key.starts_with("memory_budget.") {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.enforce_preview_cache_budget();
+                }
+                if setting_key.starts_with("preview_viewport.cache_") {
+                    self.enforce_preview_cache_budget();
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();

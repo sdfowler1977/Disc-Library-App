@@ -6329,7 +6329,7 @@ fn configure_application_recording(
     opts: &mut crate::container_recording::ContainerEncodeOptions,
     labels: &[String],
 ) -> R<()> {
-    use crate::container_recording::{ExtraAudioTrackConfig, RecordingAudioCodec, RecordingContainer};
+    use crate::container_recording::{AudioTrackSource, ExtraAudioTrackConfig, RecordingAudioCodec, RecordingContainer};
     if !matches!(opts.container, RecordingContainer::Mp4 | RecordingContainer::HybridMp4
         | RecordingContainer::FragmentedMp4 | RecordingContainer::Matroska | RecordingContainer::QuickTime)
     {
@@ -6344,7 +6344,11 @@ fn configure_application_recording(
         return Err("48 kHz stereo AAC-LC supports at most 576 kbps".into());
     }
     opts.extra_audio_tracks = labels.iter().map(|name| ExtraAudioTrackConfig {
-        name: name.clone(), language: *b"und", sample_rate: 48_000, channels: 2,
+        name: name.clone(),
+        language: *b"und",
+        sample_rate: 48_000,
+        channels: 2,
+        source: AudioTrackSource::MixBus(name.clone()),
     }).collect();
     Ok(())
 }
@@ -6431,6 +6435,7 @@ fn configure_studio_extra_tracks(
         );
         opts.extra_audio_tracks
             .push(crate::container_recording::ExtraAudioTrackConfig {
+                source: crate::container_recording::AudioTrackSource::MixBus(label.clone()),
                 name: label,
                 language,
                 sample_rate: 48_000,
