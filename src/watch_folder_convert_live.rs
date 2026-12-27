@@ -1686,13 +1686,21 @@ mod iso_staging_tests {
         let summary = thread::scope(|scope| {
             let handle = scope.spawn(|| watch_with_options(&input, false, Some(&stop), None));
             let log_path = watch_log_path(&queue_file);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !log_path.is_file() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
             assert!(log_path.is_file(), "watch event log was not created while running");
-            // Let many idle polling rounds execute before stopping cleanly.
-            thread::sleep(Duration::from_millis(250));
+            // Wait until the live watch snapshot confirms many idle polling rounds
+            // have executed (immune to slow initial checkpoint fsyncs on busy disks).
+            while read_watch_state(&queue_file)
+                .and_then(|state| state["rounds"].as_u64())
+                .unwrap_or(0)
+                < 20
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(15));
+            }
             stop.store(true, Ordering::Relaxed);
             handle.join().unwrap().unwrap()
         });
