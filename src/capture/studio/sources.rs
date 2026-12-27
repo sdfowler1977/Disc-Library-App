@@ -67,6 +67,8 @@ pub enum SourceKind {
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
     WhepStream,
+    /// A live NDI source received over the native NDI wire protocol.
+    NdiStream,
 }
 
 impl SourceKind {
@@ -92,6 +94,7 @@ impl SourceKind {
             SourceKind::Srt => "srt",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
+            SourceKind::NdiStream => "ndi_stream",
         }
     }
 
@@ -116,11 +119,12 @@ impl SourceKind {
             "srt" => SourceKind::Srt,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
+            "ndi_stream" | "ndi" => SourceKind::NdiStream,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 19] = [
+    pub const ALL: [SourceKind; 20] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,
@@ -140,6 +144,7 @@ impl SourceKind {
         SourceKind::Srt,
         SourceKind::NetworkStream,
         SourceKind::WhepStream,
+        SourceKind::NdiStream,
     ];
 }
 
@@ -188,6 +193,13 @@ pub fn list_sources() -> Vec<SourceInfo> {
             id: format!("whep:{endpoint}/{resource}"),
             kind: SourceKind::WhepStream,
             name: format!("WHEP {resource}"),
+        });
+    }
+    for (client, source) in super::ndi::established_sessions() {
+        out.push(SourceInfo {
+            id: format!("ndi:{client}"),
+            kind: SourceKind::NdiStream,
+            name: format!("NDI {source}"),
         });
     }
     out
@@ -484,6 +496,20 @@ impl SourceRegistry {
         stop: Arc<AtomicBool>,
     ) -> R<()> {
         let source = super::whep::WhepFrameSource::connect_url(url, token, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a scene source fed by a named NDI receiver session.
+    pub fn register_ndi(&mut self, id: &str, client_name: &str, stop: Arc<AtomicBool>) -> R<()> {
+        let source = super::ndi::NdiFrameSource::connect_local(client_name, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a scene source subscribed directly to a remote NDI URL.
+    pub fn register_ndi_url(&mut self, id: &str, url: &str, stop: Arc<AtomicBool>) -> R<()> {
+        let source = super::ndi::NdiFrameSource::connect_url(url, stop)?;
         self.register(id, Box::new(source));
         Ok(())
     }

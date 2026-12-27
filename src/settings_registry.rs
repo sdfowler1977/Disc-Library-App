@@ -4142,6 +4142,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "ndi_studio",
+        "Native NDI studio source and receiver over the NDI wire protocol: mDNS discovery, program send, remote receive (action, name, url, bind, port, timeout_ms, yolo)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,

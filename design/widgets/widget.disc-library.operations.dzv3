@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:62981a758d6836f85045b5e0226f494f0c804a78bbd6cb4f57145d0bd9cb1105",
+  "content_digest": "sha256:0d098fd4eacb26aa03ba59a2f65a5d1fe07fd81cab09fab33d69f8d30a4287d9",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -126,6 +126,11 @@
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    },
+    "ndi_studio": {
+      "label": "NDI studio source",
+      "actions": ["discover", "start", "stop", "status", "sessions", "connect", "disconnect"],
+      "fields": ["name:text", "url:text", "bind:text", "port:uint", "timeout_ms:uint", "yolo:bool"]
     },
     "color_scopes": {
       "label": "Colour grading",

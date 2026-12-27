@@ -1,0 +1,20 @@
+[package]
+name = "shq"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "SpeedHQ (SHQ0/2/4/7/9) intra codec, pure Rust"
+authors = ["MikanseiLaboratory"]
+repository = "https://github.com/MikanseiLaboratory/shq-rs"
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1.11", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

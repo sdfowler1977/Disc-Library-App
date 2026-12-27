@@ -1,0 +1,28 @@
+Copyright 2026 MikanseiLaboratory
+
+This crate is an independent implementation of the SHQ intra picture format,
+written from observed bitstreams and from the published format description. It
+contains no code from any other implementation. The format's code tables are the
+format's own assignments, not a work of this project.
+
+The SHQ format and its published description are the work of their respective
+authors. This project claims no rights in the format itself.
+
+---
+
+Vendored into Disc Library (this repository) on 2026-12-27 for the native NDI
+studio input/output feature, which needs the SHQ2 picture codec NDI carries on
+its video channel. Adaptations from the upstream tree (github.com/
+MikanseiLaboratory/shq-rs, branch main):
+
+- the `gpu` module and its `wgpu`, `bytemuck` and `pollster` optional
+  dependencies were dropped; the CPU codec is the product path;
+- the `thiserror` dependency was replaced with a hand-written `Display` and
+  `Error` implementation in `src/error.rs`;
+- the `rust-version` declaration and the `criterion` bench dev-dependency were
+  dropped; the crate builds on the repository's toolchain;
+- `#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]` attributes in
+  `src/color.rs` became plain `#[allow(dead_code)]` with the `wgpu` feature
+  gone.
+
+Everything else is upstream code under MIT OR Apache-2.0.

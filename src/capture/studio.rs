@@ -43,6 +43,8 @@ pub mod webrtc;
 pub mod whep;
 #[path = "studio/whip.rs"]
 pub mod whip;
+#[path = "studio/ndi.rs"]
+pub mod ndi;
 #[path = "studio/sdi.rs"]
 pub mod sdi;
 #[path = "studio/effects.rs"]

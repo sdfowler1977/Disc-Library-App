@@ -929,6 +929,107 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_ndi_studio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let endpoint = response["endpoint"].as_str().unwrap_or("default");
+    let state = response["state"].as_str().unwrap_or("active");
+    let role = response["role"].as_str();
+    let header = match role {
+        Some("receiver") => format!("NDI receiver: {state}  ·  Name: {endpoint}"),
+        _ => format!("NDI source endpoint: {state}  ·  Endpoint: {endpoint}"),
+    };
+    push_wrapped(&mut lines, header);
+    if let Some(url) = response["url"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source target: {url}"));
+    }
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Remote source: {source}"));
+    }
+    if let Some(host) = response["host"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(port) = response["port"].as_u64() {
+            push_wrapped(&mut lines, format!("Stream address: {host}:{port}"));
+        }
+    } else if let Some(port) = response["port"].as_u64() {
+        if let Some(bind) = response["bind"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Listening on {bind}:{port}"));
+        }
+    }
+    let sources = response["sources"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let discovered = sources
+        .iter()
+        .filter(|source| source.get("instance").is_some())
+        .count();
+    if discovered > 0 {
+        push_wrapped(&mut lines, format!("Discovered sources: {discovered}"));
+        for source in sources
+            .iter()
+            .filter(|source| source.get("instance").is_some())
+        {
+            let name = source["name"].as_str().unwrap_or("unknown");
+            let host = source["host"].as_str().unwrap_or("?");
+            let port = source["port"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("NDI source: {name} at {host}:{port}"));
+        }
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if response["program"].as_bool().unwrap_or(false) {
+        push_wrapped(&mut lines, "Program feed: publishing".to_owned());
+    }
+    let sessions = response["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let sessions: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.get("role").is_some())
+        .collect();
+    if response.get("sessions").is_some() && sessions.is_empty() && role.is_none() {
+        push_wrapped(&mut lines, "Connected receivers: none".to_owned());
+    }
+    for session in sessions {
+        let remote = session["remote"].as_str().unwrap_or("unknown");
+        let receiver = session["receiver"].as_str().unwrap_or("unknown");
+        let state = session["state"].as_str().unwrap_or("connected");
+        let vpkts = session["video_packets"].as_u64().unwrap_or(0);
+        let apkts = session["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "NDI receiver ({state}): {remote} as {receiver}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"
+            ),
+        );
+    }
+    if let Some(receiver) = response.get("receiver").and_then(OperationValue::as_object) {
+        let rstate = receiver["state"].as_str().unwrap_or("connected");
+        let frames = receiver["frames"].as_u64().unwrap_or(0);
+        let audio = receiver["audio_chunks"].as_u64().unwrap_or(0);
+        let vpkts = receiver["video_packets"].as_u64().unwrap_or(0);
+        let apkts = receiver["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "NDI receive ({rstate}): Frames: {frames}  ·  Audio: {audio}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"
+            ),
+        );
+    }
+    if role == Some("receiver") {
+        let frames = response["frames"].as_u64().unwrap_or(0);
+        let audio = response["audio_chunks"].as_u64().unwrap_or(0);
+        let vpkts = response["video_packets"].as_u64().unwrap_or(0);
+        let apkts = response["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Received: Frames: {frames}  ·  Audio: {audio}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"),
+        );
+        if let Some(error) = response["last_error"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Last error: {error}"));
+        }
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -4339,6 +4440,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "ndi_studio" {
+            let lines = format_ndi_studio_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -5082,6 +5189,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "ndi_studio"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5107,6 +5215,15 @@ impl OperationPanel {
                 match self.action {
                     "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
                     "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
+                    "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "ndi_studio" {
+                match self.action {
+                    "discover" if !matches!(key, "timeout_ms") => continue,
+                    "start" if !matches!(key, "name" | "bind" | "port" | "yolo") => continue,
+                    "connect" if !matches!(key, "name" | "url" | "yolo") => continue,
                     "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
                     _ => {}
                 }
@@ -13090,6 +13207,150 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("the WHEP stop formats human-readable lines");
+        assert!(lines[0].contains("stopped"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn ndi_studio_control_discovers_starts_and_stops_the_source_endpoint() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ndi-studio");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. The operations page offers the NDI studio control.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:ndi_studio").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:discover",
+            "op:action:start",
+            "op:action:stop",
+            "op:action:status",
+            "op:action:sessions",
+            "op:action:connect",
+            "op:action:disconnect",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "the NDI control offers {action}"
+            );
+        }
+        for field in [
+            "op:field:name",
+            "op:field:url",
+            "op:field:bind",
+            "op:field:port",
+            "op:field:timeout_ms",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == field),
+                "the NDI control offers {field}"
+            );
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:yolo"),
+            "the NDI control offers the yolo toggle"
+        );
+
+        // 2. Discovery runs with only its timeout field set.
+        app.action("op:action:discover").unwrap();
+        app.action("op:field:timeout_ms").unwrap();
+        app.operation.input("300");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "discover failed: {}",
+            app.operation.result
+        );
+        let discover = app.operation.last_response.as_ref().expect("discover response").clone();
+        assert!(discover["count"].as_u64().is_some(), "{discover}");
+
+        // 3. Populate ALL start fields (name, bind, port, yolo) and start the
+        //    endpoint; later status/sessions/stop actions must filter out
+        //    start-only fields automatically (P2-3).
+        app.action("op:action:start").unwrap();
+        app.action("op:field:name").unwrap();
+        app.operation.input("gui-ndi");
+        app.action("op:field:bind").unwrap();
+        app.operation.input("127.0.0.1");
+        app.action("op:field:port").unwrap();
+        app.operation.input("0");
+        app.action("op:toggle:yolo").unwrap();
+
+        app.action("op:action:start").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "start failed: {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "ndi_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the NDI result formats human-readable lines");
+        assert!(lines[0].starts_with("NDI source endpoint:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Listening on 127.0.0.1:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // 4. Status works with start fields still populated and reports YOLO.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "status failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "ndi_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the NDI status formats human-readable lines");
+        assert!(lines[0].contains("listening"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            "{lines:?}"
+        );
+
+        // 5. Sessions works with start fields still populated.
+        app.action("op:action:sessions").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "sessions failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+
+        // 6. Stop works with start fields still populated and restores standard mode.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "stop failed with start fields filled (P2-3): {}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "ndi_studio",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the NDI stop formats human-readable lines");
         assert!(lines[0].contains("stopped"), "{lines:?}");
         assert!(
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),

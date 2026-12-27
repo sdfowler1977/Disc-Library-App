@@ -1713,6 +1713,77 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "ndi_studio" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The NDI studio action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "discover" => &["action", "timeout_ms"],
+                "start" => &["action", "name", "bind", "port", "yolo"],
+                "connect" => &["action", "name", "url", "yolo"],
+                "stop" | "status" | "sessions" | "disconnect" => &["action", "name"],
+                _ => {
+                    return Err(format!(
+                        "The NDI studio operation has no {action} action: discover, start, stop, status, sessions, connect or disconnect."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "ndi_studio", allowed)?;
+            if let Some(name) = fields.get("name") {
+                name.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid name: the NDI endpoint name must be non-empty text")?;
+            }
+            if let Some(url) = fields.get("url") {
+                let text = url
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid url: the NDI source target must be non-empty text")?;
+                if let Some(rest) = text
+                    .to_ascii_lowercase()
+                    .strip_prefix("ndi://")
+                    .map(|_| &text["ndi://".len()..])
+                {
+                    if rest.trim().is_empty() {
+                        return Err("Invalid url: the NDI source target is missing its host".into());
+                    }
+                }
+            } else if action == "connect" {
+                return Err("Invalid url: connect requires an NDI source target".into());
+            }
+            if let Some(bind) = fields.get("bind") {
+                bind.as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Invalid bind: the NDI endpoint address must be non-empty text")?;
+            }
+            if let Some(port) = fields.get("port") {
+                let port = port
+                    .as_u64()
+                    .ok_or("Invalid port: the NDI stream port must be a whole number")?;
+                if port > u16::from(u16::MAX) as u64 {
+                    return Err("Invalid port: the NDI stream port must fit 16 bits".into());
+                }
+            }
+            if let Some(timeout) = fields.get("timeout_ms") {
+                timeout.as_u64().ok_or(
+                    "Invalid timeout_ms: the NDI discovery timeout must be a whole number",
+                )?;
+            }
+            if let Some(yolo) = fields.get("yolo") {
+                if !yolo.is_null() && yolo.as_bool().is_none() {
+                    return Err("Invalid yolo: the NDI resource mode must be true or false".into());
+                }
+            }
+        }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -4986,6 +5057,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "ndi_studio"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5707,6 +5779,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "ndi_studio"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -6409,6 +6482,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "ndi_studio" => crate::screen_capture::studio::ndi::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

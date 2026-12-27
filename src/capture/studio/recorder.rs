@@ -1392,6 +1392,10 @@ fn run(
             Some(&frame.canvas),
             chunk.as_ref(),
         );
+        // Feed every live NDI source endpoint while at least one is running.
+        if super::ndi::program_interest() {
+            super::ndi::publish_program(&frame.canvas, chunk.as_ref());
+        }
         if let Some(control) = &control {
             if let Ok(mut ctrl) = control.lock() {
                 ctrl.latest_metrics = Some(metrics.clone());
@@ -4056,6 +4060,23 @@ fn register_scene_sources(
                         session
                             .registry_mut()
                             .register_whep_url(&id, &url, None, stop.clone())?;
+                    }
+                }
+            }
+            SourceKind::NdiStream if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                match super::ndi::parse_source_target(&id)? {
+                    super::ndi::NdiSourceTarget::Local { name } => {
+                        session
+                            .registry_mut()
+                            .register_ndi(&id, &name, stop.clone())?;
+                    }
+                    super::ndi::NdiSourceTarget::RemoteUrl(url) => {
+                        session
+                            .registry_mut()
+                            .register_ndi_url(&id, &url, stop.clone())?;
                     }
                 }
             }

@@ -6493,6 +6493,21 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "ndi_studio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["discover", "start", "stop", "status", "sessions", "connect", "disconnect"]
+                    },
+                    "name": {"type": "string", "minLength": 1},
+                    "url": {"type": "string", "minLength": 1},
+                    "bind": {"type": "string", "minLength": 1},
+                    "port": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "timeout_ms": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -6693,6 +6708,7 @@ impl App for Desktop {
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
+                            | "ndi_studio"
                             | "color_scopes"
                     ) =>
                 {
