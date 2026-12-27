@@ -2092,6 +2092,10 @@ pub struct Mp4Track {
     pub duration_ticks: u64,
     /// First presented decode tick after encoder delay.
     pub media_start: u64,
+    /// Empty-edit delay before first presented sample, in `movie_timescale` ticks.
+    pub edit_delay_ticks: u64,
+    /// Movie header (`mvhd`) timescale used for `edit_delay_ticks`.
+    pub movie_timescale: u32,
     pub start_delay_ms: u64,
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
@@ -3096,6 +3100,7 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
         }
         let trak = &moov[start..end];
         if let Some((mut track, track_leases)) = read_track_budgeted(trak, yolo)? {
+            track.movie_timescale = movie_clock.unwrap_or(0);
             if track.is_video() && track.timescale != 0 && track.media_start == 0 {
                 let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
                 if offset > 0 {
@@ -3105,6 +3110,7 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
             }
             if let Some(clock) = movie_clock.filter(|n| *n > 0) {
                 if let Some((_, delay)) = edit_start(trak) {
+                    track.edit_delay_ticks = delay;
                     track.start_delay_ms = u64::try_from(
                         (u128::from(delay) * 1000 + u128::from(clock / 2)) / u128::from(clock),
                     )
@@ -3646,6 +3652,8 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         sample_durations,
         duration_ticks,
         media_start: edit_start(trak).map_or(0, |edit| edit.0),
+        edit_delay_ticks: 0,
+        movie_timescale: 0,
         start_delay_ms: 0,
         sizes,
         offsets,

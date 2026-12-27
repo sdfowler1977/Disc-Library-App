@@ -8,7 +8,6 @@
 // segmented button groups, toggles, and layered sub-pages (no scrolling and no
 // dropdown menus).
 use crate::restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
-use crate::legacy_intake;
 use crate::restore_presets::{Plan, Refinement};
 use crate::vhs_calibration;
 use crate::vhs_restore::{self, HeadSwitch, Report};
@@ -466,7 +465,8 @@ impl App {
             self.restore.intake_result = "Enter the tape path first".into();
             return Ok(());
         }
-        match legacy_intake::operation(&serde_json::json!({"source": source})) {
+        let request = serde_json::json!({"source": source});
+        match crate::engine_cli::gui_operation("legacy_intake", &request.to_string()) {
             Ok(answer) => self.restore.intake_result = restore_intake_answer(&answer),
             Err(error) => self.restore.intake_result = error,
         }

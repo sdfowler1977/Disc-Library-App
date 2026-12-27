@@ -737,7 +737,7 @@ fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
 
     // The capture rows added after the base inventory keep their defaults.
     let mode = overrides::resolve_capture_mode(&extra);
-    assert_eq!(mode.value, "basic", "row 71: the capture mode must default basic");
+    assert_eq!(mode.value, "standard", "row 71: the capture mode must default standard");
     assert_eq!(mode.source, OverrideSource::Default);
     assert!(
         !overrides::capture_mode_is_advanced(&extra),

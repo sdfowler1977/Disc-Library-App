@@ -4393,7 +4393,7 @@ impl ContainerMediaSink {
                 },
             },
             "lossless" => RateControlMode::Lossless,
-            "vbr_2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "two_pass" => RateControlMode::Vbr2Pass,
             _ => {
                 if options.is_two_pass() {
                     RateControlMode::Vbr2Pass
@@ -8221,6 +8221,8 @@ impl MatroskaWriter {
                 b"apco" => b"ProRes 422 Proxy".as_slice(),
                 b"apcs" => b"ProRes 422 LT".as_slice(),
                 b"apch" => b"ProRes 422 HQ".as_slice(),
+                b"ap4h" => b"ProRes 4444".as_slice(),
+                b"ap4x" => b"ProRes 4444 XQ".as_slice(),
                 _ => b"ProRes 422".as_slice(),
             };
             name[0] = label.len() as u8;
@@ -11958,6 +11960,7 @@ mod tests {
             min_bitrate_kbps: 600,
             quantizer: 20,
             lookahead_frames: 8,
+            passes: 2,
             two_pass: true,
         };
         opts_2p.apply_rate_control_settings(&hw_rc);
