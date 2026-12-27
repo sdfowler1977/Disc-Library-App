@@ -315,8 +315,14 @@ impl Rendition {
         if width < 16 || height < 16 {
             return Err("premiere_ingest: the picture is too small for this scale".into());
         }
-        let mut writer =
-            Mp4Writer::create(path, width, height, rate.num, &MediaTags::default(), &[])?;
+        let mut writer = Mp4Writer::create(
+            path,
+            width,
+            height,
+            rate.rounded_fps(),
+            &MediaTags::default(),
+            &[],
+        )?;
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(rate.num, rate.den)?;
         if codec.is_intra() {
@@ -746,6 +752,7 @@ struct Replay {
     path: PathBuf,
     stats: Vec<h264::Pass1FrameStat>,
     previous: Option<Vec<u8>>,
+    since_idr: u32,
     target: u32,
     maximum: Option<u32>,
     qp: (u8, u8),
@@ -761,6 +768,7 @@ struct Avc {
     encoder: RealH264Encoder,
     topology: ComputeTopology,
     rate: FrameRate,
+    keyframe_interval: u32,
     width: usize,
     height: usize,
     encoded: u64,
@@ -780,9 +788,10 @@ impl Avc {
             .unwrap_or(DEFAULT_BITRATE_KBPS);
         let maximum = mode.and_then(|rc| rc.max_bitrate());
         let (width, height) = (output.width as usize, output.height as usize);
-        let mut config = H264EncoderConfig::new(width, height, rate.num, target);
+        let keyframe_interval = rate.rounded_fps();
+        let mut config = H264EncoderConfig::new_rational(width, height, rate.num, rate.den, target);
         config.max_bitrate_kbps = maximum;
-        config.keyframe_interval = rate.num;
+        config.keyframe_interval = keyframe_interval;
         config.b_frames = 0;
         if let Some(rc) = mode {
             config.rate_control = rc.to_encoder_mode();
@@ -794,6 +803,7 @@ impl Avc {
                 file,
                 stats: Vec::new(),
                 previous: None,
+                since_idr: 0,
                 target,
                 maximum,
                 qp: (config.qp_min, config.qp_max),
@@ -815,6 +825,7 @@ impl Avc {
             width,
             height,
             rate,
+            keyframe_interval,
             replay,
             encoded: 0,
             topology: ComputeTopology::discover(mem_policy, false),
@@ -835,37 +846,42 @@ impl Avc {
             }
             for repeat in 0..count {
                 let index = replay.stats.len() as u64;
-                let interval = self.rate.num;
-                let since_idr = (index % u64::from(interval)) as u32;
+                let interval = self.keyframe_interval;
                 let previous = if repeat == 0 {
                     replay.previous.as_deref()
                 } else {
                     Some(planes.y.as_ref())
                 };
-                replay.stats.push(h264::analyze_frame_pass1(
+                let stat = h264::analyze_frame_pass1(
                     &planes.y,
                     previous,
                     self.width,
                     self.height,
                     index,
                     Self::pts(self.rate, index),
-                    since_idr == 0,
-                    since_idr,
+                    index == 0,
+                    replay.since_idr,
                     interval,
                     true,
-                ));
+                );
+                replay.since_idr = if stat.is_keyframe {
+                    1
+                } else {
+                    replay.since_idr.saturating_add(1)
+                };
+                replay.stats.push(stat);
             }
             replay.previous = Some(planes.y.to_vec());
         } else {
             for _ in 0..count {
-                let (coded, _) = self.encoder.encode_yuv420p(
+                let (coded, _) = self.encoder.try_encode_yuv420p(
                     &self.topology,
                     &planes.y,
                     &planes.u,
                     &planes.v,
                     Self::pts(self.rate, self.encoded),
                     false,
-                );
+                )?;
                 writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
                 self.encoded += 1;
             }

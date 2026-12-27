@@ -1839,3 +1839,183 @@ fn sub_millisecond_edit_list_delays_preserve_exact_sample_precision() {
         samples[18]
     );
 }
+
+/// Build a smooth, gradual-motion constant-rate source of `frame_count` pictures
+/// at `SOURCE_RATE` (25 fps) so temporal MAD stays well below the scene-cut
+/// threshold and H.264 GOP boundaries are driven strictly by keyframe cadence.
+fn build_smooth_source(path: &Path, width: usize, height: usize, frame_count: usize) {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(width, height, SOURCE_RATE, 2_000);
+    config.keyframe_interval = SOURCE_RATE;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        SOURCE_RATE,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("smooth source writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_config(encoder.avcc_record());
+    writer
+        .set_picture_rate(SOURCE_RATE, 1)
+        .expect("smooth source rate sets");
+
+    let uv = vec![128u8; (width / 2) * (height / 2)];
+    for index in 0..frame_count {
+        let phase = index % 80;
+        let shift = if phase < 40 { phase } else { 80 - phase };
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                y[row * width + col] = (24 + ((row * 3 + col * 5) % 150) + shift) as u8;
+            }
+        }
+        let (coded, _) = encoder.encode_yuv420p(
+            &topology,
+            &y,
+            &uv,
+            &uv,
+            index as u64 * 1_000_000 / u64::from(SOURCE_RATE),
+            index == 0,
+        );
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("smooth source frame writes");
+    }
+    writer.finish().expect("smooth source finishes");
+}
+
+#[test]
+fn ntsc_rational_frame_rates_preserve_h264_timing_bitrate_and_keyframe_cadence() {
+    use disc_library::media_pipeline::h264::{parse_avcc_timing_info, BaselineH264Decoder};
+
+    let dir = scratch("ntsc-rational-h264");
+    let source = dir.join("smooth_2200ms.mov");
+    let (test_w, test_h) = (128usize, 96usize);
+    // 55 frames at 25 fps = exact 2.200 seconds, spanning > 2 seconds at 23.976, 29.97, and 59.94 fps.
+    build_smooth_source(&source, test_w, test_h, 55);
+
+    for (rate_label, num, den, expected_frames, expected_sync_samples) in [
+        ("23.976", 24_000u32, 1_001u32, 53usize, vec![1u32, 25, 49]),
+        ("29.97", 30_000u32, 1_001u32, 66usize, vec![1u32, 31, 61]),
+        ("59.94", 60_000u32, 1_001u32, 132usize, vec![1u32, 61, 121]),
+    ] {
+        for rc_mode in ["vbr_1pass", "vbr_2pass"] {
+            let out = dir.join(format!("out_{rate_label}_{rc_mode}.mov"));
+            let report = run(json!({
+                "action": "render",
+                "input": source,
+                "output": out,
+                "codec": "h264",
+                "frame_rate": rate_label,
+                "rate_control": rc_mode,
+                "target_bitrate": 2_000,
+                "max_bitrate": 3_000,
+            }));
+            assert_eq!(report["codec"], json!("h264"));
+            assert_eq!(report["frame_rate"], json!(format!("{num}/{den}")));
+            assert_eq!(report["output_frames"], json!(expected_frames));
+
+            let track = video_track(&out);
+            assert_eq!(track.codec, "avc1");
+            assert_eq!(track.timescale, num, "{rate_label} {rc_mode} container timescale");
+            assert_eq!(track.sample_delta, den, "{rate_label} {rc_mode} container sample_delta");
+            assert_eq!(track.sizes.len(), expected_frames);
+            assert!(
+                track.sample_durations.iter().all(|&d| d == den),
+                "{rate_label} {rc_mode} container sample durations must all be {den}"
+            );
+
+            // H.264 SPS VUI timing must match the MP4 container's exact rational rate
+            // (num_units_in_tick = 1001, time_scale = 2 * num), not 24000/30000/60000 fps.
+            let timing = parse_avcc_timing_info(&track.avcc_record)
+                .unwrap_or_else(|| panic!("{rate_label} {rc_mode} avcC must carry VUI timing"));
+            assert!(timing.timing_info_present);
+            assert!(timing.fixed_frame_rate);
+            assert_eq!(timing.num_units_in_tick, den, "{rate_label} {rc_mode} VUI num_units_in_tick");
+            assert_eq!(timing.time_scale, num * 2, "{rate_label} {rc_mode} VUI time_scale");
+            assert_eq!(
+                timing.frame_rate(),
+                Some((num, den)),
+                "{rate_label} {rc_mode} H.264 stream rate must agree with MP4 container {num}/{den}"
+            );
+
+            // 1-second GOP cadence: keyframes at 24 / 30 / 60 frame intervals, not 24000 / 30000 / 60000.
+            assert_eq!(
+                track.sync_samples, expected_sync_samples,
+                "{rate_label} {rc_mode} sync_samples must follow 1-second GOP cadence"
+            );
+
+            // Every coded picture decodes cleanly through the product's H.264 decoder.
+            let mut dec = BaselineH264Decoder::from_avcc(&track.avcc_record)
+                .unwrap_or_else(|e| panic!("{rate_label} {rc_mode} avcC decode init failed: {e}"));
+            let mut file = fs::File::open(&out).expect("rendered output opens");
+            for sample_idx in 0..track.sizes.len() {
+                let sample = read_sample(&mut file, &track, sample_idx)
+                    .unwrap_or_else(|e| panic!("{rate_label} {rc_mode} sample {sample_idx} read: {e}"));
+                let decoded = dec
+                    .decode_avcc_sample(&sample)
+                    .unwrap_or_else(|e| panic!("{rate_label} {rc_mode} sample {sample_idx} decode: {e}"));
+                assert_eq!((decoded.width, decoded.height), (test_w, test_h));
+            }
+        }
+    }
+
+    // Verify bitrate control actually honors the requested target/max bitrate at 23.976 fps
+    // instead of dividing by 24,000 fps and starving every frame by 1000x.
+    let low_out = dir.join("ntsc_low.mov");
+    let low_report = run(json!({
+        "action": "render",
+        "input": source,
+        "output": low_out,
+        "codec": "h264",
+        "frame_rate": "23.976",
+        "rate_control": "vbr_1pass",
+        "target_bitrate": 60,
+        "max_bitrate": 100,
+    }));
+    let high_out = dir.join("ntsc_high.mov");
+    let high_report = run(json!({
+        "action": "render",
+        "input": source,
+        "output": high_out,
+        "codec": "h264",
+        "frame_rate": "23.976",
+        "rate_control": "vbr_1pass",
+        "target_bitrate": 4_000,
+        "max_bitrate": 6_000,
+    }));
+    assert!(
+        high_report["bytes"].as_u64().unwrap_or(0) > low_report["bytes"].as_u64().unwrap_or(0),
+        "23.976 fps high bitrate must spend more bits than low bitrate: {} vs {}",
+        high_report["bytes"],
+        low_report["bytes"]
+    );
+    assert!(
+        high_report["bitrate_kbps"].as_u64().unwrap_or(0)
+            > low_report["bitrate_kbps"].as_u64().unwrap_or(0),
+        "23.976 fps measured bitrate must follow target: {} vs {}",
+        high_report["bitrate_kbps"],
+        low_report["bitrate_kbps"]
+    );
+
+    // Every 24-frame (1.001 s) sliding window of the constrained low-bitrate 23.976 stream
+    // must remain within the 100 kbps ceiling (100_000 * 24 * 1001 / 24_000 = 100_100 bits).
+    let low_track = video_track(&low_out);
+    let max_window_bits = 100u64 * 1_001;
+    for start in 0..=(low_track.sizes.len() - 24) {
+        let win_bits: u64 = low_track.sizes[start..start + 24]
+            .iter()
+            .map(|&s| u64::from(s) * 8)
+            .sum();
+        assert!(
+            win_bits <= max_window_bits,
+            "23.976 fps constrained window [{start}..{}] hit {win_bits} bits > {max_window_bits} bits",
+            start + 24
+        );
+    }
+}

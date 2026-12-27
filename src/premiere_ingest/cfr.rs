@@ -93,6 +93,16 @@ impl FrameRate {
         f64::from(self.num) / f64::from(self.den)
     }
 
+    /// The nearest whole number of frames per second, at least one.
+    ///
+    /// Used for 1-second GOP keyframe cadence (24 for 23.976, 30 for 29.97,
+    /// 60 for 59.94) while exact timing stays in `(num, den)`.
+    pub fn rounded_fps(self) -> u32 {
+        let num = u64::from(self.num.max(1));
+        let den = u64::from(self.den.max(1));
+        ((num + den / 2) / den).max(1) as u32
+    }
+
     /// The length of one frame in milliseconds, rounded to the nearest
     /// millisecond.
     pub fn frame_duration_ms(self) -> u64 {
