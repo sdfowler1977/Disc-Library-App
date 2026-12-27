@@ -6635,6 +6635,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
                 entry["inputSchema"]["required"] = json!([]);
                 entry["inputSchema"]["additionalProperties"] = json!(false);
+            } else if name == "premiere_ingest" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::premiere_ingest::IngestRequest::properties();
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
