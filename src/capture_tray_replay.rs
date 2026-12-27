@@ -532,16 +532,142 @@ impl From<std::io::Error> for ClipError {
 // The clip file: write and read
 // ---------------------------------------------------------------------------
 
-/// Write one clip to a file atomically via a staging sibling file, streaming
-/// packet bytes directly to disk without duplicating the clip in a second heap
-/// buffer, and never overwriting an existing file at `path`.
+/// RAII cleanup guard for a sibling staging file. Removes the staging file on
+/// drop unless explicitly disarmed after an atomic move transfers it to its
+/// final destination. Never touches the final destination path.
+struct StagingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Create a unique sibling staging file in `parent` using `create_new(true)`.
+fn create_staging_clip_file(
+    parent: &Path,
+    file_name: &str,
+) -> std::io::Result<(std::fs::File, StagingFileGuard)> {
+    static STAGING_SALT: AtomicU64 = AtomicU64::new(1);
+    for attempt in 0..16u64 {
+        let salt = STAGING_SALT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(31)
+            .wrapping_add(attempt);
+        let nonce = non_sequential_disambiguator(salt);
+        let candidate = parent.join(format!(".{file_name}.{nonce}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, StagingFileGuard::new(candidate))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate a unique clip staging file in {}",
+            parent.display()
+        ),
+    ))
+}
+
+/// Stream a validated clip into a sibling staging file and flush/sync its data
+/// before publication.
+fn write_clip_to_staging_file(file: std::fs::File, clip: &FlushedClip) -> Result<(), ClipError> {
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    writer.write_all(&CLIP_MAGIC)?;
+    for packet in &clip.packets {
+        packet
+            .kind
+            .encode_wire(&mut writer)
+            .map_err(ClipError::from_replay)?;
+        writer.write_all(&packet.pts_ms.to_le_bytes())?;
+        writer.write_all(&(packet.bytes.len() as u64).to_le_bytes())?;
+        writer.write_all(&packet.bytes)?;
+    }
+    writer.flush()?;
+    let file = writer
+        .into_inner()
+        .map_err(|err| ClipError::Io(err.into_error()))?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Publish a fully written sibling staging file to `destination` atomically
+/// without replacing an existing file and without ever streaming directly into
+/// `destination`.
 ///
-/// The file opens with the clip magic and then carries one record per packet:
-/// the wire kind (1 byte for primary packets and compact auxiliary audio tracks
-/// `1..=126`, or `0xFF` + 4-byte little-endian track index for tracks `>= 127`),
-/// the presentation timestamp (8 bytes LE), the byte length (8 bytes LE), and
-/// the packet bytes.
-pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError> {
+/// 1. Try an atomic, no-replace move supported by the target filesystem
+///    (`renameat2(RENAME_NOREPLACE)` on Linux, `MoveFileW` on Windows,
+///    `renamex_np(RENAME_EXCL)` on macOS), which works atomically even on
+///    filesystems without hard-link support (e.g. FAT32/exFAT).
+/// 2. If the target filesystem does not support atomic no-replace moves
+///    (`ErrorKind::Unsupported`), fall back to atomic `hard_link` publication
+///    and unlink the staging name.
+/// 3. Never stream into `destination` on failure; `staging` stays armed for
+///    cleanup so failed publications leave no staging or partial destination
+///    artifacts behind.
+fn publish_staged_clip_with<M, L>(
+    staging: &mut StagingFileGuard,
+    destination: &Path,
+    try_atomic_move: M,
+    try_hard_link: L,
+) -> Result<(), ClipError>
+where
+    M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match try_atomic_move(staging.path(), destination) {
+        Ok(()) => {
+            staging.disarm();
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(ClipError::Io(err)),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            try_hard_link(staging.path(), destination).map_err(ClipError::Io)?;
+            // The destination now points to the finished inode; let the guard
+            // unlink only the private sibling staging name.
+            Ok(())
+        }
+        Err(err) => Err(ClipError::Io(err)),
+    }
+}
+
+fn write_clip_file_with<W, M, L>(
+    path: &Path,
+    clip: &FlushedClip,
+    write_staging: W,
+    try_atomic_move: M,
+    try_hard_link: L,
+) -> Result<(), ClipError>
+where
+    W: FnOnce(std::fs::File, &FlushedClip) -> Result<(), ClipError>,
+    M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     if path.is_dir() {
         return Err(ClipError::Io(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
@@ -562,65 +688,32 @@ pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError>
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "clip.dclip".to_string());
-    let staging = parent.join(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
-    let write_res = (|| -> Result<(), ClipError> {
-        {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging)?;
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            writer.write_all(&CLIP_MAGIC)?;
-            for packet in &clip.packets {
-                packet
-                    .kind
-                    .encode_wire(&mut writer)
-                    .map_err(ClipError::from_replay)?;
-                writer.write_all(&packet.pts_ms.to_le_bytes())?;
-                writer.write_all(&(packet.bytes.len() as u64).to_le_bytes())?;
-                writer.write_all(&packet.bytes)?;
-            }
-            writer.flush()?;
-        }
-        // Publish atomically without overwriting any existing clip.
-        match std::fs::hard_link(&staging, path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&staging);
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(ClipError::Io(err)),
-            Err(_) => {
-                // Fallback for filesystems without hard links (e.g. FAT32):
-                // atomically create_new at `path` and stream from staging.
-                let mut dst = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)?;
-                let mut src = std::fs::File::open(&staging)?;
-                if let Err(copy_err) = std::io::copy(&mut src, &mut dst) {
-                    drop(dst);
-                    let _ = std::fs::remove_file(path);
-                    return Err(ClipError::Io(copy_err));
-                }
-                dst.flush()?;
-                let _ = std::fs::remove_file(&staging);
-                Ok(())
-            }
-        }
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&staging);
-        return Err(err);
-    }
-    Ok(())
+    let (file, mut staging) = create_staging_clip_file(parent, &file_name)?;
+    write_staging(file, clip)?;
+    publish_staged_clip_with(&mut staging, path, try_atomic_move, try_hard_link)
+}
+
+/// Write one clip to a file atomically via a staging sibling file, streaming
+/// packet bytes directly to disk without duplicating the clip in a second heap
+/// buffer, and never overwriting an existing file at `path`.
+///
+/// The file opens with the clip magic and then carries one record per packet:
+/// the wire kind (1 byte for primary packets and compact auxiliary audio tracks
+/// `1..=126`, or `0xFF` + 4-byte little-endian track index for tracks `>= 127`),
+/// the presentation timestamp (8 bytes LE), the byte length (8 bytes LE), and
+/// the packet bytes.
+pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError> {
+    write_clip_file_with(
+        path,
+        clip,
+        write_clip_to_staging_file,
+        disc_os_ffi::fs::atomic_move_no_replace,
+        |src, dst| std::fs::hard_link(src, dst),
+    )
 }
 
 /// Read one clip file back. Every record is validated: the magic, the kind
@@ -2015,6 +2108,23 @@ mod tests {
     }
 
     #[test]
+    fn clip_files_preserve_large_audio_track_indices_with_legacy_packets() {
+        let directory = scratch_directory("many-audio-tracks");
+        let mut controller = running_controller();
+        controller.set_save_directory(directory.path().to_path_buf());
+        controller.ingest(packet(PacketKind::KeyFrame, 0, 32)).unwrap();
+        for index in [0u32, 1, 5, 6, 256, 1024] {
+            controller
+                .ingest(packet(PacketKind::audio_for_track(index).unwrap(), 20, 8))
+                .unwrap();
+        }
+        let saved = controller.save_replay().unwrap();
+        let packets = read_clip_file(&saved.path).unwrap();
+        assert_eq!(packets, saved.clip.packets);
+        assert_eq!(saved.clip.audio_track_indices(), [0, 1, 5, 6, 256, 1024]);
+    }
+
+    #[test]
     fn the_clip_file_rejects_a_foreign_file() {
         let directory = scratch_directory("bad-magic");
         let path = directory.path().join("foreign.bin");
@@ -2454,6 +2564,314 @@ mod tests {
         drainer.stop();
         // Pushing after stop returns false so LiveCaptureControl prunes the tap.
         assert!(!tap.push_packet(packet(PacketKind::KeyFrame, 100, 32)));
+    }
+
+    fn directory_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read scratch directory")
+            .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sample_multitrack_clip() -> FlushedClip {
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 4 << 20)
+            .expect("build sample adapter");
+        adapter.ingest(packet(PacketKind::Config, 0, 24)).unwrap();
+        adapter.ingest(packet(PacketKind::KeyFrame, 0, 512)).unwrap();
+        adapter.ingest(packet(PacketKind::DeltaFrame, 33, 192)).unwrap();
+        adapter.ingest(packet(PacketKind::Audio, 10, 256)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(1), 10, 256)).unwrap();
+        adapter.ingest(packet(PacketKind::AudioAux(130), 20, 128)).unwrap();
+        adapter.save(33, 60_000).expect("flush sample clip")
+    }
+
+    #[test]
+    fn fallback_publication_publishes_atomically_without_hard_link_or_streaming() {
+        let clip = sample_multitrack_clip();
+
+        // 1. Filesystem without hard-link support (e.g. FAT32/exFAT where hard_link
+        //    fails with PermissionDenied): atomic no-replace move publishes the
+        //    fully written sibling staging file directly without touching hard_link
+        //    or streaming into the destination, leaving zero staging artifacts.
+        let no_hardlink_dir = scratch_directory("publish-no-hardlink");
+        let no_hardlink_path = no_hardlink_dir.path().join("no-hardlink.dclip");
+        let hard_link_called = std::cell::Cell::new(false);
+        write_clip_file_with(
+            &no_hardlink_path,
+            &clip,
+            write_clip_to_staging_file,
+            disc_os_ffi::fs::atomic_move_no_replace,
+            |_src, _dst| {
+                hard_link_called.set(true);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "hard links unsupported on target filesystem",
+                ))
+            },
+        )
+        .expect("atomic no-replace move publishes even when hard links are unavailable");
+        assert!(
+            !hard_link_called.get(),
+            "atomic no-replace move should publish directly without needing hard_link"
+        );
+        assert_eq!(read_clip_file(&no_hardlink_path).unwrap(), clip.packets);
+        assert_eq!(
+            directory_entries(no_hardlink_dir.path()),
+            vec!["no-hardlink.dclip".to_string()],
+            "zero staging files may remain after atomic no-replace publication"
+        );
+
+        // 2. Filesystem without atomic no-replace rename (e.g. older kernel or
+        //    network/FUSE mount returning Unsupported): falls back cleanly to
+        //    atomic hard_link publication and unlinks the sibling staging file.
+        let hardlink_fallback_dir = scratch_directory("publish-hardlink-fallback");
+        let hardlink_fallback_path = hardlink_fallback_dir.path().join("hardlink-fallback.dclip");
+        let fallback_invoked = std::cell::Cell::new(false);
+        write_clip_file_with(
+            &hardlink_fallback_path,
+            &clip,
+            write_clip_to_staging_file,
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "RENAME_NOREPLACE unsupported",
+                ))
+            },
+            |src, dst| {
+                fallback_invoked.set(true);
+                std::fs::hard_link(src, dst)
+            },
+        )
+        .expect("hard_link fallback succeeds when atomic move is unsupported");
+        assert!(fallback_invoked.get(), "hard_link fallback must run on Unsupported");
+        assert_eq!(read_clip_file(&hardlink_fallback_path).unwrap(), clip.packets);
+        assert_eq!(
+            directory_entries(hardlink_fallback_dir.path()),
+            vec!["hardlink-fallback.dclip".to_string()],
+            "staging link must be removed after hard_link fallback publication"
+        );
+
+        // 3. Concurrent destination creation race (TOCTOU after try_exists()) on
+        //    BOTH the atomic-move path and the hard-link fallback path must return
+        //    AlreadyExists, preserve the existing file verbatim, and remove staging.
+        for use_hardlink_fallback in [false, true] {
+            let race_dir = scratch_directory(if use_hardlink_fallback {
+                "publish-race-hardlink"
+            } else {
+                "publish-race-atomic-move"
+            });
+            let race_path = race_dir.path().join("contended.dclip");
+            let winner_bytes = b"EXISTING-WINNER-CLIP";
+            let res = write_clip_file_with(
+                &race_path,
+                &clip,
+                |file, c| {
+                    write_clip_to_staging_file(file, c)?;
+                    // Simulate another writer publishing the destination before our move.
+                    std::fs::write(&race_path, winner_bytes)?;
+                    Ok(())
+                },
+                |src, dst| {
+                    if use_hardlink_fallback {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "RENAME_NOREPLACE unsupported",
+                        ))
+                    } else {
+                        disc_os_ffi::fs::atomic_move_no_replace(src, dst)
+                    }
+                },
+                |src, dst| std::fs::hard_link(src, dst),
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(ClipError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists
+                ),
+                "expected AlreadyExists on race (fallback={use_hardlink_fallback}), got {res:?}"
+            );
+            assert_eq!(std::fs::read(&race_path).unwrap(), winner_bytes);
+            assert_eq!(
+                directory_entries(race_dir.path()),
+                vec!["contended.dclip".to_string()],
+                "failed raced publication must remove its own staging file"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_staging_flush_or_publication_leaves_no_partial_destination_and_allows_retry() {
+        let clip = sample_multitrack_clip();
+
+        // 1. Simulated flush/I/O error after partial write to staging:
+        //    destination is never created, staging is cleaned up, ring stays intact,
+        //    and a direct retry to the EXACT SAME path succeeds without AlreadyExists.
+        let flush_dir = scratch_directory("publish-flush-failure-retry");
+        let target_path = flush_dir.path().join("retry-same-path.dclip");
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 4 << 20)
+            .expect("build adapter");
+        for pkt in &clip.packets {
+            adapter.ingest(pkt.clone()).unwrap();
+        }
+        let ring_before = adapter.ring().inspect();
+        let failed = adapter.ring.flush_after(33, 60_000, |snapshot| {
+            write_clip_file_with(
+                &target_path,
+                snapshot,
+                |mut file, _c| {
+                    // Write partial magic/payload to staging, then fail as on flush().
+                    file.write_all(&CLIP_MAGIC)?;
+                    file.write_all(&[1, 2, 3, 4])?;
+                    Err(ClipError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "simulated flush failure",
+                    )))
+                },
+                disc_os_ffi::fs::atomic_move_no_replace,
+                |src, dst| std::fs::hard_link(src, dst),
+            )
+        });
+        assert!(failed.is_err(), "simulated staging flush failure must return Err");
+        assert!(
+            !target_path.exists(),
+            "failed staging flush must never create or leave a partial destination"
+        );
+        assert!(
+            directory_entries(flush_dir.path()).is_empty(),
+            "failed staging flush must remove its own staging artifact"
+        );
+        assert_eq!(
+            adapter.ring().inspect(),
+            ring_before,
+            "ring packets must remain intact after failed publication"
+        );
+        let retried = adapter
+            .save_to_file(&target_path)
+            .expect("direct retry to the same destination path must succeed");
+        assert_eq!(read_clip_file(&target_path).unwrap(), retried.clip.packets);
+        assert_eq!(
+            directory_entries(flush_dir.path()),
+            vec!["retry-same-path.dclip".to_string()]
+        );
+
+        // 2. Simulated filesystem lacking both atomic no-replace move and hard links:
+        //    never falls back to streaming into destination, cleans up staging,
+        //    leaves destination absent, and allows a clean tray retry with zero
+        //    corrupt files left behind.
+        let unsupported_dir = scratch_directory("publish-both-unsupported");
+        let unsupported_path = unsupported_dir.path().join("no-stream-fallback.dclip");
+        let res = write_clip_file_with(
+            &unsupported_path,
+            &clip,
+            write_clip_to_staging_file,
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "atomic no-replace move unsupported",
+                ))
+            },
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "hard links unsupported",
+                ))
+            },
+        );
+        assert!(
+            res.is_err(),
+            "publication must fail cleanly instead of streaming into final destination"
+        );
+        assert!(
+            !unsupported_path.exists(),
+            "destination must not be created when no atomic no-replace move is available"
+        );
+        assert!(
+            directory_entries(unsupported_dir.path()).is_empty(),
+            "failed publication must remove its own staging artifact"
+        );
+
+        // Subsequent tray save in the same directory leaves only one clean clip file.
+        let mut controller = running_controller();
+        controller.set_save_directory(unsupported_dir.path().to_path_buf());
+        for pkt in &clip.packets {
+            controller.ingest(pkt.clone()).unwrap();
+        }
+        let saved = controller.save_replay().expect("tray save succeeds cleanly");
+        assert_eq!(read_clip_file(&saved.path).unwrap(), clip.packets);
+        assert_eq!(directory_entries(unsupported_dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_reader_never_observes_partial_or_truncated_clip_during_publication() {
+        let dir = scratch_directory("publish-concurrent-reader");
+        let target = dir.path().join("atomic-visible.dclip");
+
+        // Build a substantial real multi-track clip (~512 KiB) so any non-atomic
+        // copy into the final destination would be observable mid-write.
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 8 << 20)
+            .expect("build adapter");
+        adapter.ingest(packet(PacketKind::Config, 0, 64)).unwrap();
+        for i in 0..64u64 {
+            let kind = if i % 16 == 0 {
+                PacketKind::KeyFrame
+            } else {
+                PacketKind::DeltaFrame
+            };
+            adapter.ingest(packet(kind, i * 33, 4096)).unwrap();
+            adapter
+                .ingest(packet(PacketKind::Audio, i * 33 + 10, 2048))
+                .unwrap();
+            adapter
+                .ingest(packet(PacketKind::AudioAux(1), i * 33 + 10, 2048))
+                .unwrap();
+        }
+        let clip = adapter.save(64 * 33, 60_000).expect("flush large clip");
+        let expected_packets = clip.packets.clone();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        let reader_path = target.clone();
+        let reader_expected = expected_packets.clone();
+        let reader = thread::spawn(move || {
+            let mut observed_complete = 0usize;
+            while !reader_stop.load(Ordering::Acquire) {
+                match read_clip_file(&reader_path) {
+                    Ok(packets) => {
+                        assert_eq!(
+                            packets, reader_expected,
+                            "published clip must immediately contain every packet"
+                        );
+                        observed_complete += 1;
+                        break;
+                    }
+                    Err(ClipError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                        thread::yield_now();
+                    }
+                    Err(other) => {
+                        panic!("concurrent reader observed non-atomic clip state: {other:?}");
+                    }
+                }
+            }
+            observed_complete
+        });
+
+        write_clip_file(&target, &clip).expect("atomic clip write succeeds");
+        // Give the reader thread a brief chance to observe the completed file.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+        let observed = reader.join().expect("reader thread clean");
+        assert!(observed >= 1, "reader must observe the published clip cleanly");
+        assert_eq!(read_clip_file(&target).unwrap(), expected_packets);
+        assert_eq!(
+            directory_entries(dir.path()),
+            vec!["atomic-visible.dclip".to_string()],
+            "no staging files may remain after publication"
+        );
     }
 
     /// A unique scratch directory inside the project work tree, under the

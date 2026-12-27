@@ -441,6 +441,9 @@ impl From<ReplayError> for String {
 /// and no unsafe code.
 #[derive(Debug)]
 pub struct ReplayBuffer {
+    /// Recording-only layout. Isolated application stems can contain material
+    /// deliberately excluded from streaming and must stay off the network.
+    pub recording_labels: Vec<String>,
     config: ReplayConfig,
     retained: Vec<ReplayPacket>,
     resident: u64,
@@ -460,6 +463,7 @@ impl Clone for ReplayBuffer {
         let retained = self.retained.clone();
         let pending_config = self.pending_config.clone();
         let mut copy = ReplayBuffer {
+            recording_labels: self.recording_labels.clone(),
             config: self.config,
             retained,
             resident: 0,
@@ -475,6 +479,7 @@ impl ReplayBuffer {
     /// Build an empty ring for a configuration.
     pub fn new(config: ReplayConfig) -> ReplayBuffer {
         ReplayBuffer {
+            recording_labels: Vec::new(),
             config,
             retained: Vec::new(),
             resident: 0,
