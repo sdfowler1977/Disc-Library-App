@@ -459,6 +459,9 @@ pub fn apply_studio(
             _ => {}
         }
     }
+    if let Some(SettingValue::Bool(true)) = is_explicit("enc.force_software") {
+        engine.studio.encoder = EncoderPreference::Software;
+    }
     Ok(())
 }
 
@@ -872,6 +875,40 @@ mod tests {
             assert_eq!(video.frame_timestamp_hns(0), 0);
             assert_eq!(video.frame_timestamp_hns(fps as u64), 10_000_000);
             assert!(video.frame_duration_hns() > 0);
+        }
+    }
+
+    #[test]
+    fn apply_studio_restores_non_default_basic_encoder_preference() {
+        use super::super::config::EncoderPreference;
+        use crate::settings_registry::{Mode, SettingValue, SettingsRegistry};
+
+        // 1. Both-modes `enc.force_software=true` in Basic mode selects Software encoder.
+        let mut reg_basic = SettingsRegistry::new();
+        reg_basic.set_mode(Mode::Basic);
+        reg_basic
+            .set_user("enc.force_software", SettingValue::Bool(true))
+            .unwrap();
+        let mut engine_basic = EngineSettings::default();
+        apply_studio(&mut engine_basic, &reg_basic).unwrap();
+        assert_eq!(engine_basic.studio.encoder, EncoderPreference::Software);
+        assert_eq!(engine_basic.basic.container, "mp4");
+
+        // 2. Non-default `cap.pro.encoder` persisted from Professional mode survives
+        //    switching back to Basic mode and is restored into EngineSettings.
+        for (raw, expected) in [
+            ("software", EncoderPreference::Software),
+            ("hardware", EncoderPreference::Hardware),
+        ] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_mode(Mode::Professional);
+            reg.set_user("cap.pro.encoder", SettingValue::Text(raw.into()))
+                .unwrap();
+            reg.set_mode(Mode::Basic);
+            let mut engine = EngineSettings::default();
+            apply_studio(&mut engine, &reg).unwrap();
+            assert_eq!(engine.studio.encoder, expected);
+            assert_eq!(engine.basic.container, "mp4");
         }
     }
 }

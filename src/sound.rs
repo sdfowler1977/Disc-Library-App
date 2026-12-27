@@ -12,6 +12,9 @@ use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod remap;
+pub(crate) use remap::validate_remap_options;
+
 fn field<'a>(x: &'a Value, key: &str) -> Result<&'a str, String> {
     let raw = x
         .get(key)
@@ -707,7 +710,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             | "audio_restoration"
     ) && (x.get("tracks").is_some()
         || x.get("angles").is_some()
-        || x.get("speed_points").is_some()
+        || (name != "time_remap" && x.get("speed_points").is_some())
         || x.get("media").and_then(Value::as_bool) == Some(true)
         || x.get("source").and_then(Value::as_str).is_some_and(|s| {
             let lower = s.to_ascii_lowercase();
@@ -832,44 +835,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 json!({"fade_frames": fade_frames}),
             )
         }
-        "time_remap" => {
-            let speed = number(x, "speed", 1.0)?;
-            if speed <= 0.0 {
-                return Err("speed must be positive".into());
-            }
-            let ramp = crate::time_remap::SpeedRamp::constant(input.duration(), speed)
-                .map_err(|e| e.to_string())?;
-            let layout = ramp.layout();
-            let output_frames = (layout.output_duration() * input.sample_rate as f64).ceil();
-            if !output_frames.is_finite()
-                || output_frames < 1.0
-                || output_frames > usize::MAX as f64
-            {
-                return Err("Output duration overflow".into());
-            }
-            let frames = output_frames as usize;
-            let mut samples = output_samples(frames, input.channels)?;
-            for frame in 0..frames {
-                let moment = layout
-                    .source_at(frame as f64 / input.sample_rate as f64)
-                    .ok_or("No source moment")?;
-                let position = (moment.source_time * input.sample_rate as f64)
-                    .clamp(0.0, (input.frames() - 1) as f64);
-                let lo = position.floor() as usize;
-                let hi = (lo + 1).min(input.frames() - 1);
-                let frac = (position - lo as f64) as f32;
-                for channel in 0..input.channels {
-                    samples[frame * input.channels + channel] =
-                        input.samples[lo * input.channels + channel] * (1.0 - frac)
-                            + input.samples[hi * input.channels + channel] * frac;
-                }
-            }
-            save(
-                x,
-                &Soundtrack::new(input.sample_rate, input.channels, samples),
-                json!({"speed":speed}),
-            )
-        }
+        "time_remap" => remap::audio(x, input),
         "multicam_sync" => {
             use crate::multicam_sync::{AudioSolver, SyncSettings};
             let other = second(x, &input)?;
@@ -1838,6 +1804,9 @@ fn restore_track(input: &Soundtrack, options: &Value) -> Result<(Soundtrack, Val
 fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     use crate::footage::Clip;
     let mut sources = Vec::new();
+    if name == "time_remap" {
+        return remap::execute_video(x);
+    }
     if name == "audio_restoration" {
         let path = field(x, "source")?;
         let mut clip = media_source(path)?;
@@ -2120,155 +2089,6 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 width: first.width,
                 height: first.height,
                 fps: first.fps,
-                frames,
-                audio,
-            }
-        }
-        "time_remap" => {
-            use crate::time_remap::{Direction, RampSegment, RampShape, SpeedProfile, SpeedRamp};
-            let path = field(x, "source")?;
-            sources.push(path.into());
-            let clip = media_source(path)?;
-            if clip.frames.is_empty() {
-                return Err("Time remap requires video".into());
-            }
-            let duration = clip.frames.len() as f64 / media_rate(&clip)?;
-            let mut ramp = SpeedRamp::new();
-            if let Some(points) = x.get("speed_points") {
-                let points = points.as_array().ok_or("speed_points must be an array")?;
-                if points.is_empty() {
-                    return Err("speed_points must not be empty".into());
-                }
-                let mut entries = Vec::new();
-                for point in points {
-                    let at = number(point, "at_seconds", 0.0)?;
-                    let speed = number(point, "speed", 1.0)?;
-                    if speed <= 0.0 || at < 0.0 || at >= duration {
-                        return Err("Invalid speed point".into());
-                    }
-                    entries.push((at, speed));
-                }
-                if entries[0].0 != 0.0 {
-                    return Err("First speed point must start at zero".into());
-                }
-                for i in 0..entries.len() {
-                    let end = entries.get(i + 1).map(|p| p.0).unwrap_or(duration);
-                    if end <= entries[i].0 {
-                        return Err("Speed points must increase".into());
-                    }
-                    let to = entries.get(i + 1).map(|p| p.1).unwrap_or(entries[i].1);
-                    ramp.push(RampSegment::Play {
-                        start: entries[i].0,
-                        end,
-                        direction: Direction::Forward,
-                        profile: SpeedProfile::Ramp {
-                            from: entries[i].1,
-                            to,
-                            shape: RampShape::Linear,
-                        },
-                    })
-                    .map_err(|e| e.to_string())?;
-                }
-            } else {
-                ramp = SpeedRamp::constant(duration, number(x, "speed", 1.0)?)
-                    .map_err(|e| e.to_string())?;
-            }
-            let layout = ramp.layout();
-            let rate = media_rate(&clip)?;
-            let count = (layout.output_duration() * rate).ceil();
-            if !count.is_finite() || count > usize::MAX as f64 {
-                return Err("Output duration overflow".into());
-            }
-            let interpolation = x["interpolation"].as_str().unwrap_or("motion");
-            let method = match interpolation {
-                "motion" => crate::time_remap::Interpolation::Motion,
-                "blend" => crate::time_remap::Interpolation::Blend,
-                _ => return Err("Unknown interpolation method".into()),
-            };
-            let width = u32::try_from(clip.width).map_err(|_| "Picture width overflow")?;
-            let height = u32::try_from(clip.height).map_err(|_| "Picture height overflow")?;
-            let mut settings = crate::time_remap::MotionSettings::for_picture(width, height);
-            for (key, target) in [
-                ("refinements", &mut settings.refinements),
-                ("search_radius", &mut settings.search_radius),
-                ("window_radius", &mut settings.window_radius),
-            ] {
-                if let Some(value) = x.get(key) {
-                    *target =
-                        u32::try_from(value.as_u64().ok_or_else(|| format!("Invalid {key}"))?)
-                            .map_err(|_| format!("Invalid {key}"))?;
-                }
-            }
-            let mut pictures = Vec::with_capacity(clip.frames.len());
-            for frame in &clip.frames {
-                if frame.len() != clip.width.saturating_mul(clip.height).saturating_mul(3) {
-                    return Err("Invalid source frame".into());
-                }
-                let mut picture = crate::time_remap::Picture::new(width, height);
-                for (index, rgb) in frame.chunks_exact(3).enumerate() {
-                    let colour = crate::time_remap::Colour::new(
-                        u16::from(rgb[0]) * 257,
-                        u16::from(rgb[1]) * 257,
-                        u16::from(rgb[2]) * 257,
-                    );
-                    picture.set(index as u32 % width, index as u32 / width, colour);
-                }
-                pictures.push(picture);
-            }
-            let rendered = crate::time_remap::render_frames_with_settings(
-                &pictures, &layout, rate, rate, method, settings,
-            )
-            .map_err(|e| e.to_string())?;
-            let frames: Vec<Vec<u8>> = rendered
-                .iter()
-                .map(|picture| {
-                    picture
-                        .pixels()
-                        .iter()
-                        .flat_map(|colour| {
-                            [colour.r, colour.g, colour.b]
-                                .map(|sample| ((u32::from(sample) * 255 + 32768) / 65535) as u8)
-                        })
-                        .collect()
-                })
-                .collect();
-            let audio = clip
-                .audio
-                .into_iter()
-                .map(|a| -> Result<Soundtrack, String> {
-                    if a.frames() == 0 {
-                        return Err("Empty soundtrack".into());
-                    }
-                    let out_count = (layout.output_duration() * a.sample_rate as f64).ceil();
-                    if !out_count.is_finite() || out_count > usize::MAX as f64 {
-                        return Err("Audio duration overflow".into());
-                    }
-                    let out_count = out_count as usize;
-                    let mut samples = output_samples(out_count, a.channels)?;
-                    for index in 0..out_count {
-                        let moment = layout
-                            .source_at(index as f64 / a.sample_rate as f64)
-                            .or_else(|| {
-                                layout.source_at(
-                                    (index.saturating_sub(1)) as f64 / a.sample_rate as f64,
-                                )
-                            })
-                            .ok_or("No audio source moment")?;
-                        let source = (moment.source_time * a.sample_rate as f64).floor() as usize;
-                        for channel in 0..a.channels {
-                            samples[index * a.channels + channel] =
-                                a.samples[source.min(a.frames() - 1) * a.channels + channel];
-                        }
-                    }
-                    let mut track = a;
-                    track.samples = samples;
-                    Ok(track)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Clip {
-                width: clip.width,
-                height: clip.height,
-                fps: clip.fps,
                 frames,
                 audio,
             }

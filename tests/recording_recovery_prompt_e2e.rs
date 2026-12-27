@@ -780,6 +780,170 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 }
 
 #[test]
+fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped_failure() {
+    let dir = scratch("basic-non-default-encoder-pref-e2e");
+
+    // Start in default Basic mode with default mp4 container.
+    assert_eq!(
+        cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
+        Some("basic")
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "output.container"])["value"].as_str(),
+        Some("mp4")
+    );
+
+    // Persist a non-default Basic encoder preference (`enc.force_software=true`, available
+    // directly in Basic mode) while keeping default capture.mode=basic and output.container=mp4.
+    cli(&dir, &["--settings-set", "enc.force_software=true"]);
+
+    // Verify a fresh CLI invocation restores the non-default Basic encoder preference.
+    let restored_cli = cli(&dir, &["--settings-get", "enc.force_software"]);
+    assert_eq!(
+        restored_cli["value"].as_bool(),
+        Some(true),
+        "non-default Basic encoder preference must persist: {restored_cli}"
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
+        Some("basic")
+    );
+
+    // Generate real H.264 + AAC-LC media material and record under the restored preference.
+    let source = generate_multi_audio_source(&dir, "basic_sw_source.mp4", 250);
+    let server = Serve::start(&dir);
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
+        "basic"
+    );
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "enc.force_software"}))["value"],
+        true
+    );
+    server.structured(
+        "scene_new",
+        json!({"name": "BasicPrefStage", "width": 64, "height": 64}),
+    );
+    server.structured(
+        "source_switch",
+        json!({"kind": "media", "id": source, "scene": "BasicPrefStage"}),
+    );
+    let start = server.structured(
+        "capture_start",
+        json!({"name": "basic_sw_interrupted", "scene": "BasicPrefStage"}),
+    );
+    let folder = Path::new(start["output_directory"].as_str().unwrap());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let movie = loop {
+        let status = server.structured("studio_status", json!({}));
+        let frames = status["capture"]["frames"].as_u64().unwrap_or(0);
+        if frames >= 8 {
+            let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+            if let Some(p) = markers["output"].as_str() {
+                let candidate = PathBuf::from(p);
+                if let Ok(bytes) = fs::read(&candidate) {
+                    let frags = extract_fragment_samples(&bytes);
+                    let v_count = frags.get(&1).map_or(0, Vec::len);
+                    let a_count = frags.get(&2).map_or(0, Vec::len);
+                    if v_count >= 6 && a_count > 0 {
+                        break candidate;
+                    }
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Basic recording with restored software preference did not flush fragments: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Abruptly kill the server mid-capture.
+    drop(server);
+    assert_eq!(movie.parent(), Some(folder));
+
+    // Scoped failure: recovering an invalid/missing path fails locally without disabling
+    // recovery of the valid interrupted recording or altering persisted Basic settings.
+    let missing_refusal = cli_fail(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            &json!({"action": "recover", "path": dir.join("missing_scoped.mp4")}).to_string(),
+        ],
+    );
+    assert!(missing_refusal.contains("no recording at"), "{missing_refusal}");
+
+    let server = Serve::start(&dir);
+    let scoped_mcp_err = server.call(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": dir.join("missing_scoped.mp4")}),
+    );
+    assert_eq!(scoped_mcp_err["isError"], true, "{scoped_mcp_err}");
+
+    // Backend remains live: list + recover the real interrupted Basic recording.
+    let listed = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+    assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
+    assert_eq!(listed["recordings"][0]["state"].as_str(), Some("partial"));
+    assert_eq!(listed["recordings"][0]["video_track"].as_bool(), Some(true));
+    assert_eq!(listed["recordings"][0]["audio_tracks"].as_u64(), Some(1));
+
+    let recovered = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": movie}),
+    );
+    assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
+
+    // Recovered MP4 is finalized, faststart, and decodable on both video and audio.
+    let final_bytes = fs::read(&movie).unwrap();
+    let final_kinds = top_kinds(&final_bytes, true);
+    assert_eq!(final_kinds[0], *b"ftyp");
+    assert!(!final_kinds.contains(&*b"moof"), "{final_kinds:?}");
+    let moov_pos = final_kinds.iter().position(|k| k == b"moov").unwrap();
+    let mdat_pos = final_kinds.iter().position(|k| k == b"mdat").unwrap();
+    assert!(moov_pos < mdat_pos, "recovered MP4 must be faststart");
+
+    let tracks = mp4::read_tracks(&movie).expect("recovered MP4 parses cleanly");
+    assert!(tracks.iter().any(|t| t.is_video() && !t.sizes.is_empty()));
+    assert!(tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+
+    let decoded_video = dir.join("basic_sw_recovered_decoded.mp4");
+    cli(
+        &dir,
+        &[
+            "--video-filters",
+            &json!({"source": &movie, "output": &decoded_video}).to_string(),
+        ],
+    );
+    assert!(decoded_video.is_file());
+    let decoded_audio = dir.join("basic_sw_recovered_audio.wav");
+    cli(
+        &dir,
+        &[
+            "--audio-loudness",
+            &json!({"source": &movie, "output": &decoded_audio}).to_string(),
+        ],
+    );
+    assert!(decoded_audio.is_file());
+
+    // Non-default Basic encoder preference remains restored after recovery.
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "enc.force_software"}))["value"],
+        true
+    );
+    assert_eq!(
+        server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
+        "basic"
+    );
+    assert_eq!(
+        server.structured("recording_recovery_prompt", json!({"action": "list"}))["count"],
+        0
+    );
+}
+
+#[test]
 fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_retain_unverified() {
     let dir = scratch("legacy-and-mcp-journal-reconcile");
     let source = generate_multi_audio_source(&dir, "reconcile_source.mp4", 250);

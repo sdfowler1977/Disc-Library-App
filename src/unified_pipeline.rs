@@ -2388,7 +2388,8 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
                 }
             }
         }
-        results.push(serde_json::json!({"operation":name,"bytes":bytes,"frames":result["frames"]}));
+        let frames = result.get("frames").or_else(|| result.get("video_frames"));
+        results.push(serde_json::json!({"operation":name,"bytes":bytes,"frames":frames}));
         current = target;
         drop(std::mem::replace(&mut previous, temporary));
     }
