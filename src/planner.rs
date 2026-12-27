@@ -1905,7 +1905,7 @@ pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "timeline_edl", "capture_playbooks", "hotkey_macros", "proxy_smartrender",
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
-    "audio_restoration", "mixer_widgets", "media_organizer",
+    "audio_restoration", "mixer_widgets", "media_organizer", "nested_sequences",
 ];
 
 /// A media chain owns its input and output paths. Validate the entire list

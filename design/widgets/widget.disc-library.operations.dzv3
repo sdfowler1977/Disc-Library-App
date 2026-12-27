@@ -4,9 +4,10 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f8786f88cbcea6372abe9f5372032d9344a77adcf8d280dc1f2ae2dd1ff67a74",
+  "content_digest": "sha256:f87324e24946b02c13c16c9536551144f07697827a72aac7975e4cacf739eddf",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path","bitrate_kbps:uint"]},
+    "nested_sequences": {"label":"Nested sequences","fields":["source:path","output:path","preview:path","fps:uint","denominator:uint","root:text","sequences:list:name.text|text_file.path","changes:list:sequence.text|text_file.path","placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float","sources:list:reel.text|path.path","carry_markers:bool","carry_effects:bool","mix_audio:bool","follow_source_length:bool","bitrate_kbps:uint"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference","bitrate_kbps:uint"]},
     "capture_playbooks": {"label":"Capture playbook","fields":["source:path","output:path","text_file:path","bitrate_kbps:uint"]},
     "multicam_sync": {"label":"Multicam sync","fields":["source:path","second:path","output:path","sync_method:choice:timecode|audio","audio_mode:choice:master|follow","angles:list:source.path|timecode_seconds.float|offset_seconds.float","cuts:list:at_seconds.float|angle.uint","max_lag:uint","window:uint","min_overlap:uint","bitrate_kbps:uint"]},

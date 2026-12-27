@@ -6164,11 +6164,38 @@ impl OperationPanel {
                 continue;
             }
             if !rows.is_empty() {
-                if self.kind == "timeline_edl" && key == "sources" {
+                if matches!(self.kind, "timeline_edl" | "nested_sequences") && key == "sources" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
                             row["path"].as_str().ok_or("Enter reel path")?.into());
+                    }
+                    values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "nested_sequences" && key == "sequences" {
+                    let mut map = serde_json::Map::new();
+                    for row in rows {
+                        map.insert(
+                            row["name"].as_str().ok_or("Enter the name of the sequence")?.into(),
+                            row["text_file"]
+                                .as_str()
+                                .ok_or("Enter the edit list of the sequence")?
+                                .into(),
+                        );
+                    }
+                    values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "nested_sequences" && key == "changes" {
+                    let mut map = serde_json::Map::new();
+                    for row in rows {
+                        map.insert(
+                            row["sequence"]
+                                .as_str()
+                                .ok_or("Enter the name of the changed sequence")?
+                                .into(),
+                            row["text_file"]
+                                .as_str()
+                                .ok_or("Enter the edit list of the changed sequence")?
+                                .into(),
+                        );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else if self.kind == "live_chapter_markers" && key == "markers" {
@@ -10504,6 +10531,64 @@ mod operation_tests {
         let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+M"]["kind"], "run_macro");
         assert_eq!(payload["macros"][0]["steps"][0]["operation"]["scene"], "Main");
+    }
+    #[test]
+    fn the_nested_sequences_control_builds_its_placement_payload() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("nested-sequences-fields");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nested_sequences").unwrap();
+
+        // The declared control carries the three lists the operation reads.
+        let columns = |key: &str| list_columns("nested_sequences", key);
+        assert!(columns("sequences").contains(&("name", "text")));
+        assert!(columns("sequences").contains(&("text_file", "path")));
+        assert!(columns("changes").contains(&("sequence", "text")));
+        assert!(columns("placements").contains(&("parent", "text")));
+        assert!(columns("placements").contains(&("track", "uint")));
+        assert!(columns("placements").contains(&("at", "float")));
+        assert!(columns("sources").contains(&("reel", "text")));
+
+        app.action("op:field:root").unwrap(); app.input("Root");
+        app.action("op:field:fps").unwrap(); app.input("25");
+
+        app.action("op:list:sequences").unwrap();
+        for (name, value) in [("name", "Inner"), ("text_file", "/media/inner.edl")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:changes").unwrap();
+        for (name, value) in [("sequence", "Inner"), ("text_file", "/media/inner-new.edl")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:placements").unwrap();
+        for (name, value) in [("parent", "Root"), ("sequence", "Inner"), ("track", "0"), ("at", "2.5")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.action("op:list:sources").unwrap();
+        for (name, value) in [("reel", "REEL01"), ("path", "/media/film.mp4")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+
+        app.draw(&mut canvas);
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["root"], serde_json::json!("Root"));
+        assert_eq!(payload["fps"], serde_json::json!(25));
+        assert_eq!(payload["sequences"]["Inner"], serde_json::json!("/media/inner.edl"));
+        assert_eq!(payload["changes"]["Inner"], serde_json::json!("/media/inner-new.edl"));
+        assert_eq!(payload["sources"]["REEL01"], serde_json::json!("/media/film.mp4"));
+        assert_eq!(payload["placements"][0]["parent"], serde_json::json!("Root"));
+        assert_eq!(payload["placements"][0]["sequence"], serde_json::json!("Inner"));
+        assert_eq!(payload["placements"][0]["track"], serde_json::json!(0));
+        assert_eq!(payload["placements"][0]["at"], serde_json::json!(2.5));
     }
     #[test]
     fn streaming_shortcut_and_macro_rows_keep_endpoint() {

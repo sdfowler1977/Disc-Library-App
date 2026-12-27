@@ -417,6 +417,29 @@ fn a_sequence_of_sequences_is_resolved() {
 }
 
 #[test]
+fn the_sound_of_the_nested_sequence_can_be_left_behind() {
+    let mut library = SequenceLibrary::new();
+    library
+        .insert("Source", cut(SOURCE_CUT))
+        .expect("the source is taken");
+    library.sequences.insert("Root".to_owned(), stage());
+    library
+        .place("Root", 0, "Source", seconds(4), seconds(0), None)
+        .expect("the sequence is placed");
+
+    let options = FlattenOptions {
+        mix_audio: false,
+        ..FlattenOptions::default()
+    };
+    let flat = library.flatten("Root", &options).expect("the cut resolves");
+    assert!(flat.sound.is_empty(), "the sound stays behind");
+    assert_eq!(
+        flat.timeline.track(1).expect("the sound track is there").clips.len(),
+        1
+    );
+}
+
+#[test]
 fn the_length_of_a_sequence_is_the_end_of_its_last_clip() {
     let library = {
         let mut library = SequenceLibrary::new();

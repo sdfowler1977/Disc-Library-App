@@ -388,11 +388,18 @@ impl SequenceLibrary {
                         }
                     }
                     TrackKind::Audio(channel) => {
-                        let destination = sound_track(&mut flat, channel);
                         for piece in &lane.clips {
                             if piece.sequence.is_some() {
                                 return Err(SequenceError::NotAPictureTrack(index));
                             }
+                        }
+                        // The sound of the nested cut is carried only when
+                        // the cut asks for it.
+                        if !options.mix_audio {
+                            continue;
+                        }
+                        let destination = sound_track(&mut flat, channel);
+                        for piece in &lane.clips {
                             if let Some(mapped) = map_piece(piece, &job) {
                                 let carried = CarriedSound {
                                     sequence: job.sequence.clone(),

@@ -6784,7 +6784,8 @@ pub(crate) fn run_operation(
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
         }
-        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
+        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer"
+        | "nested_sequences" => {
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
