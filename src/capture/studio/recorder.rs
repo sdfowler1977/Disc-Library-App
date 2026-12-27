@@ -4800,6 +4800,22 @@ impl LiveVideoEncoder {
     pub(crate) fn is_hardware(&self) -> bool {
         !matches!(self, Self::SoftwareCabac(_))
     }
+
+    /// Update the live target bitrate on a hardware encoder in place.
+    pub(crate) fn set_hardware_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
+        let kbps = bitrate_kbps.max(1);
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => hw.set_bitrate_kbps(kbps),
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(hw) => hw.set_bitrate_kbps(kbps),
+            #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(hw) => hw.set_bitrate_kbps(kbps),
+            #[cfg(target_os = "linux")]
+            Self::HardwareVaapi(hw) => hw.set_bitrate_kbps(kbps),
+            Self::SoftwareCabac(_) => false,
+        }
+    }
 }
 
 struct EncodedStreamSink {
@@ -4818,6 +4834,8 @@ struct EncodedStreamSink {
     sent_config: bool,
     audio_override: Arc<Mutex<Option<Vec<u8>>>>,
     whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
+    abr_monitor: disc_library::stream_health::AbrLadderMonitor,
+    abr_sequence: u64,
 }
 
 impl EncodedStreamSink {
@@ -4888,6 +4906,33 @@ impl EncodedStreamSink {
         } else {
             width * height * 3 / 2
         };
+        let safe_fps = fps.max(1);
+        let budget_ms = (1_000.0 / f64::from(safe_fps)).max(4.0);
+        let floor = (safe_br / 3).max(128);
+        let mut rungs = vec![
+            floor,
+            ((u64::from(safe_br) * 55) / 100).max(u64::from(floor)) as u32,
+            ((u64::from(safe_br) * 80) / 100).max(u64::from(floor)) as u32,
+            safe_br,
+        ];
+        rungs.sort_unstable();
+        rungs.dedup();
+        let abr_thresholds = disc_library::stream_health::AbrThresholds::new(
+            budget_ms * 2.0,
+            budget_ms * 0.5,
+            0.0,
+            0.0,
+            disc_library::stream_health::DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT,
+            disc_library::stream_health::DEFAULT_PACKET_LOSS_STEP_UP_PERCENT,
+            0,
+            0,
+            0.0,
+            0.0,
+            1,
+        )
+        .unwrap_or_default();
+        let abr_monitor = disc_library::stream_health::AbrLadderMonitor::new(rungs, abr_thresholds)
+            .expect("valid studio ABR ladder");
         Self {
             inner,
             encoder,
@@ -4896,7 +4941,7 @@ impl EncodedStreamSink {
             pixel_buf: vec![0u8; buf_len],
             width,
             height,
-            fps: fps.max(1),
+            fps: safe_fps,
             base_bitrate_kbps: safe_br,
             active_bitrate_kbps: safe_br,
             dynamic_bitrate,
@@ -4904,6 +4949,8 @@ impl EncodedStreamSink {
             sent_config: false,
             audio_override,
             whip_feedback,
+            abr_monitor,
+            abr_sequence: 0,
         }
     }
 
@@ -5009,7 +5056,6 @@ impl PacketSink for EncodedStreamSink {
                         force_key = true;
                     }
                 }
-                let send_started = Instant::now();
                 let res = if self.encoder.is_hardware() {
                     if self.encoder.is_p010() {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
@@ -5164,17 +5210,50 @@ impl PacketSink for EncodedStreamSink {
                     })
                 };
                 if self.dynamic_bitrate {
-                    let budget_ms = (1_000 / u64::from(self.fps.max(1))).max(4);
-                    let elapsed_ms = send_started.elapsed().as_millis() as u64;
-                    let floor = (self.base_bitrate_kbps / 3).max(128);
-                    if elapsed_ms > budget_ms.saturating_mul(2) && self.active_bitrate_kbps > floor {
-                        let reduced = ((u64::from(self.active_bitrate_kbps) * 80) / 100) as u32;
-                        self.pending_bitrate_kbps = Some(reduced.max(floor));
-                    } else if elapsed_ms * 2 < budget_ms
-                        && self.active_bitrate_kbps < self.base_bitrate_kbps
-                    {
-                        let raised = ((u64::from(self.active_bitrate_kbps) * 110) / 100) as u32;
-                        self.pending_bitrate_kbps = Some(raised.min(self.base_bitrate_kbps));
+                    let protocol = if self.whip_feedback.is_some() {
+                        disc_library::streaming_outputs::StreamProtocol::Whip
+                    } else {
+                        disc_library::streaming_outputs::StreamProtocol::Rtmp
+                    };
+                    // Use truthful transport wire counters from the inner sink
+                    // (preserving unavailable metrics as `None` and keeping
+                    // local estimates distinct from receiver measurements).
+                    let counters = self.inner.telemetry_counters().or_else(|| {
+                        let measured_loss = self.whip_feedback.as_ref().and_then(|fb| {
+                            fb.lock().ok().and_then(|g| {
+                                g.loss_measured
+                                    .then(|| f64::from(g.last_loss_percent).clamp(0.0, 100.0))
+                            })
+                        });
+                        measured_loss.map(|loss_pct| {
+                            disc_library::stream_health::ProtocolCounters {
+                                rtt_ms: None,
+                                jitter_ms: None,
+                                packet_loss_percent: Some(loss_pct),
+                                bitrate_kbps: None,
+                                dropped_frames: None,
+                                send_buffer_percent: None,
+                                measurement_sources: disc_library::stream_health::MetricSources {
+                                    packet_loss_percent: Some(
+                                        disc_library::stream_health::MetricOrigin::ReceiverMeasured,
+                                    ),
+                                    ..Default::default()
+                                },
+                            }
+                        })
+                    });
+                    if let Some(counters) = counters {
+                        self.abr_sequence = self.abr_sequence.saturating_add(1);
+                        if let Ok(sample) =
+                            counters.to_sample(self.abr_sequence, protocol, packet.pts_ms)
+                        {
+                            let decision = self.abr_monitor.on_sample(&sample);
+                            if decision.kbps_after != self.active_bitrate_kbps
+                                && self.pending_bitrate_kbps.is_none()
+                            {
+                                self.pending_bitrate_kbps = Some(decision.kbps_after);
+                            }
+                        }
                     }
                 }
                 res
@@ -5274,6 +5353,10 @@ impl PacketSink for ResilientSink {
             self.keep(&e);
         }
         Ok(())
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        self.inner.telemetry_counters()
     }
 }
 

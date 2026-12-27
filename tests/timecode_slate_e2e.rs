@@ -549,6 +549,11 @@ fn the_settings_registry_carries_the_overlay_knobs() {
         "timecode_slate.guide_style",
         "timecode_slate.guide_colour",
         "timecode_slate.output_depth",
+        "timecode_slate.codec",
+        "timecode_slate.bitrate_kbps",
+        "timecode_slate.rate_control",
+        "timecode_slate.quality",
+        "timecode_slate.gop",
     ] {
         assert!(
             keys.contains(&knob),
@@ -636,6 +641,37 @@ fn the_operation_is_served_over_rpc() {
         tool["inputSchema"]["properties"]["burn_in"]["type"],
         "boolean"
     );
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(
+        props["codec"]["enum"],
+        json!(["auto", "h264", "prores", "png"]),
+        "strict RPC schema must advertise codec choices: {props}"
+    );
+    assert_eq!(
+        props["rate_control"]["enum"],
+        json!(["auto", "crf", "cqp", "vbr", "cbr"]),
+        "strict RPC schema must advertise rate_control choices: {props}"
+    );
+    assert_eq!(props["bitrate_kbps"]["type"], "integer");
+    assert_eq!(props["bitrate_kbps"]["minimum"], 0);
+    assert_eq!(props["quality"]["type"], "integer");
+    assert_eq!(props["quality"]["minimum"], 0);
+    assert_eq!(props["quality"]["maximum"], 51);
+    assert_eq!(props["gop"]["type"], "integer");
+    assert_eq!(props["gop"]["minimum"], 0);
+
+    // Strict RPC validation refuses invalid video encoding choices/ranges before touching media.
+    for bad_args in [
+        json!({"action": "burn", "burn_in": true, "source": source.to_string_lossy(), "output": dir.join("bad_q.mp4").to_string_lossy(), "quality": 52}),
+        json!({"action": "burn", "burn_in": true, "source": source.to_string_lossy(), "output": dir.join("bad_c.mp4").to_string_lossy(), "codec": "vp9"}),
+        json!({"action": "burn", "burn_in": true, "source": source.to_string_lossy(), "output": dir.join("bad_rc.mp4").to_string_lossy(), "rate_control": "bogus"}),
+    ] {
+        let rejected = serve.call("timecode_slate", bad_args);
+        assert_eq!(
+            rejected["isError"], true,
+            "strict RPC schema must reject invalid encoding control: {rejected}"
+        );
+    }
 
     let refused_call = serve.call(
         "timecode_slate",
@@ -677,6 +713,10 @@ fn the_operations_widget_declares_the_operation() {
         widget["controls"]["dvd_remote"].is_object(),
         "the operations widget must preserve master's dvd_remote operation"
     );
+    assert!(
+        widget["controls"]["stream_health"].is_object(),
+        "the operations widget must preserve master's stream_health operation"
+    );
     assert_eq!(control["label"], "Timecode burn-in, slate and safe areas");
     let actions = control["actions"]
         .as_array()
@@ -697,6 +737,11 @@ fn the_operations_widget_declares_the_operation() {
         "report:path",
         "burn_in:bool",
         "output_depth:choice:source|8|10|12|16",
+        "codec:choice:auto|h264|prores|png",
+        "bitrate_kbps:uint",
+        "rate_control:choice:auto|crf|cqp|vbr|cbr",
+        "quality:uint",
+        "gop:uint",
         "timecode_position:choice:top_left|top_right|bottom_left|bottom_right|top_center|bottom_center|center",
         "slate_background:choice:black|white|grey",
         "guide_style:choice:outline|corners|crosshair",
@@ -2191,6 +2236,10 @@ fn dotted_settings_and_saved_defaults_refuse_malformed_and_redirect_values() {
         "timecode_slate.start_timecode=99:99:99:99",
         "timecode_slate.timecode_height_pct=150.0",
         "timecode_slate.action_safe_width_pct=120.0",
+        "timecode_slate.codec=vp9",
+        "timecode_slate.rate_control=bogus",
+        "timecode_slate.quality=52",
+        "timecode_slate.quality=-1",
     ] {
         let out = process(dir.path()).args(["--settings-set", bad]).output().unwrap();
         assert_eq!(
@@ -2231,6 +2280,419 @@ fn dotted_settings_and_saved_defaults_refuse_malformed_and_redirect_values() {
     );
     assert!(out_ppm.is_file());
     assert!(receipt["workers"].as_u64().unwrap() >= 1);
+}
+
+fn avcc_sample_is_idr(sample: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > sample.len() {
+            break;
+        }
+        let nal_type = sample[pos] & 0x1F;
+        if nal_type == 5 {
+            return true;
+        }
+        pos += len;
+    }
+    false
+}
+
+fn idr_frame_indices(path: &Path) -> Vec<usize> {
+    use disc_library::media_pipeline::mp4;
+    let tracks = mp4::read_tracks(path).expect("read MP4 tracks");
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("MP4 carries video track");
+    let mut file = fs::File::open(path).expect("open MP4");
+    let mut out = Vec::new();
+    for idx in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, idx).expect("read sample");
+        if avcc_sample_is_idr(&sample) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+#[test]
+fn video_encoding_controls_remove_bitrate_floor_and_configure_codec_rate_control_quality_and_gop() {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{self, Mp4Writer},
+        prores,
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("timecode-slate-encoding-controls");
+    let src_mp4 = dir.join("textured_source.mp4");
+    let w = 160usize;
+    let h = 128usize;
+    let fps = 25u32;
+    let total_frames = 8usize;
+
+    // Build a real 8-frame textured H.264 MP4 fixture with gentle frame-to-frame
+    // motion (below scene-cut threshold so GOP cadence is strictly controlled by `gop`).
+    {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(w, h, fps, 1200);
+        cfg.rate_control = RateControlMode::Crf { crf: 18 };
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer = Mp4Writer::create(
+            &src_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_picture_rate(1000, 40).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        writer.set_color_info(6, 6, 6, false);
+        let mut y = vec![0u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        for frame in 0..total_frames {
+            for row in 0..h {
+                for col in 0..w {
+                    let wave = ((col.wrapping_add(frame * 2) * 5 + row * 3) & 0x7F) as u8;
+                    let checker = if ((col / 8) + (row / 8)) % 2 == 0 { 24 } else { 0 };
+                    y[row * w + col] = 32u8.saturating_add(wave).saturating_add(checker);
+                }
+            }
+            let (sample, _) = enc.encode_yuv420p(
+                &topo,
+                &y,
+                &u,
+                &v,
+                (frame as u64) * 40_000,
+                frame == 0,
+            );
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    // 1. Artificial 800 kbps floor is removed: explicit low bitrate (120 kbps)
+    // and proportional auto bitrate on 160x128 @ 25fps (128 kbps) both pass through.
+    let cbr_low = dir.join("cbr_120.mp4");
+    let cbr_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": cbr_low.to_string_lossy(),
+            "codec": "h264",
+            "rate_control": "cbr",
+            "bitrate_kbps": 120,
+            "gop": 4,
+            "safe_areas": false,
+        }),
+    );
+    assert!(cbr_low.is_file());
+    assert_eq!(cbr_receipt["codec"], "h264");
+    assert_eq!(cbr_receipt["rate_control"], "cbr");
+    assert_eq!(cbr_receipt["bitrate_kbps"], 120);
+    assert_eq!(cbr_receipt["gop"], 4);
+
+    let vbr_auto = dir.join("vbr_auto_128.mp4");
+    let vbr_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": vbr_auto.to_string_lossy(),
+            "codec": "h264",
+            "rate_control": "vbr",
+            "bitrate_kbps": 0,
+            "gop": 4,
+            "safe_areas": false,
+        }),
+    );
+    assert!(vbr_auto.is_file());
+    assert_eq!(vbr_receipt["rate_control"], "vbr");
+    assert_eq!(
+        vbr_receipt["bitrate_kbps"], 128,
+        "160x128@25fps proportional auto bitrate must be 128 kbps with no 800 kbps floor: {vbr_receipt}"
+    );
+
+    // 2. Configurable GOP is actually honored in the written H.264 bitstream.
+    let gop1_mp4 = dir.join("gop_1.mp4");
+    let gop2_mp4 = dir.join("gop_2.mp4");
+    let gop10_mp4 = dir.join("gop_10.mp4");
+    let gop1_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": gop1_mp4.to_string_lossy(),
+            "rate_control": "crf",
+            "quality": 22,
+            "gop": 1,
+            "safe_areas": false,
+        }),
+    );
+    let gop2_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": gop2_mp4.to_string_lossy(),
+            "rate_control": "crf",
+            "quality": 22,
+            "gop": 2,
+            "safe_areas": false,
+        }),
+    );
+    let gop10_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": gop10_mp4.to_string_lossy(),
+            "rate_control": "crf",
+            "quality": 22,
+            "gop": 10,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(gop1_rec["gop"], 1);
+    assert_eq!(gop2_rec["gop"], 2);
+    assert_eq!(gop10_rec["gop"], 10);
+    assert_eq!(idr_frame_indices(&gop1_mp4), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(idr_frame_indices(&gop2_mp4), vec![0, 2, 4, 6]);
+    assert_eq!(idr_frame_indices(&gop10_mp4), vec![0]);
+
+    // 3. Configurable CRF and CQP quality actually govern encoder quantization
+    // (no longer hardcoded to CRF 18).
+    let crf10_mp4 = dir.join("crf_10.mp4");
+    let crf42_mp4 = dir.join("crf_42.mp4");
+    let crf10_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": crf10_mp4.to_string_lossy(),
+            "rate_control": "crf",
+            "quality": 10,
+            "gop": 10,
+            "safe_areas": false,
+        }),
+    );
+    let crf42_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": crf42_mp4.to_string_lossy(),
+            "rate_control": "crf",
+            "quality": 42,
+            "gop": 10,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(crf10_rec["rate_control"], "crf");
+    assert_eq!(crf10_rec["quality"], 10);
+    assert_eq!(crf42_rec["rate_control"], "crf");
+    assert_eq!(crf42_rec["quality"], 42);
+    let crf10_bytes: u64 = mp4::read_tracks(&crf10_mp4)
+        .unwrap()
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap()
+        .sizes
+        .iter()
+        .map(|&s| u64::from(s))
+        .sum();
+    let crf42_bytes: u64 = mp4::read_tracks(&crf42_mp4)
+        .unwrap()
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap()
+        .sizes
+        .iter()
+        .map(|&s| u64::from(s))
+        .sum();
+    assert!(
+        crf10_bytes > crf42_bytes * 2,
+        "CRF 10 ({crf10_bytes} B) must code substantially more detail than CRF 42 ({crf42_bytes} B)"
+    );
+
+    let cqp_mp4 = dir.join("cqp_28.mp4");
+    let cqp_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": cqp_mp4.to_string_lossy(),
+            "rate_control": "cqp",
+            "quality": 28,
+            "gop": 4,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(cqp_rec["rate_control"], "cqp");
+    assert_eq!(cqp_rec["quality"], 28);
+    assert_eq!(idr_frame_indices(&cqp_mp4), vec![0, 4]);
+
+    // 4. Configurable codec: ProRes HQ (.mov) and lossless QuickTime PNG (.mov),
+    // plus honest refusals for mismatched container or bit depth.
+    let prores_mov = dir.join("burned_prores.mov");
+    let prores_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": prores_mov.to_string_lossy(),
+            "codec": "prores",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(prores_rec["codec"], "prores");
+    assert_eq!(prores_rec["bit_depth"], 10);
+    assert_eq!(prores_rec["rate_control"], "intra");
+    assert_eq!(prores_rec["gop"], 1);
+    let pr_tracks = mp4::read_tracks(&prores_mov).unwrap();
+    let pr_video = pr_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(pr_video.codec, "apch");
+    assert_eq!(pr_video.sizes.len(), total_frames);
+    let mut pr_file = fs::File::open(&prores_mov).unwrap();
+    let pr_sample0 = mp4::read_sample(&mut pr_file, pr_video, 0).unwrap();
+    let pr_decoded = prores::decode_prores_frame(&pr_sample0).expect("decode burned ProRes frame");
+    assert_eq!((pr_decoded.width, pr_decoded.height), (w, h));
+
+    let png_mov = dir.join("burned_png8.mov");
+    let png_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": png_mov.to_string_lossy(),
+            "codec": "png",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(png_rec["codec"], "png");
+    assert_eq!(png_rec["bit_depth"], 8);
+    assert_eq!(png_rec["rate_control"], "lossless");
+    assert_eq!(png_rec["gop"], 1);
+    let png_tracks = mp4::read_tracks(&png_mov).unwrap();
+    let png_video = png_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(png_video.codec, "png ");
+    assert_eq!(png_video.sizes.len(), total_frames);
+
+    // Mismatched container / depth refusals.
+    let bad_prores_mp4 = dir.join("bad_prores.mp4");
+    assert!(
+        refused(
+            dir.path(),
+            json!({
+                "action": "burn",
+                "burn_in": true,
+                "source": src_mp4.to_string_lossy(),
+                "output": bad_prores_mp4.to_string_lossy(),
+                "codec": "prores",
+            }),
+        )
+        .contains(".mov")
+    );
+    assert!(!bad_prores_mp4.exists());
+
+    let bad_h264_16 = dir.join("bad_h264_16.mov");
+    assert!(
+        refused(
+            dir.path(),
+            json!({
+                "action": "burn",
+                "burn_in": true,
+                "source": src_mp4.to_string_lossy(),
+                "output": bad_h264_16.to_string_lossy(),
+                "codec": "h264",
+                "output_depth": "16",
+            }),
+        )
+        .contains("8-bit")
+    );
+    assert!(!bad_h264_16.exists());
+
+    // 5. Dotted settings flow into CLI and MCP RPC runs, and explicit request
+    // parameters override saved settings cleanly.
+    cli(dir.path(), &["--settings-set", "timecode_slate.rate_control=crf"]);
+    cli(dir.path(), &["--settings-set", "timecode_slate.quality=30"]);
+    cli(dir.path(), &["--settings-set", "timecode_slate.gop=3"]);
+
+    let saved_cli_mp4 = dir.join("saved_settings_cli.mp4");
+    let saved_cli_rec = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": saved_cli_mp4.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(saved_cli_rec["rate_control"], "crf");
+    assert_eq!(saved_cli_rec["quality"], 30);
+    assert_eq!(saved_cli_rec["gop"], 3);
+    assert_eq!(idr_frame_indices(&saved_cli_mp4), vec![0, 3, 6]);
+
+    let serve = Serve::start_in(dir.path());
+    let rpc_mp4 = dir.join("saved_settings_rpc.mp4");
+    let rpc_rec = serve.structured(
+        "timecode_slate",
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": rpc_mp4.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(rpc_rec["rate_control"], "crf");
+    assert_eq!(rpc_rec["quality"], 30);
+    assert_eq!(rpc_rec["gop"], 3);
+    assert_eq!(idr_frame_indices(&rpc_mp4), vec![0, 3, 6]);
+
+    let override_mp4 = dir.join("override_rpc.mp4");
+    let override_rec = serve.structured(
+        "timecode_slate",
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": override_mp4.to_string_lossy(),
+            "rate_control": "cqp",
+            "quality": 20,
+            "gop": 4,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(override_rec["rate_control"], "cqp");
+    assert_eq!(override_rec["quality"], 20);
+    assert_eq!(override_rec["gop"], 4);
+    assert_eq!(idr_frame_indices(&override_mp4), vec![0, 4]);
 }
 
 struct Serve {

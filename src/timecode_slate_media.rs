@@ -25,14 +25,22 @@ use crate::media_pipeline::{
 use crate::screen_capture::studio::recorder::LiveVideoEncoder;
 
 use super::render::{reserve_memory, try_zeroed_vec, AccountedVec, MemoryLease, Picture};
-use super::{FrameRate, R, Settings};
+use super::{FrameRate, VideoCodecChoice, VideoRateControl, DEFAULT_QUALITY, R, Settings};
 
 /// What a finished export carries.
 pub struct BurnOutcome {
     /// The container the export was written in.
     pub format: &'static str,
-    /// The video codec written into the container (`"h264"` or `"png"`).
+    /// The video codec written into the container (`"h264"`, `"prores"`, or `"png"`).
     pub codec: &'static str,
+    /// Effective rate-control mode executed (`"crf"`, `"cqp"`, `"vbr"`, `"cbr"`, `"intra"`, or `"lossless"`).
+    pub rate_control: &'static str,
+    /// Effective target or capped bitrate in kbps when configured or bitrate-driven.
+    pub bitrate_kbps: Option<u32>,
+    /// Effective CRF/CQP quality level when quality-driven (`0..=51`).
+    pub quality: Option<u8>,
+    /// Effective keyframe interval (GOP) in frames (`1` for intra-only codecs).
+    pub gop: u32,
     /// The preserved bit depth of the output video (8, 10, 12, or 16).
     pub bit_depth: u8,
     /// The width of the export in pixels.
@@ -381,7 +389,9 @@ enum VideoEncoder {
     },
     /// 8-bit pure-Rust multicore CPU H.264 / AVC encoder.
     Avc(Box<RealH264Encoder>),
-    /// Lossless 16-bit QuickTime PNG (`png `) CPU encoder preserving 10/12/16-bit depth.
+    /// 10-bit 4:2:2 pure-Rust multicore CPU ProRes HQ (`apch`) encoder.
+    ProRes(Box<prores::ProResEncoder>),
+    /// Lossless QuickTime PNG (`png `) CPU encoder (8-bit or 16-bit).
     LosslessPng,
 }
 
@@ -607,21 +617,71 @@ fn burn_video_attempt(
         }
     };
 
-    let output_depth = settings.resolved_depth(Some(source_depth));
-    let high_depth = output_depth > 8;
-    if !high_depth && (width % 2 != 0 || height % 2 != 0) {
-        return Err(format!(
-            "The video track of the source is {} by {}, which is not an even size for H.264 4:2:0 encoding",
-            width, height
-        )
-        .into());
-    }
-    if high_depth && container != "mov" {
-        return Err(format!(
-            "Preserving {output_depth}-bit video precision requires a .mov output path (H.264 .mp4 output supports 8-bit only); choose a .mov output path or set output_depth to 8"
-        )
-        .into());
-    }
+    let requested_depth = settings.resolved_depth(Some(source_depth));
+    let resolved_codec = match settings.codec {
+        VideoCodecChoice::Auto => {
+            if requested_depth > 8 {
+                VideoCodecChoice::Png
+            } else {
+                VideoCodecChoice::H264
+            }
+        }
+        explicit => explicit,
+    };
+    let output_depth = match resolved_codec {
+        VideoCodecChoice::H264 => {
+            if requested_depth > 8 {
+                return Err(format!(
+                    "H.264 encoding supports 8-bit video only (resolved {requested_depth}-bit); set output_depth to 8 or choose codec \"prores\" or \"png\""
+                )
+                .into());
+            }
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err(format!(
+                    "The video track of the source is {} by {}, which is not an even size for H.264 4:2:0 encoding",
+                    width, height
+                )
+                .into());
+            }
+            8
+        }
+        VideoCodecChoice::ProRes => {
+            if container != "mov" {
+                return Err(
+                    "ProRes video requires a .mov output path; choose a .mov output path or use codec \"h264\""
+                        .into(),
+                );
+            }
+            if let Some(explicit_depth @ (12 | 16)) = settings.output_depth {
+                return Err(format!(
+                    "ProRes 422 HQ encodes 10-bit video and cannot preserve {explicit_depth}-bit output_depth; set output_depth to 10 or \"source\", or use codec \"png\""
+                )
+                .into());
+            }
+            if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+                return Err(format!(
+                    "ProRes encoding requires even dimensions of at least 16x16 (got {width}x{height})"
+                )
+                .into());
+            }
+            10
+        }
+        VideoCodecChoice::Png => {
+            if container != "mov" {
+                return Err(if settings.codec == VideoCodecChoice::Auto {
+                    format!(
+                        "Preserving {requested_depth}-bit video precision requires a .mov output path (H.264 .mp4 output supports 8-bit only); choose a .mov output path or set output_depth to 8"
+                    )
+                } else {
+                    "QuickTime PNG video requires a .mov output path; choose a .mov output path or use codec \"h264\""
+                        .to_string()
+                }
+                .into());
+            }
+            requested_depth
+        }
+        VideoCodecChoice::Auto => unreachable!(),
+    };
 
     // Validate audio tracks up front without decoding whole audio streams into RAM.
     let audio_tracks: Vec<&Mp4Track> = tracks.iter().filter(|track| track.is_audio()).collect();
@@ -717,96 +777,263 @@ fn burn_video_attempt(
     writer.set_picture_rate(media_timescale, default_delta)?;
 
     let mut fallback_reason = prior_fallback_reason;
-    let (mut encoder, expected_fourcc, codec_name) = if high_depth {
-        writer.set_brand(Mp4Brand::QuickTime);
-        writer.set_video_codec(*b"png ", [0; 4], Vec::new());
-        writer.set_video_sample_depth(48);
-        if base_primaries.is_some() || base_transfer.is_some() {
-            writer.set_color_info(
-                base_primaries.unwrap_or(2),
-                base_transfer.unwrap_or(2),
-                0,
-                true,
-            );
+    let (
+        mut encoder,
+        expected_fourcc,
+        codec_name,
+        effective_rate_control,
+        effective_bitrate_kbps,
+        effective_quality,
+        effective_gop,
+    ) = match resolved_codec {
+        VideoCodecChoice::Png => {
+            writer.set_brand(Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"png ", [0; 4], Vec::new());
+            writer.set_video_sample_depth(if output_depth > 8 { 48 } else { 24 });
+            if base_primaries.is_some() || base_transfer.is_some() {
+                writer.set_color_info(
+                    base_primaries.unwrap_or(2),
+                    base_transfer.unwrap_or(2),
+                    0,
+                    true,
+                );
+            }
+            if policy_allows_accel && fallback_reason.is_none() {
+                fallback_reason = Some(format!(
+                    "{}-bit lossless QuickTime PNG output uses pure-Rust CPU encoder",
+                    if output_depth > 8 { 16 } else { 8 }
+                ));
+            }
+            (
+                VideoEncoder::LosslessPng,
+                "png ",
+                "png",
+                "lossless",
+                None,
+                None,
+                1u32,
+            )
         }
-        if policy_allows_accel && fallback_reason.is_none() {
-            fallback_reason = Some(
-                "16-bit lossless QuickTime PNG output uses pure-Rust CPU encoder".to_string(),
-            );
+        VideoCodecChoice::ProRes => {
+            writer.set_brand(Mp4Brand::QuickTime);
+            let primaries = base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            let transfer = base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            writer.set_color_info(primaries, transfer, base_matrix, base_full_range);
+            let enc = prores::ProResEncoder::new(
+                width as usize,
+                height as usize,
+                prores::ProResProfile::Hq,
+            )
+            .with_color(prores::ProResColorInfo {
+                primaries: u8::try_from(primaries).unwrap_or(1),
+                transfer: u8::try_from(transfer).unwrap_or(1),
+                matrix: u8::try_from(base_matrix).unwrap_or(1),
+                interlace_mode: 0,
+            })
+            .with_fps((rate.numerator, rate.denominator));
+            writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
+            if policy_allows_accel && fallback_reason.is_none() {
+                fallback_reason = Some(
+                    "10-bit ProRes 422 HQ output uses pure-Rust multicore CPU encoder".to_string(),
+                );
+            }
+            (
+                VideoEncoder::ProRes(Box::new(enc)),
+                "apch",
+                "prores",
+                "intra",
+                None,
+                None,
+                1u32,
+            )
         }
-        (VideoEncoder::LosslessPng, "png ", "png")
-    } else {
-        let bitrate = (pixels * u64::from(rounded) / 4000).clamp(800, u32::MAX as u64) as u32;
-        writer.set_color_info(
-            base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
-            base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
-            base_matrix,
-            base_full_range,
-        );
-        let hw_encoder = if try_hardware {
-            if base_full_range || width < 128 || height < 128 {
-                if fallback_reason.is_none() {
-                    fallback_reason = Some(if base_full_range {
-                        "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder".to_string()
-                    } else {
-                        format!(
-                            "hardware H.264 encoder requires dimensions >= 128x128 (got {width}x{height}); fell back to pure-Rust CPU encoder"
-                        )
-                    });
-                }
-                None
+        VideoCodecChoice::H264 | VideoCodecChoice::Auto => {
+            // Proportional auto bitrate without an artificial 800 kbps floor;
+            // explicit `bitrate_kbps` passes straight through uncapped.
+            let auto_bitrate = ((pixels * u64::from(rounded)) / 4000)
+                .clamp(1, u32::MAX as u64) as u32;
+            let bitrate = if settings.bitrate_kbps > 0 {
+                settings.bitrate_kbps
             } else {
-                let gop = rounded.max(1);
-                match LiveVideoEncoder::open_hardware_h264(
-                    width as usize,
-                    height as usize,
-                    rounded,
-                    bitrate,
-                    gop,
-                ) {
-                    Ok(hw) => Some(hw),
-                    Err(reason) => {
-                        if fallback_reason.is_none() {
-                            fallback_reason = Some(reason);
+                auto_bitrate
+            };
+            let gop = if settings.gop > 0 {
+                settings.gop
+            } else {
+                rounded.max(1)
+            };
+            let resolved_quality = settings.quality.unwrap_or(DEFAULT_QUALITY);
+            writer.set_color_info(
+                base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+                base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+                base_matrix,
+                base_full_range,
+            );
+            let hw_rc_incompatible = match settings.rate_control {
+                VideoRateControl::Crf => Some(
+                    "hardware H.264 encoder does not support CRF rate control; executed on pure-Rust CPU encoder",
+                ),
+                VideoRateControl::Cqp => Some(
+                    "hardware H.264 encoder does not support CQP rate control; executed on pure-Rust CPU encoder",
+                ),
+                VideoRateControl::Vbr => Some(
+                    "hardware H.264 live encoder uses CBR; VBR rate control executed on pure-Rust CPU encoder",
+                ),
+                VideoRateControl::Auto if settings.quality.is_some() => Some(
+                    "hardware H.264 encoder does not support CRF quality targeting; executed on pure-Rust CPU encoder",
+                ),
+                VideoRateControl::Auto | VideoRateControl::Cbr => None,
+            };
+            let hw_encoder = if try_hardware {
+                if let Some(reason) = hw_rc_incompatible {
+                    if fallback_reason.is_none() {
+                        fallback_reason = Some(reason.to_string());
+                    }
+                    None
+                } else if base_full_range || width < 128 || height < 128 {
+                    if fallback_reason.is_none() {
+                        fallback_reason = Some(if base_full_range {
+                            "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder".to_string()
+                        } else {
+                            format!(
+                                "hardware H.264 encoder requires dimensions >= 128x128 (got {width}x{height}); fell back to pure-Rust CPU encoder"
+                            )
+                        });
+                    }
+                    None
+                } else {
+                    match LiveVideoEncoder::open_hardware_h264(
+                        width as usize,
+                        height as usize,
+                        rounded,
+                        bitrate,
+                        gop,
+                    ) {
+                        Ok(hw) => Some(hw),
+                        Err(reason) => {
+                            if fallback_reason.is_none() {
+                                fallback_reason = Some(reason);
+                            }
+                            None
                         }
-                        None
                     }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
-        if let Some(hw) = hw_encoder {
-            let device_id = hw.execution_device_id();
-            let engine_label = hw.label();
-            let nv12_bytes = pixels.saturating_mul(3) / 2;
-            let pixel_lease = reserve_memory(nv12_bytes, settings.yolo)?;
-            (
-                VideoEncoder::HardwareAvc {
-                    encoder: Box::new(hw),
-                    pixel_buf: Vec::new(),
-                    pixel_lease,
-                    fps: rounded,
-                    written_samples: 0,
-                    got_config: false,
-                    device_id,
-                    engine_label,
-                },
-                "avc1",
-                "h264",
-            )
-        } else {
-            let mut config =
-                H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
-            config.rate_control = RateControlMode::Crf { crf: 18 };
-            config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
-            config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
-            config.matrix_coefficients = u8::try_from(base_matrix).ok();
-            config.full_range = base_full_range;
-            let enc = RealH264Encoder::with_config(config);
-            writer.set_video_config(enc.avcc_record());
-            (VideoEncoder::Avc(Box::new(enc)), "avc1", "h264")
+            if let Some(hw) = hw_encoder {
+                let device_id = hw.execution_device_id();
+                let engine_label = hw.label();
+                let nv12_bytes = pixels.saturating_mul(3) / 2;
+                let pixel_lease = reserve_memory(nv12_bytes, settings.yolo)?;
+                (
+                    VideoEncoder::HardwareAvc {
+                        encoder: Box::new(hw),
+                        pixel_buf: Vec::new(),
+                        pixel_lease,
+                        fps: rounded,
+                        written_samples: 0,
+                        got_config: false,
+                        device_id,
+                        engine_label,
+                    },
+                    "avc1",
+                    "h264",
+                    "cbr",
+                    Some(bitrate),
+                    None,
+                    gop,
+                )
+            } else {
+                let mut config =
+                    H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
+                config.keyframe_interval = gop;
+                let (rc_mode, rc_label, rc_bitrate, rc_quality) = match settings.rate_control {
+                    VideoRateControl::Crf => {
+                        config.qp_min = 0;
+                        config.qp_max = 51;
+                        if settings.bitrate_kbps > 0 {
+                            config.max_bitrate_kbps = Some(settings.bitrate_kbps);
+                        }
+                        (
+                            RateControlMode::Crf {
+                                crf: resolved_quality,
+                            },
+                            "crf",
+                            (settings.bitrate_kbps > 0).then_some(settings.bitrate_kbps),
+                            Some(resolved_quality),
+                        )
+                    }
+                    VideoRateControl::Cqp => {
+                        config.qp_min = 0;
+                        config.qp_max = 51;
+                        (
+                            RateControlMode::Cqp {
+                                qp: resolved_quality,
+                            },
+                            "cqp",
+                            None,
+                            Some(resolved_quality),
+                        )
+                    }
+                    VideoRateControl::Vbr => {
+                        config.qp_max = 51;
+                        (RateControlMode::Vbr, "vbr", Some(bitrate), None)
+                    }
+                    VideoRateControl::Cbr => {
+                        config.qp_max = 51;
+                        (RateControlMode::Cbr, "cbr", Some(bitrate), None)
+                    }
+                    VideoRateControl::Auto => {
+                        if let Some(explicit_quality) = settings.quality {
+                            config.qp_min = 0;
+                            config.qp_max = 51;
+                            if settings.bitrate_kbps > 0 {
+                                config.max_bitrate_kbps = Some(settings.bitrate_kbps);
+                            }
+                            (
+                                RateControlMode::Crf {
+                                    crf: explicit_quality,
+                                },
+                                "crf",
+                                (settings.bitrate_kbps > 0).then_some(settings.bitrate_kbps),
+                                Some(explicit_quality),
+                            )
+                        } else if settings.bitrate_kbps > 0 {
+                            config.qp_max = 51;
+                            (RateControlMode::Vbr, "vbr", Some(bitrate), None)
+                        } else {
+                            config.qp_min = 0;
+                            config.qp_max = 51;
+                            (
+                                RateControlMode::Crf {
+                                    crf: DEFAULT_QUALITY,
+                                },
+                                "crf",
+                                None,
+                                Some(DEFAULT_QUALITY),
+                            )
+                        }
+                    }
+                };
+                config.rate_control = rc_mode;
+                config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
+                config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
+                config.matrix_coefficients = u8::try_from(base_matrix).ok();
+                config.full_range = base_full_range;
+                let enc = RealH264Encoder::with_config(config);
+                writer.set_video_config(enc.avcc_record());
+                (
+                    VideoEncoder::Avc(Box::new(enc)),
+                    "avc1",
+                    "h264",
+                    rc_label,
+                    rc_bitrate,
+                    rc_quality,
+                    gop,
+                )
+            }
         }
     };
 
@@ -906,7 +1133,7 @@ fn burn_video_attempt(
                 media_timescale,
                 elapsed_ticks,
                 slate_frame_delta,
-                true,
+                index == 0,
             )?;
             last_receipt = Some(receipt);
             elapsed_ticks = elapsed_ticks.saturating_add(u64::from(slate_frame_delta));
@@ -1342,6 +1569,10 @@ fn burn_video_attempt(
     Ok(BurnOutcome {
         format: container,
         codec: codec_name,
+        rate_control: effective_rate_control,
+        bitrate_kbps: effective_bitrate_kbps,
+        quality: effective_quality,
+        gop: effective_gop,
         bit_depth: output_depth,
         width,
         height,
@@ -1484,6 +1715,100 @@ fn yuv422_10_to_picture(
     picture.matrix = Some(matrix);
     picture.full_range = Some(full_range);
     Ok(picture)
+}
+
+/// Converts 16-bit RGB into 10-bit YUV 4:2:2 (ProRes) using the active H.273
+/// matrix and range with multicore row striping and fallible allocation.
+fn rgb16_to_yuv422p10(
+    rgb: &[u16],
+    width: usize,
+    height: usize,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if width < 2 || height == 0 || width % 2 != 0 {
+        return Err("10-bit YUV422 encoding requires positive even width".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("YUV422 dimensions overflow")?;
+    let cw = width / 2;
+    let chroma = cw
+        .checked_mul(height)
+        .ok_or("YUV422 chroma dimensions overflow")?;
+    let mut y10 = try_zeroed_vec(count, 0u16, "Y10 plane")?;
+    let mut cb10 = try_zeroed_vec(chroma, 0u16, "Cb10 plane")?;
+    let mut cr10 = try_zeroed_vec(chroma, 0u16, "Cr10 plane")?;
+
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let y_lo = if full_range { 0.0 } else { 64.0 };
+    let y_hi = if full_range { 1023.0 } else { 940.0 };
+    let y_span = y_hi - y_lo;
+    let c_lo = if full_range { 0.0 } else { 64.0 };
+    let c_hi = if full_range { 1023.0 } else { 960.0 };
+    let c_span = c_hi - c_lo;
+    let cb_div = 2.0 * (1.0 - kb);
+    let cr_div = 2.0 * (1.0 - kr);
+
+    let convert_band = |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+        for (local_row, ((y_row, u_row), v_row)) in y_band
+            .chunks_exact_mut(width)
+            .zip(cb_band.chunks_exact_mut(cw))
+            .zip(cr_band.chunks_exact_mut(cw))
+            .enumerate()
+        {
+            let row = row0 + local_row;
+            let row_off = row * width;
+            for cx in 0..cw {
+                let mut cb_sum = 0.0;
+                let mut cr_sum = 0.0;
+                for sub in 0..2 {
+                    let px = 2 * cx + sub;
+                    let at = (row_off + px) * 3;
+                    let r = f64::from(rgb[at]) / 65535.0;
+                    let g = f64::from(rgb[at + 1]) / 65535.0;
+                    let b = f64::from(rgb[at + 2]) / 65535.0;
+                    let luma = kr * r + kg * g + kb * b;
+                    y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                    cb_sum += (b - luma) / cb_div;
+                    cr_sum += (r - luma) / cr_div;
+                }
+                u_row[cx] = (512.0 + c_span * (cb_sum * 0.5))
+                    .round()
+                    .clamp(c_lo, c_hi) as u16;
+                v_row[cx] = (512.0 + c_span * (cr_sum * 0.5))
+                    .round()
+                    .clamp(c_lo, c_hi) as u16;
+            }
+        }
+    };
+
+    let threads = workers.max(1).min(height.max(1));
+    if height >= 32 && threads > 1 {
+        let rows = height.div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y10
+                .chunks_mut(rows * width)
+                .zip(cb10.chunks_mut(rows * cw))
+                .zip(cr10.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
+        });
+    } else {
+        convert_band(0, &mut y10, &mut cb10, &mut cr10);
+    }
+    Ok((y10, cb10, cr10))
 }
 
 /// Converts 16-bit RGB into 8-bit YUV 4:2:0 using the active H.273 matrix and
@@ -1666,6 +1991,23 @@ fn write_video_frame(
             ActualEncoderReceipt {
                 device_id: exec_receipt.device_id,
                 engine: exec_receipt.engine,
+                hardware_accelerated: false,
+            }
+        }
+        VideoEncoder::ProRes(enc) => {
+            let (y10, cb10, cr10) = rgb16_to_yuv422p10(
+                &picture.rgb,
+                picture.width as usize,
+                picture.height as usize,
+                matrix,
+                full_range,
+                topology.default_workers,
+            )?;
+            let sample = enc.encode_yuv422p10(&y10, &cb10, &cr10)?;
+            writer.write_video_sample(&sample, true)?;
+            ActualEncoderReceipt {
+                device_id: "cpu:0".to_string(),
+                engine: "owned-prores-hq-cpu".to_string(),
                 hardware_accelerated: false,
             }
         }

@@ -37,6 +37,77 @@ pub use disc_library::settings_registry::TIMECODE_SLATE_BACKGROUNDS as SLATE_BAC
 /// The output bit depths the operation accepts.
 pub use disc_library::settings_registry::TIMECODE_SLATE_OUTPUT_DEPTHS as OUTPUT_DEPTHS;
 
+/// The output video codecs the operation accepts.
+pub use disc_library::settings_registry::TIMECODE_SLATE_CODECS as CODECS;
+
+/// The video rate-control modes the operation accepts.
+pub use disc_library::settings_registry::TIMECODE_SLATE_RATE_CONTROLS as RATE_CONTROLS;
+
+/// Default H.264 quality (CRF/CQP) when rate control uses quality targeting without an explicit level.
+pub const DEFAULT_QUALITY: u8 = 18;
+
+/// Maximum ITU-T H.264 8-bit quantizer / CRF quality value.
+pub const MAX_QUALITY: u8 = 51;
+
+/// Video codec requested for burned video exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodecChoice {
+    /// Automatic: 8-bit H.264/AVC for 8-bit exports, 16-bit lossless QuickTime PNG for >8-bit.
+    Auto,
+    /// 8-bit H.264/AVC (`avc1`) in `.mp4` or `.mov`.
+    H264,
+    /// 10-bit 4:2:2 SMPTE RDD 36 ProRes HQ (`apch`) in `.mov`.
+    ProRes,
+    /// Lossless QuickTime PNG (`png `) in `.mov`.
+    Png,
+}
+
+impl VideoCodecChoice {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim() {
+            "auto" => Ok(Self::Auto),
+            "h264" => Ok(Self::H264),
+            "prores" => Ok(Self::ProRes),
+            "png" => Ok(Self::Png),
+            other => Err(format!(
+                "The codec {other:?} is not one of {}",
+                CODECS.join(", ")
+            )),
+        }
+    }
+}
+
+/// Video rate-control mode requested for H.264 burned video exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRateControl {
+    /// Automatic: honors explicit quality (CRF), explicit bitrate (hardware or CPU VBR), or sensible defaults (hardware proportional bitrate or CPU CRF 18).
+    Auto,
+    /// Constant Rate Factor (CPU `RealH264Encoder`, quality 0..=51).
+    Crf,
+    /// Constant Quantizer (CPU `RealH264Encoder`, quality 0..=51).
+    Cqp,
+    /// Variable Bitrate targeting `bitrate_kbps` (or proportional auto bitrate).
+    Vbr,
+    /// Constant Bitrate targeting `bitrate_kbps` (or proportional auto bitrate).
+    Cbr,
+}
+
+impl VideoRateControl {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim() {
+            "auto" => Ok(Self::Auto),
+            "crf" => Ok(Self::Crf),
+            "cqp" => Ok(Self::Cqp),
+            "vbr" => Ok(Self::Vbr),
+            "cbr" => Ok(Self::Cbr),
+            other => Err(format!(
+                "The rate_control {other:?} is not one of {}",
+                RATE_CONTROLS.join(", ")
+            )),
+        }
+    }
+}
+
 /// The fields every action reads.
 const COMMON_FIELDS: &[&str] = &[
     "action",
@@ -85,7 +156,14 @@ const CLOCK_FIELDS: &[&str] = &[
 ];
 
 /// The fields the burn action reads on top of the common ones.
-const BURN_FIELDS: &[&str] = &["source"];
+const BURN_FIELDS: &[&str] = &[
+    "source",
+    "codec",
+    "bitrate_kbps",
+    "rate_control",
+    "quality",
+    "gop",
+];
 
 /// The fields the guides action reads.
 const GUIDE_FIELDS: &[&str] = &[
@@ -473,6 +551,16 @@ pub struct Settings {
     /// Optional explicit output bit depth (`None` preserves source depth, or 8
     /// for standalone slate/guides).
     pub output_depth: Option<u8>,
+    /// Output video codec for video burn exports (`auto`, `h264`, `prores`, `png`).
+    pub codec: VideoCodecChoice,
+    /// Target video bitrate in kbps (`0` = proportional auto with no artificial floor).
+    pub bitrate_kbps: u32,
+    /// H.264 video rate-control mode (`auto`, `crf`, `cqp`, `vbr`, `cbr`).
+    pub rate_control: VideoRateControl,
+    /// Optional explicit H.264 CRF/CQP quality level (`0..=51`; `None` defaults to 18 when quality-targeted).
+    pub quality: Option<u8>,
+    /// Keyframe interval (GOP) in frames (`0` = rounded frame rate).
+    pub gop: u32,
     /// The rate the clock counts by.
     pub rate: FrameRate,
     /// Whether the clock takes its rate from the source.
@@ -580,6 +668,41 @@ impl Settings {
                 .unwrap_or("black"),
         )?;
         let output_depth = output_depth_of(input)?;
+        let codec = match text_of(input, "codec")? {
+            Some(text) => VideoCodecChoice::parse(&text)?,
+            None => VideoCodecChoice::Auto,
+        };
+        let bitrate_kbps = match int_of(input, "bitrate_kbps")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The bitrate_kbps of {v} is outside the valid range 0 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 0,
+        };
+        let rate_control = match text_of(input, "rate_control")? {
+            Some(text) => VideoRateControl::parse(&text)?,
+            None => VideoRateControl::Auto,
+        };
+        let quality = match int_of(input, "quality")? {
+            Some(v) if (0..=i64::from(MAX_QUALITY)).contains(&v) => Some(v as u8),
+            Some(v) => {
+                return Err(format!(
+                    "The quality of {v} is outside the range 0 to {MAX_QUALITY}"
+                ))
+            }
+            None => None,
+        };
+        let gop = match int_of(input, "gop")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The gop of {v} is outside the valid range 0 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 0,
+        };
         let width = match int_of(input, "width")? {
             Some(v) => u32::try_from(v).map_err(|_| {
                 format!(
@@ -625,6 +748,11 @@ impl Settings {
             width,
             height,
             output_depth,
+            codec,
+            bitrate_kbps,
+            rate_control,
+            quality,
+            gop,
             rate,
             follow_source_rate: bool_of(input, "frame_rate_source")?.unwrap_or(true),
             drop_frame: bool_of(input, "drop_frame")?.unwrap_or(false),
@@ -840,6 +968,35 @@ fn validate_values(input: &Value) -> R<()> {
         }
     }
     let _ = output_depth_of(input)?;
+    if let Some(codec) = text_of(input, "codec")? {
+        VideoCodecChoice::parse(&codec)?;
+    }
+    if let Some(value) = int_of(input, "bitrate_kbps")? {
+        if value < 0 || value > i64::from(u32::MAX) {
+            return Err(format!(
+                "The bitrate_kbps of {value} is outside the valid range 0 to {}",
+                u32::MAX
+            ));
+        }
+    }
+    if let Some(rc) = text_of(input, "rate_control")? {
+        VideoRateControl::parse(&rc)?;
+    }
+    if let Some(value) = int_of(input, "quality")? {
+        if value < 0 || value > i64::from(MAX_QUALITY) {
+            return Err(format!(
+                "The quality of {value} is outside the range 0 to {MAX_QUALITY}"
+            ));
+        }
+    }
+    if let Some(value) = int_of(input, "gop")? {
+        if value < 0 || value > i64::from(u32::MAX) {
+            return Err(format!(
+                "The gop of {value} is outside the valid range 0 to {}",
+                u32::MAX
+            ));
+        }
+    }
     for key in ["width", "height"] {
         if let Some(value) = int_of(input, key)? {
             if value < 16 || value > i64::from(u32::MAX) {
@@ -1407,6 +1564,10 @@ fn burn(settings: &Settings) -> R<Value> {
         "output": settings.output.to_string_lossy(),
         "output_format": outcome.format,
         "codec": outcome.codec,
+        "rate_control": outcome.rate_control,
+        "bitrate_kbps": outcome.bitrate_kbps,
+        "quality": outcome.quality,
+        "gop": outcome.gop,
         "bit_depth": outcome.bit_depth,
         "width": outcome.width,
         "height": outcome.height,
@@ -1818,5 +1979,81 @@ mod tests {
             "YOLO allocation must not impose a software budget reservation"
         );
         drop(yolo_vec);
+    }
+
+    #[test]
+    fn video_encoding_controls_validate_across_requests_and_defaults() {
+        // Valid burn request with low bitrate (below old 800 kbps floor), custom CRF, and GOP.
+        let req = json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "codec": "h264",
+            "bitrate_kbps": 120,
+            "rate_control": "crf",
+            "quality": 24,
+            "gop": 12,
+        });
+        assert_eq!(validate_request(&req).unwrap(), "burn");
+        let s = Settings::read(&req).unwrap();
+        assert_eq!(s.codec, VideoCodecChoice::H264);
+        assert_eq!(s.bitrate_kbps, 120);
+        assert_eq!(s.rate_control, VideoRateControl::Crf);
+        assert_eq!(s.quality, Some(24));
+        assert_eq!(s.gop, 12);
+
+        // Full 0..=51 quality range is accepted; out-of-range quality and invalid enums are refused.
+        for q in [0, 18, 51] {
+            let mut r = req.clone();
+            r["quality"] = json!(q);
+            assert_eq!(validate_request(&r).unwrap(), "burn");
+        }
+        for bad_q in [-1, 52] {
+            let mut r = req.clone();
+            r["quality"] = json!(bad_q);
+            assert!(validate_request(&r).is_err(), "quality {bad_q} must fail");
+        }
+        for (field, bad_val) in [
+            ("codec", json!("vp9")),
+            ("rate_control", json!("bogus")),
+            ("bitrate_kbps", json!(-1)),
+            ("gop", json!(-5)),
+        ] {
+            let mut r = req.clone();
+            r[field] = bad_val;
+            assert!(validate_request(&r).is_err(), "{field} invalid must fail");
+        }
+
+        // Still-only actions (`slate` and `guides`) reject video encoding fields.
+        for action in ["slate", "guides"] {
+            for field in ["codec", "bitrate_kbps", "rate_control", "quality", "gop"] {
+                let mut r = json!({
+                    "action": action,
+                    "burn_in": true,
+                    "output": "/tmp/out.png",
+                });
+                r[field] = match field {
+                    "codec" => json!("h264"),
+                    "rate_control" => json!("crf"),
+                    _ => json!(12),
+                };
+                let err = validate_request(&r).unwrap_err();
+                assert!(
+                    err.contains(field),
+                    "{action} must refuse video encoding field {field}: {err}"
+                );
+            }
+        }
+
+        // Saved defaults accept all five video encoding controls without artificial caps or floors.
+        assert!(validate_defaults(&json!({
+            "codec": "prores",
+            "bitrate_kbps": 50,
+            "rate_control": "cqp",
+            "quality": 28,
+            "gop": 300,
+        }))
+        .is_ok());
     }
 }
