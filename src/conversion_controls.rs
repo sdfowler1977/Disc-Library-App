@@ -31,13 +31,27 @@ fn conversion_profiles_editor_runs_a_movie_and_all_tabs_fit() {
     app.action("lib:convert-profile:rc:vbr_1pass").unwrap();
     app.action("lib:edit:profile-target").unwrap();
     app.input("5000");
+    app.action("lib:edit:profile-buffer").unwrap();
+    app.input("8000");
+    app.action("lib:convert-profile:multipass:quarter_res").unwrap();
     app.action("lib:convert-profile:tab:2").unwrap();
+    app.action("lib:convert-profile:audio_codec:flac").unwrap();
+    app.action("lib:convert-profile:audio_depth:16").unwrap();
+    app.action("lib:edit:profile-audio-bitrate").unwrap();
+    app.input("256");
+    app.action("lib:edit:profile-audio-rate").unwrap();
+    app.input("96000");
     app.action("lib:edit:profile-stem").unwrap();
     app.input("Voice");
     app.action("lib:edit:profile-channels").unwrap();
     app.input("2,1");
     app.action("lib:convert-profile:add").unwrap();
+    app.action("lib:convert-profile:tab:3").unwrap();
+    app.action("lib:edit:profile-scene-threshold").unwrap();
+    app.input("38");
     app.action("lib:convert-profile:tab:0").unwrap();
+    app.action("lib:edit:profile-workers").unwrap();
+    app.input("3");
     app.action("lib:edit:profile-name").unwrap();
     app.input("web");
     app.action("lib:convert-profile:save").unwrap();
@@ -48,6 +62,13 @@ fn conversion_profiles_editor_runs_a_movie_and_all_tabs_fit() {
         (p.target_kbps, p.rate_control.as_str()),
         (5000, "vbr_1pass")
     );
+    assert_eq!(p.buffer_size_kbps, Some(8000));
+    assert_eq!(p.multipass.as_deref(), Some("quarter_res"));
+    assert_eq!(p.audio_codec.as_deref(), Some("flac"));
+    assert_eq!(p.audio_bit_depth, Some(16));
+    assert_eq!(p.audio_bitrate_kbps, Some(256));
+    assert_eq!(p.audio_sample_rate, Some(96000));
+    assert_eq!(p.scene_threshold, Some(38));
     assert_eq!(p.stems[0].channels, [2, 1]);
     for i in 0..4 {
         app.action(&format!("lib:convert-profile:tab:{i}")).unwrap();
@@ -147,6 +168,12 @@ impl ProfilePanel {
             ),
             ("target", p.target_kbps.to_string()),
             ("max", p.max_kbps.to_string()),
+            (
+                "buffer",
+                p.buffer_size_kbps
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
             ("qp", p.quantizer.to_string()),
             ("gop", p.keyframe_interval.to_string()),
             (
@@ -155,6 +182,24 @@ impl ProfilePanel {
             ),
             ("offset", p.audio_offset_ms.to_string()),
             ("drift", p.drift_ppm.to_string()),
+            (
+                "audio-bitrate",
+                p.audio_bitrate_kbps
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "audio-rate",
+                p.audio_sample_rate
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "scene-threshold",
+                p.scene_threshold
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ),
             ("track", "1".into()),
             ("channels", String::new()),
             ("delay", "0".into()),
@@ -162,7 +207,7 @@ impl ProfilePanel {
         ] {
             self.fields.insert(format!("profile-{key}"), value);
         }
-        for key in ["reference", "label", "frame", "end", "origin"] {
+        for key in ["reference", "label", "frame", "end", "origin", "workers"] {
             self.fields.entry(format!("profile-{key}")).or_default();
         }
         self.preset = p;
@@ -178,10 +223,23 @@ impl ProfilePanel {
             .parse()
             .map_err(|_| format!("Enter a valid {key} number"))
     }
+    fn opt_number<T: std::str::FromStr>(&self, key: &str) -> R<Option<T>> {
+        let raw = self.value(key);
+        if raw.is_empty() {
+            Ok(None)
+        } else {
+            raw.parse()
+                .map(Some)
+                .map_err(|_| format!("Enter a valid {key} number"))
+        }
+    }
     fn resolve(&self) -> R<ConversionProfile> {
         let mut p = self.preset.clone();
         p.audio_offset_ms = self.number("offset")?;
         p.drift_ppm = self.number("drift")?;
+        p.audio_bitrate_kbps = self.opt_number("audio-bitrate")?;
+        p.audio_sample_rate = self.opt_number("audio-rate")?;
+        p.scene_threshold = self.opt_number("scene-threshold")?;
         if p.codec.starts_with("h264") {
             if !matches!(p.rate_control.as_str(), "cqp" | "crf") {
                 p.target_kbps = self.number("target")?;
@@ -193,12 +251,19 @@ impl ProfilePanel {
             } else {
                 self.number("max")?
             };
+            p.buffer_size_kbps = if p.rate_control == "cqp" {
+                None
+            } else {
+                self.opt_number("buffer")?
+            };
             if p.codec != "h264_intra" {
                 p.keyframe_interval = self.number("gop")?;
             }
             if matches!(p.rate_control.as_str(), "cqp" | "crf") {
                 p.quantizer = self.number("qp")?;
             }
+        } else {
+            p.buffer_size_kbps = self.opt_number("buffer")?;
         }
         let fps = self.value("cfr");
         p.cfr = if fps.is_empty() {
@@ -344,6 +409,31 @@ impl App {
                 sync = true;
             }
             _ if key.starts_with("rc:") => editor.preset.rate_control = key[3..].into(),
+            _ if key.starts_with("multipass:") => {
+                let mode = &key["multipass:".len()..];
+                editor.preset.multipass = if mode == "auto" {
+                    None
+                } else {
+                    Some(mode.into())
+                };
+            }
+            _ if key.starts_with("audio_codec:") => {
+                let codec = &key["audio_codec:".len()..];
+                editor.preset.audio_codec = if codec == "auto" {
+                    None
+                } else {
+                    Some(codec.into())
+                };
+            }
+            _ if key.starts_with("audio_depth:") => {
+                let depth = &key["audio_depth:".len()..];
+                editor.preset.audio_bit_depth = match depth {
+                    "auto" => None,
+                    "16" => Some(16),
+                    "24" => Some(24),
+                    _ => return Err("Unsupported audio bit depth".into()),
+                };
+            }
             _ if key.starts_with("mark:") => {
                 let frame: u64 = editor.number("frame")?;
                 let label = editor.value("label");
@@ -391,6 +481,9 @@ impl App {
             "overrides":p,"markers":editor.markers});
         if !editor.value("origin").is_empty() {
             request["start_frame"] = serde_json::json!(editor.number::<u64>("origin")?);
+        }
+        if !export && !editor.value("workers").is_empty() {
+            request["workers"] = serde_json::json!(editor.number::<usize>("workers")?);
         }
         if !editor.value("reference").is_empty() {
             request["reference"] = serde_json::json!(editor.value("reference"));
@@ -527,7 +620,7 @@ impl App {
                 };
                 c.txt(
                     x,
-                    y + 48,
+                    y + 42,
                     span,
                     &format!("{detail}  ·  {routing}  ·  {}", p.container.to_uppercase()),
                     15,
@@ -537,7 +630,7 @@ impl App {
                 self.profile_field(
                     c,
                     x,
-                    y + 88,
+                    y + 70,
                     span - 355,
                     "name",
                     "Saved profile",
@@ -556,14 +649,31 @@ impl App {
                         self,
                         c,
                         right - 344 + i as i32 * 88,
-                        y + 110,
+                        y + 92,
                         80,
                         id,
                         label,
                         false,
                     );
                 }
-                c.txt(x,y+164,span,"Each file keeps its source resolution. Existing movies and sidecars are protected.",13,false,SOFT);
+                self.profile_field(
+                    c,
+                    x,
+                    y + 132,
+                    220,
+                    "workers",
+                    "Batch workers",
+                    "Auto (runtime / YOLO)",
+                );
+                c.txt(
+                    x + 236,
+                    y + 158,
+                    span - 236,
+                    "Leave blank or 0 for runtime / YOLO parallel dispatch. Existing files are protected.",
+                    13,
+                    false,
+                    SOFT,
+                );
             }
             1 => {
                 let codecs = [
@@ -596,7 +706,7 @@ impl App {
                             self,
                             c,
                             x + i as i32 * step,
-                            y + 42,
+                            y + 38,
                             step - 6,
                             &format!("format:{fmt}"),
                             &fmt.to_uppercase(),
@@ -622,7 +732,7 @@ impl App {
                             self,
                             c,
                             x + (3 + i as i32) * step,
-                            y + 42,
+                            y + 38,
                             step - 6,
                             &format!("rc:{id}"),
                             label,
@@ -631,13 +741,14 @@ impl App {
                     }
                 }
                 let unit = (span + 8) / 6;
-                self.profile_field(c, x, y + 90, unit - 8, "cfr", "CFR · fps", "Source");
+                self.profile_field(c, x, y + 78, unit - 8, "cfr", "CFR · fps", "Source");
                 if avc {
-                    for (i, (key, label)) in [
-                        ("target", "Target kbps"),
-                        ("max", "Max kbps"),
-                        ("qp", "QP / CRF"),
-                        ("gop", "Key interval"),
+                    for (i, (key, label, hint)) in [
+                        ("target", "Target kbps", ""),
+                        ("max", "Max kbps", ""),
+                        ("buffer", "VBV buf kbps", "Auto"),
+                        ("qp", "QP / CRF", ""),
+                        ("gop", "Key interval", ""),
                     ]
                     .iter()
                     .enumerate()
@@ -645,6 +756,7 @@ impl App {
                         if (*key == "max" && matches!(p.rate_control.as_str(), "cbr" | "cqp"))
                             || (*key == "target"
                                 && matches!(p.rate_control.as_str(), "crf" | "cqp"))
+                            || (*key == "buffer" && p.rate_control == "cqp")
                             || (*key == "qp" && !matches!(p.rate_control.as_str(), "cqp" | "crf"))
                             || (*key == "gop" && p.codec == "h264_intra")
                         {
@@ -653,19 +765,30 @@ impl App {
                         self.profile_field(
                             c,
                             x + (i as i32 + 1) * unit,
-                            y + 90,
+                            y + 78,
                             unit - 8,
                             key,
                             label,
-                            "",
+                            hint,
                         );
                     }
+                } else {
+                    self.profile_field(
+                        c,
+                        x + unit,
+                        y + 78,
+                        unit - 8,
+                        "buffer",
+                        "VBV buf kbps",
+                        "Auto",
+                    );
                 }
+                let row4_y = y + 140;
                 button(
                     self,
                     c,
-                    right - unit + 8,
-                    y + 112,
+                    x,
+                    row4_y,
                     unit - 8,
                     "drop",
                     match p.drop_frame {
@@ -675,7 +798,36 @@ impl App {
                     },
                     false,
                 );
-                c.txt(x,y+164,span,"Leave CFR blank for source cadence or enter a rate such as 30000/1001. Bitrate is independent of cadence.",13,false,SOFT);
+                let mp_active = p.multipass.as_deref().unwrap_or("auto");
+                for (i, (id, label)) in [
+                    ("auto", "Multipass Auto"),
+                    ("full_res", "Full res"),
+                    ("quarter_res", "Quarter res"),
+                    ("two_pass", "Two pass"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    button(
+                        self,
+                        c,
+                        x + (i as i32 + 1) * unit,
+                        row4_y,
+                        unit - 8,
+                        &format!("multipass:{id}"),
+                        label,
+                        mp_active.eq_ignore_ascii_case(id),
+                    );
+                }
+                c.txt(
+                    x,
+                    y + 180,
+                    span,
+                    "Leave CFR blank for source cadence (e.g. 30000/1001). VBV buffer & multipass apply to H.264.",
+                    13,
+                    false,
+                    SOFT,
+                );
             }
             2 => {
                 let unit = (span + 8) / 6;
@@ -724,23 +876,84 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("   /   ")
                 };
-                c.txt(x, y + 68, span, &summary, 14, true, WHITE);
-                self.profile_field(c, x, y + 103, unit - 8, "offset", "All audio · ms", "0");
-                self.profile_field(c, x + unit, y + 103, unit - 8, "drift", "Drift · ppm", "0");
+                c.txt(x, y + 58, span, &summary, 13, true, WHITE);
+                let step = (span + 6) / 8;
+                let active_ac = p.audio_codec.as_deref().unwrap_or("auto");
+                for (i, (id, label)) in [
+                    ("auto", "Audio Auto"),
+                    ("aac", "AAC"),
+                    ("pcm", "PCM"),
+                    ("flac", "FLAC"),
+                    ("ac3", "AC-3"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    button(
+                        self,
+                        c,
+                        x + i as i32 * step,
+                        y + 78,
+                        step - 6,
+                        &format!("audio_codec:{id}"),
+                        label,
+                        active_ac.eq_ignore_ascii_case(id),
+                    );
+                }
+                let active_depth = p.audio_bit_depth;
+                for (i, (id, label, match_val)) in [
+                    ("auto", "Depth Auto", None),
+                    ("16", "16-bit", Some(16u16)),
+                    ("24", "24-bit", Some(24u16)),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    button(
+                        self,
+                        c,
+                        x + (5 + i as i32) * step,
+                        y + 78,
+                        step - 6,
+                        &format!("audio_depth:{id}"),
+                        label,
+                        active_depth == *match_val,
+                    );
+                }
+                self.profile_field(c, x, y + 118, unit - 8, "offset", "Offset · ms", "0");
+                self.profile_field(c, x + unit, y + 118, unit - 8, "drift", "Drift · ppm", "0");
                 self.profile_field(
                     c,
                     x + 2 * unit,
-                    y + 103,
-                    span - 2 * unit,
+                    y + 118,
+                    unit - 8,
+                    "audio-bitrate",
+                    "Audio kbps",
+                    "Auto",
+                );
+                self.profile_field(
+                    c,
+                    x + 3 * unit,
+                    y + 118,
+                    unit - 8,
+                    "audio-rate",
+                    "Sample Hz",
+                    "Source",
+                );
+                self.profile_field(
+                    c,
+                    x + 4 * unit,
+                    y + 118,
+                    span - 4 * unit,
                     "reference",
-                    "Waveform sync reference · optional",
-                    "Reference movie or WAV path",
+                    "Sync ref · optional",
+                    "Movie or WAV",
                 );
                 c.txt(
                     x,
-                    y + 170,
+                    y + 178,
                     span,
-                    "Positive delay moves audio later. A negative value trims the beginning.",
+                    "Positive delay moves audio later. Negative trims the start. Leave kbps/Hz blank for profile defaults.",
                     13,
                     false,
                     SOFT,
@@ -781,7 +994,7 @@ impl App {
                         self,
                         c,
                         x + i as i32 * (col + 8),
-                        y + 67,
+                        y + 62,
                         col,
                         k,
                         label,
@@ -801,7 +1014,7 @@ impl App {
                     .unwrap_or_default();
                 c.txt(
                     x,
-                    y + 112,
+                    y + 102,
                     span,
                     &format!("{} manual markers{last}", m.len()),
                     14,
@@ -835,6 +1048,15 @@ impl App {
                         "Auto scenes off"
                     },
                     p.detect_scenes,
+                );
+                self.profile_field(
+                    c,
+                    x + 2 * (col + 8),
+                    y + 124,
+                    col,
+                    "scene-threshold",
+                    "Scene thresh (1–255)",
+                    "45",
                 );
                 button(
                     self,

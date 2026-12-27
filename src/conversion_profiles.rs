@@ -353,6 +353,7 @@ pub fn properties() -> Value {
         "source":{"type":"string"},"output":{"type":"string"},"reference":{"type":"string"},
         "markers":{"type":"array","items":marker},
         "start_frame":{"type":"integer","minimum":0},
+        "workers":{"type":["integer","null"],"minimum":0},
         "overrides":{"type":"object","additionalProperties":false,"properties":fields}
     })
 }
@@ -384,6 +385,49 @@ struct Request {
     reference: Option<PathBuf>,
     markers: Vec<ingest::Marker>,
     start_frame: u64,
+    workers: Option<usize>,
+}
+
+/// Resolve batch concurrency for folder conversion from an optional explicit
+/// per-request worker count, runtime settings (`DISC_SEQUENTIAL`,
+/// `--parallel-encodes`, `DISC_PARALLEL_ENCODES`, `compute.parallel_encodes`),
+/// and active R16 memory budget mode (YOLO lifts the default to all usable
+/// CPU cores, while Standard/Performance honor the bounded multicore baseline).
+pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize) -> usize {
+    if item_count <= 1 {
+        return 1;
+    }
+    let _ = crate::engine_cli::sync_memory_budget_settings();
+    if let Some(w) = requested.filter(|&w| w > 0) {
+        return w.min(item_count).max(1);
+    }
+    let extra = crate::queue::Config::load().extra;
+    if crate::overrides::resolve_sequential(&extra).value {
+        return 1;
+    }
+    let resolved = crate::overrides::resolve_parallel_encodes(&extra);
+    if matches!(
+        resolved.source,
+        crate::overrides::OverrideSource::Cli(_) | crate::overrides::OverrideSource::Env(_)
+    ) {
+        return (resolved.value as usize).max(1).min(item_count);
+    }
+    if let Ok(reg) = crate::engine_cli::runtime_settings() {
+        if let Ok(n) = reg.get_int("compute.parallel_encodes") {
+            if n > 0 {
+                return (n as usize).min(item_count).max(1);
+            }
+        }
+    }
+    if resolved.source == crate::overrides::OverrideSource::Gui {
+        return (resolved.value as usize).max(1).min(item_count);
+    }
+    let policy = crate::memory_budget::shared_system_policy();
+    policy
+        .runtime_limits()
+        .parallel_encodes
+        .max(1)
+        .min(item_count)
 }
 
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
@@ -404,6 +448,7 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
             || req.reference.is_some()
             || !req.markers.is_empty()
             || req.start_frame != 0)
+        || action != "apply" && req.workers.is_some()
         || action != "save" && req.name.is_some()
         || matches!(action, "list" | "" | "load") && !req.overrides.is_empty()
     {
@@ -491,29 +536,121 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
             }
             sources.sort();
             let planned_outputs = batch_output_paths(&sources, output, &p.container);
+            let worker_count = resolve_batch_workers(req.workers, sources.len());
             let mut results = vec![];
             let mut errors = vec![];
-            for (i, (path, out)) in sources.iter().zip(planned_outputs.iter()).enumerate() {
-                let label = path.file_name().unwrap().to_string_lossy();
-                progress(i as f32 / sources.len() as f32, label.to_string())?;
-                let mut cancel = None;
-                let result = transcode::run(path, out, &p, &req, |f| {
-                    let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
-                    if let Err(e) = &r {
-                        cancel = Some(e.clone());
+            if worker_count <= 1 {
+                for (i, (path, out)) in sources.iter().zip(planned_outputs.iter()).enumerate() {
+                    let label = path.file_name().unwrap().to_string_lossy();
+                    progress(i as f32 / sources.len() as f32, label.to_string())?;
+                    let mut cancel = None;
+                    let result = transcode::run(path, out, &p, &req, |f| {
+                        let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
+                        if let Err(e) = &r {
+                            cancel = Some(e.clone());
+                        }
+                        r
+                    });
+                    if let Some(e) = cancel {
+                        return Err(e);
                     }
-                    r
+                    match result {
+                        Ok(v) => results.push(v),
+                        Err(e) => errors.push(json!({"source":path,"error":e})),
+                    }
+                }
+            } else {
+                use std::sync::{
+                    atomic::{AtomicBool, AtomicUsize, Ordering},
+                    mpsc,
+                };
+                enum BatchMsg {
+                    Progress(usize, f32, String),
+                    Done(usize, Result<Value, String>),
+                }
+                let total = sources.len();
+                let next_idx = AtomicUsize::new(0);
+                let cancelled = AtomicBool::new(false);
+                let mut slots: Vec<Option<Result<Value, String>>> = vec![None; total];
+                let mut item_progress = vec![0.0f32; total];
+                let mut cancel_err: Option<String> = None;
+
+                std::thread::scope(|scope| {
+                    let (tx, rx) = mpsc::channel::<BatchMsg>();
+                    for _ in 0..worker_count {
+                        let tx = tx.clone();
+                        let sources_ref = &sources;
+                        let outputs_ref = &planned_outputs;
+                        let p_ref = &p;
+                        let req_ref = &req;
+                        let next_ref = &next_idx;
+                        let cancelled_ref = &cancelled;
+                        scope.spawn(move || {
+                            loop {
+                                if cancelled_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                                if idx >= sources_ref.len() {
+                                    break;
+                                }
+                                let path = &sources_ref[idx];
+                                let out = &outputs_ref[idx];
+                                let label = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let _ = tx.send(BatchMsg::Progress(idx, 0.0, label.clone()));
+                                let res = transcode::run(path, out, p_ref, req_ref, |f| {
+                                    if cancelled_ref.load(Ordering::Acquire) {
+                                        return Err("cancelled".into());
+                                    }
+                                    let _ = tx.send(BatchMsg::Progress(
+                                        idx,
+                                        f.clamp(0.0, 1.0),
+                                        label.clone(),
+                                    ));
+                                    Ok(())
+                                });
+                                let _ = tx.send(BatchMsg::Done(idx, res));
+                            }
+                        });
+                    }
+                    drop(tx);
+
+                    for msg in rx {
+                        match msg {
+                            BatchMsg::Progress(idx, frac, label) => {
+                                item_progress[idx] = frac;
+                                if cancel_err.is_none() {
+                                    let sum: f32 = item_progress.iter().sum();
+                                    let overall = (sum / total as f32).clamp(0.0, 1.0);
+                                    if let Err(e) = progress(overall, label) {
+                                        cancelled.store(true, Ordering::Release);
+                                        cancel_err = Some(e);
+                                    }
+                                }
+                            }
+                            BatchMsg::Done(idx, res) => {
+                                item_progress[idx] = 1.0;
+                                slots[idx] = Some(res);
+                            }
+                        }
+                    }
                 });
-                if let Some(e) = cancel {
+
+                if let Some(e) = cancel_err {
                     return Err(e);
                 }
-                match result {
-                    Ok(v) => results.push(v),
-                    Err(e) => errors.push(json!({"source":path,"error":e})),
+                for (path, slot) in sources.iter().zip(slots.into_iter()) {
+                    match slot.unwrap_or_else(|| Err("Batch worker exited unexpectedly".into())) {
+                        Ok(v) => results.push(v),
+                        Err(e) => errors.push(json!({"source":path,"error":e})),
+                    }
                 }
             }
             Ok(
-                json!({"converted":results.len(),"failed":errors.len(),"outputs":results,"errors":errors}),
+                json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors}),
             )
         }
         _ => Err(format!("Unknown conversion profile action {action:?}")),
@@ -537,7 +674,9 @@ pub(crate) fn batch_output_paths(
     container: &str,
 ) -> Vec<PathBuf> {
     use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+
+    let fold_case = |s: &str| s.to_lowercase();
 
     let mut stems = Vec::with_capacity(sources.len());
     let mut exts = Vec::with_capacity(sources.len());
@@ -572,11 +711,11 @@ pub(crate) fn batch_output_paths(
     loop {
         let mut counts: HashMap<String, usize> = HashMap::new();
         for cand in &candidates {
-            *counts.entry(cand.to_ascii_lowercase()).or_insert(0) += 1;
+            *counts.entry(fold_case(cand)).or_insert(0) += 1;
         }
         let mut changed = false;
         for i in 0..candidates.len() {
-            if counts[&candidates[i].to_ascii_lowercase()] > 1 && !has_ext_suffix[i] {
+            if counts[&fold_case(&candidates[i])] > 1 && !has_ext_suffix[i] {
                 candidates[i] = format!("{}-{}", stems[i], exts[i]);
                 has_ext_suffix[i] = true;
                 changed = true;
@@ -588,21 +727,52 @@ pub(crate) fn batch_output_paths(
     }
 
     // Resolve any remaining case-folded collision (for example `Clip.mp4` and
-    // `clip.mp4` on a case-sensitive filesystem) using a deterministic hash of
-    // the exact source filename.
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for cand in &candidates {
-        *counts.entry(cand.to_ascii_lowercase()).or_insert(0) += 1;
+    // `clip.mp4`, Unicode `Éclair.mp4` and `éclair.mp4`, or secondary collisions
+    // with pre-suffixed names) deterministically until every candidate is unique
+    // under Unicode case folding.
+    let mut has_hash_suffix = vec![false; sources.len()];
+    loop {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for cand in &candidates {
+            *counts.entry(fold_case(cand)).or_insert(0) += 1;
+        }
+        let mut changed = false;
+        for i in 0..candidates.len() {
+            if counts[&fold_case(&candidates[i])] > 1 && !has_hash_suffix[i] {
+                let exact = sources[i].to_string_lossy();
+                let digest = Sha256::digest(exact.as_bytes());
+                let tag = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+                candidates[i] = format!("{}-{tag}", candidates[i]);
+                has_hash_suffix[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
-    for i in 0..candidates.len() {
-        if counts[&candidates[i].to_ascii_lowercase()] > 1 {
-            let exact = sources[i]
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let digest = Sha256::digest(exact.as_bytes());
-            let tag = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
-            candidates[i] = format!("{}-{tag}", candidates[i]);
+
+    // Final safety guarantee: if two entries still collide case-insensitively
+    // (e.g., identical paths or a synthetic hash collision), append a monotonic
+    // numeric suffix that never overlaps any existing candidate.
+    let mut used: HashSet<String> = HashSet::with_capacity(candidates.len());
+    for cand in &mut candidates {
+        let folded = fold_case(cand);
+        if used.contains(&folded) {
+            let base = cand.clone();
+            let mut n = 2usize;
+            loop {
+                let next = format!("{base}-{n}");
+                let next_folded = fold_case(&next);
+                if !used.contains(&next_folded) {
+                    *cand = next;
+                    used.insert(next_folded);
+                    break;
+                }
+                n += 1;
+            }
+        } else {
+            used.insert(folded);
         }
     }
 
@@ -733,9 +903,83 @@ mod tests {
         let case_out = batch_output_paths(&case_mixed, out_dir, "mov");
         let lowered: std::collections::HashSet<String> = case_out
             .iter()
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .map(|p| p.to_string_lossy().to_lowercase())
             .collect();
         assert_eq!(lowered.len(), 3, "{case_out:?}");
         assert_eq!(case_out, batch_output_paths(&case_mixed, out_dir, "mov"));
+
+        // Unicode case-folding collisions (`Éclair` vs `éclair`, `Café` vs `CAFÉ`)
+        // and same-filename paths from different directories must all disambiguate
+        // cleanly without any case-folded collision.
+        let unicode_cases = vec![
+            PathBuf::from("in/Éclair.mp4"),
+            PathBuf::from("in/éclair.mkv"),
+            PathBuf::from("in/ÉCLAIR.mp4"),
+            PathBuf::from("in/Café.wav"),
+            PathBuf::from("in/café.flac"),
+            PathBuf::from("dir_a/same.mp4"),
+            PathBuf::from("dir_b/same.mp4"),
+        ];
+        let unicode_out = batch_output_paths(&unicode_cases, out_dir, "mov");
+        let unicode_folded: std::collections::HashSet<String> = unicode_out
+            .iter()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(unicode_folded.len(), unicode_cases.len(), "{unicode_out:?}");
+        assert_eq!(
+            unicode_out,
+            batch_output_paths(&unicode_cases, out_dir, "mov")
+        );
+    }
+
+    #[test]
+    fn resolve_batch_workers_honors_runtime_settings_and_yolo_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_SEQUENTIAL");
+        std::env::remove_var("DISC_PARALLEL_ENCODES");
+        let data = crate::overrides::TestDataDir::new("batch-workers");
+
+        // Explicit per-request worker count wins (clamped only by item count).
+        assert_eq!(resolve_batch_workers(Some(5), 8), 5);
+        assert_eq!(resolve_batch_workers(Some(5), 3), 3);
+
+        // Standard mode default uses bounded multicore baseline (2).
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.mode":"standard","compute.parallel_encodes":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_batch_workers(None, 8), 2);
+
+        // Runtime setting compute.parallel_encodes overrides the default.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.mode":"standard","compute.parallel_encodes":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_batch_workers(None, 8), 4);
+
+        // YOLO mode lifts auto batch concurrency to host CPU cores.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.mode":"yolo","compute.parallel_encodes":0}}"#,
+        )
+        .unwrap();
+        let expected_yolo = crate::memory_budget::host_cpu_cores().min(32).max(1);
+        assert_eq!(resolve_batch_workers(None, 32), expected_yolo);
+
+        // Sequential override forces 1 worker.
+        std::env::set_var("DISC_SEQUENTIAL", "1");
+        assert_eq!(resolve_batch_workers(None, 8), 1);
+        std::env::remove_var("DISC_SEQUENTIAL");
+
+        // Restore standard mode in shared config.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.mode":"standard","compute.parallel_encodes":0}}"#,
+        )
+        .unwrap();
+        let _ = crate::engine_cli::sync_memory_budget_settings();
     }
 }

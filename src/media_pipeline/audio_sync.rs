@@ -731,16 +731,34 @@ fn fft_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 ///   `reference` -> delay `target` audio by `+lag`.
 /// - Negative `lag_samples` means `target` audio occurs LATE relative to
 ///   `reference` -> advance `target` audio by `-|lag|`.
-pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+pub fn try_gcc_phat_lag(
+    target: &[f64],
+    reference: &[f64],
+    max_lag: usize,
+) -> Result<(f64, f64), String> {
     let n_in = target.len().min(reference.len());
     if n_in < 32 {
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     }
-    let fft_len = (target.len() + reference.len()).next_power_of_two().max(64);
-    let mut ref_re = vec![0.0f64; fft_len];
-    let mut ref_im = vec![0.0f64; fft_len];
-    let mut tgt_re = vec![0.0f64; fft_len];
-    let mut tgt_im = vec![0.0f64; fft_len];
+    let total_len = target
+        .len()
+        .checked_add(reference.len())
+        .ok_or("Audio correlation window overflows addressable length")?;
+    let fft_len = total_len
+        .checked_next_power_of_two()
+        .ok_or("Audio correlation FFT size overflows addressable length")?
+        .max(64);
+    let alloc_zeroed = |len: usize| -> Result<Vec<f64>, String> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| format!("Cannot allocate audio correlation buffer ({len} samples)"))?;
+        buf.resize(len, 0.0);
+        Ok(buf)
+    };
+    let mut ref_re = alloc_zeroed(fft_len)?;
+    let mut ref_im = alloc_zeroed(fft_len)?;
+    let mut tgt_re = alloc_zeroed(fft_len)?;
+    let mut tgt_im = alloc_zeroed(fft_len)?;
 
     let ref_mean = reference.iter().sum::<f64>() / reference.len() as f64;
     let tgt_mean = target.iter().sum::<f64>() / target.len() as f64;
@@ -759,9 +777,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     fft_inplace(&mut tgt_re, &mut tgt_im, false);
 
     // Cross-power spectrum R(f) = Ref(f) * conj(Tgt(f)) with PHAT whitening.
-    let mut mags = Vec::with_capacity(fft_len);
-    let mut prod_re = vec![0.0f64; fft_len];
-    let mut prod_im = vec![0.0f64; fft_len];
+    let mut mags = Vec::new();
+    mags.try_reserve_exact(fft_len)
+        .map_err(|_| format!("Cannot allocate audio correlation magnitudes ({fft_len} samples)"))?;
+    let mut prod_re = alloc_zeroed(fft_len)?;
+    let mut prod_im = alloc_zeroed(fft_len)?;
     let mut mag_sum = 0.0f64;
     for i in 0..fft_len {
         let xr = ref_re[i] * tgt_re[i] + ref_im[i] * tgt_im[i];
@@ -781,7 +801,12 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
 
     fft_inplace(&mut prod_re, &mut prod_im, true);
 
-    let limit = max_lag.min(fft_len / 2 - 1);
+    // Restrict the search to nonzero-overlap linear cross-correlation lags
+    // bounded by `max_lag`. Because `fft_len >= target.len() + reference.len()`,
+    // positive lags `0..=pos_limit` and negative lags `-neg_limit..=-1` map to
+    // strictly disjoint bins without circular aliasing.
+    let neg_limit = max_lag.min(target.len().saturating_sub(1));
+    let pos_limit = max_lag.min(reference.len().saturating_sub(1));
     let sample_at_lag = |lag: isize| -> f64 {
         let idx = if lag >= 0 {
             lag as usize
@@ -795,7 +820,7 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     let mut best_val = f64::NEG_INFINITY;
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    for lag in -(limit as isize)..=(limit as isize) {
+    for lag in -(neg_limit as isize)..=(pos_limit as isize) {
         let v = sample_at_lag(lag);
         if v > best_val {
             best_val = v;
@@ -808,7 +833,7 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     let confidence = best_val / rms;
 
     // 3-point parabolic sub-sample refinement around the peak.
-    let refined = if best_lag.unsigned_abs() < limit {
+    let refined = if best_lag > -(neg_limit as isize) && best_lag < (pos_limit as isize) {
         let y_l = sample_at_lag(best_lag - 1);
         let y_c = best_val;
         let y_r = sample_at_lag(best_lag + 1);
@@ -822,7 +847,11 @@ pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, 
     } else {
         best_lag as f64
     };
-    (refined, confidence)
+    Ok((refined, confidence))
+}
+
+pub fn gcc_phat_lag(target: &[f64], reference: &[f64], max_lag: usize) -> (f64, f64) {
+    try_gcc_phat_lag(target, reference, max_lag).unwrap_or((0.0, 0.0))
 }
 
 /// Downsample mono PCM from `src_rate` to `CORR_RATE_HZ` (2,000 Hz) via
@@ -866,27 +895,51 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
         return decode_wav_corr_window(path, start_sec, window_sec);
     }
     if ext == "flac" {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("Cannot read FLAC '{}': {e}", path.display()))?;
-        let track = crate::audio_codecs::flac::decode_flac(&bytes)?;
-        let ch = track.channels.max(1);
-        let sr = track.sample_rate.max(1);
-        let total_frames = track.frames();
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)
+                .map_err(|e| format!("Cannot read FLAC '{}': {e}", path.display()))?,
+        );
+        let header = crate::audio_codecs::flac::read_flac_header(&mut reader)?;
+        let ch = header.info.channels.max(1);
+        let sr = header.info.sample_rate.max(1);
+        let start_frame = (start_sec.max(0.0) * f64::from(sr)).floor() as u64;
+        let max_frames = (window_sec * f64::from(sr)).ceil() as u64;
+        let end_frame = start_frame.saturating_add(max_frames);
+        let known_total = header.info.total_samples;
+        let mut mono = Vec::with_capacity(max_frames.min(1_048_576) as usize);
+        let mut cursor = 0u64;
+        let decoded_frames = crate::audio_codecs::flac::decode_flac_frames_streaming(
+            &mut reader,
+            &header,
+            |_| Ok(()),
+            |block| {
+                let block_frames = (block.len() / ch) as u64;
+                let block_end = cursor.saturating_add(block_frames);
+                if block_end > start_frame && cursor < end_frame {
+                    let lo = start_frame.saturating_sub(cursor) as usize;
+                    let hi = (end_frame.min(block_end) - cursor) as usize;
+                    for frame in lo..hi {
+                        let mut sum = 0.0f64;
+                        for c in 0..ch {
+                            sum += f64::from(block[frame * ch + c]);
+                        }
+                        mono.push(sum / ch as f64);
+                    }
+                }
+                cursor = block_end;
+                Ok(known_total == 0 || cursor < end_frame)
+            },
+        )?;
+        let total_frames = if known_total > 0 {
+            known_total
+        } else {
+            decoded_frames
+        };
         if total_frames == 0 {
             return Err("FLAC file holds no audio samples".into());
         }
         let total_dur_sec = total_frames as f64 / f64::from(sr);
-        let start_frame = ((start_sec.max(0.0) * f64::from(sr)).floor() as usize).min(total_frames);
-        let max_frames = (window_sec * f64::from(sr)).ceil() as usize;
-        let end_frame = start_frame.saturating_add(max_frames).min(total_frames);
-        let mut mono = Vec::with_capacity(end_frame.saturating_sub(start_frame));
-        for frame in start_frame..end_frame {
-            let mut sum = 0.0f64;
-            for c in 0..ch {
-                sum += f64::from(track.samples[frame * ch + c]);
-            }
-            mono.push(sum / ch as f64);
-        }
         return Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec));
     }
     if ext == "ac3" {
@@ -1365,6 +1418,54 @@ mod tests {
         let noise: Vec<f64> = (0..n).map(|_| next_f()).collect();
         let (_, conf_noise) = gcc_phat_lag(&base, &noise, 2_000);
         assert!(conf_noise < 5.0, "noise should not match strongly: {conf_noise}");
+    }
+
+    #[test]
+    fn gcc_phat_searches_full_nonzero_overlap_beyond_half_length() {
+        let mut state = 0x55AA_1357_2468_9BCEu64;
+        let mut next_f = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bits = (state >> 40) as i32 - (1 << 23);
+            f64::from(bits) / f64::from(1 << 23)
+        };
+        let burst: Vec<f64> = (0..400)
+            .map(|i| {
+                let env = (i as f64 / 400.0 * PI).sin();
+                next_f() * env
+            })
+            .collect();
+
+        // Equal-length signals (4,000 samples) with lag = -2,800 (70% of length > half).
+        let n = 4_000usize;
+        let mut reference = vec![0.0f64; n];
+        let mut target = vec![0.0f64; n];
+        reference[200..600].copy_from_slice(&burst);
+        target[3_000..3_400].copy_from_slice(&burst);
+
+        let (lag_neg, conf_neg) = try_gcc_phat_lag(&target, &reference, n - 1).unwrap();
+        assert!(conf_neg > 10.0, "expected strong confidence, got {conf_neg}");
+        assert!(
+            (lag_neg + 2_800.0).abs() < 0.5,
+            "expected -2800 samples beyond half-length, got {lag_neg}"
+        );
+
+        let (lag_pos, conf_pos) = try_gcc_phat_lag(&reference, &target, n - 1).unwrap();
+        assert!(conf_pos > 10.0, "expected strong confidence, got {conf_pos}");
+        assert!(
+            (lag_pos - 2_800.0).abs() < 0.5,
+            "expected +2800 samples beyond half-length, got {lag_pos}"
+        );
+
+        // Asymmetric lengths: target (10,000) delayed by 6,000 samples relative to reference (4,000),
+        // which exceeds reference.len() itself while still having full burst overlap.
+        let mut long_target = vec![0.0f64; 10_000];
+        long_target[6_200..6_600].copy_from_slice(&burst);
+        let (lag_asym, conf_asym) = try_gcc_phat_lag(&long_target, &reference, 9_999).unwrap();
+        assert!(conf_asym > 10.0, "expected strong confidence, got {conf_asym}");
+        assert!(
+            (lag_asym + 6_000.0).abs() < 0.5,
+            "expected -6000 samples across asymmetric lengths, got {lag_asym}"
+        );
     }
 
     #[test]

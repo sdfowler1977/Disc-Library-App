@@ -737,3 +737,447 @@ fn conversion_profiles_batch_collision_safe_naming_distinguishes_inputs_and_neve
     assert_eq!(fs::read(&out_ac3).unwrap(), ac3_before);
     assert_eq!(fs::read(&out_solo).unwrap(), solo_before);
 }
+
+#[test]
+fn conversion_profiles_streams_flac_with_bounded_memory_accounting() {
+    let d = Scratch::new("flac-streaming-budget");
+    let src = d.0.join("long_master.flac");
+    // 220_000 stereo frames -> ~1.76 MB decoded f32 PCM + >550 KB compressed FLAC.
+    write_test_flac(&src, 48_000, 220_000, 440.0, 660.0);
+    let flac_size = fs::metadata(&src).unwrap().len();
+    let full_decoded_bytes = 220_000u64 * 2 * 4;
+    assert!(flac_size > 400_000, "expected substantial FLAC file, got {flac_size}");
+
+    // 1. Set a tight memory ceiling strictly below (file_size + full_decoded_pcm_bytes).
+    //    Whole-file loading + full decode (~2.3 MB) would exceed 1 MiB, whereas
+    //    frame-by-frame streaming uses ~288 KiB working memory and succeeds cleanly.
+    let tight_ceiling = 1_048_576u64;
+    assert!(tight_ceiling < flac_size + full_decoded_bytes);
+    d.cli(&["--settings-set", "memory_budget.mode=standard"]);
+    d.cli(&[
+        "--settings-set",
+        &format!("memory_budget.ceiling_bytes={tight_ceiling}"),
+    ]);
+    let out = d.0.join("streamed.mov");
+    let r = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": src,
+        "output": out,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(r["media_kind"], "audio", "{r}");
+    assert_eq!(r["audio_sample_rate"], 48_000, "{r}");
+    assert_eq!(r["audio_channels"], 2, "{r}");
+    let tracks = mp4::read_tracks(&out).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].codec, "in24");
+    assert_eq!(tracks[0].duration_ticks, 220_000);
+
+    // 2. An impossibly tiny ceiling (64 KiB, below even one bounded streaming frame
+    //    window) must be truthfully refused by memory-budget accounting.
+    d.cli(&["--settings-set", "memory_budget.ceiling_bytes=65536"]);
+    let refused_out = d.0.join("refused.mov");
+    let out_cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "apply",
+                "profile": "edit",
+                "source": src,
+                "output": refused_out,
+                "overrides": {"sidecars": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_cmd.status.success(),
+        "64 KiB budget ceiling must reject FLAC working set"
+    );
+    let stderr = String::from_utf8_lossy(&out_cmd.stderr).to_ascii_lowercase();
+    assert!(
+        stderr.contains("memory") || stderr.contains("ceiling"),
+        "expected memory ceiling error, got: {stderr}"
+    );
+    assert!(!refused_out.exists());
+}
+
+#[test]
+fn conversion_profiles_exposes_all_operational_parameters_in_cli_and_dzv3() {
+    use sha2::{Digest, Sha256};
+
+    // 1. Verify operations.dzv3 exposes every operational profile parameter and
+    //    carries a valid canonical content_digest.
+    let raw = fs::read_to_string("design/widgets/widget.disc-library.operations.dzv3").unwrap();
+    let mut doc: Value = serde_json::from_str(&raw).unwrap();
+    let fields: Vec<String> = doc["controls"]["conversion_profiles"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    for expected in [
+        "profile:",
+        "name:",
+        "source:",
+        "output:",
+        "reference:",
+        "start_frame:",
+        "workers:",
+        "codec:",
+        "container:",
+        "rate_control:",
+        "target_kbps:",
+        "max_kbps:",
+        "buffer_size_kbps:",
+        "multipass:",
+        "quantizer:",
+        "keyframe_interval:",
+        "cfr:",
+        "drop_frame:",
+        "sidecars:",
+        "detect_scenes:",
+        "scene_threshold:",
+        "audio_codec:",
+        "audio_bit_depth:",
+        "audio_bitrate_kbps:",
+        "audio_sample_rate:",
+        "audio_offset_ms:",
+        "drift_ppm:",
+        "stems:",
+        "markers:",
+    ] {
+        assert!(
+            fields.iter().any(|f| f.starts_with(expected)),
+            "operations.dzv3 missing conversion_profiles field {expected}"
+        );
+    }
+    let declared = doc["content_digest"].as_str().unwrap().to_owned();
+    doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&doc).unwrap();
+    let computed = format!(
+        "sha256:{}",
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+
+    // 2. Exercise direct CLI flags on `--convert` covering every operational parameter.
+    let d = Scratch::new("cli-all-params");
+    let src = d.0.join("src.mp4");
+    let out = d.0.join("cli_out.mp4");
+    movie(&src);
+    let r = d.cli(&[
+        "--convert",
+        src.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--profile",
+        "share",
+        "--codec",
+        "h264",
+        "--container",
+        "mp4",
+        "--rate-control",
+        "vbr_2pass",
+        "--target-kbps",
+        "1500",
+        "--max-kbps",
+        "2500",
+        "--buffer-size-kbps",
+        "3000",
+        "--multipass",
+        "quarter_res",
+        "--keyframe-interval",
+        "30",
+        "--cfr",
+        "30000/1001",
+        "--drop-frame",
+        "true",
+        "--sidecars",
+        "true",
+        "--detect-scenes",
+        "true",
+        "--scene-threshold",
+        "35",
+        "--audio-codec",
+        "aac",
+        "--audio-bit-depth",
+        "16",
+        "--audio-bitrate-kbps",
+        "192",
+        "--audio-sample-rate",
+        "48000",
+        "--audio-offset-ms",
+        "20",
+        "--drift-ppm",
+        "50",
+        "--start-frame",
+        "10",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(r["passes_executed"], 2, "{r}");
+    assert_eq!(r["scene_detection_applied"], true, "{r}");
+    let tracks = mp4::read_tracks(&out).unwrap();
+    assert_eq!((tracks[0].timescale, tracks[0].sample_delta), (30000, 1001));
+    assert_eq!(tracks[1].codec, "mp4a");
+    let xml = fs::read_to_string(out.with_extension("xml")).unwrap();
+    assert!(xml.contains("<displayformat>DF</displayformat>"));
+    assert!(xml.contains("<frame>10</frame>"));
+}
+
+#[test]
+fn conversion_profiles_batch_parallelizes_with_runtime_settings_and_yolo() {
+    let d = Scratch::new("batch-parallel");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+    for i in 0..6 {
+        write_test_wav(
+            &incoming.join(format!("clip_{i:02}.wav")),
+            48_000,
+            2,
+            300.0 + i as f64 * 40.0,
+            450.0 + i as f64 * 30.0,
+            9_600,
+        );
+    }
+
+    // 1. Standard mode default uses multicore baseline (2 workers).
+    d.cli(&["--settings-set", "memory_budget.mode=standard"]);
+    d.cli(&["--settings-set", "compute.parallel_encodes=0"]);
+    let out_std = d.0.join("out-std");
+    let r_std = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": out_std,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(
+        (
+            r_std["converted"].as_u64(),
+            r_std["failed"].as_u64(),
+            r_std["workers"].as_u64()
+        ),
+        (Some(6), Some(0), Some(2)),
+        "{r_std}"
+    );
+    // Deterministic output order matches sorted inputs.
+    let names: Vec<String> = r_std["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            Path::new(o["media"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "clip_00.mov",
+            "clip_01.mov",
+            "clip_02.mov",
+            "clip_03.mov",
+            "clip_04.mov",
+            "clip_05.mov"
+        ]
+    );
+
+    // 2. Runtime setting compute.parallel_encodes=4 scales batch workers to 4.
+    d.cli(&["--settings-set", "compute.parallel_encodes=4"]);
+    let out_rt = d.0.join("out-rt");
+    let r_rt = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": out_rt,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(
+        (
+            r_rt["converted"].as_u64(),
+            r_rt["failed"].as_u64(),
+            r_rt["workers"].as_u64()
+        ),
+        (Some(6), Some(0), Some(4)),
+        "{r_rt}"
+    );
+
+    // 3. YOLO mode lifts default batch concurrency to available CPU cores (up to item count).
+    d.cli(&["--settings-set", "compute.parallel_encodes=0"]);
+    d.cli(&["--settings-set", "memory_budget.mode=yolo"]);
+    let expected_yolo = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(6) as u64;
+    let out_yolo = d.0.join("out-yolo");
+    let r_yolo = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": out_yolo,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(
+        (
+            r_yolo["converted"].as_u64(),
+            r_yolo["failed"].as_u64(),
+            r_yolo["workers"].as_u64()
+        ),
+        (Some(6), Some(0), Some(expected_yolo)),
+        "{r_yolo}"
+    );
+
+    // 4. Explicit per-request `workers` override is honored directly.
+    let out_explicit = d.0.join("out-explicit");
+    let r_exp = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": out_explicit,
+        "workers": 3,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(
+        (
+            r_exp["converted"].as_u64(),
+            r_exp["failed"].as_u64(),
+            r_exp["workers"].as_u64()
+        ),
+        (Some(6), Some(0), Some(3)),
+        "{r_exp}"
+    );
+}
+
+#[test]
+fn conversion_profiles_matroska_preserves_more_than_255_chapters() {
+    let d = Scratch::new("mkv-chapters-uncapped");
+    let src = d.0.join("long.wav");
+    // 12 seconds of real stereo PCM -> 300 distinct chapter timestamps at 10 Hz / 30 fps.
+    write_test_wav(&src, 48_000, 2, 440.0, 550.0, 48_000 * 12);
+
+    let markers: Vec<Value> = (0..300u64)
+        .map(|i| {
+            json!({
+                "kind": "chapter",
+                "frame": i,
+                "label": format!("Chapter {}", i + 1)
+            })
+        })
+        .collect();
+
+    let mkv_out = d.0.join("chapters_300.mkv");
+    let r = d.action(json!({
+        "action": "apply",
+        "profile": "archive",
+        "source": src,
+        "output": mkv_out,
+        "markers": markers,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(r["media_kind"], "audio", "{r}");
+
+    let mkv = disc_library::media_pipeline::mkv::read_mkv_media(&mkv_out).unwrap();
+    assert_eq!(
+        mkv.chapters.len(),
+        300,
+        "Matroska must preserve all 300 chapters without truncating at 255"
+    );
+    assert_eq!(mkv.chapters[0].label, "Chapter 1");
+    assert_eq!(mkv.chapters[254].label, "Chapter 255");
+    assert_eq!(mkv.chapters[255].label, "Chapter 256");
+    assert_eq!(mkv.chapters[299].label, "Chapter 300");
+}
+
+#[test]
+fn conversion_profiles_handles_case_insensitive_and_unicode_batch_collisions() {
+    let d = Scratch::new("case-collisions");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+
+    // Mixed ASCII and Unicode case collisions across distinct source extensions:
+    // `Clip.mp4`, `CLIP.mkv`, `clip.wav`, `Éclair.wav`, `éclair.flac`
+    movie(&incoming.join("Clip.mp4"));
+    d.action(json!({
+        "action": "apply",
+        "profile": "archive",
+        "source": incoming.join("Clip.mp4"),
+        "output": incoming.join("CLIP.mkv")
+    }));
+    write_test_wav(&incoming.join("clip.wav"), 48_000, 2, 440.0, 660.0, 9_600);
+    write_test_wav(&incoming.join("Éclair.wav"), 48_000, 2, 330.0, 550.0, 9_600);
+    write_test_flac(&incoming.join("éclair.flac"), 48_000, 9_600, 520.0, 780.0);
+
+    let dst = d.0.join("edits");
+    let r = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": incoming,
+        "output": dst,
+        "overrides": {"sidecars": false}
+    }));
+    assert_eq!(
+        (r["converted"].as_u64(), r["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "all case-colliding ASCII and Unicode inputs must convert without overwriting: {r}"
+    );
+    let outs: Vec<String> = r["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            Path::new(o["media"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let unique_folded: std::collections::HashSet<String> =
+        outs.iter().map(|s| s.to_lowercase()).collect();
+    assert_eq!(
+        unique_folded.len(),
+        5,
+        "every batch output must have a unique case-folded filename: {outs:?}"
+    );
+    for o in r["outputs"].as_array().unwrap() {
+        let p = Path::new(o["media"].as_str().unwrap());
+        assert!(p.is_file(), "missing output {}", p.display());
+        assert!(!mp4::read_tracks(p).unwrap().is_empty());
+    }
+
+    // Existing file with different casing in output directory must not be overwritten.
+    let single_src = d.0.join("solo.wav");
+    write_test_wav(&single_src, 48_000, 2, 440.0, 440.0, 4_800);
+    let existing_upper = dst.join("SOLO.mov");
+    let sentinel = b"existing-precious-file";
+    fs::write(&existing_upper, sentinel).unwrap();
+    let collide_cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "apply",
+                "profile": "edit",
+                "source": single_src,
+                "output": dst.join("solo.mov"),
+                "overrides": {"sidecars": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !collide_cmd.status.success(),
+        "case-insensitive collision with existing output must be refused"
+    );
+    assert_eq!(fs::read(&existing_upper).unwrap(), sentinel);
+}

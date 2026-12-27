@@ -224,6 +224,8 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    text_caret: Option<TextCaret>,
+    text_cursor: Option<(String, usize)>,
     /// Native DVD/Blu-ray remote window bound to live disc playback.
     remote_window: Option<crate::dvd_remote_window::RemoteSession>,
     /// Production background scheduler for persisted stream recordings and podcasts.
@@ -439,6 +441,8 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            text_caret: None,
+            text_cursor: None,
             remote_window: None,
             stream_scheduler,
         };
@@ -468,21 +472,7 @@ impl App {
         Self::try_new(win).expect("initialize app")
     }
     fn is_text_input_focused(&self) -> bool {
-        self.page == Page::Operations
-            || self.page == Page::Batch
-            || (self.page == Page::Library
-                && (self.lib.formats_view
-                    || self.lib.library_view
-                    || self.lib.convert_view
-                    || self.lib.stream_view)
-                && !self.lib.field.is_empty())
-            || (self.page == Page::Settings
-                && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
-            || (self.page == Page::Capture && !self.cap_editing.is_empty())
-            || (self.page == Page::Restore && !self.restore.editing.is_empty())
-            || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
-            || (self.pb_open && !self.pb_editing.is_empty())
-            || (self.hk_open && !self.hk_editing.is_empty())
+        self.focused_text_field().is_some()
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -518,7 +508,7 @@ impl App {
             }
         }
     }
-    fn sync_platform_hotkeys(&self) {
+    fn sync_platform_hotkeys(&mut self) {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
@@ -528,7 +518,10 @@ impl App {
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
-        let _ = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        if should_grab_global && !strokes.is_empty() && registered == 0 {
+            self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
+        }
     }
     fn refresh_playbooks_state(&mut self) {
         let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -1352,6 +1345,7 @@ impl App {
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
+        self.text_caret = None;
         c.data().fill(BG);
 
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
@@ -4894,6 +4888,508 @@ audio_mute track=3 mute=true
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_input_focus_switch_caret_tracking_and_preedit_placement_end_to_end() {
+        use disc_library::text_input::{
+            buffer_rect_to_surface, SurroundingText, TextInputOp, TextInputState,
+        };
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("text-input-focus");
+        let mut app = App::new(0);
+        let hwnd: H = 42;
+        let mut ti = TextInputState::default();
+        ti.enter(hwnd);
+
+        // 1. Restore tab: switch between two fields in the same window.
+        app.action("restore_page").unwrap();
+        app.action("restore:mode:presets").unwrap();
+        app.action("restore:presets:field:width").unwrap();
+        let field_a = app
+            .focused_text_field()
+            .expect("width field must report a focused field id");
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+
+        let width_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:width")
+            .expect("width field hit");
+        let caret_empty = app.text_caret.expect("width field must record caret");
+        assert!(
+            caret_empty.x >= width_hit.x && caret_empty.x <= width_hit.x + width_hit.w,
+            "caret x={} outside width field {}..{}",
+            caret_empty.x,
+            width_hit.x,
+            width_hit.x + width_hit.w
+        );
+        assert!(
+            caret_empty.field_y >= width_hit.y && caret_empty.field_y <= width_hit.y + width_hit.h,
+            "caret y={} outside width field {}..{}",
+            caret_empty.field_y,
+            width_hit.y,
+            width_hit.y + width_hit.h
+        );
+
+        let initial_a = app
+            .focused_surrounding_text()
+            .expect("width field must report surrounding text");
+        let sync = ti.set_editing(hwnd, Some(&field_a), Some(initial_a.clone()));
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(initial_a),
+                TextInputOp::Commit,
+            ]
+        );
+        let surf_rect_empty =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_empty);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_empty.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Typing into the field advances the caret rectangle and sends updated
+        // set_surrounding_text and set_cursor_rectangle requests.
+        app.input("1920");
+        let typed_surrounding = app
+            .focused_surrounding_text()
+            .expect("typed width surrounding text");
+        assert_eq!(
+            typed_surrounding,
+            SurroundingText::from_utf8(&app.restore.width, app.restore.width.len(), app.restore.width.len())
+        );
+        let sync = ti.set_editing(hwnd, Some(&field_a), Some(typed_surrounding.clone()));
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetSurroundingText(typed_surrounding),
+                TextInputOp::Commit,
+            ]
+        );
+        app.draw(&mut canvas);
+        let caret_typed = app.text_caret.expect("typed caret");
+        assert!(
+            caret_typed.px_x > caret_empty.px_x,
+            "typing must move caret right: before={} after={}",
+            caret_empty.px_x,
+            caret_typed.px_x
+        );
+        let surf_rect_typed =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_typed);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_typed.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Simulate live IME preedit on field A and verify draw_preedit anchors at the caret,
+        // NOT at the legacy top-left (8, 4) banner.
+        ti.set_preview("かな".into(), 0, 3);
+        ti.set_commit("stale".into());
+        assert_eq!(ti.done(), Some((hwnd, 0, 0)));
+        let preview = ti.preedit_for(hwnd);
+        assert_eq!(preview, "[か]な");
+        let cw = canvas.w;
+        let ch = canvas.h;
+        let before_top_left = canvas.data()[(10 * cw + 16) as usize];
+        let preedit_px = app
+            .draw_preedit(&mut canvas, &preview)
+            .expect("preedit must draw at active caret");
+        let after_top_left = canvas.data()[(10 * cw + 16) as usize];
+        assert_eq!(
+            before_top_left, after_top_left,
+            "preedit must not paint the legacy top-left banner"
+        );
+        assert!(
+            (preedit_px[0] - caret_typed.px_x).abs() <= 4,
+            "preedit x={} should anchor beside caret x={}",
+            preedit_px[0],
+            caret_typed.px_x
+        );
+        assert!(
+            (preedit_px[1] - caret_typed.px_y).abs() <= 4,
+            "preedit y={} should align with field y={}",
+            preedit_px[1],
+            caret_typed.px_y
+        );
+        // Verify CYAN underline pixels were actually drawn inside the preedit box.
+        let underline_y = (preedit_px[1] + preedit_px[3] - 3).clamp(0, ch - 1);
+        let underline_x = (preedit_px[0] + 8).clamp(0, cw - 1);
+        assert_eq!(
+            canvas.data()[(underline_y * cw + underline_x) as usize],
+            CYAN,
+            "preedit underline must render at the caret box"
+        );
+
+        // Move focus to another field (height) in the SAME window.
+        app.action("restore:presets:field:height").unwrap();
+        let field_b = app
+            .focused_text_field()
+            .expect("height field must report a focused field id");
+        assert_ne!(field_a, field_b, "distinct fields must have distinct focus ids");
+
+        let initial_b = app
+            .focused_surrounding_text()
+            .expect("height field must report surrounding text");
+        let switched = ti.set_editing(hwnd, Some(&field_b), Some(initial_b.clone()));
+        assert!(switched.preedit_changed);
+        assert!(switched.reset_compose);
+        assert_eq!(switched.clear_window_events, Some(hwnd));
+        assert_eq!(
+            switched.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(initial_b),
+                TextInputOp::Commit,
+            ]
+        );
+        assert!(ti.preedit_for(hwnd).is_empty());
+        assert!(ti.take_commit(hwnd).is_none());
+
+        app.draw(&mut canvas);
+        let height_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:height")
+            .expect("height field hit");
+        let caret_b = app.text_caret.expect("height field must record caret");
+        assert!(
+            caret_b.x >= height_hit.x && caret_b.x <= height_hit.x + height_hit.w,
+            "caret_b x={} outside height field {}..{}",
+            caret_b.x,
+            height_hit.x,
+            height_hit.x + height_hit.w
+        );
+        assert_ne!(
+            app.text_caret_px(),
+            Some([caret_typed.px_x, caret_typed.px_y, caret_typed.px_w, caret_typed.px_h]),
+            "moving to height field must update caret rectangle"
+        );
+
+        // 2. Settings tab: switching between search, text field, and accelerator field
+        // also tracks distinct focus ids and records carets at 1.5x fractional scale.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        let search_id = app.focused_text_field().expect("settings search focus id");
+        let mut hidpi = Canvas::new_scaled(1920, 1125, 1.5);
+        app.draw(&mut hidpi);
+        let search_caret = app.text_caret.expect("settings search caret");
+        let surf_hidpi = buffer_rect_to_surface(
+            app.text_caret_px().unwrap(),
+            (1920, 1125),
+            (1280, 750),
+        )
+        .expect("HiDPI surface rect");
+        assert!(
+            (surf_hidpi[0] - search_caret.x).abs() <= 1
+                && (surf_hidpi[1] - search_caret.field_y).abs() <= 1,
+            "fractional-scale buffer-to-surface rect {:?} should match logical ({}, {})",
+            surf_hidpi,
+            search_caret.x,
+            search_caret.field_y
+        );
+
+        app.action("cfg:edit:capture.region").unwrap();
+        let region_id = app.focused_text_field().expect("settings field focus id");
+        assert_ne!(search_id, region_id);
+        let region_surrounding = app
+            .focused_surrounding_text()
+            .expect("settings field surrounding text");
+        let switch_settings = ti.set_editing(hwnd, Some(&region_id), Some(region_surrounding.clone()));
+        assert_eq!(
+            switch_settings.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(region_surrounding),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 3. Capture tab (Manual setup): switching between cs_frame_rate and cs_bitrate fields.
+        app.action("capture_page").unwrap();
+        app.action("guided:details").unwrap();
+        app.action("capedit:cs_frame_rate").unwrap();
+        let cap_fps = app.focused_text_field().expect("capture frame rate focus id");
+        app.draw(&mut canvas);
+        let fps_caret = app.text_caret.expect("capture frame rate caret");
+        app.action("capedit:cs_bitrate").unwrap();
+        let cap_br = app.focused_text_field().expect("capture bitrate focus id");
+        assert_ne!(cap_fps, cap_br);
+        app.draw(&mut canvas);
+        let br_caret = app.text_caret.expect("capture bitrate caret");
+        assert_ne!(fps_caret.x, br_caret.x);
+
+        // 4. Operations tab: switching between two operation fields in the same window.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        let op_src = app.focused_text_field().expect("operation source focus id");
+        app.draw(&mut canvas);
+        let op_src_caret = app.text_caret.expect("operation source caret");
+        app.action("op:field:output").unwrap();
+        let op_out = app.focused_text_field().expect("operation output focus id");
+        assert_ne!(op_src, op_out);
+        app.draw(&mut canvas);
+        let op_out_caret = app.text_caret.expect("operation output caret");
+        assert_ne!(
+            (op_src_caret.x, op_src_caret.field_y),
+            (op_out_caret.x, op_out_caret.field_y)
+        );
+
+        // 5. Leaving text input disables and commits cleanly.
+        app.action("nav_home").unwrap();
+        assert_eq!(app.focused_text_field(), None);
+        assert_eq!(app.focused_surrounding_text(), None);
+        let off = ti.set_editing(hwnd, None, None);
+        assert_eq!(off.ops, vec![TextInputOp::Disable, TextInputOp::Commit]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_delete_surrounding_text_handles_combined_backward_and_forward_batches() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("wayland-delete-surrounding");
+        let hwnd: H = 77;
+        let mut app = App::new(hwnd);
+
+        // Focus a real editable field on the Operations tab.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        assert!(app.is_text_input_focused());
+
+        // Populate with multi-byte UTF-8 text:
+        // "a"(1) + "é"(2) + "🍃"(4) + "日"(3) + "z"(1) = 11 bytes.
+        app.input("aé🍃日z");
+        assert_eq!(app.operation.source, "aé🍃日z");
+
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+        let end_caret_x = app.text_caret.expect("end-of-string caret").px_x;
+
+        // Move cursor left by 2 chars ("z", "日") -> cursor at byte 7 ("aé🍃|日z").
+        assert!(app.handle_text_cursor_key(37));
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 7);
+
+        app.draw(&mut canvas);
+        let mid_caret_x = app.text_caret.expect("mid-string caret").px_x;
+        assert!(
+            mid_caret_x < end_caret_x,
+            "moving cursor left must move caret left: mid={} end={}",
+            mid_caret_x,
+            end_caret_x
+        );
+
+        // 1. Combined backward (4 bytes = "🍃") + forward (3 bytes = "日") deletion
+        // before inserting commit string "本" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 4, 3, "本")
+            .expect("combined batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 4, 3));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé本z");
+        assert_eq!(app.text_cursor_byte(), 6); // "a"(1)+"é"(2)+"本"(3)
+
+        // 2. Backward-only deletion (3 bytes = "本") before inserting "語" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 3, 0, "語")
+            .expect("backward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 3, 0));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語z");
+        assert_eq!(app.text_cursor_byte(), 6);
+
+        // 3. Forward-only deletion (1 byte = "z") before inserting "!" (1 byte).
+        let msg = wayland::test_text_input_batch(hwnd, 0, 1, "!")
+            .expect("forward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 0, 1));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語!");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 4. Combined deletion when cursor is at the end of the field:
+        // nonzero after_length MUST NOT suppress backward deletion (4 bytes = "語!").
+        let msg = wayland::test_text_input_batch(hwnd, 4, 2, "✨")
+            .expect("end-of-field combined batch must emit 0x8001");
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé✨");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 5. Invalid mid-UTF-8 byte offsets must never panic or split characters:
+        // "a"(1) + "é"(2) + "✨"(3) = 6 bytes; move left 1 char -> cursor at 3 ("aé|✨").
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 3);
+        // before=1 splits "é" (ignored), after=3 deletes "✨" (valid), commit="ok".
+        let msg = wayland::test_text_input_batch(hwnd, 1, 3, "ok").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aéok");
+
+        // 6. Forward-only deletion with empty commit string on Settings @search
+        // also keeps settings_search synchronized.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("audio_mix");
+        assert_eq!(app.settings_search, "audio_mix");
+        assert!(app.handle_text_cursor_key(36)); // Home -> cursor at 0
+        assert_eq!(app.text_cursor_byte(), 0);
+        let msg = wayland::test_text_input_batch(hwnd, 0, 6, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.settings_search, "mix");
+        assert_eq!(app.text_cursor_byte(), 0);
+
+        // Preedit-only batch (0, 0, "") must not disturb select-all or field text.
+        app.all = true;
+        let msg = wayland::test_text_input_batch(hwnd, 0, 0, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert!(app.all);
+        assert_eq!(app.settings_search, "mix");
+
+        // Caret position check sanity: mid-string caret was strictly inside canvas.
+        assert!(mid_caret_x > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_surrounding_text_syncs_on_enable_text_cursor_selection_and_combined_edits() {
+        use disc_library::text_input::{SurroundingText, TextInputOp};
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("wayland-surrounding-e2e");
+        let hwnd: H = 88;
+        let mut app = App::new(hwnd);
+        wayland::test_prepare_text_input_window(hwnd);
+
+        // 1. Focus an editable field on Operations tab -> enable + initial set_surrounding_text + commit.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        assert!(!sync_wayland_text_input(hwnd, &app));
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("", 0, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 2. Typing multi-byte UTF-8 text transmits updated surrounding text with UTF-8 byte offsets.
+        app.input("aé🍃日z");
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 11, 11)),
+                TextInputOp::Commit,
+            ]
+        );
+        // Repeating sync without changes must not re-transmit.
+        sync_wayland_text_input(hwnd, &app);
+        assert!(wayland::test_take_sent_ops().is_empty());
+
+        // 3. Moving cursor left by 2 chars ("z", "日") -> UTF-8 byte offset 7.
+        assert!(app.handle_text_cursor_key(37));
+        assert!(app.handle_text_cursor_key(37));
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 7, 7)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 4. Selecting all (Ctrl+A) transmits cursor=11, anchor=0.
+        app.all = true;
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 11, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 5. Left arrow collapses selection to byte 0, then right 3 chars to byte 7.
+        assert!(app.handle_text_cursor_key(37));
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 0, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+        assert!(app.handle_text_cursor_key(39)); // after "a" (1)
+        assert!(app.handle_text_cursor_key(39)); // after "é" (3)
+        assert!(app.handle_text_cursor_key(39)); // after "🍃" (7)
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 7, 7)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 6. Combined backward (4 bytes "🍃") + forward (3 bytes "日") deletion + commit ("本")
+        // updates field text to "aé本z" with cursor at byte 6 and transmits updated surrounding text.
+        let msg = wayland::test_dispatch_active_text_input_batch(4, 3, "本")
+            .expect("active session must emit 0x8001");
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé本z");
+        assert_eq!(app.text_cursor_byte(), 6);
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé本z", 6, 6)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 7. Switching to masked secret field (`stream_key`) cycles disable/enable and
+        // never leaks plaintext secrets into set_surrounding_text.
+        app.action("op:kind:streaming_outputs").unwrap();
+        app.action("op:action:add").unwrap();
+        app.action("op:field:stream_key").unwrap();
+        app.input("sk_live_secret_value");
+        assert_eq!(app.operation.field("stream_key"), "sk_live_secret_value");
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(SurroundingText::empty()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 8. Unfocusing disables and commits cleanly.
+        app.action("nav_home").unwrap();
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![TextInputOp::Disable, TextInputOp::Commit]
+        );
+
+        wayland::test_reset_text_input_window();
     }
 
     #[test]

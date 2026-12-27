@@ -1902,8 +1902,10 @@ pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
     Ok((rate, channels))
 }
 
-/// Streaming AAC-LC packet decoder retaining only filterbank overlap state per channel.
-pub struct AacLcDecoder {
+/// Stateful streaming AAC-LC packet decoder that decodes one raw access unit at
+/// a time directly into a caller-supplied PCM buffer without holding the entire
+/// compressed track in memory simultaneously.
+pub struct AacLcStreamDecoder {
     channels: usize,
     layout: &'static [usize],
     swb_long: &'static [usize],
@@ -1914,7 +1916,10 @@ pub struct AacLcDecoder {
     rng: u32,
 }
 
-impl AacLcDecoder {
+/// Compatibility alias for streaming AAC-LC packet decoding.
+pub type AacLcDecoder = AacLcStreamDecoder;
+
+impl AacLcStreamDecoder {
     pub fn new(channels: usize, sample_rate: u32) -> Result<Self, String> {
         let layout: &'static [usize] = match channels {
             1 => &[0],
@@ -1936,16 +1941,26 @@ impl AacLcDecoder {
             tns_max_long,
             tns_max_short,
             states: vec![ChannelState::default(); channels],
-            rng: 0x1234_5678,
+            rng: 0x1234_5678u32,
         })
     }
 
+    pub fn state_bytes(&self) -> u64 {
+        (self.states.len() * std::mem::size_of::<ChannelState>()) as u64
+    }
+
     pub fn decode_packet_into(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
-        let channels = self.channels;
-        let stride = 1024 * channels;
-        let mut reader = AudioBits { bytes, bit: 0 };
+        self.decode_frame(bytes, output)
+    }
+
+    pub fn decode_frame(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
+        let stride = 1024 * self.channels;
         let offset = output.len();
+        output
+            .try_reserve(stride)
+            .map_err(|_| "Unable to allocate AAC samples")?;
         output.resize(offset + stride, 0.0);
+        let mut reader = AudioBits { bytes, bit: 0 };
         let mut ch_idx = 0usize;
         loop {
             let element = reader.take(3)?;
@@ -1976,7 +1991,7 @@ impl AacLcDecoder {
                         &ch,
                         &mut self.states[dst],
                         &mut output[offset + dst..],
-                        channels,
+                        self.channels,
                     );
                     ch_idx += 1;
                 }
@@ -2088,21 +2103,21 @@ impl AacLcDecoder {
                         &left,
                         &mut self.states[dst_l],
                         &mut output[offset + dst_l..],
-                        channels,
+                        self.channels,
                     );
                     filterbank(
                         &right,
                         &mut self.states[dst_r],
                         &mut output[offset + dst_r..],
-                        channels,
+                        self.channels,
                     );
                     ch_idx += 2;
                 }
                 other => return Err(format!("Unsupported AAC element {other}")),
             }
         }
-        if ch_idx != channels {
-            if ch_idx == 1 && channels == 2 {
+        if ch_idx != self.channels {
+            if ch_idx == 1 && self.channels == 2 {
                 for n in 0..1024 {
                     output[offset + n * 2 + 1] = output[offset + n * 2];
                 }
@@ -2126,7 +2141,7 @@ pub fn decode_audio_with_rate(
     if samples.is_empty() {
         return Err("Empty AAC track".into());
     }
-    let mut decoder = AacLcDecoder::new(channels, sample_rate)?;
+    let mut decoder = AacLcStreamDecoder::new(channels, sample_rate)?;
     let stride = 1024 * channels;
     let mut output = Vec::new();
     output
@@ -2139,7 +2154,7 @@ pub fn decode_audio_with_rate(
         .map_err(|_| "Unable to allocate AAC samples")?;
 
     for bytes in samples {
-        decoder.decode_packet_into(bytes, &mut output)?;
+        decoder.decode_frame(bytes, &mut output)?;
     }
     Ok(output)
 }

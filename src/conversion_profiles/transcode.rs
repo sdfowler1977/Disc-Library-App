@@ -607,9 +607,24 @@ fn open_mp4_audio_stream(
     }
 
     if track.codec == "fLaC" {
+        let policy = crate::memory_budget::shared_system_policy();
+        let mut lease: Option<crate::memory_budget::DispatchLease> = None;
+        let mut reserved_bytes = 0u64;
         let mut writer: Option<PcmSpoolWriter> = None;
         let mut rate = track.sample_rate.max(1);
         for i in 0..track.sizes.len() {
+            let pkt_bytes = u64::from(track.sizes[i]);
+            let frame_est = (4096u64)
+                .saturating_mul(u64::from(track.channels.max(1)))
+                .saturating_mul((std::mem::size_of::<i64>() + std::mem::size_of::<f32>()) as u64);
+            let needed = pkt_bytes.saturating_add(frame_est);
+            if needed > reserved_bytes {
+                lease = None;
+                lease = Some(crate::memory_budget::reserve_dispatch(
+                    &policy, needed, None,
+                )?);
+                reserved_bytes = needed;
+            }
             let pkt = mp4::read_sample(file, track, i)?;
             let decoded =
                 disc_library::audio_codecs::flac::decode_flac_packets(&track.avcc_record, &[pkt])?;
@@ -619,6 +634,7 @@ fn open_mp4_audio_stream(
             }
             writer.as_mut().unwrap().write_samples(&decoded.samples)?;
         }
+        drop(lease);
         let spool = writer.ok_or("Empty FLAC track")?.finish()?;
         let skip = compute_skip(rate, spool.total_frames)?;
         return Ok(AudioTrackStream {
@@ -914,6 +930,15 @@ impl MkvAudioCollector {
                 self.channels = ch;
             }
             "A_FLAC" => {
+                let policy = crate::memory_budget::shared_system_policy();
+                let est = (data.len() as u64).saturating_add(
+                    4096u64
+                        .saturating_mul(self.channels.max(1) as u64)
+                        .saturating_mul(
+                            (std::mem::size_of::<i64>() + std::mem::size_of::<f32>()) as u64,
+                        ),
+                );
+                let _lease = crate::memory_budget::reserve_dispatch(&policy, est, None)?;
                 let tr = disc_library::audio_codecs::flac::decode_flac_packets(
                     &self.track.codec_private,
                     &[data.to_vec()],
@@ -1195,14 +1220,18 @@ fn read_wav_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
 }
 
 fn read_flac_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
-    let bytes = fs::read(path).map_err(|e| format!("Read FLAC {}: {e}", path.display()))?;
-    let tr = disc_library::audio_codecs::flac::decode_flac(&bytes)?;
-    let frames = tr.frames();
-    if frames == 0 || tr.channels == 0 || tr.sample_rate == 0 {
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        File::open(path).map_err(|e| format!("Read FLAC {}: {e}", path.display()))?,
+    );
+    let header = disc_library::audio_codecs::flac::read_flac_header(&mut reader)?;
+    let sample_rate = header.info.sample_rate;
+    let channels = header.info.channels;
+    if channels == 0 || sample_rate == 0 {
         return Err("FLAC file contains no audio samples".into());
     }
-    let name = if check_text(&tr.name).is_ok() {
-        tr.name
+    let name = if check_text(&header.name).is_ok() {
+        header.name.clone()
     } else {
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -1210,24 +1239,69 @@ fn read_flac_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
             .unwrap_or("Audio")
             .to_owned()
     };
+    let policy = crate::memory_budget::shared_system_policy();
+    let mut lease: Option<crate::memory_budget::DispatchLease> = None;
+    let mut reserved_bytes = 0u64;
+    let mut account = |working_bytes: u64| -> R<()> {
+        if working_bytes > reserved_bytes {
+            lease = None;
+            lease = Some(crate::memory_budget::reserve_dispatch(
+                &policy,
+                working_bytes,
+                None,
+            )?);
+            reserved_bytes = working_bytes;
+        }
+        Ok(())
+    };
     if export {
+        let total_frames = if header.info.total_samples > 0 {
+            usize::try_from(header.info.total_samples)
+                .map_err(|_| "FLAC track length overflow".to_owned())?
+        } else {
+            let frames = disc_library::audio_codecs::flac::decode_flac_frames_streaming(
+                &mut reader,
+                &header,
+                &mut account,
+                |_| Ok(true),
+            )?;
+            usize::try_from(frames).map_err(|_| "FLAC track length overflow".to_owned())?
+        };
+        if total_frames == 0 {
+            return Err("FLAC file contains no audio samples".into());
+        }
+        drop(lease);
         return Ok(AudioTrackStream {
-            sample_rate: tr.sample_rate,
-            channels: tr.channels,
-            total_frames: frames,
-            language: tr.language,
+            sample_rate,
+            channels,
+            total_frames,
+            language: header.language,
             name,
             backing: AudioBacking::MetadataOnly,
         });
     }
-    let mut writer = PcmSpoolWriter::create(tr.channels)?;
-    writer.write_samples(&tr.samples)?;
+    let mut writer = PcmSpoolWriter::create(channels)?;
+    // Account for the bounded spool writer buffer alongside the streaming FLAC decoder buffers.
+    const SPOOL_BUF_BYTES: u64 = 64 * 1024;
+    let frames = disc_library::audio_codecs::flac::decode_flac_frames_streaming(
+        &mut reader,
+        &header,
+        |working_bytes| account(working_bytes.saturating_add(SPOOL_BUF_BYTES)),
+        |block| {
+            writer.write_samples(block)?;
+            Ok(true)
+        },
+    )?;
+    drop(lease);
+    if frames == 0 {
+        return Err("FLAC file contains no audio samples".into());
+    }
     let spool = writer.finish()?;
     Ok(AudioTrackStream {
-        sample_rate: tr.sample_rate,
+        sample_rate,
         channels: spool.channels,
         total_frames: spool.total_frames,
-        language: tr.language,
+        language: header.language,
         name,
         backing: AudioBacking::Spool {
             spool,
@@ -2093,6 +2167,34 @@ impl Drop for Publication {
     }
 }
 
+fn reject_case_insensitive_existing_output(path: &Path) -> R<()> {
+    let Some(target_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let target_lower = target_name.to_lowercase();
+    let entries = match fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.flatten() {
+        if let Some(existing) = entry.file_name().to_str() {
+            if existing.to_lowercase() == target_lower {
+                return Err(format!(
+                    "The output {} collides case-insensitively with existing file {}",
+                    path.display(),
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     src: &Path,
     out: &Path,
@@ -2114,6 +2216,7 @@ pub(super) fn run(
     let sidecars = export || p.sidecars;
     if !export {
         crate::container_recording::validate_safe_new_output_path(out)?;
+        reject_case_insensitive_existing_output(out)?;
     }
     if !sidecars && req.markers.iter().any(|m| m.kind != Kind::Chapter) {
         return Err("Cut and scene markers require sidecars".into());
@@ -2121,6 +2224,7 @@ pub(super) fn run(
     if sidecars {
         for path in [&xml, &manifest] {
             crate::container_recording::validate_safe_new_output_path(path)?;
+            reject_case_insensitive_existing_output(path)?;
         }
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
