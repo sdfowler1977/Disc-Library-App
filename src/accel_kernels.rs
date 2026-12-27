@@ -1,5 +1,5 @@
 //! Tile-kernel dispatch for 4K/8K frame upscaling: the owned frame ring,
-//! the R16-budgeted dispatch descriptors, the Hexagon NPU / DirectML /
+//! the R16-budgeted dispatch descriptors, the NPU / GPU /
 //! Vulkan compute graph bindings and the deterministic CPU reference
 //! execution.
 //!
@@ -10,8 +10,8 @@
 //! descriptors name the kernel, the ring slots and the destination tile one
 //! dispatch covers, and each one accounts for the bytes it keeps resident.
 //! The bindings lower a compute graph onto each engine's own command
-//! vocabulary - vector nodes for the Hexagon NPU, thread-group passes for
-//! DirectML, workgroups and descriptor sets for Vulkan - as pure data the
+//! vocabulary - vector nodes for the NPU, thread-group passes for
+//! GPU, workgroups and descriptor sets for Vulkan - as pure data the
 //! platform layer submits. The CPU reference execution is the authority:
 //! every output sample is a pure function of its coordinates, work is split
 //! into fixed bands assembled in a fixed order, and the result is
@@ -1342,7 +1342,7 @@ pub struct EngineCapability {
     pub present: bool,
     /// Whether the engine is enabled by policy.
     pub enabled: bool,
-    /// The Hexagon vector length in bytes; zero when unmeasured.
+    /// The NPU vector length in bytes; zero when unmeasured.
     pub vector_bytes: u32,
     /// The maximum local workgroup or thread-group extents.
     pub workgroup: (u32, u32, u32),
@@ -1367,14 +1367,14 @@ impl EngineCapability {
         }
     }
 
-    /// A Hexagon NPU capability. The vector length is the measured figure;
+    /// A NPU capability. The vector length is the measured figure;
     /// zero records it as unmeasured.
-    pub fn hexagon(vector_bytes: u32) -> Self {
+    pub fn npu(vector_bytes: u32) -> Self {
         Self {
             device_id: None,
             inventory_index: None,
             pool: MemoryPool::Accelerator,
-            engine: Engine::HexagonNpu,
+            engine: Engine::Npu,
             present: true,
             enabled: true,
             vector_bytes,
@@ -1383,14 +1383,14 @@ impl EngineCapability {
         }
     }
 
-    /// A DirectML capability. The workgroup extents and the device memory
+    /// A GPU capability. The workgroup extents and the device memory
     /// are the measured figures; zeros record them as unmeasured.
-    pub fn direct_ml(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
+    pub fn gpu(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
         Self {
             device_id: None,
             inventory_index: None,
             pool: MemoryPool::Accelerator,
-            engine: Engine::DirectMl,
+            engine: Engine::Gpu,
             present: true,
             enabled: true,
             vector_bytes: 0,
@@ -1439,9 +1439,9 @@ pub fn capability_scan(accelerators: &[OsAccelerator]) -> Vec<EngineCapability> 
     let mut capabilities = vec![EngineCapability::cpu()];
     for (index, device) in accelerators.iter().enumerate() {
         let mut capability = match device.device.kind {
-            OsKind::Npu => EngineCapability::hexagon(device.vector_bytes),
+            OsKind::Npu => EngineCapability::npu(device.vector_bytes),
             OsKind::Gpu => {
-                let mut gpu = EngineCapability::direct_ml(device.workgroup, device.device_bytes);
+                let mut gpu = EngineCapability::gpu(device.workgroup, device.device_bytes);
                 if !cfg!(windows) {
                     gpu.engine = Engine::Graphics;
                 }
@@ -1462,8 +1462,8 @@ pub fn capability_scan(accelerators: &[OsAccelerator]) -> Vec<EngineCapability> 
     }
     capabilities[1..].sort_by_key(|c| {
         (
-            c.engine != Engine::HexagonNpu,
-            c.engine != Engine::HexagonNpu && (c.workgroup.0 == 0 || c.workgroup.1 == 0),
+            c.engine != Engine::Npu,
+            c.engine != Engine::Npu && (c.workgroup.0 == 0 || c.workgroup.1 == 0),
         )
     });
     capabilities
@@ -1511,12 +1511,12 @@ fn tile_reservation(
         let weights = (border + 1) * 8; // two f32 phase tables
         let padded = w.checked_add(border)?.checked_mul(h.checked_add(border)?)?;
         match cap.engine {
-            Engine::DirectMl => {
+            Engine::Gpu => {
                 // Both padded staging planes and the cropped result live
                 // across readback. Graph resources have an independent lease.
                 Some((transfer.checked_add(padded.checked_mul(20)?)?, 0))
             }
-            Engine::HexagonNpu => {
+            Engine::Npu => {
                 let graph = padded
                     .checked_mul(10)?
                     .checked_add((border + 1).pow(2) * 8)?;
@@ -1531,7 +1531,7 @@ fn tile_reservation(
     let (host, local) = shape().ok_or("tile memory accounting overflow")?;
     // The graph cache owns the actual platform allocation and its lease.
     // Preflight the minimum tensor footprint before invoking the provider.
-    let minimum = if cap.engine == Engine::DirectMl {
+    let minimum = if cap.engine == Engine::Gpu {
         let border = u64::from(kernel.radius().max(1)) * 2;
         // The larger checked host estimate above already validated the dimensions.
         (width as u64 + border) * (height as u64 + border) * 10
@@ -1703,7 +1703,7 @@ fn execute_bound(
             DispatchBudget::with_device_bytes(policy, pool, capability.device_bytes);
         let budget_ceiling = device_budget.ceiling();
         let tolerance: u8 = match engine {
-            Engine::HexagonNpu | Engine::DirectMl => 2,
+            Engine::Npu | Engine::Gpu => 2,
             Engine::Graphics | Engine::Vulkan | Engine::Cpu => 1,
         };
 
@@ -1882,9 +1882,9 @@ fn execute_bound(
 // Compute graph bindings
 // ---------------------------------------------------------------------------
 
-/// One node of a Hexagon NPU compute graph binding.
+/// One node of a NPU compute graph binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HexagonNode {
+pub struct NpuNode {
     /// The graph-local node index: the stage order.
     pub node: u32,
     /// The kernel the node runs.
@@ -1897,23 +1897,23 @@ pub struct HexagonNode {
     pub dispatch_count: u64,
 }
 
-/// The Hexagon NPU binding of a compute graph: one vector node per stage.
+/// The NPU binding of a compute graph: one vector node per stage.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HexagonGraphBinding {
+pub struct NpuGraphBinding {
     /// The caller's graph identifier.
     pub graph_id: u64,
     /// The nodes, in stage order.
-    pub nodes: Vec<HexagonNode>,
+    pub nodes: Vec<NpuNode>,
 }
 
-impl HexagonGraphBinding {
+impl NpuGraphBinding {
     /// The graph identifier.
     pub fn graph_id(&self) -> u64 {
         self.graph_id
     }
 
     /// The nodes.
-    pub fn nodes(&self) -> &[HexagonNode] {
+    pub fn nodes(&self) -> &[NpuNode] {
         &self.nodes
     }
 
@@ -1922,7 +1922,7 @@ impl HexagonGraphBinding {
         let vector = self.nodes.first().map(|node| node.vector_bytes).unwrap_or(0);
         format!(
             "{} binding for graph {}: {} node(s) at {}-byte vectors",
-            Engine::HexagonNpu.label(),
+            Engine::Npu.label(),
             self.graph_id,
             self.nodes.len(),
             vector
@@ -1930,9 +1930,9 @@ impl HexagonGraphBinding {
     }
 }
 
-/// One pass of a DirectML compute graph binding.
+/// One pass of a GPU compute graph binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirectMlPass {
+pub struct GpuPass {
     /// The graph-local pass index: the stage order.
     pub pass: u32,
     /// The kernel the pass runs.
@@ -1945,24 +1945,24 @@ pub struct DirectMlPass {
     pub dispatch_count: u64,
 }
 
-/// The DirectML binding of a compute graph: one thread-group pass per
+/// The GPU binding of a compute graph: one thread-group pass per
 /// stage.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DirectMlGraphBinding {
+pub struct GpuGraphBinding {
     /// The caller's graph identifier.
     pub graph_id: u64,
     /// The passes, in stage order.
-    pub passes: Vec<DirectMlPass>,
+    pub passes: Vec<GpuPass>,
 }
 
-impl DirectMlGraphBinding {
+impl GpuGraphBinding {
     /// The graph identifier.
     pub fn graph_id(&self) -> u64 {
         self.graph_id
     }
 
     /// The passes.
-    pub fn passes(&self) -> &[DirectMlPass] {
+    pub fn passes(&self) -> &[GpuPass] {
         &self.passes
     }
 
@@ -1970,7 +1970,7 @@ impl DirectMlGraphBinding {
     pub fn describe(&self) -> String {
         format!(
             "{} plan for graph {}: {} pass(es), provider chooses actual workgroups",
-            Engine::DirectMl.label(),
+            Engine::Gpu.label(),
             self.graph_id,
             self.passes.len()
         )
@@ -2037,10 +2037,10 @@ pub enum GraphBinding {
     },
     /// The system neural graph owns vectorization and exposes no lane width.
     Neural { graph_id: u64, stages: usize },
-    /// The Hexagon NPU binding.
-    Hexagon(HexagonGraphBinding),
-    /// The DirectML binding.
-    DirectMl(DirectMlGraphBinding),
+    /// The NPU binding.
+    Npu(NpuGraphBinding),
+    /// The GPU binding.
+    Gpu(GpuGraphBinding),
     /// The Vulkan binding.
     Vulkan(VulkanGraphBinding),
 }
@@ -2052,11 +2052,11 @@ impl GraphBinding {
             Self::Graphics { threads, stages: 1, .. } if *threads > 0 => {
                 Ok(KernelLaunch::Driver { threads: *threads })
             }
-            Self::DirectMl(plan) if plan.passes.len() == 1 && plan.passes[0].kernel == kernel => {
+            Self::Gpu(plan) if plan.passes.len() == 1 && plan.passes[0].kernel == kernel => {
                 Ok(KernelLaunch::SystemGraphics)
             }
             Self::Neural { stages: 1, .. } => Ok(KernelLaunch::Neural),
-            Self::Hexagon(plan) if plan.nodes.len() == 1 && plan.nodes[0].kernel == kernel => {
+            Self::Npu(plan) if plan.nodes.len() == 1 && plan.nodes[0].kernel == kernel => {
                 Ok(KernelLaunch::Neural)
             }
             _ => Err("no matching single-stage resampling launch for this binding".into()),
@@ -2067,8 +2067,8 @@ impl GraphBinding {
     pub fn engine(&self) -> Engine {
         match self {
             GraphBinding::Graphics { .. } => Engine::Graphics,
-            GraphBinding::Hexagon(_) | GraphBinding::Neural { .. } => Engine::HexagonNpu,
-            GraphBinding::DirectMl(_) => Engine::DirectMl,
+            GraphBinding::Npu(_) | GraphBinding::Neural { .. } => Engine::Npu,
+            GraphBinding::Gpu(_) => Engine::Gpu,
             GraphBinding::Vulkan(_) => Engine::Vulkan,
         }
     }
@@ -2077,8 +2077,8 @@ impl GraphBinding {
     pub fn node_count(&self) -> usize {
         match self {
             GraphBinding::Graphics { stages, .. } | GraphBinding::Neural { stages, .. } => *stages,
-            GraphBinding::Hexagon(binding) => binding.nodes.len(),
-            GraphBinding::DirectMl(binding) => binding.passes.len(),
+            GraphBinding::Npu(binding) => binding.nodes.len(),
+            GraphBinding::Gpu(binding) => binding.passes.len(),
             GraphBinding::Vulkan(binding) => binding.nodes.len(),
         }
     }
@@ -2094,8 +2094,8 @@ impl GraphBinding {
             GraphBinding::Neural { graph_id, stages } => format!(
                 "Neural graph {graph_id}: {stages} stage(s), provider-managed vector width unknown"
             ),
-            GraphBinding::Hexagon(binding) => binding.describe(),
-            GraphBinding::DirectMl(binding) => binding.describe(),
+            GraphBinding::Npu(binding) => binding.describe(),
+            GraphBinding::Gpu(binding) => binding.describe(),
             GraphBinding::Vulkan(binding) => binding.describe(),
         }
     }
@@ -2204,7 +2204,7 @@ pub fn bind(
                 threads,
             })
         }
-        Engine::HexagonNpu => {
+        Engine::Npu => {
             if capability.engine != engine {
                 return Err(BindingError::MismatchedCapability {
                     engine,
@@ -2241,7 +2241,7 @@ pub fn bind(
                 .stages()
                 .iter()
                 .enumerate()
-                .map(|(index, stage)| HexagonNode {
+                .map(|(index, stage)| NpuNode {
                     node: index as u32,
                     kernel: stage.kernel,
                     vector_bytes: capability.vector_bytes,
@@ -2249,9 +2249,9 @@ pub fn bind(
                     dispatch_count: stage_dispatch_count(stage, tile),
                 })
                 .collect();
-            Ok(GraphBinding::Hexagon(HexagonGraphBinding { graph_id, nodes }))
+            Ok(GraphBinding::Npu(NpuGraphBinding { graph_id, nodes }))
         }
-        Engine::DirectMl => {
+        Engine::Gpu => {
             if capability.engine != engine {
                 return Err(BindingError::MismatchedCapability {
                     engine,
@@ -2274,7 +2274,7 @@ pub fn bind(
                 .map(|(index, stage)| {
                     let group_x = tile.width.min(capability.workgroup.0).min(1024);
                     let group_y = tile.height.min(capability.workgroup.1).min(1024 / group_x);
-                    DirectMlPass {
+                    GpuPass {
                         pass: index as u32,
                         kernel: stage.kernel,
                         thread_group_x: group_x,
@@ -2285,7 +2285,7 @@ pub fn bind(
                     }
                 })
                 .collect();
-            Ok(GraphBinding::DirectMl(DirectMlGraphBinding {
+            Ok(GraphBinding::Gpu(GpuGraphBinding {
                 graph_id,
                 passes,
             }))
@@ -4167,36 +4167,36 @@ mod tests {
     }
 
     #[test]
-    fn the_hexagon_binding_numbers_its_nodes() {
+    fn the_npu_binding_numbers_its_nodes() {
         let graph = ComputeGraph::new(vec![
             GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap(),
             GraphStage::new(KernelKind::Lanczos3, 7680, 4320).unwrap(),
         ])
         .unwrap();
-        let capability = EngineCapability::hexagon(1024);
+        let capability = EngineCapability::npu(1024);
         let tile = TileShape::new(64, 64).unwrap();
-        let binding = bind(Engine::HexagonNpu, 7, &graph, &capability, tile).unwrap();
+        let binding = bind(Engine::Npu, 7, &graph, &capability, tile).unwrap();
 
-        assert_eq!(binding.engine(), Engine::HexagonNpu);
+        assert_eq!(binding.engine(), Engine::Npu);
         assert_eq!(binding.node_count(), 2);
-        let GraphBinding::Hexagon(hexagon) = &binding else {
-            panic!("expected the Hexagon binding");
+        let GraphBinding::Npu(npu) = &binding else {
+            panic!("expected the NPU binding");
         };
-        assert_eq!(hexagon.graph_id(), 7);
+        assert_eq!(npu.graph_id(), 7);
         // An 8K stage splits into 120 by 68 tiles of 64 pixels.
         let expected_dispatches = 120 * 68;
-        assert_eq!(hexagon.nodes()[0].node, 0);
-        assert_eq!(hexagon.nodes()[0].kernel, KernelKind::Bicubic);
-        assert_eq!(hexagon.nodes()[0].taps_per_pixel, 16);
-        assert_eq!(hexagon.nodes()[0].vector_bytes, 1024);
-        assert_eq!(hexagon.nodes()[0].dispatch_count, expected_dispatches);
-        assert_eq!(hexagon.nodes()[1].node, 1);
-        assert_eq!(hexagon.nodes()[1].taps_per_pixel, 36);
-        assert!(hexagon.describe().contains("Hexagon NPU"));
-        assert!(hexagon.describe().contains('7'));
+        assert_eq!(npu.nodes()[0].node, 0);
+        assert_eq!(npu.nodes()[0].kernel, KernelKind::Bicubic);
+        assert_eq!(npu.nodes()[0].taps_per_pixel, 16);
+        assert_eq!(npu.nodes()[0].vector_bytes, 1024);
+        assert_eq!(npu.nodes()[0].dispatch_count, expected_dispatches);
+        assert_eq!(npu.nodes()[1].node, 1);
+        assert_eq!(npu.nodes()[1].taps_per_pixel, 36);
+        assert!(npu.describe().contains("NPU"));
+        assert!(npu.describe().contains('7'));
 
         // The same inputs always produce the same binding.
-        let again = bind(Engine::HexagonNpu, 7, &graph, &capability, tile).unwrap();
+        let again = bind(Engine::Npu, 7, &graph, &capability, tile).unwrap();
         assert_eq!(again, binding);
     }
 
@@ -4205,13 +4205,13 @@ mod tests {
         let mut device = os_accelerator(OsKind::Gpu, 0, (1024, 1024, 64), 1 << 30);
         device.backing = disc_os_ffi::accel::MemoryBacking::Unknown;
         assert!(!capability_scan(&[device])[1].eligible());
-        let mut neural = EngineCapability::hexagon(0);
+        let mut neural = EngineCapability::npu(0);
         neural.device_id = Some("npu:0000000000000001".into());
         let graph =
             ComputeGraph::new(vec![GraphStage::new(KernelKind::Nearest, 512, 512).unwrap()])
                 .unwrap();
         let tile = TileShape::new(256, 256).unwrap();
-        let binding = bind(Engine::HexagonNpu, 1, &graph, &neural, tile);
+        let binding = bind(Engine::Npu, 1, &graph, &neural, tile);
         if cfg!(windows) {
             assert!(binding.unwrap().describe().contains("unknown"));
         } else {
@@ -4220,9 +4220,8 @@ mod tests {
                 Err(BindingError::VectorLengthUnmeasured { .. })
             ));
         }
-        let gpu = EngineCapability::direct_ml((1024, 1024, 64), 1 << 30);
-        let GraphBinding::DirectMl(plan) = bind(Engine::DirectMl, 1, &graph, &gpu, tile).unwrap()
-        else {
+        let gpu = EngineCapability::gpu((1024, 1024, 64), 1 << 30);
+        let GraphBinding::Gpu(plan) = bind(Engine::Gpu, 1, &graph, &gpu, tile).unwrap() else {
             unreachable!()
         };
         assert!(plan
@@ -4241,8 +4240,8 @@ mod tests {
         let graph = ComputeGraph::new(vec![GraphStage {
             kernel: KernelKind::Bilinear, target_width: 16, target_height: 16,
         }]).unwrap();
-        let plan = bind(Engine::DirectMl, 0, &graph,
-            &EngineCapability::direct_ml((1024, 1024, 64), 4096),
+        let plan = bind(Engine::Gpu, 0, &graph,
+            &EngineCapability::gpu((1024, 1024, 64), 4096),
             TileShape::new(8, 8).unwrap()).unwrap();
         assert!(plan.launch(KernelKind::Nearest).is_err());
         assert_eq!(plan.launch(KernelKind::Bilinear).unwrap(),
@@ -4250,29 +4249,29 @@ mod tests {
     }
 
     #[test]
-    fn the_direct_ml_binding_sizes_its_thread_groups() {
+    fn the_gpu_binding_sizes_its_thread_groups() {
         let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap()])
             .unwrap();
-        let capability = EngineCapability::direct_ml((1024, 1024, 1), 8 << 30);
+        let capability = EngineCapability::gpu((1024, 1024, 1), 8 << 30);
         let tile = TileShape::new(128, 128).unwrap();
-        let binding = bind(Engine::DirectMl, 3, &graph, &capability, tile).unwrap();
-        let GraphBinding::DirectMl(direct_ml) = &binding else {
-            panic!("expected the DirectML binding");
+        let binding = bind(Engine::Gpu, 3, &graph, &capability, tile).unwrap();
+        let GraphBinding::Gpu(gpu) = &binding else {
+            panic!("expected the GPU binding");
         };
-        assert_eq!(direct_ml.passes()[0].thread_group_x, 128);
-        assert_eq!(direct_ml.passes()[0].thread_group_y, 8);
-        assert_eq!(direct_ml.passes()[0].dispatch_count, 60 * 540);
-        assert!(direct_ml.describe().contains("DirectML"));
+        assert_eq!(gpu.passes()[0].thread_group_x, 128);
+        assert_eq!(gpu.passes()[0].thread_group_y, 8);
+        assert_eq!(gpu.passes()[0].dispatch_count, 60 * 540);
+        assert!(gpu.describe().contains("GPU"));
 
         // A tile larger than the measured limit is clamped to it.
         let large = TileShape::new(2048, 2048).unwrap();
-        let clamped = bind(Engine::DirectMl, 3, &graph, &capability, large).unwrap();
-        let GraphBinding::DirectMl(direct_ml) = &clamped else {
-            panic!("expected the DirectML binding");
+        let clamped = bind(Engine::Gpu, 3, &graph, &capability, large).unwrap();
+        let GraphBinding::Gpu(gpu) = &clamped else {
+            panic!("expected the GPU binding");
         };
-        assert_eq!(direct_ml.passes()[0].thread_group_x, 1024);
-        assert_eq!(direct_ml.passes()[0].thread_group_y, 1);
-        assert_eq!(direct_ml.passes()[0].dispatch_count, 8 * 4320);
+        assert_eq!(gpu.passes()[0].thread_group_x, 1024);
+        assert_eq!(gpu.passes()[0].thread_group_y, 1);
+        assert_eq!(gpu.passes()[0].dispatch_count, 8 * 4320);
     }
 
     #[test]
@@ -4311,53 +4310,44 @@ mod tests {
             BindingError::NotAnAccelerator { engine: Engine::Cpu }
         );
 
-        let hexagon = EngineCapability::hexagon(1024);
+        let npu = EngineCapability::npu(1024);
         assert_eq!(
-            bind(
-                Engine::HexagonNpu,
-                1,
-                &graph,
-                &hexagon.clone().with_present(false),
-                tile
-            )
-            .unwrap_err(),
-            BindingError::NotEligible {
-                engine: Engine::HexagonNpu
-            }
+            bind(Engine::Npu, 1, &graph, &npu.clone().with_present(false), tile).unwrap_err(),
+            BindingError::NotEligible { engine: Engine::Npu }
         );
         assert_eq!(
-            bind(Engine::HexagonNpu, 1, &graph, &hexagon.with_enabled(false), tile).unwrap_err(),
-            BindingError::NotEligible { engine: Engine::HexagonNpu }
+            bind(Engine::Npu, 1, &graph, &npu.with_enabled(false), tile).unwrap_err(),
+            BindingError::NotEligible { engine: Engine::Npu }
         );
         assert_eq!(
-            bind(Engine::HexagonNpu, 1, &graph, &EngineCapability::hexagon(0), tile).unwrap_err(),
-            BindingError::VectorLengthUnmeasured { engine: Engine::HexagonNpu }
+            bind(Engine::Npu, 1, &graph, &EngineCapability::npu(0), tile).unwrap_err(),
+            BindingError::VectorLengthUnmeasured { engine: Engine::Npu }
         );
         assert_eq!(
-            bind(Engine::HexagonNpu, 1, &graph, &EngineCapability::hexagon(300), tile).unwrap_err(),
-            BindingError::VectorLengthInvalid { engine: Engine::HexagonNpu, bytes: 300 }
+            bind(Engine::Npu, 1, &graph, &EngineCapability::npu(300), tile).unwrap_err(),
+            BindingError::VectorLengthInvalid { engine: Engine::Npu, bytes: 300 }
         );
         assert_eq!(
             bind(Engine::Vulkan, 1, &graph, &EngineCapability::vulkan((0, 0, 0), 0), tile).unwrap_err(),
             BindingError::WorkgroupUnmeasured { engine: Engine::Vulkan }
         );
         assert_eq!(
-            bind(Engine::DirectMl, 1, &graph, &EngineCapability::direct_ml((1024, 0, 1), 0), tile)
+            bind(Engine::Gpu, 1, &graph, &EngineCapability::gpu((1024, 0, 1), 0), tile)
                 .unwrap_err(),
-            BindingError::WorkgroupUnmeasured { engine: Engine::DirectMl }
+            BindingError::WorkgroupUnmeasured { engine: Engine::Gpu }
         );
         assert_eq!(
             bind(
                 Engine::Vulkan,
                 1,
                 &graph,
-                &EngineCapability::hexagon(1024),
+                &EngineCapability::npu(1024),
                 tile
             )
             .unwrap_err(),
             BindingError::MismatchedCapability {
                 engine: Engine::Vulkan,
-                capability: Engine::HexagonNpu
+                capability: Engine::Npu
             }
         );
         assert_eq!(
@@ -4379,14 +4369,14 @@ mod tests {
 
         let with_npu = capability_scan(&[npu.clone()]);
         assert_eq!(with_npu.len(), 2);
-        assert_eq!(with_npu[1].engine, Engine::HexagonNpu);
+        assert_eq!(with_npu[1].engine, Engine::Npu);
         assert!(with_npu[1].eligible());
         // The scan carries the measured vector length the report reports.
         assert_eq!(with_npu[1].vector_bytes, 1024);
 
         let with_gpu = capability_scan(&[gpu.clone()]);
         let graphics = if cfg!(windows) {
-            Engine::DirectMl
+            Engine::Gpu
         } else {
             Engine::Graphics
         };
@@ -4399,7 +4389,7 @@ mod tests {
 
         let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
         assert_eq!(with_both.len(), 3);
-        assert_eq!(with_both[1].engine, Engine::HexagonNpu);
+        assert_eq!(with_both[1].engine, Engine::Npu);
         assert_eq!(with_both[2].engine, graphics);
 
         // A device the platform has not measured keeps its figures zero.
@@ -4417,10 +4407,10 @@ mod tests {
         assert_eq!(mixed[1].workgroup, (512, 512, 1));
         assert_eq!(mixed[1].device_bytes, 4u64 << 30);
 
-        // DirectML is a Windows platform path; the scan reports it only
+        // GPU is a Windows platform path; the scan reports it only
         // where the platform carries it.
-        let direct_ml = with_gpu.iter().any(|cap| cap.engine == Engine::DirectMl);
-        assert_eq!(direct_ml, cfg!(windows));
+        let gpu_engine = with_gpu.iter().any(|cap| cap.engine == Engine::Gpu);
+        assert_eq!(gpu_engine, cfg!(windows));
     }
 
     /// Reference software implementation of 2× normalized resampling used by
@@ -4460,7 +4450,7 @@ mod tests {
     #[test]
     fn a_measured_capability_lowers_the_job_onto_the_device() {
         let graphics = if cfg!(windows) {
-            Engine::DirectMl
+            Engine::Gpu
         } else {
             Engine::Graphics
         };
@@ -4602,7 +4592,7 @@ mod tests {
     #[test]
     fn execute_bound_fails_over_from_unmeasured_npu_and_overbudget_engine() {
         let graphics = if cfg!(windows) {
-            Engine::DirectMl
+            Engine::Gpu
         } else {
             Engine::Graphics
         };
@@ -4656,7 +4646,7 @@ mod tests {
         assert_eq!(execution["backend"], "CUDA (RTX)");
         let attempts = execution["attempts"].as_array().unwrap();
         assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0]["engine"], Engine::HexagonNpu.label());
+        assert_eq!(attempts[0]["engine"], Engine::Npu.label());
         assert_eq!(attempts[0]["bound"], false);
 
         // Over-budget GPU under Standard mode (device_bytes = 256 B -> 128 B
@@ -4693,7 +4683,7 @@ mod tests {
     #[test]
     fn an_unmeasured_capability_leaves_the_job_on_the_cpu_reference() {
         let graphics = if cfg!(windows) {
-            Engine::DirectMl
+            Engine::Gpu
         } else {
             Engine::Graphics
         };
