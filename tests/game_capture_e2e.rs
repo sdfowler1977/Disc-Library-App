@@ -512,23 +512,32 @@ fn the_capture_scales_the_window_it_follows() {
 #[test]
 fn a_missing_window_is_reported_by_the_game_capture_alone() {
     let data = Scratch::new("game-capture-missing");
+    let desktop_has_windows = live_targets(&data).is_some();
 
     // A status request for a window that is not there answers rather than
     // failing: the operator asked what the source is following, and the honest
-    // answer is that it is following nothing.
+    // answer is that it is following nothing. A desktop that runs no window at
+    // all says so instead of naming a window that was never on it.
     let report = data
         .run(json!({"action": "status", "target": "no-window-carries-this-name"}))
         .ok();
     assert_eq!(report["available"], json!(false), "nothing is being followed");
     let reason = report["reason"].as_str().expect("the reason").to_owned();
     assert!(
-        reason.contains("no-window-carries-this-name"),
-        "the reason names the window that was asked for: {reason}"
-    );
-    assert!(
         reason.contains("window"),
         "the reason is about a window: {reason}"
     );
+    if desktop_has_windows {
+        assert!(
+            reason.contains("no-window-carries-this-name"),
+            "the reason names the window that was asked for: {reason}"
+        );
+    } else {
+        assert!(
+            reason.contains("No game or application window"),
+            "an empty desktop reports the desktop, not a window: {reason}"
+        );
+    }
 
     // A capture that cannot find its window fails and writes nothing, instead
     // of leaving an empty or stale file behind for the recorder to encode.
@@ -539,10 +548,14 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
             "output": "missing.png",
         }))
         .error();
-    assert!(
-        capture.contains("no-window-carries-this-name"),
-        "a refused capture names the window too: {capture}"
-    );
+    if desktop_has_windows {
+        assert!(
+            capture.contains("no-window-carries-this-name"),
+            "a refused capture names the window too: {capture}"
+        );
+    } else {
+        assert_scoped_unavailable(&capture);
+    }
     assert!(
         !data.path().join("missing.png").exists(),
         "a refused capture writes no file"
