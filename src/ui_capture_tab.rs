@@ -1287,6 +1287,42 @@ impl App {
                 ],
             );
 
+        } else if self.capture_studio.selected_source().kind
+            == crate::capture_studio_widgets::SourceKind::WebPage
+        {
+            let fy = cs_body + 38;
+            let set_w = 56;
+            let url_w = (cs_iw - set_w - 6).max(80);
+            let web_buf = self.cs_web_page_url_buf.clone();
+            self.cap_field(
+                c,
+                cs_ix,
+                fy,
+                url_w,
+                26,
+                "capedit:cs_web_page_url",
+                &web_buf,
+                "Web page URL / path",
+            );
+            self.btn(
+                c,
+                cs_ix + url_w + 6,
+                fy,
+                set_w,
+                26,
+                "cs_web_page_apply",
+                "Set",
+                2,
+            );
+            c.txt(
+                cs_ix,
+                cs_body + 74,
+                cs_iw,
+                "Enter a local HTML document, image, or http(s) URL, then press Set.",
+                11,
+                false,
+                SOFT,
+            );
         } else {
             self.draw_automation(c, cs_ix, cs_body + 38, cs_iw, 3);
         }

@@ -2960,6 +2960,7 @@ fn run_widget_command(
                             "fetch_timeout_ms",
                             "max_input_bytes",
                             "max_refreshes",
+                            "max_workers",
                         ] {
                             if let Some(val) = object.get(key) {
                                 cfg.insert(key.to_owned(), val.clone());

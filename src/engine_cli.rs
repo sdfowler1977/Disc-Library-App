@@ -1843,6 +1843,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "fetch_timeout_ms",
                 "max_input_bytes",
                 "max_refreshes",
+                "max_workers",
                 "output",
             ];
             for key in fields.keys() {

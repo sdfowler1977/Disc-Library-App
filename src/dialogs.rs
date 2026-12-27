@@ -2709,6 +2709,12 @@ impl App {
             }
             "cs_web_page_apply" => {
                 let url = self.cs_web_page_url_buf.trim().to_owned();
+                if self.capture_studio.mode()
+                    == crate::capture_studio_widgets::ProductMode::Basic
+                {
+                    self.capture_studio
+                        .set_mode(crate::capture_studio_widgets::ProductMode::Professional);
+                }
                 match self.capture_studio.configure_web_page(&url, None) {
                     Ok(_) => {
                         self.cs_web_page_url_buf = self.capture_studio.web_page_url().to_owned();

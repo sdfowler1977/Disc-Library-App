@@ -2477,11 +2477,19 @@ fn web_page_source_is_added_and_configured_from_capture_studio_widget_to_live_sc
         .iter()
         .find(|layer| layer["kind"] == "web_page")
         .expect("live web_page layer added to active scene");
-    assert!(
-        web_layer["source"]
-            .as_str()
-            .is_some_and(|spec| spec.contains(&page_url) && spec.contains("\"fps\":25")),
-        "web_page layer should carry configured spec: {web_layer}"
+    let parsed_spec: serde_json::Value = web_layer["source"]
+        .as_str()
+        .and_then(|spec| serde_json::from_str(spec).ok())
+        .expect("web_page layer source should be valid JSON spec");
+    assert_eq!(
+        parsed_spec["url"].as_str(),
+        Some(page_url.as_str()),
+        "web_page layer should carry configured url: {web_layer}"
+    );
+    assert_eq!(
+        parsed_spec["fps"].as_u64(),
+        Some(25),
+        "web_page layer should carry configured fps: {web_layer}"
     );
 
     drop(server);

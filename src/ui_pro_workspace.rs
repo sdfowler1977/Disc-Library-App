@@ -904,8 +904,40 @@ impl App {
         let layers_txt = self.edit.extra.capture_layers.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:layers", &layers_txt, "Screen;Audio;Camera");
 
+        // Web page source URL input + apply button (`capedit:cs_web_page_url`, `cs_web_page_apply`)
+        let web_y = body + 32;
+        let web_set_w = 40;
+        let web_url_w = (iw - web_set_w - 4).max(76);
+        let web_buf = self.cs_web_page_url_buf.clone();
+        self.cap_field(
+            c,
+            ix,
+            web_y,
+            web_url_w,
+            24,
+            "capedit:cs_web_page_url",
+            &web_buf,
+            "Web page URL / path",
+        );
+        self.btn(
+            c,
+            ix + web_url_w + 4,
+            web_y,
+            web_set_w,
+            24,
+            "cs_web_page_apply",
+            "Set",
+            if self.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                2
+            } else {
+                0
+            },
+        );
+
         // Live capture source picker (`cap_src:0..3`, pagination, refresh)
-        let src_y = body + 34;
+        let src_y = body + 60;
         let src_pages = self.cap_sources.len().div_ceil(4).max(1);
         self.cap_src_page = self.cap_src_page.min(src_pages - 1);
         let page_start = self.cap_src_page * 4;
@@ -929,10 +961,14 @@ impl App {
         }
 
         // Scene layer visibility list
-        let lay_y = src_y + 60;
-        let max_layers = ((y + h - 34 - lay_y) / 28).max(1) as usize;
+        let fy = y + h - 30;
+        let lay_y = src_y + 58;
+        let max_layers = ((fy - 2 - lay_y) / 28).max(0) as usize;
         for (slot, (name, kind, visible)) in layers.iter().take(max_layers).enumerate() {
             let ry = lay_y + slot as i32 * 28;
+            if ry + 24 > fy - 2 {
+                break;
+            }
             let eye = if *visible { "ON" } else { "OFF" };
             let txt: String = format!("{name} ({kind})").chars().take(24).collect();
             c.txt(ix + 2, ry + 5, iw - 54, &txt, 11, false, if *visible { WHITE } else { MUTED });
@@ -940,7 +976,6 @@ impl App {
         }
 
         // Footer controls: Rescan, Refresh, Pagination
-        let fy = y + h - 30;
         self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
         self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);

@@ -945,11 +945,12 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}",
+                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}",
                     fmt_opt(&limits["max_http_bytes"], " B"),
                     fmt_opt(&limits["fetch_timeout_ms"], " ms"),
                     fmt_opt(&limits["max_input_bytes"], " B"),
                     fmt_opt(&limits["max_refreshes"], ""),
+                    fmt_opt(&limits["max_workers"], ""),
                 ),
             );
         }

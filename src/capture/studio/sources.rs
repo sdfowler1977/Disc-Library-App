@@ -461,20 +461,15 @@ impl WebPageFrameSource {
         {
             let _ = interval;
             let request = self.request.clone();
-            let (tx, rx) = mpsc::sync_channel(1);
-            match thread::Builder::new().spawn(move || {
-                let result = crate::web_page::render(&request).and_then(|page| {
+            let policy = crate::memory_budget::shared_system_policy();
+            let limits = crate::web_page::effective_resource_limits(&request, &policy);
+            let rx = crate::web_page::scheduler::submit_background(limits.max_workers, move || {
+                crate::web_page::render(&request).and_then(|page| {
                     let frame = Frame::from_bgra(page.width, page.height, 0, page.bgra)?;
                     Ok((frame, page.audio.as_ref().map(stereo_48k_pcm)))
-                });
-                let _ = tx.send(result);
-            }) {
-                Ok(_) => self.pending = Some(rx),
-                Err(error) => {
-                    self.rendered_at = Instant::now();
-                    eprintln!("Cannot start page refresh: {error}");
-                }
-            }
+                })
+            });
+            self.pending = Some(rx);
         }
     }
 }
@@ -1059,4 +1054,88 @@ fn web_page_fps_controls_studio_refresh_cadence() {
         "2 fps source must converge to the updated blue page once its cadence permits"
     );
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    use std::time::SystemTime;
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dl-shared-web-sources-{suffix}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut sources = Vec::new();
+    let mut paths = Vec::new();
+    for idx in 0..8usize {
+        let p = dir.join(format!("page-{idx}.html"));
+        std::fs::write(
+            &p,
+            "<!DOCTYPE html><html><body style='margin:0;background:#ff0000'></body></html>",
+        )
+        .unwrap();
+        let src = WebPageFrameSource::open(
+            WebPageRequest {
+                url: p.to_str().unwrap().to_owned(),
+                width: 8,
+                height: 8,
+                fps: 60,
+                refresh_ms: 10,
+                max_workers: 2,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap();
+        paths.push(p);
+        sources.push(src);
+    }
+
+    for p in &paths {
+        std::fs::write(
+            p,
+            "<!DOCTYPE html><html><body style='margin:0;background:#00ff00'></body></html>",
+        )
+        .unwrap();
+    }
+
+    let before = crate::web_page::scheduler::stats();
+    let stale = Instant::now() - Duration::from_millis(100);
+    for src in &mut sources {
+        src.rendered_at = stale;
+        src.read_frame().unwrap();
+        assert!(src.pending.is_some());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut any_pending = false;
+        for src in &mut sources {
+            src.read_frame().unwrap();
+            if src.pending.is_some() {
+                any_pending = true;
+            }
+        }
+        if !any_pending {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scheduled refreshes timed out");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let after = crate::web_page::scheduler::stats();
+    assert!(
+        after.completed_jobs >= before.completed_jobs + 8,
+        "all 8 source refreshes must execute on the shared scheduler: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.spawned_workers.saturating_sub(before.spawned_workers) <= 2,
+        "shared scheduler with max_workers=2 must not spawn one thread per source: before={before:?}, after={after:?}"
+    );
+    for src in &sources {
+        // Green in BGRA = [0, 255, 0, 255]
+        assert_eq!(&src.picture.bgra[..4], &[0, 255, 0, 255]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

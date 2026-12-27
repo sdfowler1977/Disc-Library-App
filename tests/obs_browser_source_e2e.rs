@@ -1366,3 +1366,626 @@ fn resource_limits_are_configurable_across_settings_cli_rpc_and_yolo_uncapped() 
 
     drop(server);
 }
+
+// ---------------------------------------------------------------------------
+// Real binary fixtures for JPEG, GIF, WebP (VP8L & VP8), SVG, and MP4 video
+// ---------------------------------------------------------------------------
+
+/// Build a valid baseline 8x8 solid-color YCbCr JPEG (SOI, DQT, SOF0, DHT, SOS, EOI).
+fn baseline_jpeg_8x8(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let rf = f64::from(r);
+    let gf = f64::from(g);
+    let bf = f64::from(b);
+    let y = (0.299 * rf + 0.587 * gf + 0.114 * bf - 128.0).clamp(-128.0, 127.0);
+    let cb = (-0.168736 * rf - 0.331264 * gf + 0.5 * bf).clamp(-128.0, 127.0);
+    let cr = (0.5 * rf - 0.418688 * gf - 0.081312 * bf).clamp(-128.0, 127.0);
+    // Flat 8x8 block DCT DC coefficient = 8 * value; with Q[0] = 8 -> quantized DC = round(value).
+    let dc_vals = [y.round() as i32, cb.round() as i32, cr.round() as i32];
+
+    let mut out = vec![0xff, 0xd8]; // SOI
+    // DQT table 0: all 8s
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[8u8; 64]);
+    // SOF0: 8-bit, 8x8, 3 components (4:4:4)
+    out.extend_from_slice(&[
+        0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00,
+    ]);
+    // DHT DC table 0: symbols 0..=8 with fixed 4-bit codes
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x1c, 0x00]);
+    let mut dc_counts = [0u8; 16];
+    dc_counts[3] = 9; // 9 symbols of length 4
+    out.extend_from_slice(&dc_counts);
+    out.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    // DHT AC table 0: symbol 0 (EOB) with 1-bit code `0`
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x14, 0x10]);
+    let mut ac_counts = [0u8; 16];
+    ac_counts[0] = 1;
+    out.extend_from_slice(&ac_counts);
+    out.push(0x00);
+    // SOS
+    out.extend_from_slice(&[
+        0xff, 0xda, 0x00, 0x0c, 0x03,
+        0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
+        0x00, 0x3f, 0x00,
+    ]);
+    // Bit-pack the 3 DC values + AC EOB
+    let mut bit_buf = 0u32;
+    let mut bit_len = 0u8;
+    let mut push_bits = |val: u32, len: u8, dst: &mut Vec<u8>| {
+        for shift in (0..len).rev() {
+            bit_buf = (bit_buf << 1) | ((val >> shift) & 1);
+            bit_len += 1;
+            if bit_len == 8 {
+                let byte = bit_buf as u8;
+                dst.push(byte);
+                if byte == 0xff {
+                    dst.push(0x00);
+                }
+                bit_buf = 0;
+                bit_len = 0;
+            }
+        }
+    };
+    for &dc in &dc_vals {
+        let abs = dc.unsigned_abs();
+        let cat = if abs == 0 { 0u8 } else { (32 - abs.leading_zeros()) as u8 };
+        push_bits(u32::from(cat), 4, &mut out);
+        if cat > 0 {
+            let enc = if dc > 0 {
+                dc as u32
+            } else {
+                (dc + (1 << cat) - 1) as u32
+            };
+            push_bits(enc, cat, &mut out);
+        }
+        // AC EOB = 1-bit `0`
+        push_bits(0, 1, &mut out);
+    }
+    if bit_len > 0 {
+        let pad = 8 - bit_len;
+        let byte = ((bit_buf << pad) | ((1u32 << pad) - 1)) as u8;
+        out.push(byte);
+        if byte == 0xff {
+            out.push(0x00);
+        }
+    }
+    out.extend_from_slice(&[0xff, 0xd9]); // EOI
+    out
+}
+
+/// Build a valid 2x2 GIF89a with transparency:
+/// (0,0)=red, (1,0)=transparent, (0,1)=green, (1,1)=blue.
+fn gif89a_2x2_transparent() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&2u16.to_le_bytes()); // width
+    out.extend_from_slice(&2u16.to_le_bytes()); // height
+    out.push(0x91); // GCT flag=1, color res=1, size=2^(1+1)=4 entries
+    out.push(0); // bg
+    out.push(0); // aspect
+    // Global color table (4 entries): 0=red, 1=green, 2=blue, 3=transparent key
+    out.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+    // Graphic Control Extension: transparent index = 3
+    out.extend_from_slice(&[0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x03, 0x00]);
+    // Image Descriptor (0,0, 2x2)
+    out.push(0x2c);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.push(0x00);
+    // LZW min code size = 2 (clear=4, eoi=5, next_code starts at 6).
+    // Codes 4, 0, 3, 1 are 3-bit; after emitting code 1, dictionary reaches 8 -> 4-bit codes for 2, 5.
+    out.push(2);
+    let codes: [(u32, u32); 6] = [(4, 3), (0, 3), (3, 3), (1, 3), (2, 4), (5, 4)];
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut lzw = Vec::new();
+    for (c, width) in codes {
+        acc |= c << bits;
+        bits += width;
+        while bits >= 8 {
+            lzw.push((acc & 0xff) as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    if bits > 0 {
+        lzw.push((acc & 0xff) as u8);
+    }
+    out.push(lzw.len() as u8);
+    out.extend_from_slice(&lzw);
+    out.push(0x00); // sub-block terminator
+    out.push(0x3b); // trailer
+    out
+}
+
+/// Build a valid RIFF WEBP VP8L lossless 2x2 image of a single RGBA color.
+fn webp_vp8l_2x2_solid(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let mut payload = vec![0x2fu8]; // VP8L signature
+    let mut bits_val = 0u128;
+    let mut bit_count = 0u32;
+    let mut push = |v: u32, n: u32| {
+        bits_val |= u128::from(v) << bit_count;
+        bit_count += n;
+    };
+    push(1, 14); // width - 1 = 1 -> 2
+    push(1, 14); // height - 1 = 1 -> 2
+    push(u32::from(a < 255), 1); // alpha_is_used
+    push(0, 3); // version = 0
+    push(0, 1); // no transforms
+    push(0, 1); // no color cache
+    push(0, 1); // no meta prefix
+    // 5 simple 1-symbol Huffman trees: green, red, blue, alpha, dist
+    for sym in [u32::from(g), u32::from(r), u32::from(b), u32::from(a), 0u32] {
+        push(1, 1); // simple
+        push(0, 1); // 1 symbol
+        push(1, 1); // 8-bit symbol
+        push(sym, 8);
+    }
+    while bit_count > 0 {
+        payload.push((bits_val & 0xff) as u8);
+        bits_val >>= 8;
+        bit_count = bit_count.saturating_sub(8);
+    }
+    let chunk_size = payload.len() as u32;
+    let pad = payload.len() & 1;
+    let riff_size = 4 + 8 + payload.len() + pad;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8L");
+    out.extend_from_slice(&chunk_size.to_le_bytes());
+    out.extend_from_slice(&payload);
+    if pad == 1 {
+        out.push(0);
+    }
+    out
+}
+
+/// Build a valid RIFF WEBP VP8 lossy 16x16 image encoded live by the product's own VP8 encoder.
+fn webp_vp8_16x16_solid_blue() -> Vec<u8> {
+    let mut enc = disc_library::media_pipeline::vp8::Vp8Encoder::new(16, 16, 8, 4000);
+    // BT.601 studio blue: Y=41, U=240, V=110
+    let y = vec![41u8; 16 * 16];
+    let u = vec![240u8; 8 * 8];
+    let v = vec![110u8; 8 * 8];
+    let vp8_frame = enc.encode_keyframe(&y, &u, &v);
+    let pad = vp8_frame.len() & 1;
+    let riff_size = 4 + 8 + vp8_frame.len() + pad;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8 ");
+    out.extend_from_slice(&(vp8_frame.len() as u32).to_le_bytes());
+    out.extend_from_slice(&vp8_frame);
+    if pad == 1 {
+        out.push(0);
+    }
+    out
+}
+
+/// Build a real 32x32 green H.264 MP4 clip encoded live with our pure-Rust encoder & muxer.
+fn write_green_h264_mp4(path: &Path) {
+    use disc_library::media_pipeline::compute::ComputeTopology;
+    use disc_library::media_pipeline::h264::RealH264Encoder;
+    use disc_library::media_pipeline::mp4::Mp4Writer;
+    use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
+    let width = 32usize;
+    let height = 32usize;
+    let mut enc = RealH264Encoder::new(width, height, 30, 4000);
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    // BT.709/601 bright green in YUV420: Y=173, U=42, V=26
+    let y = vec![173u8; width * height];
+    let u = vec![42u8; (width / 2) * (height / 2)];
+    let v = vec![26u8; (width / 2) * (height / 2)];
+    let (frame, _receipt) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+    let avcc = enc.avcc_record();
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("MP4 writer opens");
+    writer.set_video_config(avcc);
+    writer.write_video_sample(&frame.avcc_sample, true).expect("write video sample");
+    writer.finish().expect("finish MP4");
+}
+
+#[test]
+fn decodes_and_renders_jpeg_gif_webp_and_svg_pictures() {
+    let dir = scratch_dir("image-formats");
+
+    // 1. JPEG (baseline YCbCr orange-red)
+    let jpg_path = dir.join("orange.jpg");
+    std::fs::write(&jpg_path, baseline_jpeg_8x8(220, 60, 20)).unwrap();
+    let jpg_page = web_page::render(&WebPageRequest {
+        url: jpg_path.to_str().unwrap().into(),
+        width: 16,
+        height: 16,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("JPEG bare picture renders");
+    assert_eq!(jpg_page.document.kind, "picture");
+    let px = jpg_page.pixel(8, 8); // BGRA
+    assert!(px[2] > 180 && px[1] < 100 && px[0] < 60 && px[3] == 255, "JPEG pixel={px:?}");
+
+    // 2. GIF89a with transparency
+    let gif_path = dir.join("badge.gif");
+    std::fs::write(&gif_path, gif89a_2x2_transparent()).unwrap();
+    let gif_page = web_page::render(&WebPageRequest {
+        url: gif_path.to_str().unwrap().into(),
+        width: 16,
+        height: 16,
+        transparent: true,
+        ..Default::default()
+    })
+    .expect("GIF bare picture renders");
+    assert_eq!(gif_page.pixel(2, 2), [0, 0, 255, 255]); // top-left red (BGRA)
+    assert_eq!(gif_page.pixel(12, 2), [0, 0, 0, 0]); // top-right transparent
+    assert_eq!(gif_page.pixel(2, 12), [0, 255, 0, 255]); // bottom-left green
+    assert_eq!(gif_page.pixel(12, 12), [255, 0, 0, 255]); // bottom-right blue
+
+    // 3. WebP VP8L lossless (semi-transparent purple)
+    let webp_lossless = dir.join("lossless.webp");
+    std::fs::write(&webp_lossless, webp_vp8l_2x2_solid(180, 40, 220, 255)).unwrap();
+    let vp8l_page = web_page::render(&WebPageRequest {
+        url: webp_lossless.to_str().unwrap().into(),
+        width: 16,
+        height: 16,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("WebP VP8L renders");
+    assert_eq!(vp8l_page.pixel(8, 8), [220, 40, 180, 255]);
+
+    // 4. WebP VP8 lossy (encoded live by our VP8 encoder!)
+    let webp_lossy = dir.join("lossy.webp");
+    std::fs::write(&webp_lossy, webp_vp8_16x16_solid_blue()).unwrap();
+    let vp8_page = web_page::render(&WebPageRequest {
+        url: webp_lossy.to_str().unwrap().into(),
+        width: 16,
+        height: 16,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("WebP VP8 renders");
+    let vp8_px = vp8_page.pixel(8, 8);
+    assert!(vp8_px[0] > 180 && vp8_px[2] < 80 && vp8_px[3] == 255, "VP8 blue pixel={vp8_px:?}");
+
+    // 5. Standalone SVG picture + inline <svg> element inside HTML
+    let svg_path = dir.join("vector.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+            <rect x="0" y="0" width="32" height="32" fill="#0000ff"/>
+            <circle cx="16" cy="16" r="10" fill="#ffff00"/>
+        </svg>"##,
+    )
+    .unwrap();
+    let svg_page = web_page::render(&WebPageRequest {
+        url: svg_path.to_str().unwrap().into(),
+        width: 32,
+        height: 32,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("SVG bare picture renders");
+    assert_eq!(svg_page.document.kind, "picture");
+    assert_eq!(svg_page.pixel(2, 2), [255, 0, 0, 255]); // blue corner
+    assert_eq!(svg_page.pixel(16, 16), [0, 255, 255, 255]); // yellow center circle
+
+    // Combine all 5 formats + inline SVG in a single HTML page (fetched in parallel via shared scheduler!)
+    let gallery = dir.join("gallery.html");
+    std::fs::write(
+        &gallery,
+        r##"<!DOCTYPE html><html><body style="margin:0;background:#101010;display:flex;gap:0">
+            <img src="orange.jpg" width="16" height="16">
+            <img src="badge.gif" width="16" height="16">
+            <img src="lossless.webp" width="16" height="16">
+            <img src="lossy.webp" width="16" height="16">
+            <img src="vector.svg" width="16" height="16">
+            <svg width="16" height="16" viewBox="0 0 16 16"><rect x="0" y="0" width="16" height="16" fill="#00ff00"/></svg>
+        </body></html>"##,
+    )
+    .unwrap();
+    let rendered = web_page::render(&WebPageRequest {
+        url: gallery.to_str().unwrap().into(),
+        width: 96,
+        height: 16,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("gallery HTML renders all image formats");
+    assert_eq!(rendered.document.pictures.len(), 6);
+    assert!(rendered.document.pictures.iter().all(|p| p.decoded));
+    assert!(rendered.pixel(8, 8)[2] > 180); // orange JPEG at x=0..16
+    assert_eq!(rendered.pixel(20, 4), [0, 0, 255, 255]); // red pixel in GIF at x=16..32
+    assert_eq!(rendered.pixel(40, 8), [220, 40, 180, 255]); // purple VP8L at x=32..48
+    assert!(rendered.pixel(56, 8)[0] > 180); // blue VP8 at x=48..64
+    assert_eq!(rendered.pixel(72, 8), [0, 255, 255, 255]); // yellow circle in external SVG at x=64..80
+    assert_eq!(rendered.pixel(88, 8), [0, 255, 0, 255]); // green inline SVG at x=80..96
+}
+
+#[test]
+fn renders_table_flexbox_grid_positioned_and_float_layouts() {
+    // 1. HTML Table with colspan + rowspan
+    let table_html = concat!(
+        "data:text/html,",
+        "<html><body style='margin:0;background:#000000'>",
+        "<table style='width:120px;border-collapse:collapse'>",
+        "<tr><td colspan='2' style='height:30px;background:#ff0000'></td></tr>",
+        "<tr><td style='width:60px;height:30px;background:#00ff00'></td>",
+        "<td style='width:60px;height:30px;background:#0000ff'></td></tr>",
+        "</table></body></html>"
+    );
+    let table_page = web_page::render(&WebPageRequest {
+        url: table_html.into(),
+        width: 120,
+        height: 60,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("table renders");
+    assert_eq!(table_page.pixel(60, 15), [0, 0, 255, 255]); // red spanning header
+    assert_eq!(table_page.pixel(30, 45), [0, 255, 0, 255]); // green left cell
+    assert_eq!(table_page.pixel(90, 45), [255, 0, 0, 255]); // blue right cell
+
+    // 2. Flexbox with flex-grow 1 vs 2 and order
+    let flex_html = concat!(
+        "data:text/html,",
+        "<html><body style='margin:0;background:#000000'>",
+        "<div style='display:flex;width:120px;height:40px'>",
+        "<div style='flex:2;order:2;background:#0000ff'></div>",
+        "<div style='flex:1;order:1;background:#00ff00'></div>",
+        "</div></body></html>"
+    );
+    let flex_page = web_page::render(&WebPageRequest {
+        url: flex_html.into(),
+        width: 120,
+        height: 40,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("flexbox renders");
+    // order:1 (green, flex:1) gets x=0..40; order:2 (blue, flex:2) gets x=40..120
+    assert_eq!(flex_page.pixel(20, 20), [0, 255, 0, 255]);
+    assert_eq!(flex_page.pixel(80, 20), [255, 0, 0, 255]);
+
+    // 3. CSS Grid with fixed + fr tracks + gap + column span
+    let grid_html = concat!(
+        "data:text/html,",
+        "<html><body style='margin:0;background:#000000'>",
+        "<div style='display:grid;width:120px;grid-template-columns:40px 1fr;grid-template-rows:30px 30px;gap:0'>",
+        "<div style='background:#ff0000'></div>",
+        "<div style='background:#00ff00'></div>",
+        "<div style='grid-column:1 / span 2;background:#0000ff'></div>",
+        "</div></body></html>"
+    );
+    let grid_page = web_page::render(&WebPageRequest {
+        url: grid_html.into(),
+        width: 120,
+        height: 60,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("grid renders");
+    assert_eq!(grid_page.pixel(20, 15), [0, 0, 255, 255]); // red (0..40, 0..30)
+    assert_eq!(grid_page.pixel(80, 15), [0, 255, 0, 255]); // green (40..120, 0..30)
+    assert_eq!(grid_page.pixel(20, 45), [255, 0, 0, 255]); // blue span (0..120, 30..60)
+    assert_eq!(grid_page.pixel(100, 45), [255, 0, 0, 255]);
+
+    // 4. Positioned layout (absolute + fixed + z-index stacking)
+    let pos_html = concat!(
+        "data:text/html,",
+        "<html><body style='margin:0;background:#000000;position:relative;width:100px;height:100px'>",
+        "<div style='position:absolute;top:10px;left:10px;width:40px;height:40px;z-index:10;background:#00ff00'></div>",
+        "<div style='position:absolute;top:10px;left:10px;width:40px;height:40px;z-index:1;background:#ff0000'></div>",
+        "<div style='position:fixed;bottom:0;right:0;width:30px;height:30px;background:#0000ff'></div>",
+        "</body></html>"
+    );
+    let pos_page = web_page::render(&WebPageRequest {
+        url: pos_html.into(),
+        width: 100,
+        height: 100,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("positioned layout renders");
+    // z-index:10 green box stays above later z-index:1 red box
+    assert_eq!(pos_page.pixel(25, 25), [0, 255, 0, 255]);
+    // fixed bottom-right blue box sits at (70..100, 70..100)
+    assert_eq!(pos_page.pixel(85, 85), [255, 0, 0, 255]);
+
+    // 5. Floats & Clear
+    let float_html = concat!(
+        "data:text/html,",
+        "<html><body style='margin:0;background:#000000'>",
+        "<div style='float:left;width:30px;height:30px;background:#ff0000'></div>",
+        "<div style='float:right;width:30px;height:30px;background:#00ff00'></div>",
+        "<div style='clear:both;width:100px;height:20px;background:#0000ff'></div>",
+        "</body></html>"
+    );
+    let float_page = web_page::render(&WebPageRequest {
+        url: float_html.into(),
+        width: 100,
+        height: 60,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("float + clear renders");
+    assert_eq!(float_page.pixel(15, 15), [0, 0, 255, 255]); // red left float
+    assert_eq!(float_page.pixel(85, 15), [0, 255, 0, 255]); // green right float
+    assert_eq!(float_page.pixel(50, 40), [255, 0, 0, 255]); // blue cleared block below y=30
+}
+
+#[test]
+fn renders_video_frames_audio_waveforms_and_modern_css_features() {
+    let dir = scratch_dir("media-and-css");
+    let mp4_path = dir.join("green.mp4");
+    write_green_h264_mp4(&mp4_path);
+    write_wav(&dir);
+    write_bmp(&dir);
+    std::fs::write(
+        dir.join("imported.css"),
+        ":root { --accent: #ff00ff; } .imported-box { background: var(--accent); }",
+    )
+    .unwrap();
+
+    let page = dir.join("showcase.html");
+    std::fs::write(
+        &page,
+        r##"<!DOCTYPE html><html><head><style>
+            @import "imported.css";
+            @font-face { font-family: "StudioSans"; src: local("sans-serif"); }
+            @keyframes reveal { from { background: #111111; } to { background: #00ffff; } }
+            html, body { margin: 0; background: #000000; }
+            @supports (display: grid) {
+                .supports-ok { background: #ffff00; }
+            }
+            @supports (nonexistent-feature: 1) {
+                .supports-ok { background: #ff0000; }
+            }
+            .anim-box { width: 32px; height: 32px; animation: reveal 1s forwards; }
+            .bg-box { width: 32px; height: 32px; background-image: url("pixel.bmp"); }
+        </style></head>
+        <body style="display:flex;flex-wrap:wrap">
+            <video src="green.mp4" width="32" height="32"></video>
+            <audio src="tone.wav" controls width="32" height="32"></audio>
+            <div class="imported-box" style="width:32px;height:32px"></div>
+            <div class="supports-ok" style="width:32px;height:32px"></div>
+            <div class="anim-box"></div>
+            <div class="bg-box"></div>
+            <canvas width="32" height="32" style="background:#804020"></canvas>
+            <iframe width="32" height="32" srcdoc="<html><body style='margin:0;background:#22aa44'></body></html>"></iframe>
+        </body></html>"##,
+    )
+    .unwrap();
+
+    let rendered = web_page::render(&WebPageRequest {
+        url: page.to_str().unwrap().into(),
+        width: 256,
+        height: 32,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("showcase page renders");
+
+    // 1. Real decoded H.264 MP4 green video frame at x=0..32
+    let vid_px = rendered.pixel(16, 16);
+    assert!(vid_px[1] > 180 && vid_px[2] < 80 && vid_px[0] < 80 && vid_px[3] == 255, "video frame px={vid_px:?}");
+    // 2. Real audio waveform rendered at x=32..64 AND real audio carried to mixer
+    let aud_px = rendered.pixel(48, 16);
+    assert_ne!(aud_px, [0, 0, 0, 255], "audio controls must render waveform frame");
+    assert!(rendered.audio.is_some(), "audio stream must still carry to studio mixer");
+    // 3. @import + CSS custom property var(--accent) magenta at x=64..96
+    assert_eq!(rendered.pixel(80, 16), [255, 0, 255, 255]);
+    // 4. @supports (display: grid) yellow (not overridden by unsupported rule) at x=96..128
+    assert_eq!(rendered.pixel(112, 16), [0, 255, 255, 255]);
+    // 5. @keyframes + animation: forwards cyan at x=128..160
+    assert_eq!(rendered.pixel(144, 16), [255, 255, 0, 255]);
+    // 6. CSS background-image: url("pixel.bmp") at x=160..192 (top-left pixel is red)
+    assert_eq!(
+        rendered.pixel(164, 4),
+        [0, 0, 255, 255],
+        "pictures={:?} warnings={:?}",
+        rendered.document.pictures,
+        rendered.warnings
+    );
+    // 7. <canvas> styled box at x=192..224
+    assert_eq!(rendered.pixel(208, 16), [0x20, 0x40, 0x80, 255]);
+    // 8. <iframe srcdoc> embedded HTML subdocument at x=224..256
+    assert_eq!(rendered.pixel(240, 16), [0x44, 0xaa, 0x22, 255]);
+}
+
+#[test]
+fn shared_scheduler_max_workers_is_configurable_across_settings_cli_and_rpc() {
+    let dir = scratch_dir("scheduler-settings");
+    let page = write_page(&dir);
+    let url = page.to_str().unwrap();
+
+    // 1. SettingsRegistry exposes web_page.max_workers without artificial upper cap.
+    let mut registry = SettingsRegistry::new();
+    let desc = registry
+        .descriptor("web_page.max_workers")
+        .expect("web_page.max_workers registered");
+    assert!(desc.reader_count > 0);
+    assert!(!matches!(
+        desc.upper_bound,
+        disc_library::settings_registry::UpperBound::Artificial { .. }
+    ));
+    registry
+        .set_user("web_page.max_workers", SettingValue::Int(24))
+        .unwrap();
+    assert!(registry.audit().is_empty());
+
+    // 2. operations.dzv3 includes max_workers:uint.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let fields: Vec<&str> = ops_doc["controls"]["web_page"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"max_workers:uint"));
+
+    // 3. --serve RPC/MCP reports effective max_workers in Standard, Performance, and null (uncapped) in YOLO.
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let port = pick_port();
+    let server = Server::start(&home, port);
+
+    let set_w = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "3"}}),
+    );
+    assert_eq!(set_w["result"]["isError"], false, "{set_w}");
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_workers"], 3);
+    assert!(std_status["structuredContent"]["scheduler"]["completed_jobs"].is_u64());
+
+    let perf = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "performance"}}),
+    );
+    assert_eq!(perf["result"]["isError"], false, "{perf}");
+    let perf_render = server.tool_call(
+        "web_page",
+        json!({"action": "render", "url": url, "width": 16, "height": 16, "refreshes": 4}),
+    );
+    assert_eq!(perf_render["isError"], false, "{perf_render}");
+    assert_eq!(perf_render["structuredContent"]["refreshes"], 4);
+
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert!(
+        yolo_status["structuredContent"]["effective_limits"]["max_workers"].is_null(),
+        "YOLO mode must lift max_workers cap: {yolo_status}"
+    );
+    assert!(
+        yolo_status["structuredContent"]["scheduler"]["completed_jobs"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "shared scheduler must record completed jobs: {yolo_status}"
+    );
+
+    drop(server);
+}

@@ -3197,54 +3197,89 @@ mod ui_tests {
         let _env_lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
         let page = data.path.join("overlay.html");
+        let page2 = data.path.join("scoreboard.html");
+        let page3 = data.path.join("pro-lower-third.html");
         fs::write(
             &page,
             "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
         )
         .unwrap();
+        fs::write(
+            &page2,
+            "<!DOCTYPE html><html><body style=\"background:#0000ff\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page3,
+            "<!DOCTYPE html><html><body style=\"background:#ff00ff\"></body></html>",
+        )
+        .unwrap();
         let page_url = page.display().to_string();
+        let page2_url = page2.display().to_string();
+        let page3_url = page3.display().to_string();
 
+        let assert_web_controls = |app: &App, context: &str| {
+            let url_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "capedit:cs_web_page_url")
+                .unwrap_or_else(|| panic!("{context}: missing capedit:cs_web_page_url"));
+            let apply_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "cs_web_page_apply")
+                .unwrap_or_else(|| panic!("{context}: missing cs_web_page_apply"));
+            for hit in [url_hit, apply_hit] {
+                assert!(
+                    hit.w >= 24
+                        && hit.h >= 24
+                        && hit.x >= 0
+                        && hit.y >= 0
+                        && hit.x + hit.w <= 1200
+                        && hit.y + hit.h <= 750,
+                    "{context}: invalid hit geometry for {:?}: ({},{},{}x{})",
+                    hit.action,
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+                for other in &app.hits {
+                    if other.action == hit.action {
+                        continue;
+                    }
+                    let overlap = hit.x < other.x + other.w
+                        && other.x < hit.x + hit.w
+                        && hit.y < other.y + other.h
+                        && other.y < hit.y + hit.h;
+                    assert!(
+                        !overlap,
+                        "{context}: hit {:?} overlaps {:?}",
+                        hit.action,
+                        other.action
+                    );
+                }
+            }
+        };
+
+        // Path 1: Normal user opens Capture page (capture_details starts false), clicks
+        // the rendered "Manual setup" (`guided:details`) button to reveal the Capture Studio
+        // details controls, types a URL, and presses Set.
         let mut app = App::try_new(start(true)).expect("load fresh GUI app");
         let mut canvas = Canvas::new(1200, 750);
+        assert!(!app.capture_details, "capture_details starts false");
         app.action("capture_page").unwrap();
-        app.capture_details = true;
         app.draw(&mut canvas);
-        let url_hit = app
+        let manual_hit = app
             .hits
             .iter()
-            .find(|h| h.action == "capedit:cs_web_page_url")
-            .expect("Capture Studio web_page_url control rendered");
-        let apply_hit = app
-            .hits
-            .iter()
-            .find(|h| h.action == "cs_web_page_apply")
-            .expect("Capture Studio web_page apply control rendered");
-        for hit in [url_hit, apply_hit] {
-            assert!(
-                hit.w >= 24 && hit.h >= 24 && hit.x >= 0 && hit.y >= 0 && hit.x + hit.w <= 1200 && hit.y + hit.h <= 750,
-                "invalid hit geometry for {:?}: ({},{},{}x{})",
-                hit.action,
-                hit.x,
-                hit.y,
-                hit.w,
-                hit.h
-            );
-            for other in &app.hits {
-                if other.action == hit.action {
-                    continue;
-                }
-                let overlap = hit.x < other.x + other.w
-                    && other.x < hit.x + hit.w
-                    && hit.y < other.y + other.h
-                    && other.y < hit.y + hit.h;
-                assert!(
-                    !overlap,
-                    "hit {:?} overlaps {:?}",
-                    hit.action,
-                    other.action
-                );
-            }
-        }
+            .find(|h| h.action == "guided:details")
+            .expect("Manual setup (guided:details) button must be rendered on initial Capture page");
+        assert!(manual_hit.w >= 24 && manual_hit.h >= 24);
+        app.action("guided:details").unwrap();
+        assert!(app.capture_details, "clicking guided:details must open Capture Studio details");
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode after clicking Manual setup (guided:details)");
 
         app.action("capedit:cs_web_page_url").unwrap();
         app.input(&page_url);
@@ -3261,14 +3296,67 @@ mod ui_tests {
             "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
         );
 
+        // Path 2: Return to Standard Auto (`capture_details == false`) via `guided:details`,
+        // cycle Capture Studio sources with `cs_src_next` until Web Page is selected, and verify
+        // the Web Page URL control is directly reachable without enabling Manual setup.
+        app.action("guided:details").unwrap();
+        assert!(!app.capture_details);
+        app.action("cs_src_next").unwrap();
+        assert_ne!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                break;
+            }
+            app.action("cs_src_next").unwrap();
+        }
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode with Web Page source selected directly");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page2_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page2_url);
+
+        // Path 3: Switch to Professional Mode via the top-bar toggle (`capmode:professional`)
+        // and verify the Sources & Layers dock exposes the Web Page URL control with clean
+        // non-overlapping geometry and updates the live scene.
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Professional mode Sources & Layers dock");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page3_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page3_url);
+        let (_, _, pro_layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            pro_layers
+                .iter()
+                .any(|(_, id, visible)| id == &page3_url && *visible),
+            "Professional mode must wire live web_page layer for {page3_url}: {pro_layers:?}"
+        );
+
         drop(app);
         let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
         assert_eq!(
             relaunched.capture_studio.selected_source().kind,
             crate::capture_studio_widgets::SourceKind::WebPage
         );
-        assert_eq!(relaunched.capture_studio.web_page_url(), page_url);
-        assert_eq!(relaunched.cs_web_page_url_buf, page_url);
+        assert_eq!(relaunched.capture_studio.web_page_url(), page3_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page3_url);
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {

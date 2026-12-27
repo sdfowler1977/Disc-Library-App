@@ -17,7 +17,11 @@
 //! element is decoded and carried with the picture so the studio mixer can
 //! route it.
 
+pub mod images;
+pub mod layout;
+pub mod media;
 mod network;
+pub mod scheduler;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,8 +31,8 @@ use serde_json::{json, Map, Value};
 
 use crate::motion_graphics::{
     Color, FillRule, Font, FontBook, GradientStop, LinearGradient, Paint, Painter,
-    Path as GraphicsPath, Pixel, Point, Rect, RenderOptions, Surface, TextAlignment, TextBaseline,
-    TextLayout,
+    Path as GraphicsPath, Pixel, Point, RadialGradient, Rect, RenderOptions, Surface,
+    TextAlignment, TextBaseline, TextLayout,
 };
 
 /// The result of a rendering step: either the value or the reason it failed.
@@ -78,27 +82,25 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_
 /// same list the renderer enforces.
 pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
-    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, audio, video, source, meta",
-    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, and @media with min-width and max-width",
-    "the box model: width, height, margin, padding, border, border-radius, box-sizing and display",
+    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta",
+    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face declarations and custom properties (--var / var())",
+    "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
     "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
-    "lengths in px, %, em and pt",
-    "color, background-color, background, background-image, linear-gradient(), font-size, font-weight, font-family, line-height, letter-spacing, text-align, text-transform, opacity and visibility",
-    "png and bmp pictures reached by a local path, a file:// URL or an http(s):// URL",
-    "wav and flac sound referenced by an audio or video element, carried to the studio mixer",
-    "custom css layered over the document, a refresh interval, and a transparent page background",
+    "lengths in px, %, em, rem, pt, vw, vh, vmin, vmax, ch and calc()",
+    "color, background-color, background, background-image (url, linear-gradient, radial-gradient), background-size, box-shadow, outline, font, font-size, font-weight, font-family, line-height, letter-spacing, text-align, text-decoration, text-transform, white-space, object-fit, transform, opacity, visibility and animation keyframes",
+    "png, bmp, jpeg, gif, webp (VP8L/VP8/VP8X) and svg pictures (standalone and inline <svg>) reached by a local path, a file:// URL, a data: URL or an http(s):// URL",
+    "video and audio picture frames (MP4 H.264/HEVC, MKV, MPEG-2 keyframes, video poster images and audio waveform frames) plus wav, flac and container sound carried to the studio mixer",
+    "custom css layered over the document, shared multicore scheduling respecting Standard/Performance/YOLO resource modes, a refresh interval and a transparent page background",
 ];
 
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
     "javascript: script elements are parsed, counted and never executed",
-    "canvas, svg, iframe, object and embed elements",
-    "table layout, flexbox, grid, absolute and fixed positioning, and floats",
-    "jpg, gif, webp, avif and svg pictures",
-    "video and audio picture frames; the sound of those elements is carried",
-    "@font-face, @keyframes, @import, @supports, transitions and animations",
-    "the shorthand properties beyond the ones SUPPORTED names",
+    "avif pictures",
+    "external plugin elements: object and embed",
+    "runtime web font binary loading from @font-face (declarations are parsed; built-in lettering is used)",
+    "multi-frame css transition interpolation beyond keyframe and static state",
 ];
 
 // ---------------------------------------------------------------------------
@@ -131,6 +133,8 @@ pub struct WebPageRequest {
     pub max_input_bytes: u64,
     /// Maximum refresh passes per render call (0 follows the active resource mode; YOLO is uncapped).
     pub max_refreshes: u64,
+    /// Shared scheduler worker concurrency limit (0 follows the active resource mode; YOLO is uncapped).
+    pub max_workers: u64,
 }
 
 impl Default for WebPageRequest {
@@ -147,6 +151,7 @@ impl Default for WebPageRequest {
             fetch_timeout_ms: 0,
             max_input_bytes: 0,
             max_refreshes: 0,
+            max_workers: 0,
         }
     }
 }
@@ -161,18 +166,20 @@ pub struct EffectiveResourceLimits {
     pub fetch_timeout: Option<Duration>,
     pub max_input_bytes: Option<usize>,
     pub max_refreshes: Option<u64>,
+    pub max_workers: Option<usize>,
 }
 
 /// Resolve the active HTTP body limit, fetch timeout, local/data input byte
-/// limit, and render refresh-count bound against the active resource mode.
-/// Standard applies proportional defaults unless configured, Performance
-/// raises automatic limits to the usable host workspace, and YOLO lifts all
-/// software caps (`None`).
+/// limit, render refresh-count bound, and shared scheduler worker limit against
+/// the active resource mode. Standard applies proportional defaults unless
+/// configured, Performance raises automatic limits to the usable host workspace
+/// and core count, and YOLO lifts all software caps (`None`).
 pub fn effective_resource_limits(
     request: &WebPageRequest,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> EffectiveResourceLimits {
     use crate::memory_budget::ResourceMode;
+    let max_workers = scheduler::effective_worker_limit(request.max_workers, policy);
     match policy.mode {
         ResourceMode::Yolo => EffectiveResourceLimits {
             mode: ResourceMode::Yolo,
@@ -180,6 +187,7 @@ pub fn effective_resource_limits(
             fetch_timeout: None,
             max_input_bytes: None,
             max_refreshes: None,
+            max_workers: None,
         },
         ResourceMode::Standard => {
             let workspace = workspace_for_policy(policy);
@@ -209,6 +217,7 @@ pub fn effective_resource_limits(
                 fetch_timeout: Some(Duration::from_millis(fetch_timeout_ms)),
                 max_input_bytes: Some(max_input_bytes),
                 max_refreshes: Some(max_refreshes),
+                max_workers,
             }
         }
         ResourceMode::Performance => {
@@ -239,6 +248,7 @@ pub fn effective_resource_limits(
                 fetch_timeout: Some(Duration::from_millis(fetch_timeout_ms)),
                 max_input_bytes: Some(max_input_bytes),
                 max_refreshes: Some(max_refreshes),
+                max_workers,
             }
         }
     }
@@ -273,6 +283,7 @@ impl WebPageRequest {
         request.fetch_timeout_ms = optional_u64(object, "fetch_timeout_ms", 0)?;
         request.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
         request.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
+        request.max_workers = optional_u64(object, "max_workers", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -330,6 +341,7 @@ pub fn scene_source_request(
             ("web_page.fetch_timeout_ms", "fetch_timeout_ms"),
             ("web_page.max_input_bytes", "max_input_bytes"),
             ("web_page.max_refreshes", "max_refreshes"),
+            ("web_page.max_workers", "max_workers"),
         ] {
             if object.contains_key(field) {
                 continue;
@@ -686,17 +698,46 @@ pub fn parse_color(text: &str) -> Option<Rgba> {
     None
 }
 
-/// The length one CSS keyword or unit stands for, in pixels, against a
-/// reference the unit is a share of. `None` means the value carries no length.
-fn parse_length(text: &str, reference: f64) -> Option<f64> {
+/// A CSS length specification preserved until layout so percentages, viewport
+/// units and `calc()` expressions resolve against the real containing box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LengthSpec {
+    Px(f64),
+    Percent(f64),
+    Vw(f64),
+    Vh(f64),
+    Calc { px: f64, pct: f64, vw: f64, vh: f64 },
+}
+
+impl LengthSpec {
+    pub fn resolve(self, pct_ref: f64, _font_size: f64, vw: f64, vh: f64) -> f64 {
+        match self {
+            LengthSpec::Px(v) => v,
+            LengthSpec::Percent(p) => p / 100.0 * pct_ref,
+            LengthSpec::Vw(v) => v / 100.0 * vw,
+            LengthSpec::Vh(v) => v / 100.0 * vh,
+            LengthSpec::Calc {
+                px,
+                pct,
+                vw: v_w,
+                vh: v_h,
+            } => px + pct / 100.0 * pct_ref + v_w / 100.0 * vw + v_h / 100.0 * vh,
+        }
+    }
+}
+
+fn parse_length_spec(text: &str, font_size: f64) -> Option<LengthSpec> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() || text.eq_ignore_ascii_case("auto") || text.eq_ignore_ascii_case("none") {
         return None;
     }
-    // Split the leading number from the unit that follows it. The number is a
-    // sign, digits, an optional fraction and an optional exponent; an `e` that
-    // does not begin a valid exponent begins the unit instead, so `2em` reads
-    // as two em rather than as a number that stops halfway.
+    let lowered = text.to_ascii_lowercase();
+    if let Some(inner) = lowered
+        .strip_prefix("calc(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return parse_calc_expr(inner, font_size);
+    }
     let bytes = text.as_bytes();
     let mut cursor = 0usize;
     if cursor < bytes.len() && (bytes[cursor] == b'+' || bytes[cursor] == b'-') {
@@ -718,13 +759,73 @@ fn parse_length(text: &str, reference: f64) -> Option<f64> {
         }
     }
     let value: f64 = text[..cursor].parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
     let unit = text[cursor..].trim().to_ascii_lowercase();
     match unit.as_str() {
-        "" | "px" => Some(value),
-        "pt" => Some(value * 96.0 / 72.0),
-        "%" => Some(value / 100.0 * reference),
-        "em" | "rem" => Some(value * reference),
+        "" | "px" => Some(LengthSpec::Px(value)),
+        "pt" => Some(LengthSpec::Px(value * 96.0 / 72.0)),
+        "%" => Some(LengthSpec::Percent(value)),
+        "em" | "rem" => Some(LengthSpec::Px(value * font_size)),
+        "ch" => Some(LengthSpec::Px(value * font_size * 0.6)),
+        "vw" => Some(LengthSpec::Vw(value)),
+        "vh" => Some(LengthSpec::Vh(value)),
+        "vmin" => Some(LengthSpec::Vw(value)),
+        "vmax" => Some(LengthSpec::Vh(value)),
         _ => None,
+    }
+}
+
+fn parse_calc_expr(expr: &str, font_size: f64) -> Option<LengthSpec> {
+    let mut px = 0.0f64;
+    let mut pct = 0.0f64;
+    let mut vw = 0.0f64;
+    let mut vh = 0.0f64;
+    let mut sign = 1.0f64;
+    let mut any = false;
+    for tok in expr.split_whitespace() {
+        match tok {
+            "+" => sign = 1.0,
+            "-" => sign = -1.0,
+            "*" | "/" => {}
+            _ => {
+                let spec = parse_length_spec(tok, font_size)?;
+                any = true;
+                match spec {
+                    LengthSpec::Px(v) => px += sign * v,
+                    LengthSpec::Percent(v) => pct += sign * v,
+                    LengthSpec::Vw(v) => vw += sign * v,
+                    LengthSpec::Vh(v) => vh += sign * v,
+                    LengthSpec::Calc {
+                        px: cpx,
+                        pct: cpct,
+                        vw: cvw,
+                        vh: cvh,
+                    } => {
+                        px += sign * cpx;
+                        pct += sign * cpct;
+                        vw += sign * cvw;
+                        vh += sign * cvh;
+                    }
+                }
+                sign = 1.0;
+            }
+        }
+    }
+    any.then_some(LengthSpec::Calc { px, pct, vw, vh })
+}
+
+/// The length one CSS keyword or unit stands for, in pixels, against a
+/// reference the unit is a share of. `None` means the value carries no length.
+fn parse_length(text: &str, reference: f64) -> Option<f64> {
+    match parse_length_spec(text, reference)? {
+        LengthSpec::Px(v) => Some(v),
+        LengthSpec::Percent(p) => Some(p / 100.0 * reference),
+        LengthSpec::Vw(v) | LengthSpec::Vh(v) => Some(v / 100.0 * reference),
+        LengthSpec::Calc { px, pct, vw, vh } => {
+            Some(px + (pct + vw + vh) / 100.0 * reference)
+        }
     }
 }
 
@@ -1085,13 +1186,32 @@ pub fn parse_html(input: &str) -> Document {
         let name = input[name_start..cursor].to_ascii_lowercase();
         let mut attribute_text = String::new();
         let mut self_closing = false;
-        while cursor < bytes.len() && bytes[cursor] != b'>' {
-            if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'>') {
+        let mut attr_quote: Option<u8> = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if let Some(q) = attr_quote {
+                if b == q {
+                    attr_quote = None;
+                }
+                attribute_text.push(b as char);
+                cursor += 1;
+                continue;
+            }
+            if b == b'>' {
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                attr_quote = Some(b);
+                attribute_text.push(b as char);
+                cursor += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(cursor + 1) == Some(&b'>') {
                 self_closing = true;
                 cursor += 1;
                 break;
             }
-            attribute_text.push(bytes[cursor] as char);
+            attribute_text.push(b as char);
             cursor += 1;
         }
         index = (cursor + 1).min(bytes.len());
@@ -1164,7 +1284,12 @@ pub fn parse_html(input: &str) -> Document {
                     | "sub" | "sup" | "mark" | "abbr" | "cite" | "q" | "s" | "strike" | "big"
                     | "tt" | "var" | "kbd" | "samp" | "ins" | "del" | "label" | "button"
                     | "select" | "option" | "textarea" | "input" | "output" | "time" | "data"
-                    | "bdi" | "bdo" | "wbr" | "ruby" | "rt" | "rp"
+                    | "bdi" | "bdo" | "wbr" | "ruby" | "rt" | "rp" | "caption" | "colgroup"
+                    | "col" | "source" | "track" | "meta" | "link" | "base"
+                    | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path"
+                    | "g" | "defs" | "lineargradient" | "radialgradient" | "stop" | "text"
+                    | "tspan" | "use" | "clippath" | "mask" | "symbol" | "view" | "desc"
+                    | "metadata"
             ) {
                 unknown.push(name.clone());
             }
@@ -1355,16 +1480,213 @@ fn media_matches(condition: &str, width: f64) -> bool {
     matched
 }
 
-/// Read every rule a stylesheet holds. At-rules this renderer does not carry
-/// are skipped and reported by the caller through the unsupported list.
-pub fn parse_stylesheet(text: &str, viewport_width: f64) -> Vec<StyleRule> {
-    let text = strip_comments(text);
-    let mut rules = Vec::new();
-    parse_rules(&text, viewport_width, &mut rules);
-    rules
+/// Parsed stylesheet data including normal rules, `@import` references,
+/// `@keyframes` definitions, and `@font-face` declarations.
+#[derive(Clone, Debug, Default)]
+struct ParsedStylesheet {
+    rules: Vec<StyleRule>,
+    imports: Vec<String>,
+    keyframes: BTreeMap<String, Vec<(f64, Vec<Declaration>)>>,
+    font_faces: Vec<Vec<Declaration>>,
 }
 
-fn parse_rules(text: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
+fn parse_stylesheet_full(text: &str, viewport_width: f64) -> ParsedStylesheet {
+    let text = strip_comments(text);
+    let mut sheet = ParsedStylesheet::default();
+    parse_rules_full(&text, viewport_width, &mut sheet);
+    sheet
+}
+
+fn supports_condition_matches(condition: &str) -> bool {
+    let cond = condition.trim().to_ascii_lowercase();
+    if cond.is_empty() {
+        return true;
+    }
+    if let Some(rest) = cond.strip_prefix("not") {
+        let rest = rest.trim();
+        if rest.starts_with('(') {
+            return !supports_condition_matches(rest);
+        }
+    }
+    // Handle top-level `or` / `and`
+    if cond.contains(" or ") {
+        return cond.split(" or ").any(supports_condition_matches);
+    }
+    if cond.contains(" and ") {
+        return cond.split(" and ").all(supports_condition_matches);
+    }
+    let inner = cond.trim_start_matches('(').trim_end_matches(')').trim();
+    let Some((prop, val)) = inner.split_once(':') else {
+        return false;
+    };
+    let prop = prop.trim();
+    let val = val.trim();
+    match prop {
+        "display" => matches!(
+            val,
+            "block"
+                | "inline"
+                | "inline-block"
+                | "none"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "table"
+                | "table-row"
+                | "table-cell"
+                | "table-header-group"
+                | "table-row-group"
+                | "table-footer-group"
+                | "table-caption"
+        ),
+        "position" => matches!(val, "static" | "relative" | "absolute" | "fixed" | "sticky"),
+        "color"
+        | "background"
+        | "background-color"
+        | "background-image"
+        | "background-size"
+        | "width"
+        | "height"
+        | "min-width"
+        | "max-width"
+        | "min-height"
+        | "max-height"
+        | "margin"
+        | "padding"
+        | "border"
+        | "border-radius"
+        | "box-sizing"
+        | "box-shadow"
+        | "outline"
+        | "opacity"
+        | "visibility"
+        | "overflow"
+        | "z-index"
+        | "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset"
+        | "float"
+        | "clear"
+        | "flex"
+        | "flex-direction"
+        | "flex-wrap"
+        | "flex-flow"
+        | "flex-grow"
+        | "flex-shrink"
+        | "flex-basis"
+        | "justify-content"
+        | "align-items"
+        | "align-self"
+        | "align-content"
+        | "gap"
+        | "row-gap"
+        | "column-gap"
+        | "order"
+        | "grid-template-columns"
+        | "grid-template-rows"
+        | "grid-column"
+        | "grid-row"
+        | "grid-gap"
+        | "justify-items"
+        | "justify-self"
+        | "place-items"
+        | "place-content"
+        | "font"
+        | "font-size"
+        | "font-weight"
+        | "font-family"
+        | "line-height"
+        | "letter-spacing"
+        | "text-align"
+        | "text-decoration"
+        | "text-transform"
+        | "white-space"
+        | "object-fit"
+        | "transform"
+        | "vertical-align"
+        | "border-collapse"
+        | "border-spacing"
+        | "animation"
+        | "animation-name"
+        | "transition" => !val.is_empty(),
+        p if p.starts_with("--") => true,
+        _ => false,
+    }
+}
+
+fn parse_import_href(statement: &str) -> Option<String> {
+    let rest = statement
+        .trim()
+        .strip_prefix("@import")
+        .or_else(|| statement.trim().strip_prefix("@IMPORT"))?
+        .trim();
+    if let Some(u) = rest
+        .strip_prefix("url(")
+        .or_else(|| rest.strip_prefix("URL("))
+    {
+        return Some(unquote(u));
+    }
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let after = &rest[1..];
+        let end = after.find(quote)?;
+        return Some(after[..end].to_string());
+    }
+    None
+}
+
+fn parse_keyframes_body(body: &str) -> Vec<(f64, Vec<Declaration>)> {
+    let mut frames = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut prelude = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let sel = prelude.trim().to_ascii_lowercase();
+                prelude.clear();
+                if let Some((block, next)) = read_block(body, i + 1) {
+                    let decls = parse_declarations(&block);
+                    for part in sel.split(',') {
+                        let p = part.trim();
+                        let pct = if p == "from" {
+                            Some(0.0)
+                        } else if p == "to" {
+                            Some(100.0)
+                        } else if let Some(n) = p.strip_suffix('%') {
+                            n.trim().parse::<f64>().ok()
+                        } else {
+                            None
+                        };
+                        if let Some(pct) = pct {
+                            frames.push((pct.clamp(0.0, 100.0), decls.clone()));
+                        }
+                    }
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                prelude.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+    }
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    frames
+}
+
+/// Read every rule a stylesheet holds, evaluating `@media` and `@supports`
+/// conditions and capturing `@import`, `@keyframes`, and `@font-face`.
+pub fn parse_stylesheet(text: &str, viewport_width: f64) -> Vec<StyleRule> {
+    parse_stylesheet_full(text, viewport_width).rules
+}
+
+fn parse_rules_full(text: &str, viewport_width: f64, sheet: &mut ParsedStylesheet) {
     let bytes = text.as_bytes();
     let mut index = 0usize;
     let mut prelude = String::new();
@@ -1376,12 +1698,12 @@ fn parse_rules(text: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
                 match read_block(text, index + 1) {
                     Some((body, next)) => {
                         if selector.starts_with('@') {
-                            handle_at_rule(&selector, &body, viewport_width, rules);
+                            handle_at_rule_full(&selector, &body, viewport_width, sheet);
                         } else {
                             let selectors = split_selectors(&selector);
                             let declarations = parse_declarations(&body);
                             if !selectors.is_empty() && !declarations.is_empty() {
-                                rules.push(StyleRule {
+                                sheet.rules.push(StyleRule {
                                     selectors,
                                     declarations,
                                 });
@@ -1394,7 +1716,13 @@ fn parse_rules(text: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
             }
             b'}' => index += 1,
             b';' => {
-                if prelude.trim().starts_with('@') {
+                let trimmed = prelude.trim();
+                if trimmed.starts_with('@') {
+                    if let Some(href) = parse_import_href(trimmed) {
+                        if !href.is_empty() {
+                            sheet.imports.push(href);
+                        }
+                    }
                     prelude.clear();
                 } else {
                     prelude.push(';');
@@ -1409,7 +1737,12 @@ fn parse_rules(text: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
     }
 }
 
-fn handle_at_rule(selector: &str, body: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
+fn handle_at_rule_full(
+    selector: &str,
+    body: &str,
+    viewport_width: f64,
+    sheet: &mut ParsedStylesheet,
+) {
     let name = selector[1..]
         .split(|character: char| character.is_whitespace() || character == '(')
         .next()
@@ -1423,10 +1756,39 @@ fn handle_at_rule(selector: &str, body: &str, viewport_width: f64, rules: &mut V
                 .trim()
                 .to_string();
             if media_matches(&condition, viewport_width) {
-                parse_rules(body, viewport_width, rules);
+                parse_rules_full(body, viewport_width, sheet);
             }
         }
-        "layer" | "scope" | "supports" => parse_rules(body, viewport_width, rules),
+        "supports" => {
+            let condition = selector
+                .trim_start_matches('@')
+                .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                .trim();
+            if supports_condition_matches(condition) {
+                parse_rules_full(body, viewport_width, sheet);
+            }
+        }
+        "keyframes" | "-webkit-keyframes" => {
+            let kf_name = selector
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !kf_name.is_empty() {
+                let frames = parse_keyframes_body(body);
+                if !frames.is_empty() {
+                    sheet.keyframes.insert(kf_name, frames);
+                }
+            }
+        }
+        "font-face" => {
+            let decls = parse_declarations(body);
+            if !decls.is_empty() {
+                sheet.font_faces.push(decls);
+            }
+        }
+        "layer" | "scope" => parse_rules_full(body, viewport_width, sheet),
         _ => {}
     }
 }
@@ -1751,8 +2113,15 @@ pub struct ComputedStyle {
     pub background_color: Rgba,
     pub background_image: Option<String>,
     pub background_gradient: Option<String>,
+    pub background_size: String,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    pub width_spec: Option<LengthSpec>,
+    pub height_spec: Option<LengthSpec>,
+    pub min_width: Option<LengthSpec>,
+    pub max_width: Option<LengthSpec>,
+    pub min_height: Option<LengthSpec>,
+    pub max_height: Option<LengthSpec>,
     pub margin: [f64; 4],
     /// Which sides were written `margin: auto`, which centres the box.
     pub margin_auto: [bool; 4],
@@ -1761,8 +2130,51 @@ pub struct ComputedStyle {
     pub border_style: [String; 4],
     pub border_color: Rgba,
     pub border_radius: f64,
+    pub outline_width: f64,
+    pub outline_color: Rgba,
+    pub outline_style: String,
+    pub box_shadow: Option<(f64, f64, f64, Rgba)>,
     pub display: String,
+    pub position: String,
+    pub top_spec: Option<LengthSpec>,
+    pub right_spec: Option<LengthSpec>,
+    pub bottom_spec: Option<LengthSpec>,
+    pub left_spec: Option<LengthSpec>,
+    pub z_index: i32,
+    pub float_side: String,
+    pub clear_side: String,
+    pub overflow: String,
+    pub flex_direction: String,
+    pub flex_wrap: String,
+    pub justify_content: String,
+    pub align_items: String,
+    pub align_self: String,
+    pub align_content: String,
+    pub flex_grow: f64,
+    pub flex_shrink: f64,
+    pub flex_basis: Option<LengthSpec>,
+    pub order: i32,
+    pub row_gap: f64,
+    pub column_gap: f64,
+    pub grid_template_columns: String,
+    pub grid_template_rows: String,
+    pub grid_auto_rows: String,
+    pub grid_auto_columns: String,
+    pub grid_column: String,
+    pub grid_row: String,
+    pub justify_items: String,
+    pub justify_self: String,
+    pub border_collapse: String,
+    pub border_spacing: f64,
+    pub vertical_align: String,
     pub text_align: String,
+    pub text_decoration: String,
+    pub white_space: String,
+    pub object_fit: String,
+    pub translate_x: f64,
+    pub translate_y: f64,
+    pub animation_name: String,
+    pub animation_fill_mode: String,
     pub font_size: f64,
     pub font_weight: u32,
     pub line_height: f64,
@@ -1771,6 +2183,7 @@ pub struct ComputedStyle {
     pub visibility: String,
     pub box_sizing: String,
     pub text_transform: String,
+    pub custom_props: BTreeMap<String, String>,
 }
 
 impl Default for ComputedStyle {
@@ -1780,8 +2193,15 @@ impl Default for ComputedStyle {
             background_color: Rgba::transparent(),
             background_image: None,
             background_gradient: None,
+            background_size: "auto".into(),
             width: None,
             height: None,
+            width_spec: None,
+            height_spec: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
             margin: [0.0; 4],
             margin_auto: [false; 4],
             padding: [0.0; 4],
@@ -1794,8 +2214,51 @@ impl Default for ComputedStyle {
             ],
             border_color: Rgba::new(0, 0, 0, 255),
             border_radius: 0.0,
+            outline_width: 0.0,
+            outline_color: Rgba::new(0, 0, 0, 255),
+            outline_style: "none".into(),
+            box_shadow: None,
             display: "block".into(),
+            position: "static".into(),
+            top_spec: None,
+            right_spec: None,
+            bottom_spec: None,
+            left_spec: None,
+            z_index: 0,
+            float_side: "none".into(),
+            clear_side: "none".into(),
+            overflow: "visible".into(),
+            flex_direction: "row".into(),
+            flex_wrap: "nowrap".into(),
+            justify_content: "flex-start".into(),
+            align_items: "stretch".into(),
+            align_self: "auto".into(),
+            align_content: "stretch".into(),
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
+            order: 0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            grid_template_columns: String::new(),
+            grid_template_rows: String::new(),
+            grid_auto_rows: String::new(),
+            grid_auto_columns: String::new(),
+            grid_column: String::new(),
+            grid_row: String::new(),
+            justify_items: "stretch".into(),
+            justify_self: "auto".into(),
+            border_collapse: "separate".into(),
+            border_spacing: 2.0,
+            vertical_align: "middle".into(),
             text_align: "left".into(),
+            text_decoration: "none".into(),
+            white_space: "normal".into(),
+            object_fit: "fill".into(),
+            translate_x: 0.0,
+            translate_y: 0.0,
+            animation_name: String::new(),
+            animation_fill_mode: "none".into(),
             font_size: 16.0,
             font_weight: 400,
             line_height: 0.0,
@@ -1804,6 +2267,7 @@ impl Default for ComputedStyle {
             visibility: "visible".into(),
             box_sizing: "content-box".into(),
             text_transform: "none".into(),
+            custom_props: BTreeMap::new(),
         }
     }
 }
@@ -1860,8 +2324,33 @@ fn user_agent_style(name: &str) -> Vec<Declaration> {
             push("margin", "0.5em 0");
             push("border", "1px inset");
         }
-        "img" => push("display", "inline"),
-        "br" => push("display", "inline"),
+        "table" => {
+            push("display", "table");
+            push("border-spacing", "2px");
+        }
+        "thead" => push("display", "table-header-group"),
+        "tbody" => push("display", "table-row-group"),
+        "tfoot" => push("display", "table-footer-group"),
+        "tr" => push("display", "table-row"),
+        "td" => {
+            push("display", "table-cell");
+            push("padding", "1px");
+        }
+        "th" => {
+            push("display", "table-cell");
+            push("padding", "1px");
+            push("font-weight", "bold");
+            push("text-align", "center");
+        }
+        "caption" => {
+            push("display", "table-caption");
+            push("text-align", "center");
+        }
+        "strong" | "b" => push("font-weight", "bold"),
+        "u" => push("text-decoration", "underline"),
+        "s" | "strike" | "del" => push("text-decoration", "line-through"),
+        "img" | "br" => push("display", "inline"),
+        "svg" | "canvas" | "video" | "audio" | "iframe" => push("display", "block"),
         _ => {}
     }
     declarations
@@ -1892,6 +2381,14 @@ fn element_children(element: &Element) -> Vec<&Element> {
 /// the element. The whole tree is cascaded in one walk so a descendant selector
 /// can be read against the chain that holds an element.
 pub fn compute_styles(root: &Element, rules: &[StyleRule]) -> BTreeMap<usize, ComputedStyle> {
+    compute_styles_with_keyframes(root, rules, &BTreeMap::new())
+}
+
+fn compute_styles_with_keyframes(
+    root: &Element,
+    rules: &[StyleRule],
+    keyframes: &BTreeMap<String, Vec<(f64, Vec<Declaration>)>>,
+) -> BTreeMap<usize, ComputedStyle> {
     let mut styles = BTreeMap::new();
     let count = element_children(root).len().max(1);
     cascade(
@@ -1899,6 +2396,7 @@ pub fn compute_styles(root: &Element, rules: &[StyleRule]) -> BTreeMap<usize, Co
         &[],
         ElementPosition { index: 0, count },
         rules,
+        keyframes,
         &ComputedStyle::default(),
         &mut styles,
     );
@@ -1910,6 +2408,7 @@ fn cascade<'a>(
     ancestors: &[(&'a Element, ElementPosition)],
     position: ElementPosition,
     rules: &[StyleRule],
+    keyframes: &BTreeMap<String, Vec<(f64, Vec<Declaration>)>>,
     inherited: &ComputedStyle,
     styles: &mut BTreeMap<usize, ComputedStyle>,
 ) {
@@ -1919,7 +2418,7 @@ fn cascade<'a>(
         position,
     };
     let inline = parse_inline_style(element.attribute("style").unwrap_or(""));
-    let style = resolve_style(&chain, rules, inherited, &inline);
+    let style = resolve_style(&chain, rules, keyframes, inherited, &inline);
     styles.insert(element as *const Element as usize, style.clone());
     let children = element_children(element);
     let count = children.len().max(1);
@@ -1934,6 +2433,7 @@ fn cascade<'a>(
                 count,
             },
             rules,
+            keyframes,
             &style,
             styles,
         );
@@ -2007,9 +2507,11 @@ fn simple_matches(simple: &SimpleSelector, element: &Element, position: ElementP
         },
         // A pseudo class this renderer cannot act on never matches, so a rule
         // written for one leaves the element as it was.
-        SimpleSelector::PseudoClass(name) => {
-            matches!(name.as_str(), "hover" | "active" | "focus" | "link" | "visited")
-        }
+        SimpleSelector::PseudoClass(name) => match name.as_str() {
+            "root" => element.name == "html",
+            "hover" | "active" | "focus" | "link" | "visited" => true,
+            _ => false,
+        },
         SimpleSelector::FirstChild => position.index == 0,
         SimpleSelector::LastChild => position.index + 1 == position.count,
         SimpleSelector::NthChild(step, offset) => {
@@ -2022,11 +2524,59 @@ fn simple_matches(simple: &SimpleSelector, element: &Element, position: ElementP
     }
 }
 
+fn resolve_css_vars(value: &str, vars: &BTreeMap<String, String>) -> String {
+    if !value.contains("var(") {
+        return value.to_string();
+    }
+    let mut current = value.to_string();
+    for _ in 0..8 {
+        let Some(pos) = current.find("var(") else {
+            break;
+        };
+        let rest = &current[pos + 4..];
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        let inner = &rest[..end];
+        let (var_name, fallback) = match inner.split_once(',') {
+            Some((n, fb)) => (n.trim(), Some(fb.trim())),
+            None => (inner.trim(), None),
+        };
+        let replacement = vars
+            .get(var_name)
+            .map(String::as_str)
+            .or(fallback)
+            .unwrap_or("");
+        let mut next = String::with_capacity(current.len());
+        next.push_str(&current[..pos]);
+        next.push_str(replacement);
+        next.push_str(&rest[end + 1..]);
+        current = next;
+    }
+    current
+}
+
 /// Read the computed style of one element, cascading every rule, the element's
 /// own `style` attribute and the style it inherits from its parent.
 fn resolve_style(
     chain: &StyleChain,
     rules: &[StyleRule],
+    keyframes: &BTreeMap<String, Vec<(f64, Vec<Declaration>)>>,
     inherited: &ComputedStyle,
     inline: &[Declaration],
 ) -> ComputedStyle {
@@ -2040,19 +2590,28 @@ fn resolve_style(
     style.text_align = inherited.text_align.clone();
     style.text_transform = inherited.text_transform.clone();
     style.visibility = inherited.visibility.clone();
+    style.white_space = inherited.white_space.clone();
+    style.border_collapse = inherited.border_collapse.clone();
+    style.border_spacing = inherited.border_spacing;
+    style.custom_props = inherited.custom_props.clone();
 
-    let mut matched: Vec<(u32, u32, u32, usize, bool, Declaration)> = Vec::new();
+    // Sort key: (important, origin [0=UA, 1=author, 2=inline], ids, classes, types, order)
+    let mut matched: Vec<(bool, u8, u32, u32, u32, usize, Declaration)> = Vec::new();
+    for (index, declaration) in user_agent_style(&chain.element.name).into_iter().enumerate() {
+        matched.push((declaration.important, 0, 0, 0, 0, index, declaration));
+    }
     for (order, rule) in rules.iter().enumerate() {
         for selector in &rule.selectors {
             if selector_matches(selector, chain) {
                 let (ids, classes, types) = selector_specificity(selector);
                 for declaration in &rule.declarations {
                     matched.push((
+                        declaration.important,
+                        1,
                         ids,
                         classes,
                         types,
                         order,
-                        declaration.important,
                         declaration.clone(),
                     ));
                 }
@@ -2060,30 +2619,73 @@ fn resolve_style(
             }
         }
     }
-    for declaration in user_agent_style(&chain.element.name) {
-        matched.push((0, 0, 1, usize::MAX, declaration.important, declaration));
-    }
-    // An inline style outranks every selector but never an important rule.
+    // An inline style outranks every author selector but never an `!important` rule.
     for (index, declaration) in inline.iter().enumerate() {
         matched.push((
+            declaration.important,
+            2,
             u32::MAX,
             u32::MAX,
             u32::MAX,
             index,
-            declaration.important,
             declaration.clone(),
         ));
     }
     matched.sort_by(|left, right| {
-        left.4
-            .cmp(&right.4)
-            .then(left.0.cmp(&right.0))
+        left.0
+            .cmp(&right.0)
             .then(left.1.cmp(&right.1))
             .then(left.2.cmp(&right.2))
             .then(left.3.cmp(&right.3))
+            .then(left.4.cmp(&right.4))
+            .then(left.5.cmp(&right.5))
     });
-    for (_, _, _, _, _, declaration) in matched {
-        apply_declaration(&mut style, &declaration);
+    // First pass: capture custom properties (`--*`) so `var()` resolves across the rule set.
+    for (_, _, _, _, _, _, declaration) in &matched {
+        if declaration.property.starts_with("--") {
+            style
+                .custom_props
+                .insert(declaration.property.clone(), declaration.value.trim().to_string());
+        }
+    }
+    for (_, _, _, _, _, _, declaration) in matched {
+        if declaration.property.starts_with("--") {
+            continue;
+        }
+        if declaration.value.contains("var(") {
+            let resolved = Declaration {
+                property: declaration.property,
+                value: resolve_css_vars(&declaration.value, &style.custom_props),
+                important: declaration.important,
+            };
+            apply_declaration(&mut style, &resolved);
+        } else {
+            apply_declaration(&mut style, &declaration);
+        }
+    }
+    // Apply active `@keyframes` declarations when `animation-name` matches.
+    if !style.animation_name.is_empty() && style.animation_name != "none" {
+        if let Some(frames) = keyframes.get(&style.animation_name) {
+            let chosen = if matches!(style.animation_fill_mode.as_str(), "forwards" | "both") {
+                frames.last()
+            } else {
+                frames.first()
+            };
+            if let Some((_, decls)) = chosen {
+                for decl in decls {
+                    if decl.value.contains("var(") {
+                        let resolved = Declaration {
+                            property: decl.property.clone(),
+                            value: resolve_css_vars(&decl.value, &style.custom_props),
+                            important: decl.important,
+                        };
+                        apply_declaration(&mut style, &resolved);
+                    } else {
+                        apply_declaration(&mut style, decl);
+                    }
+                }
+            }
+        }
     }
     if style.line_height <= 0.0 {
         style.line_height = style.font_size * 1.2;
@@ -2110,8 +2712,17 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
         "background" => {
             if let Some(color) = parse_color(value) {
                 style.background_color = color;
+            } else {
+                for token in value.split_whitespace() {
+                    if let Some(color) = parse_color(token) {
+                        style.background_color = color;
+                        break;
+                    }
+                }
             }
             if let Some(index) = lowered_index(value, "linear-gradient") {
+                style.background_gradient = Some(value[index..].to_string());
+            } else if let Some(index) = lowered_index(value, "radial-gradient") {
                 style.background_gradient = Some(value[index..].to_string());
             }
             if let Some(index) = lowered_index(value, "url(") {
@@ -2121,22 +2732,50 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
         "background-image" => {
             if let Some(index) = lowered_index(value, "linear-gradient") {
                 style.background_gradient = Some(value[index..].to_string());
+            } else if let Some(index) = lowered_index(value, "radial-gradient") {
+                style.background_gradient = Some(value[index..].to_string());
             } else if let Some(index) = lowered_index(value, "url(") {
                 style.background_image = Some(unquote(&value[index + 4..]));
+            } else if value.eq_ignore_ascii_case("none") {
+                style.background_image = None;
+                style.background_gradient = None;
             }
         }
-        "width" => style.width = parse_length(value, reference),
-        "height" => style.height = parse_length(value, reference),
+        "background-size" => style.background_size = value.to_ascii_lowercase(),
+        "width" => {
+            style.width_spec = parse_length_spec(value, reference);
+            style.width = parse_length(value, reference);
+        }
+        "height" => {
+            style.height_spec = parse_length_spec(value, reference);
+            style.height = parse_length(value, reference);
+        }
+        "min-width" => style.min_width = parse_length_spec(value, reference),
+        "max-width" => style.max_width = parse_length_spec(value, reference),
+        "min-height" => style.min_height = parse_length_spec(value, reference),
+        "max-height" => style.max_height = parse_length_spec(value, reference),
         "margin" => {
             if let Some((sides, autos)) = parse_sides(value, reference) {
                 style.margin = sides;
                 style.margin_auto = autos;
             }
         }
-        "margin-top" => style.margin[0] = parse_length(value, reference).unwrap_or(style.margin[0]),
-        "margin-right" => style.margin[1] = parse_length(value, reference).unwrap_or(style.margin[1]),
-        "margin-bottom" => style.margin[2] = parse_length(value, reference).unwrap_or(style.margin[2]),
-        "margin-left" => style.margin[3] = parse_length(value, reference).unwrap_or(style.margin[3]),
+        "margin-top" => {
+            style.margin_auto[0] = value.eq_ignore_ascii_case("auto");
+            style.margin[0] = parse_length(value, reference).unwrap_or(style.margin[0]);
+        }
+        "margin-right" => {
+            style.margin_auto[1] = value.eq_ignore_ascii_case("auto");
+            style.margin[1] = parse_length(value, reference).unwrap_or(style.margin[1]);
+        }
+        "margin-bottom" => {
+            style.margin_auto[2] = value.eq_ignore_ascii_case("auto");
+            style.margin[2] = parse_length(value, reference).unwrap_or(style.margin[2]);
+        }
+        "margin-left" => {
+            style.margin_auto[3] = value.eq_ignore_ascii_case("auto");
+            style.margin[3] = parse_length(value, reference).unwrap_or(style.margin[3]);
+        }
         "padding" => {
             if let Some((sides, _)) = parse_sides(value, reference) {
                 style.padding = sides;
@@ -2168,14 +2807,318 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                 }
             }
         }
+        "border-top-width" => style.border_width[0] = parse_length(value, reference).unwrap_or(style.border_width[0]),
+        "border-right-width" => style.border_width[1] = parse_length(value, reference).unwrap_or(style.border_width[1]),
+        "border-bottom-width" => style.border_width[2] = parse_length(value, reference).unwrap_or(style.border_width[2]),
+        "border-left-width" => style.border_width[3] = parse_length(value, reference).unwrap_or(style.border_width[3]),
         "border-top-left-radius" | "border-radius" => {
             if let Some(radius) = parse_length(value.split_whitespace().next().unwrap_or(""), reference)
             {
                 style.border_radius = radius;
             }
         }
+        "outline" => {
+            for token in value.split_whitespace() {
+                if let Some(w) = parse_length(token, reference) {
+                    style.outline_width = w;
+                    style.outline_style = "solid".into();
+                } else if let Some(c) = parse_color(token) {
+                    style.outline_color = c;
+                    style.outline_style = "solid".into();
+                } else {
+                    style.outline_style = token.to_ascii_lowercase();
+                }
+            }
+        }
+        "outline-width" => style.outline_width = parse_length(value, reference).unwrap_or(style.outline_width),
+        "outline-color" => {
+            if let Some(c) = parse_color(value) {
+                style.outline_color = c;
+            }
+        }
+        "outline-style" => style.outline_style = value.to_ascii_lowercase(),
+        "box-shadow" => {
+            if value.eq_ignore_ascii_case("none") {
+                style.box_shadow = None;
+            } else {
+                let mut nums = Vec::new();
+                let mut col = Rgba::new(0, 0, 0, 128);
+                for tok in value.split_whitespace() {
+                    if let Some(c) = parse_color(tok) {
+                        col = c;
+                    } else if let Some(l) = parse_length(tok, reference) {
+                        nums.push(l);
+                    }
+                }
+                if nums.len() >= 2 {
+                    let spread = nums.get(3).copied().unwrap_or(0.0);
+                    style.box_shadow = Some((nums[0], nums[1], spread, col));
+                }
+            }
+        }
         "display" => style.display = value.to_ascii_lowercase(),
+        "position" => style.position = value.to_ascii_lowercase(),
+        "top" => style.top_spec = parse_length_spec(value, reference),
+        "right" => style.right_spec = parse_length_spec(value, reference),
+        "bottom" => style.bottom_spec = parse_length_spec(value, reference),
+        "left" => style.left_spec = parse_length_spec(value, reference),
+        "inset" => {
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            let expanded = match parts.len() {
+                1 => [parts[0], parts[0], parts[0], parts[0]],
+                2 => [parts[0], parts[1], parts[0], parts[1]],
+                3 => [parts[0], parts[1], parts[2], parts[1]],
+                4.. => [parts[0], parts[1], parts[2], parts[3]],
+                _ => ["auto"; 4],
+            };
+            style.top_spec = parse_length_spec(expanded[0], reference);
+            style.right_spec = parse_length_spec(expanded[1], reference);
+            style.bottom_spec = parse_length_spec(expanded[2], reference);
+            style.left_spec = parse_length_spec(expanded[3], reference);
+        }
+        "z-index" => {
+            if let Ok(z) = value.parse::<i32>() {
+                style.z_index = z;
+            }
+        }
+        "float" => style.float_side = value.to_ascii_lowercase(),
+        "clear" => style.clear_side = value.to_ascii_lowercase(),
+        "overflow" | "overflow-x" | "overflow-y" => style.overflow = value.to_ascii_lowercase(),
+        "flex-direction" => style.flex_direction = value.to_ascii_lowercase(),
+        "flex-wrap" => style.flex_wrap = value.to_ascii_lowercase(),
+        "flex-flow" => {
+            for tok in value.split_whitespace() {
+                let t = tok.to_ascii_lowercase();
+                if matches!(t.as_str(), "row" | "row-reverse" | "column" | "column-reverse") {
+                    style.flex_direction = t;
+                } else if matches!(t.as_str(), "nowrap" | "wrap" | "wrap-reverse") {
+                    style.flex_wrap = t;
+                }
+            }
+        }
+        "justify-content" => style.justify_content = value.to_ascii_lowercase(),
+        "align-items" => style.align_items = value.to_ascii_lowercase(),
+        "align-self" => style.align_self = value.to_ascii_lowercase(),
+        "align-content" => style.align_content = value.to_ascii_lowercase(),
+        "justify-items" => style.justify_items = value.to_ascii_lowercase(),
+        "justify-self" => style.justify_self = value.to_ascii_lowercase(),
+        "place-items" => {
+            let mut it = value.split_whitespace();
+            if let Some(a) = it.next() {
+                style.align_items = a.to_ascii_lowercase();
+                style.justify_items = it.next().unwrap_or(a).to_ascii_lowercase();
+            }
+        }
+        "place-content" => {
+            let mut it = value.split_whitespace();
+            if let Some(a) = it.next() {
+                style.align_content = a.to_ascii_lowercase();
+                style.justify_content = it.next().unwrap_or(a).to_ascii_lowercase();
+            }
+        }
+        "flex-grow" => {
+            if let Ok(v) = value.parse::<f64>() {
+                style.flex_grow = v.max(0.0);
+            }
+        }
+        "flex-shrink" => {
+            if let Ok(v) = value.parse::<f64>() {
+                style.flex_shrink = v.max(0.0);
+            }
+        }
+        "flex-basis" => style.flex_basis = parse_length_spec(value, reference),
+        "flex" => {
+            let lower = value.to_ascii_lowercase();
+            if lower == "none" {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.flex_basis = None;
+            } else if lower == "auto" {
+                style.flex_grow = 1.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = None;
+            } else {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                match parts.len() {
+                    1 => {
+                        if let Ok(g) = parts[0].parse::<f64>() {
+                            style.flex_grow = g.max(0.0);
+                            style.flex_shrink = 1.0;
+                            style.flex_basis = Some(LengthSpec::Px(0.0));
+                        } else {
+                            style.flex_basis = parse_length_spec(parts[0], reference);
+                        }
+                    }
+                    2 => {
+                        if let Ok(g) = parts[0].parse::<f64>() {
+                            style.flex_grow = g.max(0.0);
+                        }
+                        if let Ok(s) = parts[1].parse::<f64>() {
+                            style.flex_shrink = s.max(0.0);
+                            style.flex_basis = Some(LengthSpec::Px(0.0));
+                        } else {
+                            style.flex_basis = parse_length_spec(parts[1], reference);
+                        }
+                    }
+                    3.. => {
+                        if let Ok(g) = parts[0].parse::<f64>() {
+                            style.flex_grow = g.max(0.0);
+                        }
+                        if let Ok(s) = parts[1].parse::<f64>() {
+                            style.flex_shrink = s.max(0.0);
+                        }
+                        style.flex_basis = parse_length_spec(parts[2], reference);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "order" => {
+            if let Ok(o) = value.parse::<i32>() {
+                style.order = o;
+            }
+        }
+        "gap" | "grid-gap" => {
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            if let Some(r) = parts.first().and_then(|t| parse_length(t, reference)) {
+                style.row_gap = r.max(0.0);
+                style.column_gap = parts
+                    .get(1)
+                    .and_then(|t| parse_length(t, reference))
+                    .unwrap_or(r)
+                    .max(0.0);
+            }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if let Some(g) = parse_length(value, reference) {
+                style.row_gap = g.max(0.0);
+            }
+        }
+        "column-gap" | "grid-column-gap" => {
+            if let Some(g) = parse_length(value, reference) {
+                style.column_gap = g.max(0.0);
+            }
+        }
+        "grid-template-columns" => style.grid_template_columns = value.to_string(),
+        "grid-template-rows" => style.grid_template_rows = value.to_string(),
+        "grid-auto-rows" => style.grid_auto_rows = value.to_string(),
+        "grid-auto-columns" => style.grid_auto_columns = value.to_string(),
+        "grid-column" => style.grid_column = value.to_string(),
+        "grid-row" => style.grid_row = value.to_string(),
+        "grid-column-start" => {
+            style.grid_column = if let Some((_, end)) = style.grid_column.split_once('/') {
+                format!("{value} / {end}")
+            } else {
+                value.to_string()
+            };
+        }
+        "grid-column-end" => {
+            style.grid_column = if let Some((start, _)) = style.grid_column.split_once('/') {
+                format!("{start} / {value}")
+            } else if !style.grid_column.is_empty() {
+                format!("{} / {value}", style.grid_column)
+            } else {
+                format!("auto / {value}")
+            };
+        }
+        "grid-row-start" => {
+            style.grid_row = if let Some((_, end)) = style.grid_row.split_once('/') {
+                format!("{value} / {end}")
+            } else {
+                value.to_string()
+            };
+        }
+        "grid-row-end" => {
+            style.grid_row = if let Some((start, _)) = style.grid_row.split_once('/') {
+                format!("{start} / {value}")
+            } else if !style.grid_row.is_empty() {
+                format!("{} / {value}", style.grid_row)
+            } else {
+                format!("auto / {value}")
+            };
+        }
+        "border-collapse" => style.border_collapse = value.to_ascii_lowercase(),
+        "border-spacing" => {
+            if let Some(sp) = parse_length(value.split_whitespace().next().unwrap_or(""), reference)
+            {
+                style.border_spacing = sp.max(0.0);
+            }
+        }
+        "vertical-align" => style.vertical_align = value.to_ascii_lowercase(),
         "text-align" => style.text_align = value.to_ascii_lowercase(),
+        "text-decoration" | "text-decoration-line" => style.text_decoration = value.to_ascii_lowercase(),
+        "white-space" => style.white_space = value.to_ascii_lowercase(),
+        "object-fit" => style.object_fit = value.to_ascii_lowercase(),
+        "transform" => {
+            let lower = value.to_ascii_lowercase();
+            if let Some(pos) = lower.find("translate(") {
+                let body = &lower[pos + 10..];
+                if let Some(end) = body.find(')') {
+                    let parts: Vec<&str> = body[..end].split(',').collect();
+                    if let Some(tx) = parts.first().and_then(|s| parse_length(s, reference)) {
+                        style.translate_x = tx;
+                    }
+                    if let Some(ty) = parts.get(1).and_then(|s| parse_length(s, reference)) {
+                        style.translate_y = ty;
+                    }
+                }
+            }
+            if let Some(pos) = lower.find("translatex(") {
+                let body = &lower[pos + 11..];
+                if let Some(end) = body.find(')') {
+                    if let Some(tx) = parse_length(&body[..end], reference) {
+                        style.translate_x = tx;
+                    }
+                }
+            }
+            if let Some(pos) = lower.find("translatey(") {
+                let body = &lower[pos + 11..];
+                if let Some(end) = body.find(')') {
+                    if let Some(ty) = parse_length(&body[..end], reference) {
+                        style.translate_y = ty;
+                    }
+                }
+            }
+        }
+        "animation-name" => style.animation_name = value.to_string(),
+        "animation-fill-mode" => style.animation_fill_mode = value.to_ascii_lowercase(),
+        "animation" => {
+            for tok in value.split_whitespace() {
+                let lower = tok.to_ascii_lowercase();
+                if matches!(lower.as_str(), "forwards" | "backwards" | "both" | "none") {
+                    style.animation_fill_mode = lower;
+                } else if !lower.ends_with('s')
+                    && !lower.ends_with("ms")
+                    && !matches!(
+                        lower.as_str(),
+                        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "infinite"
+                            | "alternate" | "reverse" | "normal" | "running" | "paused"
+                    )
+                    && tok.parse::<f64>().is_err()
+                {
+                    style.animation_name = tok.to_string();
+                }
+            }
+        }
+        "font" => {
+            for tok in value.split_whitespace() {
+                let lower = tok.to_ascii_lowercase();
+                if matches!(lower.as_str(), "bold" | "bolder" | "700" | "800" | "900") {
+                    style.font_weight = 700;
+                } else if let Some((sz, lh)) = tok.split_once('/') {
+                    if let Some(size) = parse_length(sz, reference) {
+                        style.font_size = size.max(1.0);
+                    }
+                    if let Some(h) = parse_length(lh, style.font_size) {
+                        style.line_height = h;
+                    }
+                } else if lower.ends_with("px") || lower.ends_with("pt") || lower.ends_with("em") || lower.ends_with("rem") {
+                    if let Some(size) = parse_length(tok, reference) {
+                        style.font_size = size.max(1.0);
+                    }
+                }
+            }
+        }
         "font-size" => {
             if let Some(size) = parse_length(value, reference) {
                 style.font_size = size.max(1.0);
@@ -2193,7 +3136,11 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
             }
         },
         "line-height" => {
-            if let Some(height) = parse_length(value, reference) {
+            if let Ok(unitless) = value.parse::<f64>() {
+                if unitless.is_finite() && unitless > 0.0 {
+                    style.line_height = unitless * style.font_size;
+                }
+            } else if let Some(height) = parse_length(value, reference) {
                 style.line_height = height;
             }
         }
@@ -2936,6 +3883,26 @@ fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+/// Decode a JPEG picture (baseline, extended sequential, or progressive).
+pub fn decode_jpeg(bytes: &[u8]) -> R<Picture> {
+    images::decode_jpeg_with_budget(bytes, image_workspace())
+}
+
+/// Decode a GIF87a or GIF89a picture.
+pub fn decode_gif(bytes: &[u8]) -> R<Picture> {
+    images::decode_gif_with_budget(bytes, image_workspace())
+}
+
+/// Decode a WebP picture (VP8L lossless, VP8 lossy, or VP8X extended).
+pub fn decode_webp(bytes: &[u8]) -> R<Picture> {
+    images::decode_webp_with_budget(bytes, image_workspace())
+}
+
+/// Decode a standalone SVG picture into RGBA pixels.
+pub fn decode_svg(bytes: &[u8]) -> R<Picture> {
+    images::decode_svg_with_budget(bytes, image_workspace())
+}
+
 /// Decode the picture a document or a source names, from the bytes it holds.
 pub fn decode_picture(bytes: &[u8]) -> R<Picture> {
     picture_with_budget(bytes, image_workspace())
@@ -2949,16 +3916,18 @@ fn picture_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         return bmp_with_budget(bytes, available);
     }
     if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
-        return Err(
-            "a JPEG picture is not carried; save the picture as PNG or BMP".to_string(),
-        );
+        return images::decode_jpeg_with_budget(bytes, available);
     }
     if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Err(
-            "a GIF picture is not carried; save the picture as PNG or BMP".to_string(),
-        );
+        return images::decode_gif_with_budget(bytes, available);
     }
-    Err("the picture is neither a PNG nor an uncompressed bitmap".to_string())
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return images::decode_webp_with_budget(bytes, available);
+    }
+    if images::looks_like_svg(bytes) {
+        return images::decode_svg_with_budget(bytes, available);
+    }
+    Err("the picture is not a supported PNG, BMP, JPEG, GIF, WebP or SVG format".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -3073,6 +4042,12 @@ fn parse_local_path(url: &str) -> R<Option<PathBuf>> {
             .is_some_and(|s| s.eq_ignore_ascii_case("localhost/"))
         {
             &rest[9..]
+        } else if cfg!(windows)
+            && rest.as_bytes().len() >= 2
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+        {
+            rest
         } else {
             return Err(
                 "Blocked local page resource: file URL must name an absolute local path".into(),
@@ -3577,177 +4552,14 @@ fn apply_text_transform(text: &str, transform: &str) -> String {
     }
 }
 
-/// Lay out one element inside the box that contains it.
-fn layout_element(
-    element: &Element,
-    containing: Rect,
-    styles: &BTreeMap<usize, ComputedStyle>,
-    pictures: &BTreeMap<String, Rc<Picture>>,
-    font: &Font,
-    base: &str,
-    warnings: &mut Vec<String>,
-) -> Option<LayoutBox> {
-    let style = styles
-        .get(&(element as *const Element as usize))
-        .cloned()
-        .unwrap_or_default();
-    if style.display == "none" {
-        return None;
-    }
-    let reference = style.font_size;
-    let is_replaced = matches!(element.name.as_str(), "img");
-    let border = [
-        style.border_width[0],
-        style.border_width[1],
-        style.border_width[2],
-        style.border_width[3],
-    ];
-    let horizontal_chrome = style.padding[1] + style.padding[3] + border[1] + border[3];
-
-    // A replaced element takes the size it was given, or the size of its
-    // picture; a block fills the box that contains it.
-    let specified = style.width.or_else(|| {
-        if is_replaced {
-            element
-                .attribute("width")
-                .and_then(|value| parse_length(value, reference))
-        } else {
-            None
-        }
-    });
-    let picture = element
-        .attribute("src")
-        .map(|source| resolve_reference(base, source))
-        .and_then(|source| pictures.get(&source).cloned());
-    let intrinsic = picture.as_ref().map(|held| held.width as f64);
-
-    let border_box_width = if let Some(width) = specified {
-        if style.box_sizing == "border-box" {
-            width
-        } else {
-            width + horizontal_chrome
-        }
-    } else if is_replaced {
-        intrinsic.unwrap_or(0.0) + horizontal_chrome
-    } else {
-        containing.width
-    };
-    let content_width = (border_box_width - horizontal_chrome).max(0.0);
-    let x = if style.margin_auto[1] && style.margin_auto[3] && specified.is_some() {
-        containing.x + (containing.width - border_box_width) / 2.0
-    } else {
-        containing.x + style.margin[3]
-    };
-
-    let mut children_out = Vec::new();
-    let mut flow_height = 0.0;
-    if !is_replaced {
-        let content_x = containing.x + border[3] + style.padding[3];
-        let content_y = containing.y + border[0] + style.padding[0];
-        let mut builder = InlineBuilder::new(content_width);
-        let mut cursor = 0.0;
-        for child in &element.children {
-            match child {
-                Node::Text(text) => {
-                    let text = apply_text_transform(text, &style.text_transform);
-                    append_inline_text(font, &mut builder, &text, &style);
-                }
-                Node::Element(child_element) => {
-                    if is_block_element(&child_element.name) {
-                        builder.break_line();
-                        let child_containing = Rect::new(
-                            content_x,
-                            content_y + cursor,
-                            content_width,
-                            f64::MAX,
-                        );
-                        if let Some(block) = layout_element(
-                            child_element,
-                            child_containing,
-                            styles,
-                            pictures,
-                            font,
-                            base,
-                            warnings,
-                        ) {
-                            cursor += block.rect.height
-                                + block.style.margin[0]
-                                + block.style.margin[2];
-                            children_out.push(LayoutChild::Block(block));
-                        }
-                    } else {
-                        append_inline_element(
-                            font,
-                            &mut builder,
-                            child_element,
-                            styles,
-                            pictures,
-                            base,
-                            warnings,
-                        );
-                    }
-                }
-            }
-        }
-        let lines = place_inline(
-            &mut builder,
-            font,
-            content_x,
-            content_y,
-            content_width,
-            &style.text_align,
-        );
-        flow_height = lines.iter().map(|line| line.height).sum();
-        if !lines.is_empty() {
-            children_out.push(LayoutChild::Inline(LineFlow { lines }));
-        }
-    }
-
-    let specified_height = style.height.or_else(|| {
-        if is_replaced {
-            element
-                .attribute("height")
-                .and_then(|value| parse_length(value, reference))
-        } else {
-            None
-        }
-    });
-    let vertical_chrome = style.padding[0] + style.padding[2] + border[0] + border[2];
-    let border_box_height = if let Some(height) = specified_height {
-        if style.box_sizing == "border-box" {
-            height
-        } else {
-            height + vertical_chrome
-        }
-    } else if is_replaced {
-        picture
-            .as_ref()
-            .map(|held| held.height as f64)
-            .unwrap_or(0.0)
-            + vertical_chrome
-    } else {
-        flow_height + vertical_chrome
-    };
-
-    Some(LayoutBox {
-        rect: Rect::new(x, containing.y, border_box_width, border_box_height),
-        content: Rect::new(
-            x + border[3] + style.padding[3],
-            containing.y + border[0] + style.padding[0],
-            content_width,
-            (border_box_height - vertical_chrome).max(0.0),
-        ),
-        style,
-        children: children_out,
-        picture,
-    })
-}
-
 fn append_inline_text(font: &Font, builder: &mut InlineBuilder, text: &str, style: &ComputedStyle) {
     let space = measure_text(font, " ", style);
     for word in text.split_whitespace() {
         let width = measure_text(font, word, style);
-        if builder.offset > 0.0 && builder.offset + width > builder.content_width {
+        if style.white_space != "nowrap"
+            && builder.offset > 0.0
+            && builder.offset + width > builder.content_width
+        {
             builder.break_line();
         }
         builder.current.fragments.push(Fragment::Text {
@@ -3767,73 +4579,6 @@ fn append_inline_text(font: &Font, builder: &mut InlineBuilder, text: &str, styl
     }
 }
 
-fn append_inline_element(
-    font: &Font,
-    builder: &mut InlineBuilder,
-    element: &Element,
-    styles: &BTreeMap<usize, ComputedStyle>,
-    pictures: &BTreeMap<String, Rc<Picture>>,
-    base: &str,
-    warnings: &mut Vec<String>,
-) {
-    if element.name == "br" {
-        builder.break_line();
-        return;
-    }
-    let style = styles
-        .get(&(element as *const Element as usize))
-        .cloned()
-        .unwrap_or_default();
-    if style.display == "none" {
-        return;
-    }
-    if element.name == "img" {
-        let source = element.attribute("src").map(|value| resolve_reference(base, value));
-        let picture = source
-            .as_ref()
-            .and_then(|source| pictures.get(source).cloned())
-            .unwrap_or_else(|| Rc::new(Picture::solid(0, 0, Rgba::transparent())));
-        let width = element
-            .attribute("width")
-            .and_then(|value| parse_length(value, style.font_size))
-            .unwrap_or(picture.width as f64);
-        let height = element
-            .attribute("height")
-            .and_then(|value| parse_length(value, style.font_size))
-            .unwrap_or(picture.height as f64);
-        if builder.offset > 0.0 && builder.offset + width > builder.content_width {
-            builder.break_line();
-        }
-        builder.current.fragments.push(Fragment::Picture {
-            picture,
-            x: builder.offset,
-            width,
-            height,
-        });
-        builder.offset += width;
-        return;
-    }
-    for child in &element.children {
-        match child {
-            Node::Text(text) => append_inline_text(
-                font,
-                builder,
-                &apply_text_transform(text, &style.text_transform),
-                &style,
-            ),
-            Node::Element(child_element) => append_inline_element(
-                font,
-                builder,
-                child_element,
-                styles,
-                pictures,
-                base,
-                warnings,
-            ),
-        }
-    }
-}
-
 fn parse_inline_style(text: &str) -> Vec<Declaration> {
     parse_declarations(text)
 }
@@ -3844,49 +4589,113 @@ fn parse_inline_style(text: &str) -> Vec<Declaration> {
 
 const TOLERANCE: f64 = 0.25;
 
-/// Paint one laid out box, its background, its border and its content.
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn fill_clipped(
+    painter: &mut Painter,
+    rect: Rect,
+    border_radius: f64,
+    paint: &Paint,
+    clip: Option<Rect>,
+) {
+    let target = match clip {
+        Some(c) => {
+            let clipped = intersect_rect(rect, c);
+            if clipped.width <= 0.0 || clipped.height <= 0.0 {
+                return;
+            }
+            clipped
+        }
+        None => rect,
+    };
+    let path = if border_radius > 0.0 && clip.is_none() {
+        GraphicsPath::rounded_rectangle(target, border_radius, TOLERANCE)
+    } else {
+        GraphicsPath::rectangle(target)
+    };
+    painter.fill(&path, paint, FillRule::NonZero);
+}
+
+/// Paint one laid out box, its shadow, background, border, outline, and
+/// z-index-ordered children, honoring `overflow: hidden` clipping.
 fn paint_box(
     painter: &mut Painter,
     font: &Font,
     box_node: &LayoutBox,
+    pictures: &BTreeMap<String, Rc<Picture>>,
+    base: &str,
     opacity: f64,
+    clip: Option<Rect>,
 ) {
     let opacity = opacity * box_node.style.opacity;
-    let hidden = box_node.style.visibility == "hidden";
-    let paint = Paint::Solid(box_node.style.background_color.to_color());
-    let background = box_node.rect;
-    if box_node.style.background_color.a > 0
-        || box_node.style.background_gradient.is_some()
-        || box_node.style.background_image.is_some()
-    {
-        let path = if box_node.style.border_radius > 0.0 {
-            GraphicsPath::rounded_rectangle(
-                background,
-                box_node.style.border_radius,
-                TOLERANCE,
-            )
-        } else {
-            GraphicsPath::rectangle(background)
-        };
-        let painted = if let Some(gradient) = &box_node.style.background_gradient {
-            linear_gradient_paint(gradient, background, box_node.style.background_color)
-        } else {
-            paint
-        };
-        painter.fill(&path, &painted.with_opacity(opacity), FillRule::NonZero);
+    if opacity <= 0.0 {
+        return;
     }
+    let hidden = box_node.style.visibility == "hidden";
+    let background = box_node.rect;
+
+    if !hidden {
+        if let Some((ox, oy, spread, col)) = box_node.style.box_shadow {
+            if col.a > 0 {
+                let srect = Rect::new(
+                    background.x + ox - spread,
+                    background.y + oy - spread,
+                    (background.width + spread * 2.0).max(0.0),
+                    (background.height + spread * 2.0).max(0.0),
+                );
+                fill_clipped(
+                    painter,
+                    srect,
+                    box_node.style.border_radius,
+                    &Paint::Solid(col.to_color()).with_opacity(opacity),
+                    clip,
+                );
+            }
+        }
+    }
+
+    if box_node.style.background_color.a > 0 || box_node.style.background_gradient.is_some() {
+        let painted = if let Some(gradient) = &box_node.style.background_gradient {
+            gradient_paint(gradient, background, box_node.style.background_color)
+        } else {
+            Paint::Solid(box_node.style.background_color.to_color())
+        };
+        fill_clipped(
+            painter,
+            background,
+            box_node.style.border_radius,
+            &painted.with_opacity(opacity),
+            clip,
+        );
+    }
+
+    if let Some(bg_url) = &box_node.style.background_image {
+        let resolved = resolve_reference(base, bg_url);
+        if let Some(pic) = pictures.get(&resolved) {
+            paint_picture_fitted(
+                painter,
+                pic,
+                background,
+                &box_node.style.background_size,
+                opacity,
+                clip,
+            );
+        }
+    }
+
     for side in 0..4usize {
         let width = box_node.style.border_width[side];
         if width <= 0.0 || box_node.style.border_style[side] == "none" {
             continue;
         }
         let rect = match side {
-            0 => Rect::new(
-                box_node.rect.x,
-                box_node.rect.y,
-                box_node.rect.width,
-                width,
-            ),
+            0 => Rect::new(box_node.rect.x, box_node.rect.y, box_node.rect.width, width),
             1 => Rect::new(
                 box_node.rect.right() - width,
                 box_node.rect.y,
@@ -3899,46 +4708,107 @@ fn paint_box(
                 box_node.rect.width,
                 width,
             ),
-            _ => Rect::new(
-                box_node.rect.x,
-                box_node.rect.y,
-                width,
-                box_node.rect.height,
-            ),
+            _ => Rect::new(box_node.rect.x, box_node.rect.y, width, box_node.rect.height),
         };
-        let path = if box_node.style.border_radius > 0.0 {
-            GraphicsPath::rounded_rectangle(rect, box_node.style.border_radius, TOLERANCE)
-        } else {
-            GraphicsPath::rectangle(rect)
-        };
-        painter.fill(
-            &path,
+        fill_clipped(
+            painter,
+            rect,
+            0.0,
             &Paint::Solid(box_node.style.border_color.to_color()).with_opacity(opacity),
-            FillRule::NonZero,
+            clip,
         );
     }
+
+    if !hidden
+        && box_node.style.outline_width > 0.0
+        && box_node.style.outline_style != "none"
+    {
+        let ow = box_node.style.outline_width;
+        let oc = Paint::Solid(box_node.style.outline_color.to_color()).with_opacity(opacity);
+        let r = box_node.rect;
+        for edge in [
+            Rect::new(r.x - ow, r.y - ow, r.width + ow * 2.0, ow),
+            Rect::new(r.right(), r.y - ow, ow, r.height + ow * 2.0),
+            Rect::new(r.x - ow, r.bottom(), r.width + ow * 2.0, ow),
+            Rect::new(r.x - ow, r.y - ow, ow, r.height + ow * 2.0),
+        ] {
+            fill_clipped(painter, edge, 0.0, &oc, clip);
+        }
+    }
+
     if hidden {
         return;
     }
+
+    let child_clip = if matches!(box_node.style.overflow.as_str(), "hidden" | "clip" | "scroll") {
+        let pad_box = Rect::new(
+            box_node.rect.x + box_node.style.border_width[3],
+            box_node.rect.y + box_node.style.border_width[0],
+            (box_node.rect.width - box_node.style.border_width[1] - box_node.style.border_width[3])
+                .max(0.0),
+            (box_node.rect.height
+                - box_node.style.border_width[0]
+                - box_node.style.border_width[2])
+                .max(0.0),
+        );
+        Some(match clip {
+            Some(prev) => intersect_rect(prev, pad_box),
+            None => pad_box,
+        })
+    } else {
+        clip
+    };
+
     if let Some(picture) = &box_node.picture {
-        paint_picture(
+        paint_picture_fitted(
             painter,
             picture,
-            box_node.content.x,
-            box_node.content.y,
-            box_node.content.width,
-            box_node.content.height,
+            box_node.content,
+            &box_node.style.object_fit,
             opacity,
+            child_clip,
         );
     }
-    for child in &box_node.children {
-        match child {
-            LayoutChild::Block(child) => paint_box(painter, font, child, opacity),
+
+    // Paint inline content and block children ordered stably by `z-index`.
+    let mut order: Vec<(i32, usize)> = box_node
+        .children
+        .iter()
+        .enumerate()
+        .map(|(idx, child)| {
+            let z = match child {
+                LayoutChild::Block(b) => {
+                    if b.style.position != "static" || b.style.z_index != 0 {
+                        b.style.z_index
+                    } else {
+                        0
+                    }
+                }
+                LayoutChild::Inline(_) => 0,
+            };
+            (z, idx)
+        })
+        .collect();
+    order.sort_by_key(|&(z, idx)| (z, idx));
+
+    for (_, idx) in order {
+        match &box_node.children[idx] {
+            LayoutChild::Block(child) => {
+                paint_box(painter, font, child, pictures, base, opacity, child_clip);
+            }
             LayoutChild::Inline(flow) => {
                 for line in &flow.lines {
                     for fragment in &line.fragments {
                         match fragment {
                             Fragment::Text { text, x, style } => {
+                                if let Some(c) = child_clip {
+                                    if line.y + line.height < c.y
+                                        || line.y > c.bottom()
+                                        || *x > c.right()
+                                    {
+                                        continue;
+                                    }
+                                }
                                 let scale = text_scale(style);
                                 let layout = TextLayout::new(
                                     TextAlignment::Left,
@@ -3947,20 +4817,63 @@ fn paint_box(
                                     style.letter_spacing,
                                     style.line_height,
                                 );
+                                let text_w = measure_text(font, text, style);
+                                let draw_w = match child_clip {
+                                    Some(c) => (c.right() - *x).max(0.0).min(box_node.content.width),
+                                    None => box_node.content.width,
+                                };
                                 painter.draw_text(
                                     font,
                                     text,
-                                    Rect::new(*x, line.y, box_node.content.width, line.height),
+                                    Rect::new(*x, line.y, draw_w, line.height),
                                     &layout,
                                     style.color.to_color().with_opacity(opacity),
                                 );
+                                if style.text_decoration.contains("underline") {
+                                    let uy = line.y + style.font_size.min(line.height - 1.0);
+                                    fill_clipped(
+                                        painter,
+                                        Rect::new(*x, uy, text_w, (style.font_size * 0.08).max(1.0)),
+                                        0.0,
+                                        &Paint::Solid(style.color.to_color()).with_opacity(opacity),
+                                        child_clip,
+                                    );
+                                }
+                                if style.text_decoration.contains("line-through") {
+                                    let sy = line.y + style.font_size * 0.5;
+                                    fill_clipped(
+                                        painter,
+                                        Rect::new(*x, sy, text_w, (style.font_size * 0.08).max(1.0)),
+                                        0.0,
+                                        &Paint::Solid(style.color.to_color()).with_opacity(opacity),
+                                        child_clip,
+                                    );
+                                }
+                                if style.text_decoration.contains("overline") {
+                                    fill_clipped(
+                                        painter,
+                                        Rect::new(*x, line.y, text_w, (style.font_size * 0.08).max(1.0)),
+                                        0.0,
+                                        &Paint::Solid(style.color.to_color()).with_opacity(opacity),
+                                        child_clip,
+                                    );
+                                }
                             }
                             Fragment::Picture {
                                 picture,
                                 x,
                                 width,
                                 height,
-                            } => paint_picture(painter, picture, *x, line.y, *width, *height, opacity),
+                            } => paint_picture_clipped(
+                                painter,
+                                picture,
+                                *x,
+                                line.y,
+                                *width,
+                                *height,
+                                opacity,
+                                child_clip,
+                            ),
                         }
                     }
                 }
@@ -3969,51 +4882,145 @@ fn paint_box(
     }
 }
 
-fn linear_gradient_paint(gradient: &str, area: Rect, fallback: Rgba) -> Paint {
+fn gradient_paint(gradient: &str, area: Rect, fallback: Rgba) -> Paint {
+    let lower = gradient.trim().to_ascii_lowercase();
+    let is_radial = lower.starts_with("radial-gradient");
     let body = match gradient.find('(') {
-        Some(open) => match gradient[open..].find(')') {
+        Some(open) => match gradient[open..].rfind(')') {
             Some(close) => &gradient[open + 1..open + close],
             None => "",
         },
         None => "",
     };
-    let mut stops = Vec::new();
-    for (index, part) in split_arguments(body).into_iter().enumerate() {
-        let part = part.trim();
-        if part.is_empty() {
+    let parts = split_arguments(body);
+    let mut start = Point::new(area.x, area.y);
+    let mut end = Point::new(area.x, area.bottom());
+    let mut stop_parts = Vec::new();
+    for (idx, part) in parts.into_iter().enumerate() {
+        let p = part.trim();
+        if p.is_empty() {
             continue;
         }
+        let pl = p.to_ascii_lowercase();
+        if idx == 0 && !is_radial {
+            if pl == "to right" {
+                start = Point::new(area.x, area.y);
+                end = Point::new(area.right(), area.y);
+                continue;
+            } else if pl == "to left" {
+                start = Point::new(area.right(), area.y);
+                end = Point::new(area.x, area.y);
+                continue;
+            } else if pl == "to top" {
+                start = Point::new(area.x, area.bottom());
+                end = Point::new(area.x, area.y);
+                continue;
+            } else if pl == "to bottom" {
+                start = Point::new(area.x, area.y);
+                end = Point::new(area.x, area.bottom());
+                continue;
+            } else if pl.ends_with("deg") {
+                if let Ok(deg) = pl.trim_end_matches("deg").trim().parse::<f64>() {
+                    let rad = (deg - 90.0) * std::f64::consts::PI / 180.0;
+                    let cx = area.x + area.width * 0.5;
+                    let cy = area.y + area.height * 0.5;
+                    let half = (area.width.hypot(area.height) * 0.5).max(1.0);
+                    let dx = rad.cos() * half;
+                    let dy = rad.sin() * half;
+                    start = Point::new(cx - dx, cy - dy);
+                    end = Point::new(cx + dx, cy + dy);
+                    continue;
+                }
+            }
+        }
+        if idx == 0 && is_radial && (pl.contains("circle") || pl.contains("ellipse")) {
+            continue;
+        }
+        stop_parts.push(p.to_string());
+    }
+    let count = stop_parts.len().max(1);
+    let mut stops = Vec::new();
+    for (index, part) in stop_parts.into_iter().enumerate() {
+        let default_off = if count <= 1 {
+            0.0
+        } else {
+            index as f64 / (count - 1) as f64
+        };
         let (value, offset) = match part.find(char::is_whitespace) {
             Some(separator) => (
                 &part[..separator],
-                parse_length(&part[separator..], 1.0).unwrap_or(1.0),
+                parse_length(&part[separator..], 1.0).unwrap_or(default_off),
             ),
-            None => (part, index as f64 / 2.0),
+            None => (part.as_str(), default_off),
         };
         let color = parse_color(value).unwrap_or(fallback);
-        stops.push(GradientStop::new(
-            offset.clamp(0.0, 1.0),
-            color.to_color(),
-        ));
+        stops.push(GradientStop::new(offset.clamp(0.0, 1.0), color.to_color()));
     }
     if stops.is_empty() {
-        stops.push(GradientStop::new(
-            0.0,
-            fallback.to_color(),
-        ));
-        stops.push(GradientStop::new(
-            1.0,
-            fallback.to_color(),
-        ));
+        stops.push(GradientStop::new(0.0, fallback.to_color()));
+        stops.push(GradientStop::new(1.0, fallback.to_color()));
     }
-    Paint::Linear(LinearGradient {
-        start: Point::new(area.x, area.y),
-        end: Point::new(area.x, area.bottom()),
-        stops,
-    })
+    if is_radial {
+        Paint::Radial(RadialGradient {
+            center: Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5),
+            radius: (area.width.max(area.height) * 0.5).max(1.0),
+            stops,
+        })
+    } else {
+        Paint::Linear(LinearGradient { start, end, stops })
+    }
 }
 
-fn paint_picture(
+fn paint_picture_fitted(
+    painter: &mut Painter,
+    picture: &Picture,
+    area: Rect,
+    fit: &str,
+    opacity: f64,
+    clip: Option<Rect>,
+) {
+    if picture.width == 0 || picture.height == 0 || area.width <= 0.0 || area.height <= 0.0 {
+        return;
+    }
+    let (dx, dy, dw, dh, effective_clip) = match fit {
+        "contain" => {
+            let sx = area.width / picture.width as f64;
+            let sy = area.height / picture.height as f64;
+            let s = sx.min(sy);
+            let w = picture.width as f64 * s;
+            let h = picture.height as f64 * s;
+            (
+                area.x + (area.width - w) * 0.5,
+                area.y + (area.height - h) * 0.5,
+                w,
+                h,
+                clip,
+            )
+        }
+        "cover" => {
+            let sx = area.width / picture.width as f64;
+            let sy = area.height / picture.height as f64;
+            let s = sx.max(sy);
+            let w = picture.width as f64 * s;
+            let h = picture.height as f64 * s;
+            let c = Some(match clip {
+                Some(prev) => intersect_rect(prev, area),
+                None => area,
+            });
+            (
+                area.x + (area.width - w) * 0.5,
+                area.y + (area.height - h) * 0.5,
+                w,
+                h,
+                c,
+            )
+        }
+        _ => (area.x, area.y, area.width, area.height, clip),
+    };
+    paint_picture_clipped(painter, picture, dx, dy, dw, dh, opacity, effective_clip);
+}
+
+fn paint_picture_clipped(
     painter: &mut Painter,
     picture: &Picture,
     x: f64,
@@ -4021,18 +5028,24 @@ fn paint_picture(
     width: f64,
     height: f64,
     opacity: f64,
+    clip: Option<Rect>,
 ) {
     if picture.width == 0 || picture.height == 0 || width <= 0.0 || height <= 0.0 {
         return;
     }
-    // The picture is carried pixel for pixel into the box it was asked to
-    // fill. A box larger or smaller than the picture samples the nearest
-    // pixel, so the image is never a single flat colour pretending to be
-    // itself.
-    let first_row = (y.floor() as i64).max(0);
-    let last_row = ((y + height).ceil() as i64).min(i64::from(painter.surface().height()));
-    let first_column = (x.floor() as i64).max(0);
-    let last_column = ((x + width).ceil() as i64).min(i64::from(painter.surface().width()));
+    let mut first_row = (y.floor() as i64).max(0);
+    let mut last_row = ((y + height).ceil() as i64).min(i64::from(painter.surface().height()));
+    let mut first_column = (x.floor() as i64).max(0);
+    let mut last_column = ((x + width).ceil() as i64).min(i64::from(painter.surface().width()));
+    if let Some(c) = clip {
+        first_row = first_row.max(c.y.floor() as i64);
+        last_row = last_row.min(c.bottom().ceil() as i64);
+        first_column = first_column.max(c.x.floor() as i64);
+        last_column = last_column.min(c.right().ceil() as i64);
+    }
+    if first_row >= last_row || first_column >= last_column {
+        return;
+    }
     let scale_x = picture.width as f64 / width;
     let scale_y = picture.height as f64 / height;
     for row in first_row..last_row {
@@ -4045,8 +5058,7 @@ fn paint_picture(
             if color.a == 0 {
                 continue;
             }
-            let pixel = Color::bytes(color.r, color.g, color.b, color.a)
-                .with_opacity(opacity);
+            let pixel = Color::bytes(color.r, color.g, color.b, color.a).with_opacity(opacity);
             painter.blend(column as u32, row as u32, Pixel::from_color(pixel));
         }
     }
@@ -4206,18 +5218,45 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
             ));
         }
     }
+    if refreshes == 1 {
+        let mut warnings = Vec::new();
+        let bytes = load_resource_with_limits(&request.url, &limits)?;
+        let mut page = draw_page(request, &bytes, &limits, &mut warnings)?;
+        page.refreshes = 1;
+        page.document_changes = 0;
+        page.warnings.extend(warnings);
+        return Ok(page);
+    }
+
+    // Multiple refresh passes run through the shared multicore scheduler
+    // (bounded in Standard/Performance, uncapped in YOLO) and assemble
+    // deterministically in pass order so consecutive document changes and
+    // warnings are exact.
+    let pass_count = usize::try_from(refreshes)
+        .map_err(|_| "The web page refresh count exceeds platform capacity".to_string())?;
+    let shared_req = request.clone();
+    let pass_results: Vec<R<(Vec<u8>, RenderedPage, Vec<String>)>> = scheduler::run_batch(
+        limits.max_workers,
+        (0..pass_count).collect(),
+        move |_pass| {
+            let bytes = load_resource_with_limits(&shared_req.url, &limits)?;
+            let mut pass_warnings = Vec::new();
+            let drawn = draw_page(&shared_req, &bytes, &limits, &mut pass_warnings)?;
+            Ok((bytes, drawn, pass_warnings))
+        },
+    );
     let mut warnings = Vec::new();
     let mut last_bytes: Option<Vec<u8>> = None;
     let mut changes = 0usize;
     let mut reads = 0usize;
     let mut page = None;
-    for _ in 0..refreshes {
+    for outcome in pass_results {
+        let (bytes, drawn, pass_warnings) = outcome?;
         reads += 1;
-        let bytes = load_resource_with_limits(&request.url, &limits)?;
         if last_bytes.as_ref().is_some_and(|held| *held != bytes) {
             changes += 1;
         }
-        let drawn = draw_page(request, &bytes, &limits, &mut warnings)?;
+        warnings.extend(pass_warnings);
         last_bytes = Some(bytes);
         page = Some(drawn);
     }
@@ -4234,13 +5273,27 @@ fn draw_page(
     limits: &EffectiveResourceLimits,
     warnings: &mut Vec<String>,
 ) -> R<RenderedPage> {
+    draw_page_inner(request, bytes, limits, warnings, 0)
+}
+
+fn draw_page_inner(
+    request: &WebPageRequest,
+    bytes: &[u8],
+    limits: &EffectiveResourceLimits,
+    warnings: &mut Vec<String>,
+    depth: usize,
+) -> R<RenderedPage> {
     let width = request.width;
     let height = request.height;
-    let canvas_bytes = u64::from(width).checked_mul(u64::from(height))
+    let canvas_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
         .and_then(|n| n.checked_mul(std::mem::size_of::<Pixel>() as u64 + 4))
-        .filter(|&n| n <= isize::MAX as u64).ok_or("page canvas size overflow")?;
+        .filter(|&n| n <= isize::MAX as u64)
+        .ok_or("page canvas size overflow")?;
     let _lease = crate::memory_budget::reserve_dispatch(
-        &crate::memory_budget::shared_system_policy(), canvas_bytes, None,
+        &crate::memory_budget::shared_system_policy(),
+        canvas_bytes,
+        None,
     )?;
     if canvas_bytes > image_workspace() as u64 {
         return Err("Page canvas exceeds available memory".into());
@@ -4256,6 +5309,7 @@ fn draw_page(
         .ok_or_else(|| "the product lettering holds no default font".to_string())?;
 
     let mut pictures: BTreeMap<String, Rc<Picture>> = BTreeMap::new();
+    let mut element_pictures: BTreeMap<usize, Rc<Picture>> = BTreeMap::new();
     let mut available = image_workspace();
     let mut picture_reports = Vec::new();
     let mut media_reports = Vec::new();
@@ -4263,7 +5317,8 @@ fn draw_page(
 
     let bare_picture = !looks_like_markup(bytes);
     let document = if bare_picture {
-        let picture = decode_picture(bytes)?;
+        let picture = picture_with_budget(bytes, available)?;
+        available = available.saturating_sub(picture.pixels.len() * std::mem::size_of::<Rgba>());
         let report = PictureReport {
             source: request.url.clone(),
             width: picture.width,
@@ -4285,28 +5340,105 @@ fn draw_page(
         parse_html(&String::from_utf8_lossy(bytes))
     };
 
-    let mut stylesheets = document.stylesheets.clone();
-    for href in document.stylesheet_hrefs.clone() {
-        let resolved = resolve_reference(&request.url, &href);
-        match child_resource_with_limits(&request.url, &resolved, limits) {
-            Ok(sheet) => stylesheets.push(String::from_utf8_lossy(&sheet).to_string()),
-            Err(error) => warnings.push(format!("the stylesheet {resolved} was not read: {error}")),
+    // Collect stylesheets (inline <style>, external <link>, custom CSS) and resolve `@import`.
+    let mut stylesheet_entries: Vec<(String, String)> = document
+        .stylesheets
+        .iter()
+        .map(|s| (request.url.clone(), s.clone()))
+        .collect();
+    if !document.stylesheet_hrefs.is_empty() {
+        let base_url = request.url.clone();
+        let sheet_limits = *limits;
+        let resolved_hrefs: Vec<String> = document
+            .stylesheet_hrefs
+            .iter()
+            .map(|href| resolve_reference(&base_url, href))
+            .collect();
+        let fetched =
+            scheduler::run_batch(limits.max_workers, resolved_hrefs, move |resolved| {
+                let outcome = child_resource_with_limits(&base_url, &resolved, &sheet_limits);
+                (resolved, outcome)
+            });
+        for (resolved, outcome) in fetched {
+            match outcome {
+                Ok(sheet) => {
+                    stylesheet_entries.push((resolved, String::from_utf8_lossy(&sheet).to_string()))
+                }
+                Err(error) => {
+                    warnings.push(format!("the stylesheet {resolved} was not read: {error}"))
+                }
+            }
         }
     }
     if !request.css.trim().is_empty() {
-        stylesheets.push(request.css.clone());
+        stylesheet_entries.push((request.url.clone(), request.css.clone()));
     }
 
     let mut rules = Vec::new();
+    let mut keyframes: BTreeMap<String, Vec<(f64, Vec<Declaration>)>> = BTreeMap::new();
     let mut declarations = 0usize;
-    for sheet in &stylesheets {
-        let parsed = parse_stylesheet(sheet, width as f64);
-        declarations += parsed.iter().map(|rule| rule.declarations.len()).sum::<usize>();
-        rules.extend(parsed);
+    let mut total_stylesheets = stylesheet_entries.len();
+    let mut seen_imports: Vec<String> = Vec::new();
+    let mut pending_sheets: Vec<(String, String, usize)> = stylesheet_entries
+        .into_iter()
+        .map(|(base, body)| (base, body, 0))
+        .collect();
+
+    while !pending_sheets.is_empty() {
+        let mut next_imports: Vec<(String, String, usize)> = Vec::new();
+        for (sheet_base, sheet_body, import_depth) in pending_sheets {
+            let parsed = parse_stylesheet_full(&sheet_body, width as f64);
+            if import_depth < 4 {
+                for href in parsed.imports {
+                    let resolved = resolve_reference(&sheet_base, &href);
+                    if !seen_imports.contains(&resolved) {
+                        seen_imports.push(resolved.clone());
+                        next_imports.push((resolved, sheet_base.clone(), import_depth + 1));
+                    }
+                }
+            }
+            declarations += parsed
+                .rules
+                .iter()
+                .map(|rule| rule.declarations.len())
+                .sum::<usize>();
+            rules.extend(parsed.rules);
+            for (k, v) in parsed.keyframes {
+                keyframes.insert(k, v);
+            }
+        }
+        if next_imports.is_empty() {
+            break;
+        }
+        let doc_base = request.url.clone();
+        let sheet_limits = *limits;
+        let fetched = scheduler::run_batch(
+            limits.max_workers,
+            next_imports,
+            move |(resolved, _parent_base, imp_depth)| {
+                let outcome = child_resource_with_limits(&doc_base, &resolved, &sheet_limits);
+                (resolved, imp_depth, outcome)
+            },
+        );
+        let mut loaded_next = Vec::new();
+        for (resolved, imp_depth, outcome) in fetched {
+            match outcome {
+                Ok(sheet) => {
+                    total_stylesheets += 1;
+                    loaded_next.push((
+                        resolved,
+                        String::from_utf8_lossy(&sheet).to_string(),
+                        imp_depth,
+                    ));
+                }
+                Err(error) => {
+                    warnings.push(format!("the stylesheet {resolved} was not read: {error}"))
+                }
+            }
+        }
+        pending_sheets = loaded_next;
     }
-    for script in 0..document.scripts {
-        let _ = script;
-    }
+
     if document.scripts > 0 {
         warnings.push(format!(
             "the document holds {} script elements and this renderer does not run them",
@@ -4319,33 +5451,102 @@ fn draw_page(
         ));
     }
 
-    // Every picture and sound the document reaches for, read once each.
-    let mut wanted: Vec<(String, String, bool)> = Vec::new();
+    let styles = compute_styles_with_keyframes(&document.root, &rules, &keyframes);
+
+    // Every picture, video/audio media, poster image, and CSS background-image
+    // URL the document reaches for, fetched concurrently via the shared scheduler
+    // and assembled deterministically in document order.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ResourceKind {
+        Image,
+        Media,
+        Iframe,
+    }
+    let mut wanted: Vec<(String, String, ResourceKind)> = Vec::new();
     for element in document.root.walk() {
         if let Some(source) = element.attribute("src") {
             let resolved = resolve_reference(&request.url, source);
-            let is_media = matches!(element.name.as_str(), "audio" | "video" | "source");
-            if !wanted.iter().any(|(held, _, _)| *held == resolved) {
-                wanted.push((resolved, element.name.clone(), is_media));
+            let kind = if matches!(element.name.as_str(), "audio" | "video" | "source") {
+                ResourceKind::Media
+            } else if element.name == "iframe" {
+                ResourceKind::Iframe
+            } else {
+                ResourceKind::Image
+            };
+            if !wanted.iter().any(|(held, _, k)| *held == resolved && *k == kind) {
+                wanted.push((resolved, element.name.clone(), kind));
+            }
+        }
+        if element.name == "video" {
+            if let Some(poster) = element.attribute("poster") {
+                let resolved = resolve_reference(&request.url, poster);
+                if !wanted
+                    .iter()
+                    .any(|(held, _, k)| *held == resolved && *k == ResourceKind::Image)
+                {
+                    wanted.push((resolved, "video-poster".into(), ResourceKind::Image));
+                }
+            }
+        }
+        if let Some(st) = styles.get(&(element as *const Element as usize)) {
+            if let Some(bg_url) = &st.background_image {
+                let resolved = resolve_reference(&request.url, bg_url);
+                if !wanted
+                    .iter()
+                    .any(|(held, _, k)| *held == resolved && *k == ResourceKind::Image)
+                {
+                    wanted.push((resolved, "background-image".into(), ResourceKind::Image));
+                }
             }
         }
     }
-    for (source, element, is_media) in wanted {
-        if is_media {
-            match child_resource_with_limits(&request.url, &source, limits)
-                .and_then(|bytes| decode_audio(&source, bytes))
+
+    let fetched_resources: Vec<(String, String, ResourceKind, R<Vec<u8>>)> = if !wanted.is_empty() {
+        let base_url = request.url.clone();
+        let res_limits = *limits;
+        scheduler::run_batch(limits.max_workers, wanted, move |(source, element, kind)| {
+            let loaded = child_resource_with_limits(&base_url, &source, &res_limits);
+            (source, element, kind, loaded)
+        })
+    } else {
+        Vec::new()
+    };
+
+    let mut iframe_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut decoded_audio_by_src: BTreeMap<String, PageAudio> = BTreeMap::new();
+    for (source, element, kind, loaded) in fetched_resources {
+        match kind {
+            ResourceKind::Media => match loaded
+                .and_then(|bytes| media::decode_media_resource(&source, bytes, available))
             {
                 Ok(decoded) => {
+                    let seconds = decoded.audio.as_ref().map_or(0.0, PageAudio::seconds);
+                    if let Some(pic) = decoded.picture {
+                        available = available
+                            .saturating_sub(pic.pixels.len() * std::mem::size_of::<Rgba>());
+                        let rc = Rc::new(pic);
+                        pictures.insert(source.clone(), Rc::clone(&rc));
+                        picture_reports.push(PictureReport {
+                            source: source.clone(),
+                            width: rc.width,
+                            height: rc.height,
+                            decoded: true,
+                            reason: String::new(),
+                        });
+                    }
+                    if let Some(aud) = decoded.audio {
+                        decoded_audio_by_src.insert(source.clone(), aud.clone());
+                        if audio.is_none() {
+                            audio = Some(aud);
+                        }
+                    }
                     media_reports.push(MediaReport {
                         source: source.clone(),
                         element: element.clone(),
                         decoded: true,
-                        seconds: decoded.seconds(),
+                        seconds,
                         reason: String::new(),
                     });
-                    if audio.is_none() {
-                        audio = Some(decoded);
-                    }
                 }
                 Err(error) => {
                     media_reports.push(MediaReport {
@@ -4357,50 +5558,206 @@ fn draw_page(
                     });
                     warnings.push(format!("the sound {source} was not read: {error}"));
                 }
-            }
-            continue;
+            },
+            ResourceKind::Image => match loaded.and_then(|bytes| picture_with_budget(&bytes, available))
+            {
+                Ok(picture) => {
+                    available = available
+                        .saturating_sub(picture.pixels.len() * std::mem::size_of::<Rgba>());
+                    let picture = Rc::new(picture);
+                    pictures.insert(source.clone(), Rc::clone(&picture));
+                    picture_reports.push(PictureReport {
+                        source: source.clone(),
+                        width: picture.width,
+                        height: picture.height,
+                        decoded: true,
+                        reason: String::new(),
+                    });
+                }
+                Err(error) => {
+                    picture_reports.push(PictureReport {
+                        source: source.clone(),
+                        width: 0,
+                        height: 0,
+                        decoded: false,
+                        reason: error.clone(),
+                    });
+                    warnings.push(format!("the picture {source} was not read: {error}"));
+                }
+            },
+            ResourceKind::Iframe => match loaded {
+                Ok(doc_bytes) => {
+                    iframe_sources.insert(source, doc_bytes);
+                }
+                Err(error) => {
+                    warnings.push(format!("the iframe {source} was not read: {error}"));
+                }
+            },
         }
-        match child_resource_with_limits(&request.url, &source, limits)
-            .and_then(|bytes| picture_with_budget(&bytes, available))
-        {
-            Ok(picture) => {
-                available -= picture.pixels.len() * std::mem::size_of::<Rgba>();
-                let picture = Rc::new(picture);
-                pictures.insert(source.clone(), Rc::clone(&picture));
-                picture_reports.push(PictureReport {
-                    source: source.clone(),
-                    width: picture.width,
-                    height: picture.height,
-                    decoded: true,
-                    reason: String::new(),
-                });
-            }
-            Err(error) => {
-                picture_reports.push(PictureReport {
-                    source: source.clone(),
-                    width: 0,
-                    height: 0,
-                    decoded: false,
-                    reason: error.clone(),
-                });
-                warnings.push(format!("the picture {source} was not read: {error}"));
+    }
+
+    // Rasterize inline `<svg>`, `<audio controls>` waveform frames, and
+    // `<iframe>` subdocuments into element-keyed `Picture` entries.
+    if !bare_picture {
+        for element in document.root.walk() {
+            let key = element as *const Element as usize;
+            let st = styles.get(&key);
+            match element.name.as_str() {
+                "svg" => {
+                    let fb_w = st
+                        .and_then(|s| s.width)
+                        .map(|v| v.round().max(1.0) as u32)
+                        .unwrap_or(300);
+                    let fb_h = st
+                        .and_then(|s| s.height)
+                        .map(|v| v.round().max(1.0) as u32)
+                        .unwrap_or(150);
+                    match images::render_svg_element(element, fb_w, fb_h, available) {
+                        Ok(pic) => {
+                            available = available
+                                .saturating_sub(pic.pixels.len() * std::mem::size_of::<Rgba>());
+                            picture_reports.push(PictureReport {
+                                source: "inline:svg".into(),
+                                width: pic.width,
+                                height: pic.height,
+                                decoded: true,
+                                reason: String::new(),
+                            });
+                            element_pictures.insert(key, Rc::new(pic));
+                        }
+                        Err(error) => {
+                            warnings.push(format!("inline svg was not drawn: {error}"));
+                        }
+                    }
+                }
+                "audio" => {
+                    let show_visual = element.attribute("controls").is_some()
+                        || st.is_some_and(|s| s.width.is_some() && s.height.is_some());
+                    if show_visual {
+                        let resolved_src = element
+                            .attribute("src")
+                            .map(|s| resolve_reference(&request.url, s))
+                            .or_else(|| {
+                                element.children.iter().find_map(|c| {
+                                    if let Node::Element(se) = c {
+                                        if se.name == "source" {
+                                            return se
+                                                .attribute("src")
+                                                .map(|s| resolve_reference(&request.url, s));
+                                        }
+                                    }
+                                    None
+                                })
+                            });
+                        if let Some(aud) = resolved_src
+                            .as_ref()
+                            .and_then(|s| decoded_audio_by_src.get(s))
+                            .or(audio.as_ref())
+                        {
+                            let aw = st
+                                .and_then(|s| s.width)
+                                .or_else(|| {
+                                    element
+                                        .attribute("width")
+                                        .and_then(|v| parse_length(v, 16.0))
+                                })
+                                .unwrap_or(300.0)
+                                .round()
+                                .max(16.0) as u32;
+                            let ah = st
+                                .and_then(|s| s.height)
+                                .or_else(|| {
+                                    element
+                                        .attribute("height")
+                                        .and_then(|v| parse_length(v, 16.0))
+                                })
+                                .unwrap_or(48.0)
+                                .round()
+                                .max(12.0) as u32;
+                            let pic = media::render_audio_waveform_picture(aud, aw, ah);
+                            element_pictures.insert(key, Rc::new(pic));
+                        }
+                    }
+                }
+                "iframe" if depth < 4 => {
+                    let iw = st
+                        .and_then(|s| s.width)
+                        .or_else(|| element.attribute("width").and_then(|v| parse_length(v, 16.0)))
+                        .unwrap_or(300.0)
+                        .round()
+                        .clamp(1.0, width as f64) as u32;
+                    let ih = st
+                        .and_then(|s| s.height)
+                        .or_else(|| {
+                            element
+                                .attribute("height")
+                                .and_then(|v| parse_length(v, 16.0))
+                        })
+                        .unwrap_or(150.0)
+                        .round()
+                        .clamp(1.0, height as f64) as u32;
+                    let sub_payload: Option<(String, Vec<u8>)> =
+                        if let Some(srcdoc) = element.attribute("srcdoc") {
+                            Some(("data:text/html,".to_string(), srcdoc.as_bytes().to_vec()))
+                        } else if let Some(src) = element.attribute("src") {
+                            let resolved = resolve_reference(&request.url, src);
+                            iframe_sources.get(&resolved).map(|b| (resolved, b.clone()))
+                        } else {
+                            None
+                        };
+                    if let Some((sub_url, sub_bytes)) = sub_payload {
+                        let sub_req = WebPageRequest {
+                            url: sub_url,
+                            width: iw,
+                            height: ih,
+                            fps: request.fps,
+                            css: String::new(),
+                            refresh_ms: 0,
+                            transparent: true,
+                            max_http_bytes: request.max_http_bytes,
+                            fetch_timeout_ms: request.fetch_timeout_ms,
+                            max_input_bytes: request.max_input_bytes,
+                            max_refreshes: request.max_refreshes,
+                            max_workers: request.max_workers,
+                        };
+                        let mut sub_warn = Vec::new();
+                        if let Ok(sub_page) =
+                            draw_page_inner(&sub_req, &sub_bytes, limits, &mut sub_warn, depth + 1)
+                        {
+                            let mut sub_pixels =
+                                Vec::with_capacity((sub_page.width * sub_page.height) as usize);
+                            for bgra in sub_page.bgra.chunks_exact(4) {
+                                sub_pixels.push(Rgba::new(bgra[2], bgra[1], bgra[0], bgra[3]));
+                            }
+                            element_pictures.insert(
+                                key,
+                                Rc::new(Picture {
+                                    width: sub_page.width,
+                                    height: sub_page.height,
+                                    pixels: sub_pixels,
+                                }),
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    let styles = compute_styles(&document.root, &rules);
     let root_style = styles
         .get(&(&document.root as *const Element as usize))
         .cloned()
         .unwrap_or_default();
+    let viewport = Rect::new(0.0, 0.0, width as f64, height as f64);
     let (page, boxes) = if bare_picture {
         let picture = pictures
             .remove(&request.url)
             .ok_or("Missing decoded picture")?;
         (
             LayoutBox {
-                rect: Rect::new(0.0, 0.0, width as f64, height as f64),
-                content: Rect::new(0.0, 0.0, width as f64, height as f64),
+                rect: viewport,
+                content: viewport,
                 style: root_style.clone(),
                 children: Vec::new(),
                 picture: Some(picture),
@@ -4409,21 +5766,22 @@ fn draw_page(
         )
     } else {
         let body = find_element(&document.root, "body").unwrap_or(&document.root);
-        let root = layout_element(
-            body,
-            Rect::new(0.0, 0.0, width as f64, height as f64),
-            &styles,
-            &pictures,
+        let ctx = layout::LayoutContext {
+            styles: &styles,
+            pictures: &pictures,
+            element_pictures: &element_pictures,
             font,
-            &request.url,
-            warnings,
-        )
-        .unwrap_or_else(|| LayoutBox {
-            rect: Rect::new(0.0, 0.0, width as f64, height as f64),
-            content: Rect::new(0.0, 0.0, width as f64, height as f64),
-            style: root_style.clone(),
-            children: Vec::new(),
-            picture: None,
+            base: &request.url,
+            viewport,
+        };
+        let root = layout::layout_element(body, viewport, &ctx, warnings).unwrap_or_else(|| {
+            LayoutBox {
+                rect: viewport,
+                content: viewport,
+                style: root_style.clone(),
+                children: Vec::new(),
+                picture: None,
+            }
         });
         let boxes = count_boxes(&root);
         (root, boxes)
@@ -4439,11 +5797,12 @@ fn draw_page(
     }
     {
         let mut painter = Painter::new(&mut surface, &options);
-        paint_box(&mut painter, font, &page, 1.0);
+        paint_box(&mut painter, font, &page, &pictures, &request.url, 1.0, None);
     }
 
     let mut bgra = Vec::new();
-    bgra.try_reserve_exact(surface.pixels().len() * 4).map_err(|e| format!("page pixels: {e}"))?;
+    bgra.try_reserve_exact(surface.pixels().len() * 4)
+        .map_err(|e| format!("page pixels: {e}"))?;
     for pixel in surface.pixels() {
         let alpha = pixel.a;
         if alpha == 0 {
@@ -4478,7 +5837,7 @@ fn draw_page(
             title: document.title.clone(),
             bytes: bytes.len(),
             elements: document.root.walk().len(),
-            stylesheets: stylesheets.len(),
+            stylesheets: total_stylesheets,
             rules: rules.len(),
             declarations,
             boxes,
@@ -4545,8 +5904,20 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
     let head: String = text.chars().take(4096).collect();
     let lowered = head.to_ascii_lowercase();
-    lowered.contains("<html") || lowered.contains("<body") || lowered.contains("<div") || lowered.contains("<p>")
-        || lowered.contains("<head") || lowered.contains("<style") || lowered.contains("<img")
+    lowered.contains("<html")
+        || lowered.contains("<body")
+        || lowered.contains("<div")
+        || lowered.contains("<p>")
+        || lowered.contains("<head")
+        || lowered.contains("<style")
+        || lowered.contains("<img")
+        || lowered.contains("<table")
+        || lowered.contains("<video")
+        || lowered.contains("<audio")
+        || lowered.contains("<canvas")
+        || lowered.contains("<iframe")
+        || lowered.contains("<section")
+        || lowered.contains("<main")
 }
 
 // ---------------------------------------------------------------------------
@@ -4562,6 +5933,7 @@ pub fn status() -> Value {
 fn status_for_request(request: &WebPageRequest) -> Value {
     let policy = crate::memory_budget::shared_system_policy();
     let limits = effective_resource_limits(request, &policy);
+    let sched = scheduler::stats();
     json!({
         "format": DOCUMENT_FORMAT,
         "operation": OPERATION,
@@ -4577,12 +5949,23 @@ fn status_for_request(request: &WebPageRequest) -> Value {
             "fetch_timeout_ms": 0,
             "max_input_bytes": 0,
             "max_refreshes": 0,
+            "max_workers": 0,
         },
         "effective_limits": {
             "max_http_bytes": limits.max_http_bytes.map(|v| v as u64),
             "fetch_timeout_ms": limits.fetch_timeout.map(|d| d.as_millis() as u64),
             "max_input_bytes": limits.max_input_bytes.map(|v| v as u64),
             "max_refreshes": limits.max_refreshes,
+            "max_workers": limits.max_workers.map(|v| v as u64),
+        },
+        "scheduler": {
+            "live_workers": sched.live_workers,
+            "active_jobs": sched.active_jobs,
+            "queued_jobs": sched.queued_jobs,
+            "spawned_workers": sched.spawned_workers,
+            "submitted_jobs": sched.submitted_jobs,
+            "completed_jobs": sched.completed_jobs,
+            "peak_concurrency": sched.peak_concurrency,
         },
         "supported": SUPPORTED,
         "unsupported": UNSUPPORTED,
@@ -4611,6 +5994,7 @@ pub fn operation(value: &Value) -> R<Value> {
             req.fetch_timeout_ms = optional_u64(object, "fetch_timeout_ms", 0)?;
             req.max_input_bytes = optional_u64(object, "max_input_bytes", 0)?;
             req.max_refreshes = optional_u64(object, "max_refreshes", 0)?;
+            req.max_workers = optional_u64(object, "max_workers", 0)?;
             Ok(status_for_request(&req))
         }
         "inspect" => {
@@ -5004,12 +6388,72 @@ mod tests {
         assert_eq!(custom_std.max_input_bytes, Some(256));
         assert_eq!(custom_std.max_refreshes, Some(500));
 
-        // YOLO mode lifts all four software limits to uncapped (None).
+        // YOLO mode lifts all five software limits to uncapped (None).
         let yolo_limits =
             effective_resource_limits(&custom, &BudgetPolicy::new(ResourceMode::Yolo, cap));
         assert_eq!(yolo_limits.max_http_bytes, None);
         assert_eq!(yolo_limits.fetch_timeout, None);
         assert_eq!(yolo_limits.max_input_bytes, None);
         assert_eq!(yolo_limits.max_refreshes, None);
+        assert_eq!(yolo_limits.max_workers, None);
+
+        // Verify max_workers scales Standard <= Performance and respects explicit overrides.
+        assert!(std_limits.max_workers.unwrap() >= 1);
+        assert!(perf_limits.max_workers.unwrap() >= std_limits.max_workers.unwrap());
+        let custom_workers = WebPageRequest {
+            max_workers: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_resource_limits(&custom_workers, &BudgetPolicy::new(ResourceMode::Standard, cap))
+                .max_workers,
+            Some(6)
+        );
+        assert_eq!(
+            effective_resource_limits(&custom_workers, &BudgetPolicy::new(ResourceMode::Yolo, cap))
+                .max_workers,
+            None
+        );
+    }
+
+    #[test]
+    fn shared_scheduler_preserves_order_bounds_standard_and_runs_yolo_uncapped() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        // Bounded batch (limit = Some(2)): deterministic order and concurrency never exceeds 2.
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&active);
+        let p = Arc::clone(&peak);
+        let out = scheduler::run_batch(Some(2), (0..8usize).collect(), move |i| {
+            let now = a.fetch_add(1, Ordering::SeqCst) + 1;
+            p.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(8));
+            a.fetch_sub(1, Ordering::SeqCst);
+            i * 3
+        });
+        assert_eq!(out, vec![0, 3, 6, 9, 12, 15, 18, 21]);
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+
+        // YOLO uncapped batch (limit = None): can exceed Standard's small bound concurrently.
+        let yolo_active = Arc::new(AtomicUsize::new(0));
+        let yolo_peak = Arc::new(AtomicUsize::new(0));
+        let ya = Arc::clone(&yolo_active);
+        let yp = Arc::clone(&yolo_peak);
+        let yolo_out = scheduler::run_batch(None, (0..6usize).collect(), move |i| {
+            let now = ya.fetch_add(1, Ordering::SeqCst) + 1;
+            yp.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            ya.fetch_sub(1, Ordering::SeqCst);
+            i + 10
+        });
+        assert_eq!(yolo_out, vec![10, 11, 12, 13, 14, 15]);
+        assert!(
+            yolo_peak.load(Ordering::SeqCst) >= 3,
+            "YOLO uncapped batch should run >=3 concurrent items, observed peak {}",
+            yolo_peak.load(Ordering::SeqCst)
+        );
     }
 }

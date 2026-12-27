@@ -4,9 +4,9 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:30ca7e617062379ec0dcd957df60fdb35dee89088e97fd2db1865f2ecb8ac30e",
+  "content_digest": "sha256:66dd681632e210b4f03c842c6040af0bc70b333006dfee985df5f7079ab5a0fe",
   "controls": {
-    "web_page": {"label":"Web page source","actions":["status","inspect","render"],"fields":["url:text","width:uint","height:uint","fps:uint","css:text","refresh_ms:uint","transparent:bool","refreshes:uint","max_http_bytes:uint","fetch_timeout_ms:uint","max_input_bytes:uint","max_refreshes:uint","output:path"]},
+    "web_page": {"label":"Web page source","actions":["status","inspect","render"],"fields":["url:text","width:uint","height:uint","fps:uint","css:text","refresh_ms:uint","transparent:bool","refreshes:uint","max_http_bytes:uint","fetch_timeout_ms:uint","max_input_bytes:uint","max_refreshes:uint","max_workers:uint","output:path"]},
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
     "capture_playbooks": {"label":"Capture playbook","fields":["source:path","output:path","text_file:path"]},
