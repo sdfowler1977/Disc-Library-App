@@ -14132,6 +14132,83 @@ impl BaselineH264Decoder {
         self.decode_nal_list(&nals).map(|(f, _, _)| f)
     }
 
+    /// Decode one AVCC sample and return `(frame, poc, is_idr)` so container
+    /// demuxers can reorder B-frames into presentation order.
+    pub fn decode_avcc_sample_with_poc(
+        &mut self,
+        sample: &[u8],
+    ) -> Result<(DecodedYuvFrame, i32, bool), String> {
+        let nals = self.sample_nals(sample)?;
+        self.decode_nal_list(&nals)
+    }
+
+    /// Parse only parameter sets and slice headers in one AVCC sample to compute
+    /// its presentation order count `(poc, is_idr)` without decoding macroblocks
+    /// or allocating frame buffers.
+    pub fn probe_avcc_sample_poc(&mut self, sample: &[u8]) -> Result<(i32, bool), String> {
+        let nals = self.sample_nals(sample)?;
+        let mut slice_nals = Vec::new();
+        for &nal in &nals {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 0x1F {
+                7 | 8 => self.ingest_param_nal(nal)?,
+                1 | 5 => slice_nals.push(nal),
+                _ => {}
+            }
+        }
+        if slice_nals.is_empty() {
+            return Err("no slice NAL in H.264 sample".into());
+        }
+        let mut first_field: Option<(i32, bool, bool)> = None;
+        let mut curr_poc = 0i32;
+        let mut curr_idr = false;
+        let mut seen_slice = false;
+        for nal in slice_nals {
+            let is_idr = (nal[0] & 0x1F) == 5;
+            let nal_ref_idc = nal[0] >> 5;
+            let rbsp = ebsp_to_rbsp(nal);
+            let (sh, _) = match parse_slice_header(
+                &rbsp,
+                is_idr,
+                nal_ref_idc,
+                &self.pps_list,
+                &self.sps_list,
+            ) {
+                Ok(v) => v,
+                Err(e) if e == "redundant slice skipped" => continue,
+                Err(e) => return Err(e),
+            };
+            let pps = self.pps_list[sh.pps_id]
+                .as_ref()
+                .ok_or("missing active PPS")?
+                .clone();
+            let sps = self.sps_list[pps.sps_id]
+                .as_ref()
+                .ok_or("missing active SPS")?
+                .clone();
+            if !seen_slice {
+                let (p, _, _) = self.compute_poc(&sh, &sps);
+                curr_poc = p;
+                curr_idr = sh.is_idr;
+                first_field = sh.field_pic.then_some((p, sh.is_idr, sh.bottom_field));
+                seen_slice = true;
+            } else if let Some((fpoc, fidr, fbot)) = first_field {
+                if sh.field_pic && sh.bottom_field != fbot {
+                    let (p, _, _) = self.compute_poc(&sh, &sps);
+                    curr_poc = fpoc.min(p);
+                    curr_idr = fidr || sh.is_idr;
+                    break;
+                }
+            }
+        }
+        if !seen_slice {
+            return Err("no decodable H.264 slice".into());
+        }
+        Ok((curr_poc, curr_idr))
+    }
+
     /// Decode a sample and check every syntax and reconstruction step while
     /// discarding the display frame. Verification only needs to prove that
     /// every picture decodes, so skipping the cropped output copy avoids

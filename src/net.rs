@@ -234,7 +234,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
     let form = FORM.get_or_init(|| serde_json::from_str(
-        include_str!("../design/widgets/widget.disc-library.operations.widget.json")
+        include_str!("../design/widgets/widget.disc-library.operations.dzv3")
     ).expect("Operations form"));
     for entry in &mut t {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();

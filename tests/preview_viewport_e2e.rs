@@ -498,7 +498,7 @@ fn preview_viewport_is_served_over_rpc_and_its_widget_entry_self_verifies() {
 
     // Check the actual operation inventory without freezing the size of the catalog.
     let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.widget.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let widget: Value =
         serde_json::from_str(&fs::read_to_string(&widget_path).expect("the widget reads")).unwrap();
     let control = widget["controls"]["preview_viewport"]
@@ -512,7 +512,7 @@ fn preview_viewport_is_served_over_rpc_and_its_widget_entry_self_verifies() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(actions, ["inspect", "transform", "compare", "guides", "scopes"]);
-    assert_eq!(widget["format"], "disc-library.widget");
+    assert_eq!(widget["format"], "dazzle.source.v3");
     assert!(control["fields"].as_array().unwrap().len() >= 4);
     for &(name, _, _) in disc_library::settings_registry::OPERATIONS {
         assert!(widget["controls"][name].is_object(), "missing {name}");
@@ -584,7 +584,7 @@ fn local_sessions_share_the_viewport_and_recover_from_scoped_failures() {
     // A stale optional sidecar in the working directory must not affect the
     // local operation, any listener, or another command on the same listener.
     fs::write(
-        widgets.join("widget.disc-library.capture-monitor-picker.widget.json"),
+        widgets.join("widget.disc-library.capture-monitor-picker.dzv3"),
         br#"{"content_digest":"stale"}"#,
     )
     .unwrap();
@@ -1881,4 +1881,45 @@ fn temp_workspace_cleans_up_on_drop() {
         "TempWorkspace must remove its scratch directory on drop: {}",
         dir_path.display()
     );
+}
+
+#[test]
+fn preview_output_rejects_parent_directory_traversal_over_cli() {
+    let root = workspace("preview-output-traversal");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let source = root.join("source.ppm");
+    ppm(&source, 8, 8, [20, 140, 220]);
+
+    for bad_out in ["../escape.png", "sub/../escape.ppm"] {
+        let body = json!({
+            "source": source,
+            "output": bad_out,
+            "width": 8,
+            "height": 8,
+        })
+        .to_string();
+        let out = run_cli(&data, &["--preview-viewport", "transform", &body]);
+        assert!(
+            !out.status.success(),
+            "output path {bad_out:?} must be refused"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(".."),
+            "refusal for {bad_out:?} should mention parent traversal: {stderr}"
+        );
+    }
+
+    // Also verify registered radio_recorder op runs cleanly through the shipped CLI.
+    let store_path = root.join("radio_store.json");
+    let rr_body = json!({"store_path": store_path}).to_string();
+    let rr_out = run_cli(&data, &["--radio-recorder", "status", &rr_body]);
+    assert!(
+        rr_out.status.success(),
+        "registered radio_recorder CLI op must succeed: {}",
+        String::from_utf8_lossy(&rr_out.stderr)
+    );
+    let rr_json: Value = serde_json::from_slice(&rr_out.stdout).expect("radio_recorder JSON");
+    assert_eq!(rr_json["action"], "status");
 }

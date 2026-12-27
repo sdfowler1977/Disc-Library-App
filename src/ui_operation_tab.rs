@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
-    include_str!("../design/widgets/widget.disc-library.operations.widget.json");
+    include_str!("../design/widgets/widget.disc-library.operations.dzv3");
 fn operation_widget() -> &'static OperationValue {
     static DECLARATION: OnceLock<OperationValue> = OnceLock::new();
     DECLARATION.get_or_init(|| {
@@ -4490,6 +4490,7 @@ fn operation_result_lines(
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -5081,6 +5082,7 @@ impl OperationPanel {
                 | "preview_viewport"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -5833,6 +5835,7 @@ impl App {
                 || value == "library_catalog"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "radio_recorder"
                 || value == "radio_hub"
                 || value == "podcast_hub"
                 || value == "audiobook_hub"

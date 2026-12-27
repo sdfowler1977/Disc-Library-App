@@ -3758,6 +3758,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "radio_recorder",
+        "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
+        r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,

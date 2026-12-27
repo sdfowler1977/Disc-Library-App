@@ -21,15 +21,13 @@ use std::sync::OnceLock;
 
 /// The preview viewport declaration, compiled into the binary.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.preview.widget.json");
+    include_str!("../design/widgets/viewport.disc-library.preview.dzv3");
 /// The serve controls declaration, compiled into the binary.
 pub const SERVE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.serve.dzv3");
 
-/// The neutral source format every shipped declaration carries.
-pub const SOURCE_FORMAT: &str = "disc-library.widget";
-/// Bounded migration support for reading legacy declarations.
-const LEGACY_SOURCE_FORMAT: &str = "dazzle.source.v3";
+/// The source format every declaration this program reads carries.
+pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The slot catalog schema version every declaration this program reads carries.
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
@@ -354,7 +352,7 @@ fn parse_structural(
     let id = required(object, "id")?;
     let format = object.get("format").and_then(Value::as_str);
     check(
-        format == Some(SOURCE_FORMAT) || format == Some(LEGACY_SOURCE_FORMAT),
+        format == Some(SOURCE_FORMAT),
         &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")),
     )?;
     check(object.get("declaration_kind").and_then(Value::as_str) == Some("widget"), &format!("{id} is not declared as a widget"))?;

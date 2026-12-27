@@ -1573,14 +1573,33 @@ fn read_mkv_frame(
     } else {
         (24, 1)
     };
-    let timestamps_ms: Vec<u64> = track.packets.iter().map(|p| p.timestamp_ms).collect();
+    // Matroska packets are stored in decode order while block timestamps carry
+    // presentation timestamps (PTS). Build presentation order so B-frames are
+    // selected and emitted in display order rather than decode order.
+    let has_reordered_pts = track
+        .packets
+        .windows(2)
+        .any(|w| w[1].timestamp_ms < w[0].timestamp_ms);
+    let mut order: Vec<(u64, usize)> = track
+        .packets
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.timestamp_ms, idx))
+        .collect();
+    if has_reordered_pts {
+        order.sort_by_key(|&(pts, idx)| (pts, idx));
+    }
+    let timestamps_ms: Vec<u64> = order.iter().map(|&(pts, _)| pts).collect();
     let duration_ms = track
         .packets
-        .last()
+        .iter()
         .map(|p| p.timestamp_ms.saturating_add(p.duration_ms.max(1)))
+        .max()
         .unwrap_or(0);
-    let target_idx = resolve_frame_index(selector, fps, track.packets.len(), Some(&timestamps_ms))?;
-    let time_ms = timestamps_ms[target_idx];
+    let display_idx =
+        resolve_frame_index(selector, fps, track.packets.len(), Some(&timestamps_ms))?;
+    let mut target_decode_idx = order[display_idx].1;
+    let time_ms = timestamps_ms[display_idx];
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     let read_pkt = |f: &mut std::fs::File, idx: usize, res: usize| -> Result<Vec<u8>, String> {
@@ -1590,17 +1609,87 @@ fn read_mkv_frame(
 
     let (width, height, rgba16, codec_label) = match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => {
-            let mut decoder = BaselineH264Decoder::from_avcc(&track.codec_private)?;
-            let start_idx = track.packets[..=target_idx]
+            // When container timestamps are monotonic (e.g. DTS-order or flat) or
+            // tied across B-frames, reorder the target GOP by H.264 slice POC so
+            // presentation order is guaranteed even without non-monotonic MKV PTS.
+            let gop_anchor = target_decode_idx;
+            let gop_start = track.packets[..=gop_anchor]
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
+            let gop_end = track.packets[gop_anchor + 1..]
+                .iter()
+                .position(|p| p.keyframe)
+                .map(|rel| gop_anchor + 1 + rel)
+                .unwrap_or(track.packets.len());
+            let mut tie_start = display_idx;
+            while tie_start > 0 && order[tie_start - 1].0 == time_ms {
+                tie_start -= 1;
+            }
+            let mut tie_end = display_idx + 1;
+            while tie_end < order.len() && order[tie_end].0 == time_ms {
+                tie_end += 1;
+            }
+            let has_tied_pts = tie_end - tie_start > 1;
+            if !has_reordered_pts || has_tied_pts {
+                let mut poc_probe = BaselineH264Decoder::from_avcc(&track.codec_private)?;
+                let mut idr_epoch = 0u64;
+                let mut gop_poc: Vec<(u64, i32, usize)> = Vec::with_capacity(gop_end - gop_start);
+                for idx in gop_start..gop_end {
+                    let pkt = read_pkt(&mut file, idx, resident_bytes)?;
+                    let (poc, is_idr) = poc_probe.probe_avcc_sample_poc(&pkt)?;
+                    if is_idr && idx > gop_start {
+                        idr_epoch += 1;
+                    }
+                    gop_poc.push((idr_epoch, poc, idx));
+                }
+                if !has_reordered_pts {
+                    gop_poc.sort_by_key(|&(epoch, poc, idx)| (epoch, poc, idx));
+                    let local_display = display_idx.saturating_sub(gop_start);
+                    if let Some(&(_, _, decode_idx)) = gop_poc.get(local_display) {
+                        target_decode_idx = decode_idx;
+                    }
+                } else {
+                    let mut tied: Vec<(u64, i32, usize)> = order[tie_start..tie_end]
+                        .iter()
+                        .map(|&(_, decode_idx)| {
+                            gop_poc
+                                .iter()
+                                .find(|&&(_, _, i)| i == decode_idx)
+                                .copied()
+                                .unwrap_or((u64::MAX, i32::MAX, decode_idx))
+                        })
+                        .collect();
+                    tied.sort_by_key(|&(epoch, poc, idx)| (epoch, poc, idx));
+                    if let Some(&(_, _, decode_idx)) = tied.get(display_idx - tie_start) {
+                        target_decode_idx = decode_idx;
+                    }
+                }
+            }
+
+            let mut decoder = BaselineH264Decoder::from_avcc(&track.codec_private)?;
+            let mut start_idx = track.packets[..=target_decode_idx]
+                .iter()
+                .rposition(|p| p.keyframe)
+                .unwrap_or(0);
+            if has_reordered_pts
+                && start_idx > 0
+                && track.packets[target_decode_idx].timestamp_ms
+                    < track.packets[start_idx].timestamp_ms
+            {
+                // Open-GOP leading B-frame references the previous GOP's reference frame.
+                start_idx = track.packets[..start_idx]
+                    .iter()
+                    .rposition(|p| p.keyframe)
+                    .unwrap_or(0);
+            }
             let mut decoded = None;
-            for idx in start_idx..=target_idx {
+            for idx in start_idx..=target_decode_idx {
                 let pkt = read_pkt(&mut file, idx, resident_bytes)?;
-                let pic = decoder.decode_avcc_sample(&pkt)?;
-                if idx == target_idx {
-                    decoded = Some(pic);
+                if idx == target_decode_idx {
+                    decoded = Some(decoder.decode_avcc_sample(&pkt)?);
+                } else {
+                    decoder.decode_avcc_sample_checked(&pkt)?;
                 }
             }
             let pic = decoded.ok_or("MKV H.264 decoder produced no frame")?;
@@ -1616,13 +1705,13 @@ fn read_mkv_frame(
             (pic.width as u32, pic.height as u32, rgba16, "h264".to_owned())
         }
         "V_MPEGH/ISO/HEVC" => {
-            let start_idx = track.packets[..=target_idx]
+            let start_idx = track.packets[..=target_decode_idx]
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let mut samples = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut samples = Vec::with_capacity(target_decode_idx - start_idx + 1);
             let mut gop_bytes = resident_bytes;
-            for idx in start_idx..=target_idx {
+            for idx in start_idx..=target_decode_idx {
                 let pkt = read_pkt(&mut file, idx, gop_bytes)?;
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 samples.push(pkt);
@@ -1635,7 +1724,7 @@ fn read_mkv_frame(
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
         "V_VP8" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let (w, h, y, u, v) = crate::preview_av_codecs::decode_vp8_keyframe(&pkt)?;
             let rgba16 = yuv420p_to_rgba16(
                 &y,
@@ -1649,13 +1738,13 @@ fn read_mkv_frame(
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "V_VP9" => {
-            let start_idx = track.packets[..=target_idx]
+            let start_idx = track.packets[..=target_decode_idx]
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let mut gop = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
             let mut gop_bytes = resident_bytes;
-            for idx in start_idx..=target_idx {
+            for idx in start_idx..=target_decode_idx {
                 let pkt = read_pkt(&mut file, idx, gop_bytes)?;
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 gop.push(pkt);
@@ -1669,13 +1758,13 @@ fn read_mkv_frame(
                         bit_depth: bd,
                         channels: 3,
                         has_alpha: false,
-                        frame_index: target_idx as u64,
+                        frame_index: display_idx as u64,
                         frame_count: track.packets.len() as u64,
                         duration_ms,
                         fps,
                         pixel_aspect: par,
                         time_ms,
-                        timecode: format_smpte_timecode(target_idx as u64, fps),
+                        timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
@@ -1694,13 +1783,13 @@ fn read_mkv_frame(
             }
         }
         "V_AV1" => {
-            let start_idx = track.packets[..=target_idx]
+            let start_idx = track.packets[..=target_decode_idx]
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let mut gop = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut gop = Vec::with_capacity(target_decode_idx - start_idx + 1);
             let mut gop_bytes = resident_bytes;
-            for idx in start_idx..=target_idx {
+            for idx in start_idx..=target_decode_idx {
                 let pkt = read_pkt(&mut file, idx, gop_bytes)?;
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 gop.push(pkt);
@@ -1718,13 +1807,13 @@ fn read_mkv_frame(
                         bit_depth: bd,
                         channels: 3,
                         has_alpha: false,
-                        frame_index: target_idx as u64,
+                        frame_index: display_idx as u64,
                         frame_count: track.packets.len() as u64,
                         duration_ms,
                         fps,
                         pixel_aspect: par,
                         time_ms,
-                        timecode: format_smpte_timecode(target_idx as u64, fps),
+                        timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
                     return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
@@ -1743,7 +1832,7 @@ fn read_mkv_frame(
             }
         }
         "V_PRORES" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
                 &pkt,
                 resident_bytes.saturating_add(pkt.len()),
@@ -1751,7 +1840,7 @@ fn read_mkv_frame(
             return mezzanine_to_frame(
                 dec,
                 "mkv",
-                target_idx as u64,
+                display_idx as u64,
                 track.packets.len() as u64,
                 fps,
                 time_ms,
@@ -1759,7 +1848,7 @@ fn read_mkv_frame(
             );
         }
         "V_FFV1" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let w = track.width as usize;
             let h = track.height as usize;
             let yuv_bytes = w
@@ -1793,7 +1882,7 @@ fn read_mkv_frame(
             (w as u32, h as u32, rgba16, "ffv1".to_owned())
         }
         "V_MJPEG" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let mut f = crate::preview_stills::decode_jpeg_bytes(
                 &pkt,
                 resident_bytes.saturating_add(pkt.len()),
@@ -1801,29 +1890,29 @@ fn read_mkv_frame(
             f.media.kind = "video".to_owned();
             f.media.container = "mkv".to_owned();
             f.media.codec = "mjpeg".to_owned();
-            f.media.frame_index = target_idx as u64;
+            f.media.frame_index = display_idx as u64;
             f.media.frame_count = track.packets.len() as u64;
             f.media.duration_ms = duration_ms;
             f.media.fps = fps;
             f.media.pixel_aspect = par;
             f.media.time_ms = time_ms;
-            f.media.timecode = format_smpte_timecode(target_idx as u64, fps);
+            f.media.timecode = format_smpte_timecode(display_idx as u64, fps);
             return Ok(f);
         }
         "V_MPEG2" => {
-            let start_idx = track.packets[..=target_idx]
+            let start_idx = track.packets[..=target_decode_idx]
                 .iter()
                 .rposition(|p| p.keyframe)
                 .unwrap_or(0);
-            let mut pkts = Vec::with_capacity(target_idx - start_idx + 1);
+            let mut pkts = Vec::with_capacity(target_decode_idx - start_idx + 1);
             let mut gop_bytes = resident_bytes;
-            for idx in start_idx..=target_idx {
+            for idx in start_idx..=target_decode_idx {
                 let pkt = read_pkt(&mut file, idx, gop_bytes)?;
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 pkts.push(pkt);
             }
             let local_sel = FrameSelector {
-                frame: Some((target_idx - start_idx) as u64),
+                frame: Some((target_decode_idx - start_idx) as u64),
                 ..Default::default()
             };
             let mut f = crate::preview_av_codecs::decode_mpeg2_packets_frame(
@@ -1837,15 +1926,15 @@ fn read_mkv_frame(
                 gop_bytes,
             )?;
             f.media.container = "mkv".to_owned();
-            f.media.frame_index = target_idx as u64;
+            f.media.frame_index = display_idx as u64;
             f.media.frame_count = track.packets.len() as u64;
             f.media.duration_ms = duration_ms;
             f.media.time_ms = time_ms;
-            f.media.timecode = format_smpte_timecode(target_idx as u64, fps);
+            f.media.timecode = format_smpte_timecode(display_idx as u64, fps);
             return Ok(f);
         }
         "V_MS/VFW/FOURCC" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let res_with_pkt = resident_bytes.saturating_add(pkt.len());
             if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
                 let dec =
@@ -1853,7 +1942,7 @@ fn read_mkv_frame(
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
-                    target_idx as u64,
+                    display_idx as u64,
                     track.packets.len() as u64,
                     fps,
                     time_ms,
@@ -1866,7 +1955,7 @@ fn read_mkv_frame(
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
-                    target_idx as u64,
+                    display_idx as u64,
                     track.packets.len() as u64,
                     fps,
                     time_ms,
@@ -1883,7 +1972,7 @@ fn read_mkv_frame(
             );
         }
         "V_UNCOMPRESSED" => {
-            let pkt = read_pkt(&mut file, target_idx, resident_bytes)?;
+            let pkt = read_pkt(&mut file, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
                 &pkt,
                 track.width as usize,
@@ -1894,7 +1983,7 @@ fn read_mkv_frame(
             return mezzanine_to_frame(
                 dec,
                 "mkv",
-                target_idx as u64,
+                display_idx as u64,
                 track.packets.len() as u64,
                 fps,
                 time_ms,
@@ -1920,13 +2009,13 @@ fn read_mkv_frame(
         bit_depth,
         channels: 3,
         has_alpha: false,
-        frame_index: target_idx as u64,
+        frame_index: display_idx as u64,
         frame_count: track.packets.len() as u64,
         duration_ms,
         fps,
         pixel_aspect: par,
         time_ms,
-        timecode: format_smpte_timecode(target_idx as u64, fps),
+        timecode: format_smpte_timecode(display_idx as u64, fps),
         interlaced,
     };
     FrameData::from_rgba16(width, height, rgba16, bit_depth, false, color, media)
@@ -3248,6 +3337,15 @@ pub fn write_output_frame(
     frame: &FrameData,
     bit_depth: u8,
 ) -> Result<OutputFormat, String> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "The preview output path {} must not contain parent directory traversal (..)",
+            path.display()
+        ));
+    }
     let format = OutputFormat::from_path(path)?;
     let depth = if bit_depth == 16 { 16u8 } else { 8u8 };
     match format {
@@ -3647,5 +3745,197 @@ mod tests {
         assert!(f_tape.media.interlaced);
         assert!(f_tape.rgba16[0] > 45_000);
         let _ = std::fs::remove_file(&tape_path);
+    }
+
+    #[test]
+    fn mkv_h264_b_frames_return_in_presentation_order_for_pts_and_poc() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+            mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+            profile::Colour,
+            types::MemoryPolicy,
+        };
+
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::Cqp { qp: 20 },
+            b_frames: 1,
+            ..H264EncoderConfig::new(w, h, 25, 4_000)
+        };
+        let mut enc = RealH264Encoder::with_config(cfg);
+
+        // 7 distinct flat-luma frames in strict ascending brightness:
+        // [30, 62, 94, 126, 158, 190, 222].
+        let target_lumas: [u8; 7] = [30, 62, 94, 126, 158, 190, 222];
+        let mut coded = Vec::new();
+        for (idx, &y_val) in target_lumas.iter().enumerate() {
+            let y = vec![y_val; w * h];
+            let u = vec![128u8; (w / 2) * (h / 2)];
+            let v = vec![128u8; (w / 2) * (h / 2)];
+            for (frame, _) in enc.encode_picture(&topo, &y, &u, &v, idx as u64 * 40_000, idx == 0) {
+                coded.push(frame);
+            }
+        }
+        for (frame, _) in enc.flush_pictures(&topo) {
+            coded.push(frame);
+        }
+        assert_eq!(coded.len(), target_lumas.len());
+        // Confirm the bitstream genuinely uses B-frame decode reordering (0, 2, 1, 4, 3, 6, 5).
+        let offsets: Vec<i32> = coded.iter().map(|f| f.composition_offset_frames).collect();
+        assert_eq!(offsets, vec![0, 1, -1, 1, -1, 1, -1]);
+
+        let avcc = enc.avcc_record();
+        let make_track = || MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            codec_private: avcc.clone(),
+            language: *b"und",
+            name: "Video".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 40_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        };
+
+        // Case A: Standard Matroska with out-of-order presentation timestamps (PTS).
+        let mkv_pts = tmp_file("h264_bframe_pts.mkv");
+        {
+            let mut writer = MkvWriter::create(&mkv_pts, "H264 B-Frame PTS", &[make_track()])
+                .expect("create PTS MKV");
+            for frame in &coded {
+                writer
+                    .write_block(1, frame.pts_us / 1000, frame.keyframe, &frame.avcc_sample)
+                    .expect("write PTS block");
+            }
+            writer.finish(Some(280)).expect("finish PTS MKV");
+        }
+
+        // Case B: Matroska with monotonic decode-order timestamps where only H.264 POC
+        // carries the B-frame display order.
+        let mkv_dts = tmp_file("h264_bframe_poc_only.mkv");
+        {
+            let mut writer = MkvWriter::create(&mkv_dts, "H264 B-Frame POC", &[make_track()])
+                .expect("create POC MKV");
+            for (decode_idx, frame) in coded.iter().enumerate() {
+                writer
+                    .write_block(1, decode_idx as u64 * 40, frame.keyframe, &frame.avcc_sample)
+                    .expect("write DTS-stamped block");
+            }
+            writer.finish(Some(280)).expect("finish POC MKV");
+        }
+
+        let mean_rgb_luma = |frame: &FrameData| -> f64 {
+            let sum: f64 = frame
+                .rgb
+                .chunks_exact(3)
+                .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+                .sum();
+            sum / (frame.width as f64 * frame.height as f64)
+        };
+
+        for (label, path) in [("pts_mkv", &mkv_pts), ("poc_mkv", &mkv_dts)] {
+            let mut observed = Vec::new();
+            for i in 0..target_lumas.len() {
+                let frame = read_source_frame(
+                    path,
+                    &FrameSelector {
+                        frame: Some(i as u64),
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .expect("read MKV frame");
+                assert_eq!(frame.media.container, "mkv", "{label}");
+                assert_eq!(frame.media.codec, "h264", "{label}");
+                assert_eq!(frame.media.frame_index, i as u64, "{label}");
+                observed.push(mean_rgb_luma(&frame));
+            }
+            for i in 1..observed.len() {
+                assert!(
+                    observed[i] > observed[i - 1] + 15.0,
+                    "{label}: frames must be in strict presentation order, got luma sequence {observed:?}"
+                );
+            }
+
+            // Timeline decode must also emit all 7 frames in strict presentation order.
+            let (_, _, timeline) = decode_preview_timeline(path, 7).expect("decode MKV timeline");
+            assert_eq!(timeline.len(), 7, "{label}");
+            let tl_lumas: Vec<f64> = timeline
+                .iter()
+                .map(|(_, pixels)| {
+                    let sum: f64 = pixels
+                        .iter()
+                        .map(|&px| {
+                            let r = ((px >> 16) & 0xff) as f64;
+                            let g = ((px >> 8) & 0xff) as f64;
+                            let b = (px & 0xff) as f64;
+                            0.2126 * r + 0.7152 * g + 0.0722 * b
+                        })
+                        .sum();
+                    sum / pixels.len() as f64
+                })
+                .collect();
+            for i in 1..tl_lumas.len() {
+                assert!(
+                    tl_lumas[i] > tl_lumas[i - 1] + 15.0,
+                    "{label}: timeline must be in presentation order, got {tl_lumas:?}"
+                );
+            }
+        }
+
+        // Verify timestamp selection on PTS MKV selects the B-frame (frame 1 at 40ms), not P-frame (frame 2 at 80ms).
+        let at_40 = read_source_frame(
+            &mkv_pts,
+            &FrameSelector {
+                time_ms: Some(40),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("read PTS MKV at 40ms");
+        let at_80 = read_source_frame(
+            &mkv_pts,
+            &FrameSelector {
+                time_ms: Some(80),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("read PTS MKV at 80ms");
+        assert_eq!(at_40.media.frame_index, 1);
+        assert_eq!(at_80.media.frame_index, 2);
+        assert!(
+            mean_rgb_luma(&at_80) > mean_rgb_luma(&at_40) + 15.0,
+            "40ms B-frame must be darker than 80ms P-frame"
+        );
+
+        let _ = std::fs::remove_file(&mkv_pts);
+        let _ = std::fs::remove_file(&mkv_dts);
+    }
+
+    #[test]
+    fn write_output_frame_rejects_parent_dir_traversal() {
+        let frame = FrameData::from_rgba16(
+            2,
+            2,
+            vec![32_768u16; 16],
+            8,
+            false,
+            ColorMetadata::default(),
+            MediaMetadata::default(),
+        )
+        .unwrap();
+        let err = write_output_frame(Path::new("../escape_preview.png"), &frame, 8)
+            .expect_err("parent traversal must be rejected");
+        assert!(err.contains(".."), "unexpected error: {err}");
+        let err2 = write_output_frame(Path::new("nested/../escape_preview.ppm"), &frame, 8)
+            .expect_err("nested parent traversal must be rejected");
+        assert!(err2.contains(".."), "unexpected error: {err2}");
     }
 }

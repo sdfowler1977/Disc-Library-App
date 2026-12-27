@@ -1,10 +1,10 @@
 {
-  "format": "disc-library.widget",
+  "format": "dazzle.source.v3",
   "declaration_kind": "widget",
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:03dc165150c6b00b841e1f35e48f67fd409b7a58de05130327d40803376eadb0",
+  "content_digest": "sha256:c7683211f4060674f3ef030c90dbaad4d577313c45010bab4fba3835efcd11c2",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -135,6 +135,11 @@
       "label": "Colour grading",
       "actions": ["measure", "grade", "export_lut"],
       "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
+    },
+    "radio_recorder": {
+      "label": "Radio recorder",
+      "actions": ["status", "record", "record_multi", "schedule_add", "schedule_list", "schedule_remove", "schedule_due", "schedule_run_due", "scheduler_status", "scheduler_start", "scheduler_stop", "wishlist_add", "wishlist_list", "wishlist_remove"],
+      "fields": ["store_path:path", "stream_url:text", "station_name:text", "output_dir:path", "output_format:choice:flac|mp3|m4a|alac|ogg|opus|wav|aiff|source", "duration_secs:uint", "max_bytes:uint", "max_tracks:uint", "split_songs:bool", "wishlist_only:bool", "write_tags:bool", "bitrate_kbps:uint", "max_concurrent:uint", "poll_interval_ms:uint", "id:uint", "start_epoch_secs:uint", "now_epoch_secs:uint", "repeat:choice:once|daily|weekly", "enabled:bool", "artist:text", "title:text", "genre:text", "stations:list:stream_url.text|station_name.text|output_dir.path|output_format.text|duration_secs.uint|split_songs.bool|wishlist_only.bool|write_tags.bool|bitrate_kbps.uint"]
     },
     "radio_hub": {
       "label": "Internet radio",

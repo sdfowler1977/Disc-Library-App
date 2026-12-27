@@ -1440,7 +1440,7 @@ fn operations_ui_formatter_and_widget_control() {
     assert_eq!(recording_pause::format_clock(Duration::from_millis(62_000)), "01:02");
 
     let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.widget.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(

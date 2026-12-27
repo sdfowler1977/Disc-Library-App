@@ -16,32 +16,23 @@ use std::fmt;
 /// The declaration of the capture monitor picker, embedded from the design
 /// tree so the binding and the widget can never drift apart.
 pub const DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.widget.json");
+    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
 pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.widget.json");
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
 
-/// The neutral source format every shipped declaration carries.
-const SOURCE_FORMAT: &str = "disc-library.widget";
+/// The source format every declaration in the design tree carries.
+const SOURCE_FORMAT: &str = "dazzle.source.v3";
 
-/// Bounded migration support for reading legacy user declarations.
-const LEGACY_SOURCE_FORMAT: &str = "dazzle.source.v3";
+/// The host contract format the universal host carries.
+const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 
-/// The neutral host contract format the host carries.
-const HOST_FORMAT: &str = "disc-library.host";
-
-/// Bounded migration support for reading legacy host contract declarations.
-const LEGACY_HOST_FORMAT: &str = "dazzle.universal-host.v1";
-
-/// The neutral host identifier every shipped declaration names.
-const HOST_ID: &str = "host.disc-library";
-
-/// Bounded migration support for reading legacy host identifiers.
-const LEGACY_HOST_ID: &str = "host.dazzle.universal";
+/// The universal host identifier every declaration names.
+const HOST_ID: &str = "host.dazzle.universal";
 
 /// The name of the widget slot catalog.
 const CATALOG_NAME: &str = "slot_catalog.widget";
@@ -917,7 +908,7 @@ fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingErro
     let id = required_text(object, "id", "the declaration")?;
     let format = object.get("format").and_then(Value::as_str);
     check(
-        format == Some(SOURCE_FORMAT) || format == Some(LEGACY_SOURCE_FORMAT),
+        format == Some(SOURCE_FORMAT),
         BindingError::Field(format!("{id} declares a format that is not {SOURCE_FORMAT}")),
     )?;
     check(
@@ -1153,14 +1144,14 @@ fn check_host_contract(object: &BTreeMap<String, Value>, id: &str) -> Result<(),
     )?;
     let host_format = host.get("format").and_then(Value::as_str);
     check(
-        host_format == Some(HOST_FORMAT) || host_format == Some(LEGACY_HOST_FORMAT),
+        host_format == Some(HOST_FORMAT),
         BindingError::Field(format!(
             "{id} carries a host format that is not {HOST_FORMAT}"
         )),
     )?;
     let host_id = host.get("host_id").and_then(Value::as_str);
     check(
-        host_id == Some(HOST_ID) || host_id == Some(LEGACY_HOST_ID),
+        host_id == Some(HOST_ID),
         BindingError::Field(format!("{id} names a host that is not {HOST_ID}")),
     )?;
     let catalog = host

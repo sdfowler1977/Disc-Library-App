@@ -2,7 +2,7 @@
 //! scrub and seek transport, frame stepping and the before/after split view.
 //!
 //! The viewport is declared once, in
-//! `design/widgets/viewport.disc-library.preview.widget.json`, and that declaration is
+//! `design/widgets/viewport.disc-library.preview.dzv3`, and that declaration is
 //! what fixes its geometry, its controls and its labels: the numbers and the
 //! control inventory below are read from it, never restated here. The Preview
 //! page keeps one [`PreviewView`], forwards pointer events to it and paints
@@ -2910,6 +2910,15 @@ fn output_path(input: &Value) -> Result<Option<(PathBuf, OutputFormat)>, String>
     match option_path(input, "output")? {
         None => Ok(None),
         Some(path) => {
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "The preview output path {} must not contain parent directory traversal (..)",
+                    path.display()
+                ));
+            }
             let fmt = OutputFormat::from_path(&path)?;
             Ok(Some((path, fmt)))
         }

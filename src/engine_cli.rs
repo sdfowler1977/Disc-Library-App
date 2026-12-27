@@ -1828,6 +1828,86 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "radio_recorder" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The radio_recorder action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action", "store_path", "now_epoch_secs"],
+                "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
+                    &["action", "store_path"]
+                }
+                "scheduler_start" => &[
+                    "action",
+                    "store_path",
+                    "poll_interval_ms",
+                    "max_concurrent",
+                ],
+                "wishlist_add" => &[
+                    "action",
+                    "store_path",
+                    "artist",
+                    "title",
+                    "genre",
+                    "enabled",
+                ],
+                "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
+                "schedule_add" => &[
+                    "action",
+                    "store_path",
+                    "station_name",
+                    "stream_url",
+                    "start_epoch_secs",
+                    "duration_secs",
+                    "repeat",
+                    "output_dir",
+                    "output_format",
+                    "split_songs",
+                    "wishlist_only",
+                    "enabled",
+                ],
+                "schedule_due" => &["action", "store_path", "now_epoch_secs"],
+                "schedule_run_due" => &[
+                    "action",
+                    "store_path",
+                    "now_epoch_secs",
+                    "max_concurrent",
+                ],
+                "record" => &[
+                    "action",
+                    "store_path",
+                    "stream_url",
+                    "station_name",
+                    "output_dir",
+                    "output_format",
+                    "duration_secs",
+                    "max_bytes",
+                    "max_tracks",
+                    "split_songs",
+                    "wishlist_only",
+                    "write_tags",
+                    "bitrate_kbps",
+                ],
+                "record_multi" => &[
+                    "action",
+                    "store_path",
+                    "stations",
+                    "output_dir",
+                    "output_format",
+                    "duration_secs",
+                    "split_songs",
+                    "wishlist_only",
+                    "write_tags",
+                    "bitrate_kbps",
+                    "max_concurrent",
+                ],
+                other => return Err(format!("Unknown radio_recorder action {other}")),
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+        }
         _ => {}
     }
     Ok(())

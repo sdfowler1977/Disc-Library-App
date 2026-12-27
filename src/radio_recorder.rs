@@ -320,47 +320,30 @@ fn default_next_id() -> u64 {
 
 impl RadioStore {
     pub fn load(path: &Path) -> R<Self> {
-        if !path.exists() {
-            return Ok(Self {
-                next_id: 1,
-                schedules: Vec::new(),
-                wishlist: Vec::new(),
-            });
-        }
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("Failed reading radio schedule store {}: {e}", path.display()))?;
+        reject_parent_dir(path)?;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    next_id: 1,
+                    schedules: Vec::new(),
+                    wishlist: Vec::new(),
+                });
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed reading radio schedule store {}: {e}",
+                    path.display()
+                ));
+            }
+        };
         serde_json::from_str(&text)
             .map_err(|e| format!("Invalid radio schedule store {}: {e}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        reject_parent_dir(path)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(|e| e.to_string())?;
-            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-        }
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            e.to_string()
-        })
+        atomic_write_file(path, json.as_bytes())
     }
 
     pub fn add_schedule(&mut self, mut entry: RadioSchedule) -> RadioSchedule {
@@ -868,9 +851,7 @@ pub fn record_station_with_cancel(
         )?;
         let (final_bytes, ext, fmt_label) = rendered;
         let file_stem = build_track_filename(*seq, &title_info.artist, &title_info.title);
-        let out_path = unique_output_path(&opts.output_dir, &file_stem, ext);
-        fs::write(&out_path, &final_bytes)
-            .map_err(|e| format!("Failed writing radio track {}: {e}", out_path.display()))?;
+        let out_path = write_unique_output_file(&opts.output_dir, &file_stem, ext, &final_bytes)?;
         saved.push(SavedRadioTrack {
             path: out_path.display().to_string(),
             track_number: *seq,
@@ -1125,18 +1106,108 @@ fn build_track_filename(seq: u16, artist: &str, title: &str) -> String {
     }
 }
 
-fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let base = dir.join(format!("{stem}.{ext}"));
-    if !base.exists() {
-        return base;
-    }
-    for n in 2..10_000u32 {
-        let cand = dir.join(format!("{stem} ({n}).{ext}"));
-        if !cand.exists() {
-            return cand;
+/// Atomically write `bytes` to `path` via a unique `create_new` temp file in
+/// the same directory followed by `fs::rename`, never deleting the existing
+/// target before rename and refusing to overwrite symlinks.
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> R<()> {
+    reject_parent_dir(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink destination {}",
+                path.display()
+            ));
         }
     }
-    dir.join(format!("{stem}_{}.{ext}", now_epoch_secs()))
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid destination file path {}", path.display()))?;
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+    let pid = std::process::id();
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        if fs::symlink_metadata(&cand).is_ok() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed creating temporary file {}: {e}",
+                    cand.display()
+                ));
+            }
+        }
+    };
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed writing temporary file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(tmp_file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically create a collision-free output file in `dir` and write `bytes`,
+/// using `symlink_metadata` + `OpenOptions::create_new(true)` so concurrent
+/// writers never race (TOCTOU) and dangling symlinks are never followed.
+fn write_unique_output_file(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> R<PathBuf> {
+    reject_parent_dir(dir)?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed creating radio output directory {}: {e}", dir.display()))?;
+    static COLLISION_SEQ: AtomicUsize = AtomicUsize::new(1);
+    let mut attempt: u64 = 1;
+    loop {
+        let cand = if attempt == 1 {
+            dir.join(format!("{stem}.{ext}"))
+        } else if attempt < 10_000 {
+            dir.join(format!("{stem} ({attempt}).{ext}"))
+        } else {
+            let seq = COLLISION_SEQ.fetch_add(1, Ordering::Relaxed);
+            dir.join(format!("{stem}_{}_{seq}.{ext}", now_epoch_secs()))
+        };
+        attempt += 1;
+        if fs::symlink_metadata(&cand).is_ok() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&cand);
+                    return Err(format!(
+                        "Failed writing radio track {}: {e}",
+                        cand.display()
+                    ));
+                }
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed creating radio track {}: {e}",
+                    cand.display()
+                ));
+            }
+        }
+    }
 }
 
 fn reject_parent_dir(path: &Path) -> R<()> {
@@ -1350,39 +1421,11 @@ fn lease_path_for(store_path: &Path) -> PathBuf {
 }
 
 fn save_lease_file(path: &Path, file: &ScheduleLeaseFile) -> R<()> {
-    reject_parent_dir(path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
     let json = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
-    static LEASE_SEQ: AtomicUsize = AtomicUsize::new(1);
-    let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    atomic_write_file(path, json.as_bytes())
 }
 
 fn load_lease_file(path: &Path) -> ScheduleLeaseFile {
-    if !path.exists() {
-        return ScheduleLeaseFile::default();
-    }
     fs::read_to_string(path)
         .ok()
         .and_then(|txt| serde_json::from_str(&txt).ok())
@@ -2856,6 +2899,198 @@ mod tests {
         assert!(tags.artist.is_some());
         assert!(tags.title.is_some());
         assert_eq!(tags.album.as_deref(), Some("Midnight Radio FM"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn radio_recorder_unique_output_is_collision_and_symlink_safe() {
+        let base = std::env::temp_dir().join(format!(
+            "disc-radio-safety-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let out_dir = base.join("tracks");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // 1. Existing file must never be overwritten.
+        let p1 = write_unique_output_file(&out_dir, "01 - Artist - Song", "flac", b"payload-1")
+            .expect("write initial track");
+        assert_eq!(p1, out_dir.join("01 - Artist - Song.flac"));
+        let p2 = write_unique_output_file(&out_dir, "01 - Artist - Song", "flac", b"payload-2")
+            .expect("write colliding track");
+        assert_eq!(p2, out_dir.join("01 - Artist - Song (2).flac"));
+        assert_eq!(fs::read(&p1).unwrap(), b"payload-1");
+        assert_eq!(fs::read(&p2).unwrap(), b"payload-2");
+
+        // 2. Concurrent threads racing for the same filename must get distinct files with zero clobbering.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let dir = out_dir.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let payload = format!("worker-{idx}-unique-bytes");
+                let path =
+                    write_unique_output_file(&dir, "race-track", "mp3", payload.as_bytes())
+                        .expect("concurrent create_new");
+                (path, payload)
+            }));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for h in handles {
+            let (path, expected) = h.join().unwrap();
+            assert!(seen.insert(path.clone()), "duplicate path produced: {}", path.display());
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        }
+        assert_eq!(seen.len(), 8);
+
+        // 3. Dangling symlink at the primary candidate must NOT be followed to create external targets.
+        let outside_victim = base.join("outside_victim_never_created.flac");
+        let symlink_path = out_dir.join("02 - Symlink - Test.flac");
+        let symlink_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_victim, &symlink_path).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside_victim, &symlink_path).is_ok()
+            }
+        };
+        if symlink_created {
+            let safe_path = write_unique_output_file(
+                &out_dir,
+                "02 - Symlink - Test",
+                "flac",
+                b"safe-track-bytes",
+            )
+            .expect("skip dangling symlink and allocate next unique path");
+            assert_ne!(safe_path, symlink_path);
+            assert!(
+                !outside_victim.exists(),
+                "dangling symlink target must never be created"
+            );
+            assert_eq!(fs::read(&safe_path).unwrap(), b"safe-track-bytes");
+        }
+
+        // 4. Parent-dir traversal in output directory is rejected.
+        let err = write_unique_output_file(
+            &out_dir.join("..").join("escape"),
+            "bad",
+            "flac",
+            b"nope",
+        )
+        .expect_err("parent traversal must be rejected");
+        assert!(err.contains(".."), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn radio_store_save_is_atomic_and_preserves_existing_file_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "disc-radio-store-atomic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store_path = base.join("radio_store.json");
+
+        // 1. Atomic write & replace leaves zero leftover temp files and preserves latest state.
+        let mut store = RadioStore::default();
+        store.add_wishlist(WishlistEntry {
+            id: 0,
+            artist: "Miles Davis".to_owned(),
+            title: "So What".to_owned(),
+            genre: String::new(),
+            enabled: true,
+        });
+        store.save(&store_path).expect("initial atomic save");
+        store.add_wishlist(WishlistEntry {
+            id: 0,
+            artist: "John Coltrane".to_owned(),
+            title: "Giant Steps".to_owned(),
+            genre: String::new(),
+            enabled: true,
+        });
+        store.save(&store_path).expect("atomic overwrite save");
+
+        let reloaded = RadioStore::load(&store_path).expect("reload store");
+        assert_eq!(reloaded.wishlist.len(), 2);
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic save must leave zero temporary files behind"
+        );
+
+        // 2. When rename fails (destination is a non-empty directory), existing entry is untouched
+        //    and temp file is cleaned up.
+        let dir_target = base.join("immutable_dir_target");
+        fs::create_dir_all(&dir_target).unwrap();
+        let sentinel = dir_target.join("keep.txt");
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+        assert!(store.save(&dir_target).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-delete");
+        let leftovers_after_err: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers_after_err.is_empty(),
+            "failed atomic save must remove its temp file"
+        );
+
+        // 3. Symlink destination is refused without clobbering its target.
+        let real_target = base.join("symlink_target.json");
+        fs::write(&real_target, b"original-target").unwrap();
+        let sym_store = base.join("sym_store.json");
+        let sym_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_target, &sym_store).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&real_target, &sym_store).is_ok()
+            }
+        };
+        if sym_ok {
+            let err = store
+                .save(&sym_store)
+                .expect_err("saving through symlink must be refused");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert_eq!(fs::read(&real_target).unwrap(), b"original-target");
+        }
+
+        // 4. Operation is registered in settings_registry and executes cleanly.
+        assert!(
+            crate::settings_registry::OPERATIONS
+                .iter()
+                .any(|&(name, _, _)| name == "radio_recorder"),
+            "radio_recorder must be registered in settings_registry::OPERATIONS"
+        );
+        let resp = operation(&json!({
+            "action": "status",
+            "store_path": store_path.display().to_string(),
+        }))
+        .expect("radio_recorder status");
+        assert_eq!(resp["action"], "status");
+        assert_eq!(resp["wishlist_rules"], 2);
 
         let _ = fs::remove_dir_all(&base);
     }

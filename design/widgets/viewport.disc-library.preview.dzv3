@@ -82,17 +82,18 @@
   "capabilities": [
     "media.frames"
   ],
-  "content_digest": "sha256:f0c5533fe5258771eea9cce61eb03623e4e9d9852c6af2b4e6a659e9dd825a3f",
+  "content_digest": "sha256:034d143ae1c89406299e56433a0a4e529a5c8d1e431d5952645ec1ef0a3f541f",
   "data_contracts": [
     "media.frames"
   ],
   "declaration_kind": "widget",
   "description": "Scaled picture preview with scrubbing, frame stepping and a split comparison.",
-  "format": "disc-library.widget",
+  "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
-    "format": "disc-library.host",
-    "host_id": "host.disc-library",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
     "slot_catalog": {
       "catalog": "slot_catalog.viewport_widget",
       "ownership": "widget_owned",
@@ -130,9 +131,10 @@
     "visible_focus_min_dip": 2
   },
   "migration": {
-    "migration_policy": "preserve_stable_ids",
+    "migration_policy": "native_v3_preserve_stable_ids",
     "replacement": "none",
-    "source_format": "disc-library.widget"
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
   },
   "object_tree": {
     "children": [
@@ -175,7 +177,7 @@
         },
         "slot": "scene",
         "stable_id": "d39f0b55-26c1-563c-bfa3-800aaaa04220",
-        "type": "component.viewport.scene",
+        "type": "component.v3.viewport.scene",
         "widget_class": "scene"
       },
       {
@@ -279,7 +281,7 @@
         },
         "slot": "overlays",
         "stable_id": "57885c04-f409-5d6b-8da2-41c6db14452f",
-        "type": "component.viewport.overlay_stack",
+        "type": "component.v3.viewport.overlay_stack",
         "widget_class": "overlay"
       },
       {
@@ -316,7 +318,7 @@
             },
             "slot": "controls",
             "stable_id": "cf0ba048-a446-5bd1-99c3-18238186d072",
-            "type": "component.control.button",
+            "type": "component.v3.control.button",
             "widget_class": "button"
           },
           {
@@ -352,7 +354,7 @@
             },
             "slot": "controls",
             "stable_id": "1367b658-30f9-5444-9935-05ad97df7259",
-            "type": "component.control.scrub_bar",
+            "type": "component.v3.control.scrub_bar",
             "widget_class": "scrub_bar"
           },
           {
@@ -387,7 +389,7 @@
             },
             "slot": "controls",
             "stable_id": "2707de23-ebe8-57c9-980c-27f613953ad6",
-            "type": "component.control.button",
+            "type": "component.v3.control.button",
             "widget_class": "button"
           },
           {
@@ -424,7 +426,7 @@
             },
             "slot": "controls",
             "stable_id": "d4e27698-b650-5f19-bc4d-e8a89f3528d7",
-            "type": "component.control.toggle",
+            "type": "component.v3.control.toggle",
             "widget_class": "toggle"
           }
         ],
@@ -458,7 +460,7 @@
         },
         "slot": "controls",
         "stable_id": "10493d55-7649-5665-9362-e623d5158657",
-        "type": "component.layout.group",
+        "type": "component.v3.layout.group",
         "widget_class": "controls"
       },
       {
@@ -498,7 +500,7 @@
         },
         "slot": "status",
         "stable_id": "fc2ab088-5da3-564e-8b31-86dd2fd8cbf5",
-        "type": "component.feedback.state_surface",
+        "type": "component.v3.feedback.state_surface",
         "widget_class": "status"
       }
     ],
@@ -531,7 +533,7 @@
     },
     "slot": "root",
     "stable_id": "0ce9d743-7653-5407-9d26-4285fa05c8e1",
-    "type": "component.layout.group",
+    "type": "component.v3.layout.group",
     "widget_class": "viewport"
   },
   "slots": [
@@ -608,8 +610,8 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "product-ui-contract",
-    "revision": "current",
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
     "runtime_authority": false
   },
   "state_matrix": [
