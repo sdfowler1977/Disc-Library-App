@@ -1013,14 +1013,40 @@ fn the_destination_refuses_an_existing_file_a_symlink_and_a_parent_step() {
     let target = home.join("target.ppm");
     fs::write(&target, b"elsewhere").unwrap();
     let linked = home.join("linked.ppm");
-    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    #[cfg(unix)]
+    let sym_created = {
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        true
+    };
+    #[cfg(windows)]
+    let sym_created = std::os::windows::fs::symlink_file(&target, &linked).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let sym_created = false;
+    if sym_created {
+        let error = cli_err(
+            &home,
+            &json!({"source": source, "output": linked, "key_color": "00ff00"}),
+        );
+        assert!(
+            error.contains("already exists") || error.contains("symlink"),
+            "a symlinked destination must be refused, got: {error}"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"elsewhere",
+            "the symlink target must stay untouched"
+        );
+    }
+
+    let occupied_dir = home.join("occupied_dir.ppm");
+    fs::create_dir_all(&occupied_dir).unwrap();
     let error = cli_err(
         &home,
-        &json!({"source": source, "output": linked, "key_color": "00ff00"}),
+        &json!({"source": source, "output": occupied_dir, "key_color": "00ff00"}),
     );
     assert!(
-        error.contains("already exists") || error.contains("symlink"),
-        "a symlinked destination must be refused, got: {error}"
+        error.contains("already exists"),
+        "a directory destination must be refused, got: {error}"
     );
 
     let nested = home.join("deep").join("keyed.ppm");
@@ -1091,6 +1117,11 @@ fn the_served_surface_keys_a_real_picture_and_reports_the_same_measurement() {
     assert_eq!(properties["space"]["enum"], json!(["rgb", "ycbcr", "hsv", "luma", "chebyshev"]));
     assert_eq!(properties["spill_mode"]["enum"], json!(["none", "auto", "green", "blue"]));
     assert_eq!(properties["preview"]["enum"], json!(["keyed", "matte"]));
+    assert!(
+        properties["workers"].get("maximum").is_none(),
+        "workers schema must not impose a fixed maximum cap, got: {}",
+        properties["workers"]
+    );
 
     let served_output = home.join("served.ppm");
     let structured = harness.call_ok(json!({
@@ -1277,4 +1308,511 @@ fn a_studio_scene_carries_the_whole_control_set() {
         sources.contains(&json!("source:backdrop")),
         "the keyed layer did not reach the studio catalog: {sources:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Independent pure-Rust PNG RGBA decoder for transparent output verification
+// ---------------------------------------------------------------------------
+
+fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "missing PNG signature");
+    let mut at = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut idat = Vec::new();
+    while at + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let payload = &bytes[at + 8..at + 8 + len];
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                assert_eq!(payload[8], 8, "expected 8-bit PNG");
+                assert_eq!(payload[9], 6, "expected RGBA PNG (color_type=6)");
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    assert!(width > 0 && height > 0 && !idat.is_empty());
+
+    struct Bits<'a> {
+        data: &'a [u8],
+        byte: usize,
+        bit: u8,
+    }
+    impl<'a> Bits<'a> {
+        fn read(&mut self, n: u8) -> u32 {
+            let mut val = 0u32;
+            for i in 0..n {
+                let b = (self.data[self.byte] >> self.bit) & 1;
+                val |= u32::from(b) << i;
+                self.bit += 1;
+                if self.bit == 8 {
+                    self.bit = 0;
+                    self.byte += 1;
+                }
+            }
+            val
+        }
+        fn read_rev(&mut self, n: u8) -> u32 {
+            let mut val = 0u32;
+            for _ in 0..n {
+                val = (val << 1) | self.read(1);
+            }
+            val
+        }
+        fn align(&mut self) {
+            if self.bit != 0 {
+                self.bit = 0;
+                self.byte += 1;
+            }
+        }
+    }
+
+    fn decode_fixed_lit(b: &mut Bits<'_>) -> u32 {
+        let mut code = 0u32;
+        for len in 1..=9 {
+            code = (code << 1) | b.read(1);
+            if len == 7 && code <= 0b0010111 {
+                return 256 + code;
+            }
+            if len == 8 && (0b00110000..=0b10111111).contains(&code) {
+                return code - 0b00110000;
+            }
+            if len == 8 && (0b11000000..=0b11000111).contains(&code) {
+                return 280 + (code - 0b11000000);
+            }
+            if len == 9 && (0b110010000..=0b111111111).contains(&code) {
+                return 144 + (code - 0b110010000);
+            }
+        }
+        panic!("invalid fixed Huffman literal code");
+    }
+
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut bits = Bits {
+        data: &idat[2..], // skip zlib 2-byte header
+        byte: 0,
+        bit: 0,
+    };
+    let mut raw = Vec::new();
+    loop {
+        let bfinal = bits.read(1);
+        let btype = bits.read(2);
+        match btype {
+            0 => {
+                bits.align();
+                let len = u16::from_le_bytes([bits.data[bits.byte], bits.data[bits.byte + 1]]) as usize;
+                bits.byte += 4;
+                raw.extend_from_slice(&bits.data[bits.byte..bits.byte + len]);
+                bits.byte += len;
+            }
+            1 => loop {
+                let sym = decode_fixed_lit(&mut bits) as usize;
+                if sym < 256 {
+                    raw.push(sym as u8);
+                } else if sym == 256 {
+                    break;
+                } else {
+                    let li = sym - 257;
+                    let length = LEN_BASE[li] + bits.read(LEN_EXTRA[li]) as usize;
+                    let di = bits.read_rev(5) as usize;
+                    let dist = DIST_BASE[di] + bits.read(DIST_EXTRA[di]) as usize;
+                    for _ in 0..length {
+                        let b = raw[raw.len() - dist];
+                        raw.push(b);
+                    }
+                }
+            },
+            other => panic!("unexpected deflate block type {other}"),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+
+    let row_bytes = width as usize * 4;
+    assert_eq!(raw.len(), height as usize * (1 + row_bytes));
+    let mut recon = vec![0u8; height as usize * row_bytes];
+    for y in 0..height as usize {
+        let filter = raw[y * (1 + row_bytes)];
+        let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
+        let dst = y * row_bytes;
+        for i in 0..row_bytes {
+            let left = if i >= 4 { recon[dst + i - 4] } else { 0 };
+            let up = if y > 0 { recon[(y - 1) * row_bytes + i] } else { 0 };
+            recon[dst + i] = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(left),
+                2 => src[i].wrapping_add(up),
+                other => panic!("unexpected PNG filter {other}"),
+            };
+        }
+    }
+    let pixels = recon
+        .chunks_exact(4)
+        .map(|p| [p[0], p[1], p[2], p[3]])
+        .collect();
+    (width, height, pixels)
+}
+
+fn write_ppm_grid(path: &Path, width: u32, height: u32, pixels: &[[u8; 3]]) {
+    assert_eq!((width * height) as usize, pixels.len());
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for pixel in pixels {
+        bytes.extend_from_slice(pixel);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+/// A real still exports straight-alpha transparent RGBA PNG while preserving
+/// the existing PPM export option, and transparent PNGs round-trip cleanly.
+#[test]
+fn a_real_still_exports_transparent_rgba_png_and_preserves_ppm() {
+    let home = ScratchDir::new("still-png");
+    let source = home.join("backdrop.ppm");
+    let edge = [64, 255, 0];
+    let subject = [200, 160, 140];
+    let pixels = [KEY, subject, edge];
+    write_ppm(&source, &pixels);
+
+    let png_out = home.join("keyed.png");
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": png_out,
+            "space": "chebyshev",
+            "key_color": "00ff00",
+            "similarity": 0.2,
+            "smoothness": 0.1,
+            "spill": 1.0,
+            "spill_mode": "auto",
+        }),
+    );
+    assert_eq!(result["format"], json!("png"));
+    assert_eq!(result["alpha"], json!(true));
+    assert_eq!(result["width"], json!(3));
+    assert_eq!(result["height"], json!(1));
+    assert_eq!(result["key"]["keyed"], json!(1));
+    assert_eq!(result["key"]["kept"], json!(1));
+    assert_eq!(result["key"]["partial"], json!(1));
+
+    let (w, h, rgba) = decode_rgba_png(&fs::read(&png_out).unwrap());
+    assert_eq!((w, h), (3, 1));
+    assert_eq!(rgba[0][3], 0, "backdrop pixel must be fully transparent");
+    assert_eq!(rgba[1], [200, 160, 140, 255], "subject must remain opaque and intact");
+
+    let level = matte("chebyshev", edge, KEY, f64::from(0.2f32), f64::from(0.1f32));
+    let expected_alpha = (level * 255.0).round() as u8;
+    assert_eq!(rgba[2][3], expected_alpha, "partial edge carries exact matte alpha");
+    assert_eq!(rgba[2][0], edge[0], "straight RGBA preserves red without premultiplying");
+    assert!(rgba[2][1] < edge[1], "spill suppression reduces edge green");
+
+    // Re-keying a transparent PNG preserves incoming transparency.
+    let rekeyed = home.join("rekeyed.png");
+    let pass2 = cli_ok(
+        &home,
+        &json!({
+            "source": png_out,
+            "output": rekeyed,
+            "enabled": false,
+        }),
+    );
+    assert_eq!(pass2["format"], json!("png"));
+    assert_eq!(pass2["alpha"], json!(true));
+    let (_, _, rgba2) = decode_rgba_png(&fs::read(&rekeyed).unwrap());
+    assert_eq!(rgba2, rgba);
+
+    // Existing PPM output remains available.
+    let ppm_out = home.join("keyed.ppm");
+    let ppm_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": ppm_out,
+            "space": "chebyshev",
+            "key_color": "00ff00",
+            "similarity": 0.2,
+            "smoothness": 0.1,
+        }),
+    );
+    assert_eq!(ppm_res["format"], json!("ppm"));
+    assert_eq!(ppm_res["alpha"], json!(false));
+}
+
+/// Real encoded video exports genuine transparent alpha in QuickTime MOV
+/// (32-bit RGBA PNG) and Matroska MKV (RFC 9043 FFV1 YUVA444p + AlphaMode=1)
+/// while preserving existing MP4 output.
+#[test]
+fn a_real_encoded_video_exports_transparent_mov_and_mkv_with_real_alpha() {
+    let home = ScratchDir::new("video-alpha");
+    let size = 64usize;
+    let subject = [200, 160, 140];
+    let encoded = build_encoded_picture(size, size, |mb_x, mb_y| {
+        if (mb_x + mb_y) % 2 == 0 {
+            KEY
+        } else {
+            subject
+        }
+    });
+    let source = home.join("backdrop.mp4");
+    fs::write(&source, &encoded).unwrap();
+
+    // 1. QuickTime .mov (32-bit RGBA PNG video)
+    let mov_out = home.join("keyed.mov");
+    let mov_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": mov_out,
+            "space": "chebyshev",
+            "key_color": "00ff00",
+            "similarity": 0.2,
+            "smoothness": 0.1,
+        }),
+    );
+    assert_eq!(mov_res["format"], json!("video"));
+    assert_eq!(mov_res["container"], json!("mov"));
+    assert_eq!(mov_res["codec"], json!("png"));
+    assert_eq!(mov_res["alpha"], json!(true));
+    let mov_bytes = fs::read(&mov_out).unwrap();
+    assert_eq!(&mov_bytes[4..12], b"ftypqt  ", "expected QuickTime MOV header");
+    assert!(mov_bytes.windows(4).any(|w| w == b"png "), "MOV must carry png sample entry");
+
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&mov_out).unwrap();
+    let vtrack = tracks.iter().find(|t| t.is_video()).expect("MOV video track");
+    assert_eq!(vtrack.codec, "png ");
+    assert_eq!(vtrack.sizes.len(), 1);
+    let mut mov_file = fs::File::open(&mov_out).unwrap();
+    let png_sample = disc_library::media_pipeline::mp4::read_sample(&mut mov_file, vtrack, 0).unwrap();
+    let (mw, mh, mov_rgba) = decode_rgba_png(&png_sample);
+    assert_eq!((mw as usize, mh as usize), (size, size));
+    assert_eq!(mov_rgba[0][3], 0, "MOV backdrop macroblock (0,0) must be transparent");
+    assert_eq!(mov_rgba[16][3], 255, "MOV subject macroblock (1,0) must be opaque");
+
+    // Round-trip keyed MOV back through chroma_key.
+    let mov_again = home.join("rekeyed.mov");
+    let mov_pass2 = cli_ok(
+        &home,
+        &json!({
+            "source": mov_out,
+            "output": mov_again,
+            "enabled": false,
+        }),
+    );
+    assert_eq!(mov_pass2["alpha"], json!(true));
+
+    // 2. Matroska .mkv (RFC 9043 FFV1 v3 YUVA444p + AlphaMode=1)
+    let mkv_out = home.join("keyed.mkv");
+    let mkv_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": mkv_out,
+            "space": "chebyshev",
+            "key_color": "00ff00",
+            "similarity": 0.2,
+            "smoothness": 0.1,
+        }),
+    );
+    assert_eq!(mkv_res["format"], json!("video"));
+    assert_eq!(mkv_res["container"], json!("mkv"));
+    assert_eq!(mkv_res["codec"], json!("ffv1"));
+    assert_eq!(mkv_res["alpha"], json!(true));
+    let mkv_bytes = fs::read(&mkv_out).unwrap();
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "expected EBML MKV header");
+    assert!(mkv_bytes.windows(6).any(|w| w == b"V_FFV1"), "MKV must carry V_FFV1");
+    assert!(
+        mkv_bytes.windows(4).any(|w| w == [0x53, 0xC0, 0x81, 0x01]),
+        "MKV Video element must declare AlphaMode=1"
+    );
+
+    let demux = disc_library::media_pipeline::mkv::read_mkv_media(&mkv_out).unwrap();
+    let vtr = demux.tracks.iter().find(|t| t.track_type == 1).expect("MKV video track");
+    assert_eq!(vtr.codec_id, "V_FFV1");
+    let vblk = demux.blocks.iter().find(|b| b.track_number == vtr.track_number).expect("MKV frame");
+    let (_, _, _, alpha_plane, cfg) =
+        disc_library::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
+            &vtr.codec_private,
+            &vblk.data,
+            size,
+            size,
+        )
+        .unwrap();
+    assert!(cfg.alpha_plane, "FFV1 ConfigurationRecord must declare alpha_plane=1");
+    let alpha = alpha_plane.expect("decoded FFV1 alpha plane");
+    assert_eq!(alpha[0], 0, "MKV backdrop macroblock (0,0) must be transparent");
+    assert_eq!(alpha[16], 255, "MKV subject macroblock (1,0) must be opaque");
+
+    // Round-trip keyed MKV back through chroma_key into a transparent MOV,
+    // proving the MKV FFV1-alpha reader preserves alpha into downstream keying.
+    let mkv_to_mov = home.join("from_mkv.mov");
+    let roundtrip = cli_ok(
+        &home,
+        &json!({
+            "source": mkv_out,
+            "output": mkv_to_mov,
+            "enabled": false,
+        }),
+    );
+    assert_eq!(roundtrip["alpha"], json!(true));
+    let rt_tracks = disc_library::media_pipeline::mp4::read_tracks(&mkv_to_mov).unwrap();
+    let rt_v = rt_tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut rt_file = fs::File::open(&mkv_to_mov).unwrap();
+    let rt_png = disc_library::media_pipeline::mp4::read_sample(&mut rt_file, rt_v, 0).unwrap();
+    let (_, _, rt_rgba) = decode_rgba_png(&rt_png);
+    assert_eq!(rt_rgba[0][3], 0, "MKV->MOV round-trip preserves transparent backdrop");
+    assert_eq!(rt_rgba[16][3], 255, "MKV->MOV round-trip preserves opaque subject");
+}
+
+/// Wrong JSON types for `space`, `spill_mode`, and `preview` return scoped
+/// errors on both CLI and served MCP without disrupting later valid calls.
+#[test]
+fn malformed_enum_types_are_refused_with_scoped_errors_across_cli_and_rpc() {
+    let home = ScratchDir::new("malformed-enums");
+    let source = home.join("backdrop.ppm");
+    write_ppm(&source, &[KEY, [200, 160, 140]]);
+    let harness = ServeHarness::start(&home);
+
+    for (idx, (field, bad)) in [
+        ("space", json!(123)),
+        ("space", json!(true)),
+        ("space", json!(null)),
+        ("spill_mode", json!(42)),
+        ("spill_mode", json!(false)),
+        ("preview", json!(7)),
+        ("preview", json!(null)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cli_out = home.join(format!("cli_bad_{idx}.ppm"));
+        let mut req = json!({
+            "source": source,
+            "output": cli_out,
+            "key_color": "00ff00",
+        });
+        req[field] = bad.clone();
+        let err = cli_err(&home, &req);
+        assert!(err.contains(field), "CLI must name {field}, got: {err}");
+        assert!(!cli_out.exists());
+
+        let rpc_out = home.join(format!("rpc_bad_{idx}.ppm"));
+        req["output"] = json!(rpc_out);
+        let rpc_err = harness.call_err(req);
+        assert!(
+            rpc_err.contains(field) || rpc_err.to_ascii_lowercase().contains("string"),
+            "RPC must refuse {field}={bad}, got: {rpc_err}"
+        );
+        assert!(!rpc_out.exists());
+    }
+
+    // Scoped failure isolation: a valid request immediately afterwards succeeds.
+    let ok_out = home.join("after_errors.png");
+    let ok = harness.call_ok(json!({
+        "source": source,
+        "output": ok_out,
+        "space": "chebyshev",
+        "key_color": "00ff00",
+    }));
+    assert_eq!(ok["alpha"], json!(true));
+    assert!(ok_out.exists());
+}
+
+/// Large finite choke and feather values never panic, and worker scheduling
+/// follows the configured resource policy while keeping YOLO uncapped.
+#[test]
+fn large_finite_edge_radii_and_resource_policy_workers_work_end_to_end() {
+    let home = ScratchDir::new("radii-and-policy");
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let height = (cores * 2 + 4) as u32;
+    let width = 4u32;
+    let mut grid = vec![[200u8, 160, 140]; (width * height) as usize];
+    grid[0] = KEY;
+    let source = home.join("grid.ppm");
+    write_ppm_grid(&source, width, height, &grid);
+
+    // 1. Large finite choke & feather values do not panic.
+    let choked_out = home.join("choked.png");
+    let choked = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": choked_out,
+            "key_color": "00ff00",
+            "choke": 1.0e20,
+        }),
+    );
+    assert_eq!(choked["key"]["keyed"], json!((width * height) as usize));
+
+    let feathered_out = home.join("feathered.png");
+    let feathered = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": feathered_out,
+            "key_color": "00ff00",
+            "feather": 1.0e20,
+        }),
+    );
+    assert_eq!(feathered["key"]["pixels"], json!((width * height) as usize));
+
+    // 2. Resource policy worker sizing: Standard <= Performance < YOLO (uncapped).
+    let requested_workers = cores * 2;
+    let run_mode = |mode_flag: &str, name: &str| -> Value {
+        let out_path = home.join(format!("{name}.png"));
+        let req = json!({
+            "source": source,
+            "output": out_path,
+            "key_color": "00ff00",
+            "workers": requested_workers,
+        });
+        let out = bin_cmd(&home)
+            .args([mode_flag, "--chroma-key", &req.to_string()])
+            .output()
+            .expect("run chroma-key with resource mode");
+        assert!(
+            out.status.success(),
+            "CLI {mode_flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid JSON")
+    };
+
+    let std_res = run_mode("--memory-budget-mode=standard", "std");
+    let perf_res = run_mode("--memory-budget-mode=performance", "perf");
+    let yolo_res = run_mode("--yolo", "yolo");
+
+    let std_w = std_res["key"]["workers"].as_u64().unwrap() as usize;
+    let perf_w = perf_res["key"]["workers"].as_u64().unwrap() as usize;
+    let yolo_w = yolo_res["key"]["workers"].as_u64().unwrap() as usize;
+
+    let expected_std = if cores <= 1 { 1 } else { (cores / 2).max(2) };
+    assert_eq!(std_w, expected_std, "Standard mode follows 50% core policy");
+    assert_eq!(perf_w, cores, "Performance mode uses measured host cores");
+    assert_eq!(yolo_w, requested_workers, "YOLO mode keeps workers uncapped");
+    assert!(yolo_w > perf_w, "YOLO must exceed Performance when more workers are requested");
 }

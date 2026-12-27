@@ -456,6 +456,17 @@ fn refuse_key_destination(path: &Path) -> R<()> {
         )),
     }
 }
+/// A keyed picture as straight-alpha RGBA8 bytes, preserving transparency for
+/// alpha-capable still and video exports.
+fn keyed_rgba(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        for channel in [pixel.r, pixel.g, pixel.b, pixel.a] {
+            out.push((channel * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
 /// A keyed picture as the alpha-less surfaces this crate writes can hold: the
 /// matte laid over black for a keyed picture, or the matte itself.
 fn keyed_rgb(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
@@ -467,6 +478,197 @@ fn keyed_rgb(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
         }
     }
     out
+}
+fn is_still_source(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ext) => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ppm" | "png" | "bmp" | "jpg" | "jpeg"
+        ),
+    }
+}
+fn read_still_pixels(path: &Path) -> R<(u32, u32, Vec<crate::chroma_key::Pixel>)> {
+    if path
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"))
+    {
+        let (w, h, rgb) = read_ppm(path)?;
+        let pixels = rgb
+            .chunks_exact(3)
+            .map(|p| {
+                crate::chroma_key::Pixel::opaque(
+                    f64::from(p[0]) / 255.0,
+                    f64::from(p[1]) / 255.0,
+                    f64::from(p[2]) / 255.0,
+                )
+            })
+            .collect();
+        return Ok((w, h, pixels));
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let (frame, _) = crate::color_scopes::decode_still_picture(path, &bytes, true)?;
+    let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+    let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
+    let count = frame.width * frame.height;
+    let mut pixels = Vec::with_capacity(count);
+    for i in 0..count {
+        pixels.push(crate::chroma_key::Pixel {
+            r: f64::from(frame.red[i]) / 65535.0,
+            g: f64::from(frame.green[i]) / 65535.0,
+            b: f64::from(frame.blue[i]) / 65535.0,
+            a: frame
+                .alpha
+                .as_ref()
+                .map_or(1.0, |plane| f64::from(plane[i]) / 65535.0),
+        });
+    }
+    Ok((w, h, pixels))
+}
+fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let settings = key_settings(x)?;
+    refuse_key_destination(output)?;
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if is_still_source(source) {
+        let format = match out_ext.as_deref() {
+            Some("png") => "png",
+            Some("ppm") => "ppm",
+            _ => return Err("Chroma key picture output must be a PNG or PPM file".into()),
+        };
+        let (w, h, mut pixels) = read_still_pixels(source)?;
+        let report = crate::chroma_key::key(&mut pixels, w as usize, h as usize, &settings);
+        if format == "png" {
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &keyed_rgba(&pixels))?;
+            write_new(output, &png_bytes)?;
+            return Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": "png",
+                "frames": 1,
+                "alpha": true,
+                "key": report.to_json(),
+            }));
+        }
+        write_ppm(output, w, h, &keyed_rgb(&pixels))?;
+        let mut result = ppm_result(output, w, h);
+        result["alpha"] = json!(false);
+        result["key"] = report.to_json();
+        return Ok(result);
+    }
+
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Chroma key video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let mut key_report: Option<crate::chroma_key::KeyReport> = None;
+    for rgba_frame in &mut rgba_clip.frames {
+        let mut image = crate::video_filters::Frame16::from_rgba8(width, height, rgba_frame)?;
+        let measured = image.key_with(&settings);
+        key_report = Some(match key_report {
+            Some(mut into) => {
+                crate::chroma_key::merge_reports(&mut into, &measured);
+                into
+            }
+            None => measured,
+        });
+        *rgba_frame = image.to_rgba8();
+    }
+
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let bitrate_kbps = integer(x, "bitrate_kbps", 8000)?;
+    let (codec, alpha) = match container {
+        "mov" => {
+            crate::footage::write_rgba_mov_with_audio(
+                output,
+                &rgba_clip,
+                bitrate_kbps,
+                &crate::media_pipeline::types::MediaTags::default(),
+                compressed_audio.as_deref(),
+            )?;
+            ("png", true)
+        }
+        "mkv" => {
+            crate::footage::write_rgba_mkv_with_audio(
+                output,
+                &rgba_clip,
+                bitrate_kbps,
+                compressed_audio.as_deref(),
+            )?;
+            ("ffv1", true)
+        }
+        _ => {
+            let rgb_frames: Vec<Vec<u8>> = rgba_clip
+                .frames
+                .iter()
+                .map(|rgba| {
+                    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+                    for q in rgba.chunks_exact(4) {
+                        let level = f64::from(q[3]) / 255.0;
+                        for source_ch in [q[0], q[1], q[2]] {
+                            rgb.push(
+                                (f64::from(source_ch) * level).round().clamp(0.0, 255.0) as u8,
+                            );
+                        }
+                    }
+                    rgb
+                })
+                .collect();
+            let clip = crate::footage::Clip {
+                width: rgba_clip.width,
+                height: rgba_clip.height,
+                fps: rgba_clip.fps,
+                frames: rgb_frames,
+                audio: rgba_clip.audio,
+            };
+            crate::footage::write_with_audio(
+                output,
+                &clip,
+                bitrate_kbps,
+                &crate::media_pipeline::types::MediaTags::default(),
+                compressed_audio.as_deref(),
+            )?;
+            ("h264", false)
+        }
+    };
+    let mut result = json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+    });
+    if let Some(report) = &key_report {
+        result["key"] = report.to_json();
+    }
+    Ok(result)
 }
 fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::Rgb16> {
     let value = x
@@ -640,6 +842,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     if name == "interchange_atoms" && output.extension().is_none_or(|e| e != "mp4") {
         return Err("Interchange output must be an MP4 file".into());
     }
+    if name == "chroma_key" {
+        return chroma_key_operation(source, output, x);
+    }
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
     if name != "interchange_atoms" && !source_is_ppm {
         return video_operation(name, source, output, x);
@@ -648,26 +853,6 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
         return Err("Picture output must be a PPM file".into());
     }
     match name {
-        "chroma_key" => {
-            let (w, h, rgb) = read_ppm(source)?;
-            let settings = key_settings(x)?;
-            refuse_key_destination(output)?;
-            let mut pixels: Vec<crate::chroma_key::Pixel> = rgb
-                .chunks_exact(3)
-                .map(|p| {
-                    crate::chroma_key::Pixel::opaque(
-                        f64::from(p[0]) / 255.0,
-                        f64::from(p[1]) / 255.0,
-                        f64::from(p[2]) / 255.0,
-                    )
-                })
-                .collect();
-            let report = crate::chroma_key::key(&mut pixels, w as usize, h as usize, &settings);
-            write_ppm(output, w, h, &keyed_rgb(&pixels))?;
-            let mut result = ppm_result(output, w, h);
-            result["key"] = report.to_json();
-            Ok(result)
-        }
         "video_filters" => {
             let (w, h, rgb) = read_ppm(source)?;
             let mut f = crate::video_filters::Frame16::from_rgba8(w, h, &rgb_to_rgba(&rgb))?;
@@ -779,34 +964,7 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     let mut height =
         u32::try_from(clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = clip.frames.len();
-    let mut key_report: Option<crate::chroma_key::KeyReport> = None;
     match name {
-        "chroma_key" => {
-            let settings = key_settings(x)?;
-            refuse_key_destination(output)?;
-            for frame in &mut clip.frames {
-                let mut image = crate::video_filters::Frame16::from_rgba8(
-                    width,
-                    height,
-                    &rgb_to_rgba(frame),
-                )?;
-                let measured = image.key_with(&settings);
-                key_report = Some(match key_report {
-                    Some(mut into) => {
-                        crate::chroma_key::merge_reports(&mut into, &measured);
-                        into
-                    }
-                    None => measured,
-                });
-                let rgba = image.to_rgba8();
-                for (p, q) in frame.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
-                    let level = f64::from(q[3]) / 255.0;
-                    for (channel, source) in p.iter_mut().zip([q[0], q[1], q[2]]) {
-                        *channel = (f64::from(source) * level).round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
         "video_filters" => {
             let chain = filter_chain(x)?;
             let source_width = width;
@@ -1024,11 +1182,7 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     }
     crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
         &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref())?;
-    let mut result = json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()});
-    if let Some(report) = &key_report {
-        result["key"] = report.to_json();
-    }
-    Ok(result)
+    Ok(json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}))
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let original = crate::media_pipeline::mp4::read_tracks(source)?;

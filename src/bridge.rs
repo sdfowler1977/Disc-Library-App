@@ -6543,11 +6543,7 @@ impl Desktop {
                     "preview".into(),
                     json!({"type": "string", "enum": crate::chroma_key::MATTE_PREVIEWS}),
                 );
-                let mut workers = json!({"type": "integer", "minimum": 0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::chroma_key::MAX_WORKERS);
-                }
-                props.insert("workers".into(), workers);
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

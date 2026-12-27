@@ -1038,9 +1038,12 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        // Intra-frame 4:2:2 samples carry their own frame headers, with no
-        // decoder configuration atom in the visual sample entry.
-        let cfg_box = if matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco") {
+        // Intra-frame 4:2:2 samples and QuickTime PNG frames carry their own
+        // frame headers, with no decoder configuration atom in the visual
+        // sample entry.
+        let cfg_box = if matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco")
+            || (self.video_fourcc == *b"png " && self.avcc_record.is_empty())
+        {
             Vec::new()
         } else {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -1056,7 +1059,12 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0u32.to_be_bytes());
         vis_body.extend_from_slice(&1u16.to_be_bytes());
         vis_body.extend_from_slice(&[0u8; 32]);
-        vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        let depth: u16 = if self.video_fourcc == *b"png " {
+            0x0020
+        } else {
+            0x0018
+        };
+        vis_body.extend_from_slice(&depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {

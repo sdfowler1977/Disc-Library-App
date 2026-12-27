@@ -24,8 +24,55 @@ pub const SPILL_MODES: [&str; 4] = ["none", "auto", "green", "blue"];
 /// Every matte preview name the operation surface accepts.
 pub const MATTE_PREVIEWS: [&str; 2] = ["keyed", "matte"];
 
-/// The highest worker count a request may ask for outside an uncapped run.
-pub const MAX_WORKERS: usize = 1024;
+/// The worker bound derived from a resource policy when the caller asks for
+/// parallel keying:
+/// - Standard: half of the host's measured logical CPU cores (at least 2 when
+///   the host exposes more than one usable core, keeping the default multicore
+///   and protecting against oversubscription).
+/// - Performance: all measured logical CPU cores.
+/// - YOLO: `None` (uncapped; lifts all software thread caps).
+pub fn policy_worker_limit(policy: &crate::memory_budget::BudgetPolicy) -> Option<usize> {
+    let cores = policy.runtime_limits().cpu_cores.max(1);
+    match policy.mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            Some(if cores <= 1 { 1 } else { (cores / 2).max(2) })
+        }
+        crate::memory_budget::ResourceMode::Performance => Some(cores),
+        crate::memory_budget::ResourceMode::Yolo => None,
+    }
+}
+
+/// The active process resource policy's worker bound (`None` in YOLO mode).
+pub fn active_worker_limit() -> Option<usize> {
+    let policy = crate::memory_budget::shared_system_policy();
+    policy_worker_limit(&policy)
+}
+
+/// How many bands a picture of `height` rows is keyed in under `policy`.
+///
+/// Zero lets the active resource policy choose; an explicit worker count is
+/// bounded by the active Standard/Performance policy and left uncapped in YOLO
+/// mode (up to the picture's row count, since a band holds at least one row).
+pub fn effective_workers(
+    height: usize,
+    requested: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> usize {
+    let max_bands = height.max(1);
+    let cores = policy.runtime_limits().cpu_cores.max(1);
+    if requested == 0 {
+        let automatic = match policy_worker_limit(policy) {
+            Some(limit) => limit.min(cores),
+            None => cores,
+        };
+        automatic.clamp(1, max_bands)
+    } else {
+        match policy_worker_limit(policy) {
+            Some(limit) => requested.clamp(1, limit.min(max_bands)),
+            None => requested.clamp(1, max_bands),
+        }
+    }
+}
 
 /// Every field one request may carry, the two paths the picture operation
 /// reads and writes among them. The request surface is closed: a field
@@ -319,14 +366,20 @@ impl Settings {
     /// Read the whole control set from one operation request. A field the
     /// request omits keeps the product default for it.
     pub fn from_json(request: &Value) -> R<Self> {
+        if !request.is_object() {
+            return Err("The chroma key request must be a JSON object".into());
+        }
         let mut settings = Settings::default();
         if let Some(value) = request.get("enabled") {
             settings.enabled = value
                 .as_bool()
                 .ok_or("The keying engine switch must be a switch")?;
         }
-        if let Some(value) = request.get("space").and_then(Value::as_str) {
-            settings.space = KeySpace::parse(value)?;
+        if let Some(value) = request.get("space") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("space must be text, got {value}"))?;
+            settings.space = KeySpace::parse(text)?;
         }
         if let Some(value) = request.get("key_color").filter(|v| !v.is_null()) {
             let text = value.as_str().ok_or("The key colour must be text")?;
@@ -351,8 +404,11 @@ impl Settings {
         settings.highlight = share(request, "highlight", settings.highlight)?;
         settings.spill.strength = share(request, "spill", settings.spill.strength)?;
         settings.spill.strength = share(request, "spill_strength", settings.spill.strength)?;
-        if let Some(value) = request.get("spill_mode").and_then(Value::as_str) {
-            settings.spill.mode = SpillMode::parse(value)?;
+        if let Some(value) = request.get("spill_mode") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("spill_mode must be text, got {value}"))?;
+            settings.spill.mode = SpillMode::parse(text)?;
         }
         if let Some(value) = request.get("invert") {
             settings.invert = value
@@ -361,8 +417,11 @@ impl Settings {
         }
         settings.choke = pixels(request, "choke", settings.choke)?;
         settings.feather = pixels(request, "feather", settings.feather)?;
-        if let Some(value) = request.get("preview").and_then(Value::as_str) {
-            settings.preview = MattePreview::parse(value)?;
+        if let Some(value) = request.get("preview") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("preview must be text, got {value}"))?;
+            settings.preview = MattePreview::parse(text)?;
         }
         if let Some(value) = request.get("workers") {
             settings.workers = usize::try_from(
@@ -435,12 +494,6 @@ impl Settings {
                     "{name} carries {value}, which is not a pixel count of zero or more"
                 ));
             }
-        }
-        if self.workers > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
-            return Err(format!(
-                "workers carries {}, which exceeds the maximum of {MAX_WORKERS} workers",
-                self.workers
-            ));
         }
         Ok(())
     }
@@ -701,7 +754,7 @@ fn forward_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
             window.pop();
         }
         window.push(index);
-        while window[head] + radius < index {
+        while window[head].saturating_add(radius) < index {
             head += 1;
         }
         out[index] = values[window[head]];
@@ -713,10 +766,14 @@ fn forward_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
 /// values centred on an index, clamping at the ends of the run.
 fn centred_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
     let count = values.len();
-    let forward = forward_extremes(values, radius, minimum);
+    if count == 0 {
+        return Vec::new();
+    }
+    let effective = radius.min(count.saturating_sub(1));
+    let forward = forward_extremes(values, effective, minimum);
     let mut reversed: Vec<f64> = values.to_vec();
     reversed.reverse();
-    let backward = forward_extremes(&reversed, radius, minimum);
+    let backward = forward_extremes(&reversed, effective, minimum);
     let mut out = vec![0.0; count];
     for index in 0..count {
         let left = forward[index];
@@ -734,17 +791,40 @@ fn centred_extremes(values: &[f64], radius: usize, minimum: bool) -> Vec<f64> {
 /// clamping at the ends of the run.
 fn centred_average(values: &[f64], radius: usize) -> Vec<f64> {
     let count = values.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let effective = radius.min(count.saturating_sub(1));
     let mut prefix = vec![0.0; count + 1];
     for index in 0..count {
         prefix[index + 1] = prefix[index] + values[index];
     }
     let mut out = vec![0.0; count];
     for index in 0..count {
-        let low = index.saturating_sub(radius);
-        let high = (index + radius).min(count - 1) + 1;
+        let low = index.saturating_sub(effective);
+        let high = index.saturating_add(effective).min(count - 1) + 1;
         out[index] = (prefix[high] - prefix[low]) / (high - low) as f64;
     }
     out
+}
+
+/// Bound a requested non-negative pixel radius to the picture's largest
+/// dimension without capping the setting itself. Once a radius reaches
+/// `max_extent - 1`, every window already spans the full row and column, so
+/// larger radii are mathematically identical and need no fractional blend.
+fn effective_radius(pixels: f32, max_extent: usize) -> (usize, f64) {
+    let max_radius = max_extent.saturating_sub(1);
+    let value = f64::from(pixels);
+    if !value.is_finite() || value <= 0.0 || max_radius == 0 {
+        return (0, 0.0);
+    }
+    if value >= max_radius as f64 {
+        return (max_radius, 0.0);
+    }
+    let floored = value.floor();
+    let radius = (floored as usize).min(max_radius);
+    let share = (value - floored).clamp(0.0, 1.0);
+    (radius, share)
 }
 
 /// Run one window over every row of a matte and then over every column.
@@ -790,7 +870,6 @@ fn blend(first: &[f64], second: &[f64], share: f64) -> Vec<f64> {
 
 /// The partial measurement one band returns, summed by the caller so the
 /// result does not depend on how the bands were scheduled.
-#[derive(Default)]
 struct Measurement {
     keyed: usize,
     kept: usize,
@@ -799,6 +878,20 @@ struct Measurement {
     total: f64,
     lowest: f64,
     highest: f64,
+}
+
+impl Default for Measurement {
+    fn default() -> Self {
+        Self {
+            keyed: 0,
+            kept: 0,
+            partial: 0,
+            spill: 0,
+            total: 0.0,
+            lowest: f64::INFINITY,
+            highest: f64::NEG_INFINITY,
+        }
+    }
 }
 
 impl Measurement {
@@ -827,53 +920,91 @@ fn measure(measurement: &mut Measurement, level: f64) {
     }
 }
 
-/// How many bands a picture of `height` rows is keyed in.
+/// How many bands a picture of `height` rows is keyed in under the active
+/// process resource policy.
 fn bands_of(height: usize, requested: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1);
-    let automatic = cores.min(height.max(1));
-    if requested == 0 {
-        automatic
-    } else {
-        requested.clamp(1, height.max(1))
+    let policy = crate::memory_budget::shared_system_policy();
+    effective_workers(height, requested, &policy)
+}
+
+/// Measure one disjoint band of pixels against the keys.
+fn key_slice(
+    pixel_band: &[Pixel],
+    matte_band: &mut [f64],
+    nearest_band: &mut [u16],
+    keys: &[KeyColor],
+    space: KeySpace,
+    similarity: f64,
+    smoothness: f64,
+    invert: bool,
+    clip_black: f64,
+    clip_white: f64,
+    shadow: f64,
+    highlight: f64,
+) {
+    for ((pixel, matte_out), nearest_out) in pixel_band
+        .iter()
+        .zip(matte_band.iter_mut())
+        .zip(nearest_band.iter_mut())
+    {
+        let luma = pixel.luma();
+        let mut best = 0usize;
+        let mut best_distance = f64::MAX;
+        for (position, key) in keys.iter().enumerate() {
+            let value = distance(space, pixel, key);
+            if value < best_distance {
+                best_distance = value;
+                best = position;
+            }
+        }
+        let mut level = ramp(best_distance, similarity, smoothness, invert);
+        level = clip(level, clip_black, clip_white);
+        level = shade(level, luma, shadow, highlight);
+        *matte_out = level;
+        *nearest_out = best as u16;
     }
 }
 
-/// The band boundaries of a picture of `height` rows split into `bands`.
-fn band_rows(height: usize, bands: usize) -> Vec<(usize, usize)> {
-    let rows = height.div_ceil(bands.max(1));
-    let mut spans = Vec::with_capacity(bands);
-    let mut start = 0usize;
-    while start < height {
-        let end = (start + rows).min(height);
-        spans.push((start, end));
-        start = end;
+/// Partition an immutable slice of `height` rows (each `width` items) into
+/// `bands` balanced, non-empty disjoint bands.
+fn split_bands<T>(mut slice: &[T], width: usize, height: usize, bands: usize) -> Vec<&[T]> {
+    let bands = bands.clamp(1, height.max(1));
+    let base = height / bands;
+    let extra = height % bands;
+    let mut out = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let rows = base + usize::from(i < extra);
+        let (head, tail) = slice.split_at(rows * width);
+        out.push(head);
+        slice = tail;
     }
-    spans
+    out
 }
 
-/// A mutable slice that worker threads may share while each of them writes a
-/// disjoint region of it.
-#[derive(Clone, Copy)]
-struct Shared<T>(*mut T);
-unsafe impl<T> Send for Shared<T> {}
-unsafe impl<T> Sync for Shared<T> {}
-
-impl<T> Shared<T> {
-    /// The whole slice the pointer stands at the head of.
-    ///
-    /// # Safety
-    /// The caller keeps the length it names alive for as long as the shared
-    /// pointer is read through.
-    unsafe fn whole(&self, length: usize) -> &'static mut [T] {
-        unsafe { std::slice::from_raw_parts_mut(self.0, length) }
+/// Partition a mutable slice of `height` rows (each `width` items) into
+/// `bands` balanced, non-empty disjoint mutable bands.
+fn split_bands_mut<T>(
+    mut slice: &mut [T],
+    width: usize,
+    height: usize,
+    bands: usize,
+) -> Vec<&mut [T]> {
+    let bands = bands.clamp(1, height.max(1));
+    let base = height / bands;
+    let extra = height % bands;
+    let mut out = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let rows = base + usize::from(i < extra);
+        let (head, tail) = slice.split_at_mut(rows * width);
+        out.push(head);
+        slice = tail;
     }
+    out
 }
 
 /// Measure every pixel against the keys, write the matte, and record which
-/// key each pixel was nearest to.
+/// key each pixel was nearest to, partitioning the output buffers into safe
+/// disjoint slices across parallel workers.
 fn key_bands(
     pixels: &[Pixel],
     matte: &mut [f64],
@@ -883,8 +1014,6 @@ fn key_bands(
     bands: usize,
     settings: &Settings,
 ) {
-    let matte_len = matte.len();
-    let nearest_len = nearest.len();
     let keys: &[KeyColor] = &settings.keys;
     let space = settings.space;
     let similarity = f64::from(settings.similarity);
@@ -894,48 +1023,105 @@ fn key_bands(
     let clip_white = f64::from(settings.clip_white);
     let shadow = f64::from(settings.shadow);
     let highlight = f64::from(settings.highlight);
-    let matte = Shared(matte.as_mut_ptr());
-    let matte_count = matte_len;
-    let nearest = Shared(nearest.as_mut_ptr());
-    let nearest_count = nearest_len;
+    let bands = bands.clamp(1, height.max(1));
+    if bands == 1 {
+        key_slice(
+            pixels,
+            matte,
+            nearest,
+            keys,
+            space,
+            similarity,
+            smoothness,
+            invert,
+            clip_black,
+            clip_white,
+            shadow,
+            highlight,
+        );
+        return;
+    }
+    let pixel_bands = split_bands(pixels, width, height, bands);
+    let matte_bands = split_bands_mut(matte, width, height, bands);
+    let nearest_bands = split_bands_mut(nearest, width, height, bands);
     std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (start, end) in band_rows(height, bands) {
+        let mut handles = Vec::with_capacity(bands);
+        for ((pixel_band, matte_band), nearest_band) in pixel_bands
+            .into_iter()
+            .zip(matte_bands)
+            .zip(nearest_bands)
+        {
             handles.push(scope.spawn(move || {
-                let mut measurement = Measurement::default();
-                let matte = unsafe { matte.whole(matte_count) };
-                let nearest = unsafe { nearest.whole(nearest_count) };
-                for index in start * width..end * width {
-                    let pixel = pixels[index];
-                    let luma = pixel.luma();
-                    let mut best = 0usize;
-                    let mut best_distance = f64::MAX;
-                    for (position, key) in keys.iter().enumerate() {
-                        let value = distance(space, &pixel, key);
-                        if value < best_distance {
-                            best_distance = value;
-                            best = position;
-                        }
-                    }
-                    let mut level = ramp(best_distance, similarity, smoothness, invert);
-                    level = clip(level, clip_black, clip_white);
-                    level = shade(level, luma, shadow, highlight);
-                    matte[index] = level;
-                    nearest[index] = best as u16;
-                    measure(&mut measurement, level);
-                }
-                measurement
+                key_slice(
+                    pixel_band,
+                    matte_band,
+                    nearest_band,
+                    keys,
+                    space,
+                    similarity,
+                    smoothness,
+                    invert,
+                    clip_black,
+                    clip_white,
+                    shadow,
+                    highlight,
+                );
             }));
         }
         for handle in handles {
-            let _: Measurement = handle.join().unwrap_or_else(|_| {
+            handle.join().unwrap_or_else(|_| {
                 panic!("a keying worker died on a {height} row picture")
             });
         }
     });
 }
 
-/// Write the matte into the alpha channel, take the spill, and measure.
+/// Write the matte into the alpha channel, take the spill, and measure one
+/// disjoint band of pixels.
+fn apply_slice(
+    pixel_band: &mut [Pixel],
+    matte_band: &[f64],
+    nearest_band: &[u16],
+    keys: &[KeyColor],
+    spill_mode: SpillMode,
+    spill_strength: f64,
+    preview: MattePreview,
+) -> Measurement {
+    let mut measurement = Measurement::default();
+    for ((pixel, &level), &nearest_key) in pixel_band
+        .iter_mut()
+        .zip(matte_band.iter())
+        .zip(nearest_band.iter())
+    {
+        let mut corrected = false;
+        if spill_strength > 0.0 && spill_mode != SpillMode::None {
+            let channel = match spill_mode {
+                SpillMode::Auto => keys[nearest_key as usize].dominant(),
+                SpillMode::Green => 1,
+                SpillMode::Blue => 2,
+                SpillMode::None => 0,
+            };
+            corrected = suppress_spill(pixel, channel, spill_strength, 1.0 - level);
+        }
+        pixel.a = match preview {
+            MattePreview::Keyed => pixel.a * level,
+            MattePreview::Matte => 1.0,
+        };
+        if preview == MattePreview::Matte {
+            pixel.r = level;
+            pixel.g = level;
+            pixel.b = level;
+        }
+        if corrected {
+            measurement.spill += 1;
+        }
+        measure(&mut measurement, level);
+    }
+    measurement
+}
+
+/// Write the matte into the alpha channel, take the spill, and measure across
+/// safe disjoint slices in parallel.
 fn apply_bands(
     pixels: &mut [Pixel],
     matte: &[f64],
@@ -945,50 +1131,43 @@ fn apply_bands(
     bands: usize,
     settings: &Settings,
 ) -> Measurement {
-    let pixels_len = pixels.len();
     let keys: &[KeyColor] = &settings.keys;
     let spill_mode = settings.spill.mode;
     let spill_strength = f64::from(settings.spill.strength);
     let preview = settings.preview;
-    let pixels = Shared(pixels.as_mut_ptr());
-    let pixel_count = pixels_len;
-    let mut parts = Vec::new();
+    let bands = bands.clamp(1, height.max(1));
+    if bands == 1 {
+        return apply_slice(
+            pixels,
+            matte,
+            nearest,
+            keys,
+            spill_mode,
+            spill_strength,
+            preview,
+        );
+    }
+    let pixel_bands = split_bands_mut(pixels, width, height, bands);
+    let matte_bands = split_bands(matte, width, height, bands);
+    let nearest_bands = split_bands(nearest, width, height, bands);
+    let mut parts = Vec::with_capacity(bands);
     std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (start, end) in band_rows(height, bands) {
+        let mut handles = Vec::with_capacity(bands);
+        for ((pixel_band, matte_band), nearest_band) in pixel_bands
+            .into_iter()
+            .zip(matte_bands)
+            .zip(nearest_bands)
+        {
             handles.push(scope.spawn(move || {
-                let mut measurement = Measurement::default();
-                let pixels = unsafe { pixels.whole(pixel_count) };
-                for index in start * width..end * width {
-                    let level = matte[index];
-                    let mut pixel = pixels[index];
-                    let mut corrected = false;
-                    if spill_strength > 0.0 && spill_mode != SpillMode::None {
-                        let channel = match spill_mode {
-                            SpillMode::Auto => keys[nearest[index] as usize].dominant(),
-                            SpillMode::Green => 1,
-                            SpillMode::Blue => 2,
-                            SpillMode::None => 0,
-                        };
-                        corrected =
-                            suppress_spill(&mut pixel, channel, spill_strength, 1.0 - level);
-                    }
-                    pixel.a = match preview {
-                        MattePreview::Keyed => pixel.a * level,
-                        MattePreview::Matte => 1.0,
-                    };
-                    if preview == MattePreview::Matte {
-                        pixel.r = level;
-                        pixel.g = level;
-                        pixel.b = level;
-                    }
-                    pixels[index] = pixel;
-                    if corrected {
-                        measurement.spill += 1;
-                    }
-                    measure(&mut measurement, level);
-                }
-                measurement
+                apply_slice(
+                    pixel_band,
+                    matte_band,
+                    nearest_band,
+                    keys,
+                    spill_mode,
+                    spill_strength,
+                    preview,
+                )
             }));
         }
         for handle in handles {
@@ -1053,10 +1232,10 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
     );
 
     if settings.choke > 0.0 || settings.feather > 0.0 {
+        let max_extent = width.max(height);
         let mut edge = matte.clone();
         if settings.choke > 0.0 {
-            let radius = settings.choke.floor() as usize;
-            let share = (settings.choke - radius as f32) as f64;
+            let (radius, share) = effective_radius(settings.choke, max_extent);
             let eroded = separable(
                 &edge,
                 width,
@@ -1072,7 +1251,7 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
                         width,
                         height,
                         |values, radius| centred_extremes(values, radius, true),
-                        radius + 1,
+                        radius.saturating_add(1),
                     ),
                     share,
                 )
@@ -1081,8 +1260,7 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
             };
         }
         if settings.feather > 0.0 {
-            let radius = settings.feather.floor() as usize;
-            let share = (settings.feather - radius as f32) as f64;
+            let (radius, share) = effective_radius(settings.feather, max_extent);
             let blurred = separable(
                 &edge,
                 width,
@@ -1098,7 +1276,7 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
                         width,
                         height,
                         |values, radius| centred_average(values, radius),
-                        radius + 1,
+                        radius.saturating_add(1),
                     ),
                     share,
                 )
@@ -1124,8 +1302,16 @@ pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Setting
     report.partial = measurement.partial;
     report.spill_corrected = measurement.spill;
     report.matte_mean = measurement.total / count as f64;
-    report.matte_minimum = measurement.lowest;
-    report.matte_maximum = measurement.highest;
+    report.matte_minimum = if measurement.lowest.is_finite() {
+        measurement.lowest
+    } else {
+        0.0
+    };
+    report.matte_maximum = if measurement.highest.is_finite() {
+        measurement.highest
+    } else {
+        0.0
+    };
     report.elapsed_ms = started.elapsed().as_millis();
     report
 }
@@ -1432,5 +1618,134 @@ mod tests {
         assert!((blurred[1] - (0.9 + 0.1 + 0.8) / 3.0).abs() < 1e-12);
         assert!((blurred[2] - (0.1 + 0.8 + 0.7) / 3.0).abs() < 1e-12);
         assert!((blurred[3] - 0.75).abs() < 1e-12, "{blurred:?}");
+    }
+
+    #[test]
+    fn malformed_enum_types_return_scoped_errors() {
+        for (field, bad) in [
+            ("space", json!(123)),
+            ("space", json!(true)),
+            ("space", json!(null)),
+            ("space", json!([])),
+            ("spill_mode", json!(42)),
+            ("spill_mode", json!(false)),
+            ("spill_mode", json!(null)),
+            ("preview", json!(7)),
+            ("preview", json!(true)),
+            ("preview", json!({})),
+        ] {
+            let mut map = serde_json::Map::new();
+            map.insert(field.into(), bad.clone());
+            let err = Settings::from_json(&Value::Object(map))
+                .expect_err(&format!("{field}={bad} must be refused"));
+            assert!(
+                err.contains(field),
+                "scoped error must name {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_finite_choke_and_feather_never_panic() {
+        let width = 5usize;
+        let height = 3usize;
+        let mut base = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                if x == 0 && y == 0 {
+                    base.push(pixel(0, 255, 0));
+                } else {
+                    base.push(pixel(200, 160, 140));
+                }
+            }
+        }
+        for value in [1.0e20_f32, f32::MAX] {
+            let choke_settings = Settings {
+                choke: value,
+                ..Settings::default()
+            };
+            choke_settings.validate().expect("finite choke is valid");
+            let mut choked = base.clone();
+            let report = key(&mut choked, width, height, &choke_settings);
+            assert_eq!(report.keyed, width * height);
+            assert!(choked.iter().all(|p| p.a == 0.0));
+
+            let feather_settings = Settings {
+                feather: value,
+                ..Settings::default()
+            };
+            feather_settings.validate().expect("finite feather is valid");
+            let mut feathered = base.clone();
+            let report = key(&mut feathered, width, height, &feather_settings);
+            assert_eq!(report.pixels, width * height);
+            assert!(feathered.iter().all(|p| p.a.is_finite() && p.a > 0.0 && p.a < 1.0));
+        }
+    }
+
+    #[test]
+    fn parallel_disjoint_keying_matches_single_band_exactly() {
+        let width = 16usize;
+        let height = 17usize;
+        let mut source = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                source.push(pixel(
+                    ((x * 19 + y * 7) % 256) as u8,
+                    ((y * 23 + 120) % 256) as u8,
+                    ((x * 11 + y * 5) % 256) as u8,
+                ));
+            }
+        }
+        let single_settings = Settings {
+            space: KeySpace::Ycbcr,
+            similarity: 0.25,
+            smoothness: 0.15,
+            spill: Spill {
+                mode: SpillMode::Auto,
+                strength: 0.6,
+            },
+            workers: 1,
+            ..Settings::default()
+        };
+        let multi_settings = Settings {
+            workers: 8,
+            ..single_settings.clone()
+        };
+        let mut single = source.clone();
+        let mut multi = source;
+        let r1 = key(&mut single, width, height, &single_settings);
+        let r2 = key(&mut multi, width, height, &multi_settings);
+        assert_eq!(single, multi);
+        assert_eq!(r1.keyed, r2.keyed);
+        assert_eq!(r1.kept, r2.kept);
+        assert_eq!(r1.partial, r2.partial);
+        assert_eq!(r1.spill_corrected, r2.spill_corrected);
+        assert!((r1.matte_mean - r2.matte_mean).abs() < 1.0e-12);
+        assert!((r1.matte_minimum - r2.matte_minimum).abs() < 1.0e-12);
+        assert!((r1.matte_maximum - r2.matte_maximum).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn worker_policy_follows_resource_mode_and_keeps_yolo_uncapped() {
+        use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+        let cap = MemoryCapacity::unmeasured();
+        let standard = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let performance = BudgetPolicy::new(ResourceMode::Performance, cap);
+        let yolo = BudgetPolicy::new(ResourceMode::Yolo, cap);
+
+        let std_limit = policy_worker_limit(&standard).expect("Standard has policy limit");
+        let perf_limit = policy_worker_limit(&performance).expect("Performance has policy limit");
+        assert!(policy_worker_limit(&yolo).is_none(), "YOLO is uncapped");
+        assert!(std_limit <= perf_limit);
+        assert_eq!(effective_workers(4096, 2048, &standard), std_limit);
+        assert_eq!(effective_workers(4096, 2048, &performance), perf_limit);
+        assert_eq!(effective_workers(4096, 2048, &yolo), 2048);
+
+        // No fixed 1024 validation cap exists on Settings.
+        let high = Settings {
+            workers: 2048,
+            ..Settings::default()
+        };
+        assert!(high.validate().is_ok());
     }
 }

@@ -249,6 +249,16 @@ impl MkvWriter {
                     let mut vbody = Vec::new();
                     vbody.extend_from_slice(&elem_uint(0xB0, u64::from(*width)));
                     vbody.extend_from_slice(&elem_uint(0xBA, u64::from(*height)));
+                    if tr.codec_id == "V_FFV1"
+                        && super::ffv1::Ffv1Config::parse_configuration_record(
+                            &tr.codec_private,
+                            *width as usize,
+                            *height as usize,
+                        )
+                        .is_ok_and(|cfg| cfg.alpha_plane)
+                    {
+                        vbody.extend_from_slice(&elem_uint(0x53C0, 1)); // AlphaMode = 1
+                    }
                     let mut cbody = Vec::new();
                     if let Some(m) = colour_matrix_code(colour.space.as_deref()) {
                         cbody.extend_from_slice(&elem_uint(0x55B1, m));
