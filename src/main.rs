@@ -123,7 +123,7 @@ mod studio_viewport;
 mod queue;
 mod queue_device;
 mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, cd_rip, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest};
