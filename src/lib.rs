@@ -21,6 +21,7 @@ pub mod studio_mixer_widgets;
 pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;

@@ -745,6 +745,11 @@ pub struct Clip {
     pub source_out: Rational,
     /// The time the clip starts at on the timeline.
     pub timeline_in: Rational,
+    /// The sequence the clip holds, when the clip stands for another
+    /// sequence rather than for a piece of a reel of media.
+    pub sequence: Option<String>,
+    /// The transition the clip opens with.
+    pub transition: String,
 }
 
 impl Clip {
@@ -762,7 +767,43 @@ impl Clip {
             source_in,
             source_out,
             timeline_in,
+            sequence: None,
+            transition: "C".to_owned(),
         }
+    }
+
+    /// A clip that holds another sequence rather than a piece of a reel.
+    ///
+    /// The window the clip carries is measured on the sequence it holds: the
+    /// part of that sequence the clip shows runs from `source_in` to
+    /// `source_out`, and the clip itself starts at `timeline_in`.
+    pub fn nested(
+        name: &str,
+        sequence: &str,
+        source_in: Rational,
+        source_out: Rational,
+        timeline_in: Rational,
+    ) -> Clip {
+        Clip {
+            name: plain_label(name),
+            reel: String::new(),
+            source_in,
+            source_out,
+            timeline_in,
+            sequence: Some(plain_label(sequence)),
+            transition: "C".to_owned(),
+        }
+    }
+
+    /// Whether the clip holds another sequence.
+    pub fn is_nested(&self) -> bool {
+        self.sequence.is_some()
+    }
+
+    /// The clip with the given transition.
+    pub fn with_transition(mut self, transition: &str) -> Clip {
+        self.transition = transition.to_owned();
+        self
     }
 
     /// The length of the clip.
@@ -1104,6 +1145,34 @@ impl Timeline {
     /// The clock the timeline is measured on.
     pub fn timebase(&self) -> Timebase {
         Timebase::new(self.frame_rate)
+    }
+
+    /// The length of the cut: the time the picture ends at.
+    ///
+    /// The picture sets the length of a cut. A cut that carries no picture
+    /// ends where its last clip ends.
+    pub fn length(&self) -> Rational {
+        let mut end = Rational::from_int(0);
+        for track in self.tracks.iter().filter(|track| track.kind == TrackKind::Video) {
+            for clip in &track.clips {
+                let out = clip.timeline_out();
+                if out > end {
+                    end = out;
+                }
+            }
+        }
+        if end > Rational::from_int(0) {
+            return end;
+        }
+        for track in &self.tracks {
+            for clip in &track.clips {
+                let out = clip.timeline_out();
+                if out > end {
+                    end = out;
+                }
+            }
+        }
+        end
     }
 
     /// Adds a track and returns where it stands.
@@ -1483,6 +1552,7 @@ impl Timeline {
                         record_in: timebase.timecode(timebase.media_index(previous))?,
                         record_out: timebase.timecode(timebase.media_index(clip.timeline_in))?,
                         comment: None,
+                        sequence: None,
                     });
                 }
                 let source_in = timebase
@@ -1495,9 +1565,12 @@ impl Timeline {
                     .ok_or_else(|| invalid("the source time reaches past the end of the clock"))?;
                 events.push(EdlEvent {
                     number: 0,
-                    reel: clip.reel.clone(),
+                    reel: match &clip.sequence {
+                        Some(sequence) => reel_label(sequence),
+                        None => clip.reel.clone(),
+                    },
                     track: designation.clone(),
-                    transition: "C".to_owned(),
+                    transition: clip.transition.clone(),
                     filler: String::new(),
                     source_in: timebase.timecode(source_in)?,
                     source_out: timebase.timecode(source_out)?,
@@ -1508,6 +1581,7 @@ impl Timeline {
                     } else {
                         Some(format!("{CLIP_NAME_TAG} {}", clip.name))
                     },
+                    sequence: clip.sequence.clone(),
                 });
                 previous = clip.timeline_out();
             }
@@ -1572,13 +1646,20 @@ impl Timeline {
             out.push_str(">\n");
             for clip in &track.clips {
                 out.push_str(&format!(
-                    "    <clip name=\"{}\" reel=\"{}\" source-in=\"{}\" source-out=\"{}\" timeline-in=\"{}\"/>\n",
+                    "    <clip name=\"{}\" reel=\"{}\" source-in=\"{}\" source-out=\"{}\" timeline-in=\"{}\"",
                     escape_attribute(&clip.name),
                     escape_attribute(&clip.reel),
                     clip.source_in.fraction_text(),
                     clip.source_out.fraction_text(),
                     clip.timeline_in.fraction_text()
                 ));
+                if let Some(sequence) = &clip.sequence {
+                    out.push_str(&format!(" sequence=\"{}\"", escape_attribute(sequence)));
+                }
+                if clip.transition != "C" {
+                    out.push_str(&format!(" transition=\"{}\"", escape_attribute(&clip.transition)));
+                }
+                out.push_str("/>\n");
             }
             out.push_str("  </track>\n");
         }
@@ -1688,6 +1769,11 @@ impl Timeline {
                             source_in: parse_rational(entry.require("source-in")?)?,
                             source_out: parse_rational(entry.require("source-out")?)?,
                             timeline_in: parse_rational(entry.require("timeline-in")?)?,
+                            sequence: entry.attribute("sequence").map(plain_label),
+                            transition: entry
+                                .attribute("transition")
+                                .unwrap_or("C")
+                                .to_owned(),
                         };
                         timeline.add_clip(slot, clip)?;
                     }
@@ -1796,6 +1882,9 @@ const CLIP_NAME_TAG: &str = "FROM CLIP NAME:";
 /// The tag that names a marker in a comment.
 const MARKER_TAG: &str = "MARKER:";
 
+/// The tag that names the sequence a clip holds, in a comment.
+const SEQUENCE_TAG: &str = "SEQUENCE:";
+
 /// One line of an edit decision list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdlEvent {
@@ -1819,6 +1908,9 @@ pub struct EdlEvent {
     pub record_out: Timecode,
     /// The note that follows the event.
     pub comment: Option<String>,
+    /// The sequence the event holds, when it stands for another sequence
+    /// rather than for a piece of a reel of media.
+    pub sequence: Option<String>,
 }
 
 impl EdlEvent {
@@ -1906,6 +1998,9 @@ impl Edl {
             if let Some(comment) = &event.comment {
                 out.push_str(&format!("* {comment}\n"));
             }
+            if let Some(sequence) = &event.sequence {
+                out.push_str(&format!("* {SEQUENCE_TAG} {sequence}\n"));
+            }
         }
         for marker in &self.markers {
             let reading = self.marker_timecode(marker);
@@ -1976,6 +2071,11 @@ impl Edl {
                         .last_mut()
                         .ok_or_else(|| malformed("a comment names a source with no event to name it for"))?;
                     event.comment = Some(comment.to_owned());
+                } else if let Some(name) = comment.strip_prefix(SEQUENCE_TAG) {
+                    let event = events.last_mut().ok_or_else(|| {
+                        malformed("a comment names a sequence with no event to name it for")
+                    })?;
+                    event.sequence = Some(plain_label(name.trim()));
                 } else if let Some(marker) =
                     read_marker_comment(comment, timebase, drop_frame.unwrap_or(false))?
                 {
@@ -2008,7 +2108,7 @@ impl Edl {
         let mut order: Vec<String> = Vec::new();
         let mut groups: Vec<Vec<EdlEvent>> = Vec::new();
         for event in &self.events {
-            if event.transition != "C" {
+            if !matches!(event.transition.as_str(), "C" | "D") {
                 return Err(invalid(format!(
                     "the list opens an event with the transition {:?}, which the timeline does not hold",
                     event.transition
@@ -2072,6 +2172,8 @@ impl Edl {
                     source_in: source_start,
                     source_out: source_end,
                     timeline_in,
+                    sequence: event.sequence.clone(),
+                    transition: event.transition.clone(),
                 };
                 timeline.add_clip(slot, clip)?;
             }
@@ -2130,6 +2232,7 @@ fn read_event(line: &str, drop_frame: bool) -> Result<EdlEvent, TimelineError> {
         record_in,
         record_out,
         comment: None,
+        sequence: None,
     })
 }
 
