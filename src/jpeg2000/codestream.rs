@@ -35,6 +35,7 @@ use super::codec::tier2::{
     write_segment_length, CompResPrecincts, PacketBitReader, PacketBitWriter, ProgressionOrder,
     TagTree,
 };
+use super::{reserve_decode_memory, try_alloc_zeroed};
 
 // ITU-T T.800 marker codes
 const MARKER_SOC: u16 = 0xFF4F;
@@ -462,21 +463,32 @@ struct SizHeader {
 
 impl SizHeader {
     fn tiles_x(&self) -> usize {
-        ceil_div(self.xsiz - self.xtosiz, self.xtsiz)
+        ((self.xsiz as u64 - self.xtosiz as u64).div_ceil(self.xtsiz as u64)) as usize
     }
     fn tiles_y(&self) -> usize {
-        ceil_div(self.ysiz - self.ytosiz, self.ytsiz)
+        ((self.ysiz as u64 - self.ytosiz as u64).div_ceil(self.ytsiz as u64)) as usize
     }
     fn num_tiles(&self) -> usize {
-        self.tiles_x() * self.tiles_y()
+        self.tiles_x().saturating_mul(self.tiles_y())
     }
     fn tile_bounds(&self, tile_idx: usize) -> (usize, usize, usize, usize) {
-        let tx = tile_idx % self.tiles_x();
-        let ty = tile_idx / self.tiles_x();
-        let tx0 = (self.xtosiz + tx * self.xtsiz).max(self.xosiz);
-        let ty0 = (self.ytosiz + ty * self.ytsiz).max(self.yosiz);
-        let tx1 = (self.xtosiz + (tx + 1) * self.xtsiz).min(self.xsiz);
-        let ty1 = (self.ytosiz + (ty + 1) * self.ytsiz).min(self.ysiz);
+        let tiles_x = self.tiles_x();
+        let tx = tile_idx % tiles_x;
+        let ty = tile_idx / tiles_x;
+        let tx0 = (self.xtosiz as u64)
+            .saturating_add((tx as u64).saturating_mul(self.xtsiz as u64))
+            .max(self.xosiz as u64)
+            .min(self.xsiz as u64) as usize;
+        let ty0 = (self.ytosiz as u64)
+            .saturating_add((ty as u64).saturating_mul(self.ytsiz as u64))
+            .max(self.yosiz as u64)
+            .min(self.ysiz as u64) as usize;
+        let tx1 = (self.xtosiz as u64)
+            .saturating_add(((tx + 1) as u64).saturating_mul(self.xtsiz as u64))
+            .min(self.xsiz as u64) as usize;
+        let ty1 = (self.ytosiz as u64)
+            .saturating_add(((ty + 1) as u64).saturating_mul(self.ytsiz as u64))
+            .min(self.ysiz as u64) as usize;
         (tx0, ty0, tx1, ty1)
     }
     fn comp_bounds(&self, tile_bounds: (usize, usize, usize, usize), c: usize) -> (usize, usize, usize, usize) {
@@ -687,7 +699,9 @@ impl CblkState {
     }
 }
 
-/// Builds subband & precinct geometry for one component of one tile.
+/// Builds subband & precinct geometry for one component of one tile,
+/// accounting for precinct, tag-tree, and code-block state allocations against
+/// the active runtime memory policy when `check_budget` is enabled (decode).
 fn build_tile_comp_layout(
     tcx0: usize,
     tcy0: usize,
@@ -696,7 +710,8 @@ fn build_tile_comp_layout(
     xrsiz: usize,
     yrsiz: usize,
     cc: &CompCodingParams,
-) -> (Vec<SubbandLayout>, Vec<Vec<Vec<PrecinctBandSlice>>>, CompResPrecincts) {
+    check_budget: Option<bool>,
+) -> Result<(Vec<SubbandLayout>, Vec<Vec<Vec<PrecinctBandSlice>>>, CompResPrecincts), String> {
     let nl = cc.nl;
     let num_res = nl + 1;
     let mut subbands = Vec::with_capacity(1 + 3 * nl);
@@ -707,6 +722,7 @@ fn build_tile_comp_layout(
     let mut prec_grid = Vec::with_capacity(num_res);
 
     let mut band_idx = 0usize;
+    let mut layout_leases = Vec::new();
     for r in 0..num_res {
         let (rx0, ry0, rx1, ry1) = resolution_bounds(tcx0, tcy0, tcx1, tcy1, nl, r);
         res_bounds.push((rx0, ry0, rx1, ry1));
@@ -726,7 +742,9 @@ fn build_tile_comp_layout(
             (x0, y0, x1 - x0, y1 - y0)
         };
         prec_grid.push((px0, py0, num_px, num_py));
-        let num_precs = num_px * num_py;
+        let num_precs = num_px
+            .checked_mul(num_py)
+            .ok_or("JPEG 2000 precinct count overflow")?;
         prec_counts.push(num_precs);
         let shift = nl - r;
         let step_x = xrsiz.saturating_mul(1usize << (ppx_u + shift).min(30));
@@ -747,6 +765,7 @@ fn build_tile_comp_layout(
         let cbh = 1usize << cb_exp_y;
 
         let mut res_bands = Vec::with_capacity(orients.len());
+        let mut total_res_cblks: u64 = 0;
         for &orient in orients {
             let (tbx0, tby0, tbx1, tby1) = subband_bounds(tcx0, tcy0, tcx1, tcy1, nl, r, orient);
             let (buf_ox, buf_oy) = subband_buffer_offset(tcx0, tcy0, tcx1, tcy1, nl, r, orient);
@@ -759,6 +778,12 @@ fn build_tile_comp_layout(
                 let y1 = ceil_div(tby1, cbh);
                 (x0, y0, x1 - x0, y1 - y0)
             };
+            let sb_cblks = (ncbx as u64)
+                .checked_mul(ncby as u64)
+                .ok_or("JPEG 2000 subband code-block count overflow")?;
+            total_res_cblks = total_res_cblks
+                .checked_add(sb_cblks)
+                .ok_or("JPEG 2000 resolution code-block count overflow")?;
             let level = if r == 0 { nl } else { nl - r + 1 };
             let layout = SubbandLayout {
                 orient,
@@ -782,7 +807,24 @@ fn build_tile_comp_layout(
             band_idx += 1;
         }
 
-        let mut precs_at_r = Vec::with_capacity(num_precs);
+        if let Some(yolo) = check_budget {
+            let slice_bytes = (num_precs as u64)
+                .checked_mul(orients.len() as u64)
+                .and_then(|v| v.checked_mul(std::mem::size_of::<PrecinctBandSlice>() as u64))
+                .ok_or("JPEG 2000 precinct layout memory overflow")?;
+            let tree_bytes = total_res_cblks
+                .checked_mul(160)
+                .ok_or("JPEG 2000 tag-tree memory overflow")?;
+            let needed = slice_bytes
+                .checked_add(tree_bytes)
+                .ok_or("JPEG 2000 layout memory overflow")?;
+            layout_leases.push(reserve_decode_memory("jpeg2000.decode_layout", needed, yolo)?);
+        }
+
+        let mut precs_at_r = Vec::new();
+        precs_at_r
+            .try_reserve_exact(num_precs)
+            .map_err(|e| format!("cannot allocate JPEG 2000 precinct table ({num_precs}): {e}"))?;
         let sp_w = 1usize << s_ppx.min(30);
         let sp_h = 1usize << s_ppy.min(30);
         for py in 0..num_py {
@@ -836,7 +878,7 @@ fn build_tile_comp_layout(
         res_bounds,
         prec_grid,
     };
-    (subbands, prec_slices, comp_meta)
+    Ok((subbands, prec_slices, comp_meta))
 }
 
 // ---------------------------------------------------------------------------
@@ -878,8 +920,29 @@ fn parse_siz(body: &[u8]) -> Result<SizHeader, String> {
     let xtosiz = read_u32(body, 26)? as usize;
     let ytosiz = read_u32(body, 30)? as usize;
     let csiz = read_u16(body, 34)? as usize;
-    if xsiz <= xosiz || ysiz <= yosiz || xtsiz == 0 || ytsiz == 0 || csiz == 0 {
+    if xsiz <= xosiz || ysiz <= yosiz || xtsiz == 0 || ytsiz == 0 || csiz == 0 || csiz > 16384 {
         return Err("invalid image or tile geometry in SIZ marker".into());
+    }
+    // ITU-T T.800 Section B.2 / Table A.9 tile origin constraints:
+    //   XTOsiz <= XOsiz < XTOsiz + XTsiz
+    //   YTOsiz <= YOsiz < YTOsiz + YTsiz
+    let xto_end = (xtosiz as u64) + (xtsiz as u64);
+    let yto_end = (ytosiz as u64) + (ytsiz as u64);
+    if xtosiz > xosiz || ytosiz > yosiz || xto_end <= (xosiz as u64) || yto_end <= (yosiz as u64) {
+        return Err(format!(
+            "invalid SIZ tile origin: XTOsiz={xtosiz} YTOsiz={ytosiz} must satisfy XTOsiz <= XOsiz ({xosiz}) < XTOsiz+XTsiz ({xto_end}) and YTOsiz <= YOsiz ({yosiz}) < YTOsiz+YTsiz ({yto_end})"
+        ));
+    }
+    // ITU-T T.800 Table A.5 / A.12: SOT Isot is 0..=65534 (max 65535 tiles).
+    let tiles_x = ((xsiz as u64) - (xtosiz as u64)).div_ceil(xtsiz as u64);
+    let tiles_y = ((ysiz as u64) - (ytosiz as u64)).div_ceil(ytsiz as u64);
+    let num_tiles = tiles_x
+        .checked_mul(tiles_y)
+        .ok_or("SIZ tile count overflow")?;
+    if num_tiles == 0 || num_tiles > 65535 {
+        return Err(format!(
+            "invalid SIZ tile count {tiles_x}x{tiles_y}={num_tiles} (ITU-T T.800 maximum is 65535)"
+        ));
     }
     if body.len() < 36 + csiz * 3 {
         return Err("truncated component table in SIZ marker".into());
@@ -895,6 +958,13 @@ fn parse_siz(body: &[u8]) -> Result<SizHeader, String> {
         if xrsiz == 0 || yrsiz == 0 || bit_depth > 38 {
             return Err(format!(
                 "invalid SIZ component {i}: bit_depth={bit_depth} xrsiz={xrsiz} yrsiz={yrsiz}"
+            ));
+        }
+        let cw = ceil_div(xsiz, xrsiz).saturating_sub(ceil_div(xosiz, xrsiz));
+        let ch = ceil_div(ysiz, yrsiz).saturating_sub(ceil_div(yosiz, yrsiz));
+        if cw == 0 || ch == 0 {
+            return Err(format!(
+                "invalid SIZ component {i}: subsampling {xrsiz}x{yrsiz} produces empty component"
             ));
         }
         comps.push(ComponentHeaderInfo {
@@ -927,6 +997,12 @@ fn parse_spcod(body: &[u8], has_precincts: bool) -> Result<CompCodingParams, Str
     }
     let xcb = ((body[1] & 0x0F) as usize) + 2;
     let ycb = ((body[2] & 0x0F) as usize) + 2;
+    // ITU-T T.800 Table A.18: code-block width/height in 4..=1024 (exp 2..=10) and area <= 4096 (xcb + ycb <= 12).
+    if xcb > 10 || ycb > 10 || xcb + ycb > 12 {
+        return Err(format!(
+            "invalid code-block dimensions 2^{xcb}x2^{ycb} in COD/COC (ITU-T T.800 Table A.18 limit: max 1024 per axis, area <= 4096)"
+        ));
+    }
     let cblksty = body[3] as u32;
     let wavelet = match body[4] {
         0 => WaveletKind::Irreversible97,
@@ -1409,7 +1485,7 @@ struct TilePartAssembly {
 
 /// Decodes a raw ITU-T T.800 JPEG 2000 codestream into a full-precision `J2kImage`.
 pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String> {
-    decode_codestream_with_stats(data, workers).map(|(img, _)| img)
+    decode_codestream_with_options(data, workers, false).map(|(img, _)| img)
 }
 
 /// Decodes a raw ITU-T T.800 JPEG 2000 codestream into a full-precision `J2kImage`,
@@ -1417,6 +1493,18 @@ pub fn decode_codestream(data: &[u8], workers: usize) -> Result<J2kImage, String
 pub fn decode_codestream_with_stats(
     data: &[u8],
     workers: usize,
+) -> Result<(J2kImage, CodestreamExecStats), String> {
+    decode_codestream_with_options(data, workers, false)
+}
+
+/// Decodes a raw ITU-T T.800 JPEG 2000 codestream while enforcing the active
+/// runtime memory policy on every decode allocation (lifting software budget
+/// ceilings when `yolo` or global `ResourceMode::Yolo` is active, while still
+/// preventing integer overflows and OOM panics via fallible reservations).
+pub fn decode_codestream_with_options(
+    data: &[u8],
+    workers: usize,
+    yolo: bool,
 ) -> Result<(J2kImage, CodestreamExecStats), String> {
     if data.len() < 4 || read_u16(data, 0)? != MARKER_SOC {
         return Err("not a JPEG 2000 codestream (missing SOC 0xFF4F)".into());
@@ -1498,6 +1586,42 @@ pub fn decode_codestream_with_stats(
     let num_tiles = siz.num_tiles();
     let num_comps = siz.comps.len();
 
+    // Compute exact decoded image sample memory with checked arithmetic and
+    // reserve against the active runtime memory policy BEFORE allocating tiles
+    // or decode buffers.
+    let mut comp_dims: Vec<(usize, usize)> = Vec::with_capacity(num_comps);
+    let mut total_image_samples: usize = 0;
+    for ch in &siz.comps {
+        let cw = ceil_div(siz.xsiz, ch.xrsiz) - ceil_div(siz.xosiz, ch.xrsiz);
+        let ch_h = ceil_div(siz.ysiz, ch.yrsiz) - ceil_div(siz.yosiz, ch.yrsiz);
+        let samples = cw
+            .checked_mul(ch_h)
+            .ok_or("JPEG 2000 component dimensions overflow")?;
+        total_image_samples = total_image_samples
+            .checked_add(samples)
+            .ok_or("JPEG 2000 total image sample count overflow")?;
+        comp_dims.push((cw, ch_h));
+    }
+    let image_bytes = (total_image_samples as u64)
+        .checked_mul(std::mem::size_of::<i64>() as u64)
+        .ok_or("JPEG 2000 decoded image byte count overflow")?;
+    let tiles_meta_bytes = (num_tiles as u64)
+        .checked_mul(std::mem::size_of::<TilePartAssembly>() as u64)
+        .ok_or("JPEG 2000 tile table byte count overflow")?;
+    // Multi-tile assembly briefly holds both decoded tile planes and assembled output planes;
+    // single-tile decoding moves planes directly without copying.
+    let upfront_bytes = if num_tiles > 1 {
+        image_bytes
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(tiles_meta_bytes))
+            .ok_or("JPEG 2000 multi-tile decode memory overflow")?
+    } else {
+        image_bytes
+            .checked_add(tiles_meta_bytes)
+            .ok_or("JPEG 2000 decode memory overflow")?
+    };
+    let _decode_lease = reserve_decode_memory("jpeg2000.decode", upfront_bytes, yolo)?;
+
     // Parse PPM packed packet headers across tile-parts if present.
     let mut ppm_stream = Vec::new();
     for (_, chunk) in ppm_chunks {
@@ -1505,13 +1629,17 @@ pub fn decode_codestream_with_stats(
     }
     let mut ppm_pos = 0usize;
 
-    let mut tiles: Vec<TilePartAssembly> = (0..num_tiles)
-        .map(|_| TilePartAssembly {
+    let mut tiles: Vec<TilePartAssembly> = Vec::new();
+    tiles
+        .try_reserve_exact(num_tiles)
+        .map_err(|e| format!("cannot allocate JPEG 2000 tile table ({num_tiles} tiles): {e}"))?;
+    for _ in 0..num_tiles {
+        tiles.push(TilePartAssembly {
             coding: main_defaults.clone(),
             ppt_headers: Vec::new(),
             data: Vec::new(),
-        })
-        .collect();
+        });
+    }
 
     // Parse all SOT tile-parts.
     while pos + 2 <= data.len() {
@@ -1651,7 +1779,7 @@ pub fn decode_codestream_with_stats(
                             ran = true;
                             local.push((
                                 tid,
-                                decode_single_tile(siz_ref, tid, &tiles_ref[tid], inner_workers),
+                                decode_single_tile(siz_ref, tid, &tiles_ref[tid], inner_workers, yolo),
                             ));
                         }
                         if ran {
@@ -1690,7 +1818,7 @@ pub fn decode_codestream_with_stats(
                 .iter()
                 .enumerate()
                 .map(|(idx, tile)| {
-                    let r = decode_single_tile(&siz, idx, tile, effective_workers);
+                    let r = decode_single_tile(&siz, idx, tile, effective_workers, yolo);
                     if let Ok((_, w_used, cbs)) = &r {
                         max_w = max_w.max(*w_used);
                         total_cb += *cbs;
@@ -1704,14 +1832,14 @@ pub fn decode_codestream_with_stats(
     // Assemble decoded tile planes into full image component planes.
     let img_w = siz.xsiz - siz.xosiz;
     let img_h = siz.ysiz - siz.yosiz;
-    let mut components: Vec<Component> = siz
-        .comps
-        .iter()
-        .enumerate()
-        .map(|(idx, ch)| {
-            let cw = ceil_div(siz.xsiz, ch.xrsiz) - ceil_div(siz.xosiz, ch.xrsiz);
-            let ch_h = ceil_div(siz.ysiz, ch.yrsiz) - ceil_div(siz.yosiz, ch.yrsiz);
-            Component {
+    let components: Vec<Component> = if num_tiles == 1 {
+        let (tile_planes, _, _) = decoded_tiles.into_iter().next().unwrap()?;
+        siz.comps
+            .iter()
+            .zip(comp_dims.iter())
+            .zip(tile_planes.into_iter())
+            .enumerate()
+            .map(|(idx, ((ch, &(cw, ch_h)), samples))| Component {
                 width: cw,
                 height: ch_h,
                 bit_depth: ch.bit_depth,
@@ -1723,31 +1851,56 @@ pub fn decode_codestream_with_stats(
                 } else {
                     ChannelRole::Color((idx + 1) as u16)
                 },
-                samples: vec![0i64; cw * ch_h],
-            }
-        })
-        .collect();
+                samples,
+            })
+            .collect()
+    } else {
+        let mut comps: Vec<Component> = Vec::with_capacity(num_comps);
+        for (idx, (ch, &(cw, ch_h))) in siz.comps.iter().zip(comp_dims.iter()).enumerate() {
+            let mut samples = Vec::new();
+            let count = cw * ch_h;
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate decoded component {idx} plane: {e}"))?;
+            samples.resize(count, 0i64);
+            comps.push(Component {
+                width: cw,
+                height: ch_h,
+                bit_depth: ch.bit_depth,
+                signed: ch.signed,
+                xrsiz: ch.xrsiz,
+                yrsiz: ch.yrsiz,
+                role: if siz.comps.len() == 2 && idx == 1 || siz.comps.len() == 4 && idx == 3 {
+                    ChannelRole::Alpha
+                } else {
+                    ChannelRole::Color((idx + 1) as u16)
+                },
+                samples,
+            });
+        }
 
-    for (tile_idx, tile_res) in decoded_tiles.into_iter().enumerate() {
-        let (tile_planes, _, _) = tile_res?;
-        let tb = siz.tile_bounds(tile_idx);
-        for c in 0..num_comps {
-            let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
-            let tw = tcx1 - tcx0;
-            let th = tcy1 - tcy0;
-            let comp_x0 = ceil_div(siz.xosiz, siz.comps[c].xrsiz);
-            let comp_y0 = ceil_div(siz.yosiz, siz.comps[c].yrsiz);
-            let dst_w = components[c].width;
-            let src = &tile_planes[c];
-            let dst = &mut components[c].samples;
-            for y in 0..th {
-                let dy = (tcy0 - comp_y0) + y;
-                let dx = tcx0 - comp_x0;
-                dst[dy * dst_w + dx..dy * dst_w + dx + tw]
-                    .copy_from_slice(&src[y * tw..(y + 1) * tw]);
+        for (tile_idx, tile_res) in decoded_tiles.into_iter().enumerate() {
+            let (tile_planes, _, _) = tile_res?;
+            let tb = siz.tile_bounds(tile_idx);
+            for c in 0..num_comps {
+                let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
+                let tw = tcx1 - tcx0;
+                let th = tcy1 - tcy0;
+                let comp_x0 = ceil_div(siz.xosiz, siz.comps[c].xrsiz);
+                let comp_y0 = ceil_div(siz.yosiz, siz.comps[c].yrsiz);
+                let dst_w = comps[c].width;
+                let src = &tile_planes[c];
+                let dst = &mut comps[c].samples;
+                for y in 0..th {
+                    let dy = (tcy0 - comp_y0) + y;
+                    let dx = tcx0 - comp_x0;
+                    dst[dy * dst_w + dx..dy * dst_w + dx + tw]
+                        .copy_from_slice(&src[y * tw..(y + 1) * tw]);
+                }
             }
         }
-    }
+        comps
+    };
 
     let color_space = match num_comps {
         1 | 2 => ColorSpace::Grayscale,
@@ -1776,6 +1929,7 @@ fn decode_single_tile(
     tile_idx: usize,
     tile: &TilePartAssembly,
     workers: usize,
+    yolo: bool,
 ) -> Result<(Vec<Vec<i64>>, usize, usize), String> {
     let tb = siz.tile_bounds(tile_idx);
     let num_comps = siz.comps.len();
@@ -1784,6 +1938,7 @@ fn decode_single_tile(
     let mut comp_precs = Vec::with_capacity(num_comps);
     let mut comp_metas = Vec::with_capacity(num_comps);
     let mut comp_cblks: Vec<Vec<Vec<CblkState>>> = Vec::with_capacity(num_comps);
+    let mut total_precincts: usize = 0;
 
     for c in 0..num_comps {
         let (tcx0, tcy0, tcx1, tcy1) = siz.comp_bounds(tb, c);
@@ -1796,16 +1951,45 @@ fn decode_single_tile(
             siz.comps[c].xrsiz,
             siz.comps[c].yrsiz,
             cc,
-        );
+            Some(yolo),
+        )?;
+        for &pc in &meta.prec_counts {
+            total_precincts = total_precincts
+                .checked_add(pc)
+                .ok_or("JPEG 2000 tile precinct count overflow")?;
+        }
         let mut band_cblks = Vec::with_capacity(subbands.len());
         for sb in &subbands {
-            band_cblks.push(vec![CblkState::new(); sb.ncbx * sb.ncby]);
+            let ncb = sb
+                .ncbx
+                .checked_mul(sb.ncby)
+                .ok_or("JPEG 2000 code-block count overflow")?;
+            let cb_bytes = (ncb as u64)
+                .checked_mul(std::mem::size_of::<CblkState>() as u64)
+                .ok_or("JPEG 2000 code-block table byte overflow")?;
+            let _cb_lease = reserve_decode_memory("jpeg2000.decode_cblks", cb_bytes, yolo)?;
+            let mut v = Vec::new();
+            v.try_reserve_exact(ncb)
+                .map_err(|e| format!("cannot allocate code-block state table ({ncb}): {e}"))?;
+            v.resize(ncb, CblkState::new());
+            band_cblks.push(v);
         }
         comp_subbands.push(subbands);
         comp_precs.push(precs);
         comp_metas.push(meta);
         comp_cblks.push(band_cblks);
     }
+
+    // Reserve memory for packet schedule before building it (guards against huge num_layers * precincts).
+    let est_packets = tile
+        .coding
+        .num_layers
+        .checked_mul(total_precincts)
+        .ok_or("JPEG 2000 packet count overflow")?;
+    let packet_bytes = (est_packets as u64)
+        .checked_mul(std::mem::size_of::<super::codec::tier2::PacketCoord>() as u64)
+        .ok_or("JPEG 2000 packet table memory overflow")?;
+    let _pkt_lease = reserve_decode_memory("jpeg2000.decode_packets", packet_bytes, yolo)?;
 
     // Build packet sequence (honoring POC if present, else COD progression order).
     let mut packets = Vec::new();
@@ -2028,12 +2212,25 @@ fn decode_single_tile(
         let subbands = &comp_subbands[c];
         let cblks = &comp_cblks[c];
 
+        let plane_samples = tw
+            .checked_mul(th)
+            .ok_or("JPEG 2000 tile component dimensions overflow")?;
         match cc.wavelet {
             WaveletKind::Reversible53 => {
-                int_planes[c] = Some(vec![0i64; tw * th]);
+                let mut plane = Vec::new();
+                plane
+                    .try_reserve_exact(plane_samples)
+                    .map_err(|e| format!("cannot allocate tile plane for component {c}: {e}"))?;
+                plane.resize(plane_samples, 0i64);
+                int_planes[c] = Some(plane);
             }
             WaveletKind::Irreversible97 => {
-                flt_planes[c] = Some(vec![0.0f64; tw * th]);
+                let mut plane = Vec::new();
+                plane
+                    .try_reserve_exact(plane_samples)
+                    .map_err(|e| format!("cannot allocate float tile plane for component {c}: {e}"))?;
+                plane.resize(plane_samples, 0.0f64);
+                flt_planes[c] = Some(plane);
             }
         }
 
@@ -2311,17 +2508,21 @@ fn decode_single_tile(
     for c in 0..num_comps {
         let bit_depth = siz.comps[c].bit_depth;
         let signed = siz.comps[c].signed;
-        if let Some(ref p) = int_planes[c] {
-            let samples: Vec<i64> = p
-                .iter()
-                .map(|&v| dc_shift_inverse(v, bit_depth, signed))
-                .collect();
-            out.push(samples);
-        } else if let Some(ref p) = flt_planes[c] {
-            let samples: Vec<i64> = p
-                .iter()
-                .map(|&v| dc_shift_inverse(v.round() as i64, bit_depth, signed))
-                .collect();
+        if let Some(mut p) = int_planes[c].take() {
+            for v in &mut p {
+                *v = dc_shift_inverse(*v, bit_depth, signed);
+            }
+            out.push(p);
+        } else if let Some(p) = flt_planes[c].take() {
+            let (mut samples, _lease) = try_alloc_zeroed::<i64>(
+                p.len(),
+                "jpeg2000.decode_out",
+                "decoded float-to-int tile plane",
+                yolo,
+            )?;
+            for (dst, &v) in samples.iter_mut().zip(p.iter()) {
+                *dst = dc_shift_inverse(v.round() as i64, bit_depth, signed);
+            }
             out.push(samples);
         } else {
             return Err(format!("missing decoded plane for component {c}"));
@@ -2879,7 +3080,9 @@ fn encode_single_tile(
             siz.comps[c].xrsiz,
             siz.comps[c].yrsiz,
             cc,
-        );
+            None,
+        )
+        .map_err(TileEncodeError::Fatal)?;
 
         for (sb_idx, sb) in subbands.iter().enumerate() {
             let mb = q.max_bit_planes(sb_idx, nl, sb.level);

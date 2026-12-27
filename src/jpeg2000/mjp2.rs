@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::codestream::{
     count_codestream_com_markers_stream, decode_codestream, encode_codestream,
-    encode_codestream_with_stats, probe_codestream_stream, ChannelRole, CodestreamEncodeParams,
-    CodestreamExecStats, CodestreamInfo, ColorSpace, J2kImage,
+    encode_codestream_with_stats, probe_codestream, probe_codestream_stream, ChannelRole,
+    CodestreamEncodeParams, CodestreamExecStats, CodestreamInfo, ColorSpace, J2kImage,
 };
 use super::jp2::{
-    build_jp2h_payload, decode_jp2_or_j2k_with_stats, parse_boxes, parse_jp2h, write_box,
+    build_jp2h_payload, decode_jp2_or_j2k_with_options, parse_boxes, parse_jp2h, write_box,
     Jp2HeaderInfo,
 };
+use super::{reserve_decode_memory, try_alloc_zeroed};
 
 /// Container flavor for Motion JPEG 2000 video output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,142 @@ pub struct Mjp2ProbeInfo {
     pub has_provenance: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrameComponentSignature {
+    bit_depth: u8,
+    signed: bool,
+    xrsiz: usize,
+    yrsiz: usize,
+    role: ChannelRole,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrameSignature {
+    width: u32,
+    height: u32,
+    color_space: ColorSpace,
+    components: Vec<FrameComponentSignature>,
+}
+
+impl FrameSignature {
+    fn from_image(image: &J2kImage) -> Self {
+        Self {
+            width: image.width as u32,
+            height: image.height as u32,
+            color_space: image.color_space.clone(),
+            components: image
+                .components
+                .iter()
+                .map(|c| FrameComponentSignature {
+                    bit_depth: c.bit_depth,
+                    signed: c.signed,
+                    xrsiz: c.xrsiz,
+                    yrsiz: c.yrsiz,
+                    role: c.role,
+                })
+                .collect(),
+        }
+    }
+
+    fn verify_matches_image(&self, image: &J2kImage, frame_idx: usize) -> Result<(), String> {
+        if image.width as u32 != self.width || image.height as u32 != self.height {
+            return Err(format!(
+                "Motion JPEG 2000 frame {frame_idx} dimensions {}x{} do not match track dimensions {}x{}",
+                image.width, image.height, self.width, self.height
+            ));
+        }
+        if image.components.len() != self.components.len() {
+            return Err(format!(
+                "Motion JPEG 2000 frame {frame_idx} has {} component(s), but track expects {}",
+                image.components.len(),
+                self.components.len()
+            ));
+        }
+        if image.color_space != self.color_space {
+            return Err(format!(
+                "Motion JPEG 2000 frame {frame_idx} color space '{}' does not match track color space '{}'",
+                image.color_space.as_str(),
+                self.color_space.as_str()
+            ));
+        }
+        for (c, (got, exp)) in image
+            .components
+            .iter()
+            .zip(self.components.iter())
+            .enumerate()
+        {
+            if got.bit_depth != exp.bit_depth
+                || got.signed != exp.signed
+                || got.xrsiz != exp.xrsiz
+                || got.yrsiz != exp.yrsiz
+                || got.role != exp.role
+            {
+                return Err(format!(
+                    "Motion JPEG 2000 frame {frame_idx} component {c} metadata (depth={} signed={} sub={}x{} role={:?}) does not match track metadata (depth={} signed={} sub={}x{} role={:?})",
+                    got.bit_depth,
+                    got.signed,
+                    got.xrsiz,
+                    got.yrsiz,
+                    got.role,
+                    exp.bit_depth,
+                    exp.signed,
+                    exp.xrsiz,
+                    exp.yrsiz,
+                    exp.role
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_matches_codestream(&self, cs: &CodestreamInfo, frame_idx: usize) -> Result<(), String> {
+        if cs.width as u32 != self.width || cs.height as u32 != self.height {
+            return Err(format!(
+                "Motion JPEG 2000 frame {frame_idx} codestream dimensions {}x{} do not match track dimensions {}x{}",
+                cs.width, cs.height, self.width, self.height
+            ));
+        }
+        if cs.components.len() != self.components.len() {
+            return Err(format!(
+                "Motion JPEG 2000 frame {frame_idx} codestream has {} component(s), but track expects {}",
+                cs.components.len(),
+                self.components.len()
+            ));
+        }
+        for (c, (got, exp)) in cs.components.iter().zip(self.components.iter()).enumerate() {
+            if got.bit_depth != exp.bit_depth
+                || got.signed != exp.signed
+                || got.xrsiz != exp.xrsiz
+                || got.yrsiz != exp.yrsiz
+            {
+                return Err(format!(
+                    "Motion JPEG 2000 frame {frame_idx} codestream component {c} (depth={} signed={} sub={}x{}) does not match track (depth={} signed={} sub={}x{})",
+                    got.bit_depth,
+                    got.signed,
+                    got.xrsiz,
+                    got.yrsiz,
+                    exp.bit_depth,
+                    exp.signed,
+                    exp.xrsiz,
+                    exp.yrsiz
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verifies that `frame` shares identical Motion JPEG 2000 track metadata
+/// (dimensions, component count, per-component bit depth, signedness,
+/// subsampling, channel roles/alpha, and color space) with `reference`.
+pub(crate) fn validate_frame_metadata_compatible(
+    reference: &J2kImage,
+    frame: &J2kImage,
+    frame_idx: usize,
+) -> Result<(), String> {
+    FrameSignature::from_image(reference).verify_matches_image(frame, frame_idx)
+}
+
 /// Streaming Motion JPEG 2000 writer (faststart `ftyp -> moov -> mdat`).
 pub struct Mjp2Writer {
     output_path: PathBuf,
@@ -98,6 +235,7 @@ pub struct Mjp2Writer {
     width: u32,
     height: u32,
     has_alpha: bool,
+    frame_sig: Option<FrameSignature>,
     jp2h_payload: Vec<u8>,
     sample_sizes: Vec<u32>,
     sample_offsets_rel: Vec<u64>,
@@ -167,6 +305,7 @@ impl Mjp2Writer {
             width: 0,
             height: 0,
             has_alpha: false,
+            frame_sig: None,
             jp2h_payload: Vec::new(),
             sample_sizes: Vec::new(),
             sample_offsets_rel: Vec::new(),
@@ -176,24 +315,27 @@ impl Mjp2Writer {
     }
 
     /// Appends one pre-encoded raw J2K codestream frame (with sample metadata
-    /// derived from `template_image` on the first frame).
+    /// derived from `template_image` on the first frame and verified strictly
+    /// against both `template_image` and the codestream SIZ header on every frame).
     pub fn write_encoded_frame(
         &mut self,
         template_image: &J2kImage,
         codestream: &[u8],
     ) -> Result<(), String> {
-        if self.sample_sizes.is_empty() {
-            self.width = template_image.width as u32;
-            self.height = template_image.height as u32;
+        template_image.validate()?;
+        let frame_idx = self.sample_sizes.len();
+        let cs_info = probe_codestream(codestream)?;
+        if let Some(ref sig) = self.frame_sig {
+            sig.verify_matches_image(template_image, frame_idx)?;
+            sig.verify_matches_codestream(&cs_info, frame_idx)?;
+        } else {
+            let sig = FrameSignature::from_image(template_image);
+            sig.verify_matches_codestream(&cs_info, 0)?;
+            self.width = sig.width;
+            self.height = sig.height;
             self.has_alpha = template_image.has_alpha();
             self.jp2h_payload = build_jp2h_payload(template_image);
-        } else if template_image.width as u32 != self.width
-            || template_image.height as u32 != self.height
-        {
-            return Err(format!(
-                "frame dimensions {}x{} do not match video dimensions {}x{}",
-                template_image.width, template_image.height, self.width, self.height
-            ));
+            self.frame_sig = Some(sig);
         }
 
         // Wrap raw codestream in ISO/IEC 15444-3 `jp2c` box inside mdat.
@@ -467,8 +609,8 @@ fn build_tkhd(track_id: u32, duration: u64, width: u32, height: u32) -> Vec<u8> 
     for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         p.extend_from_slice(&v.to_be_bytes());
     }
-    p.extend_from_slice(&(width << 16).to_be_bytes());
-    p.extend_from_slice(&(height << 16).to_be_bytes());
+    p.extend_from_slice(&(width.min(u16::MAX as u32) << 16).to_be_bytes());
+    p.extend_from_slice(&(height.min(u16::MAX as u32) << 16).to_be_bytes());
     let mut out = Vec::new();
     write_box(&mut out, b"tkhd", &p);
     out
@@ -536,8 +678,8 @@ fn build_stsd_mjp2(width: u32, height: u32, has_alpha: bool, jp2h_payload: &[u8]
     entry.extend_from_slice(&[0u8; 6]); // reserved
     entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
     entry.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
-    entry.extend_from_slice(&(width as u16).to_be_bytes());
-    entry.extend_from_slice(&(height as u16).to_be_bytes());
+    entry.extend_from_slice(&(width.min(u16::MAX as u32) as u16).to_be_bytes());
+    entry.extend_from_slice(&(height.min(u16::MAX as u32) as u16).to_be_bytes());
     entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 72 dpi horiz
     entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 72 dpi vert
     entry.extend_from_slice(&0u32.to_be_bytes()); // reserved
@@ -641,6 +783,7 @@ pub struct Mjp2Reader {
     pub has_provenance: bool,
     sample_offsets: Vec<u64>,
     sample_sizes: Vec<u32>,
+    first_frame_sig: Option<CodestreamInfo>,
 }
 
 /// Checks whether a file starts with an ISO BMFF / QuickTime container header
@@ -662,6 +805,12 @@ impl Mjp2Reader {
     /// Opens an MP4 / MOV / MJ2 file and parses its `moov` sample table without
     /// reading frame payloads into memory.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_options(path, false)
+    }
+
+    /// Opens an MP4 / MOV / MJ2 file while enforcing the active runtime memory
+    /// policy (lifting software budget ceilings when `yolo` is true).
+    pub fn open_with_options(path: &Path, yolo: bool) -> Result<Self, String> {
         let mut file =
             File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let file_len = file
@@ -693,12 +842,12 @@ impl Mjp2Reader {
                 let sz64 = u64::from_be_bytes([
                     hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
                 ]);
-                if sz64 < 16 || pos + sz64 > file_len {
+                if sz64 < 16 || sz64 > file_len - pos {
                     return Err("invalid 64-bit box size".into());
                 }
                 (16u64, sz64)
             } else {
-                if sz32 < 8 || pos + sz32 > file_len {
+                if sz32 < 8 || sz32 > file_len - pos {
                     return Err(format!(
                         "invalid box '{}' size {sz32} at offset {pos}",
                         String::from_utf8_lossy(&kind)
@@ -707,7 +856,8 @@ impl Mjp2Reader {
                 (8u64, sz32)
             };
 
-            let payload_len = (box_len - hdr_len) as usize;
+            let payload_len = usize::try_from(box_len - hdr_len)
+                .map_err(|_| "MP4/MOV box payload exceeds address space")?;
             match &kind {
                 b"ftyp" => {
                     let mut body = vec![0u8; payload_len.min(64)];
@@ -720,7 +870,12 @@ impl Mjp2Reader {
                     }
                 }
                 b"moov" => {
-                    let mut body = vec![0u8; payload_len];
+                    let (mut body, _moov_lease) = try_alloc_zeroed::<u8>(
+                        payload_len,
+                        "jpeg2000.mjp2_moov",
+                        "MP4/MOV moov box",
+                        yolo,
+                    )?;
                     file.seek(SeekFrom::Start(pos + hdr_len))
                         .map_err(|e| format!("seek moov failed: {e}"))?;
                     file.read_exact(&mut body)
@@ -766,13 +921,41 @@ impl Mjp2Reader {
             if &kind != b"trak" {
                 continue;
             }
-            if let Some(parsed) = parse_mjp2_track(trak_body)? {
+            if let Some(parsed) = parse_mjp2_track(trak_body, file_len, yolo)? {
+                // Verify stsd VisualSampleEntry dimensions agree with jp2h ihdr when both are present.
+                if let Some(ref hdr) = parsed.jp2_header {
+                    let exp_w = hdr.width.min(u16::MAX as u32);
+                    let exp_h = hdr.height.min(u16::MAX as u32);
+                    if parsed.width > 0
+                        && parsed.height > 0
+                        && hdr.width > 0
+                        && hdr.height > 0
+                        && (parsed.width != exp_w || parsed.height != exp_h)
+                    {
+                        return Err(format!(
+                            "Motion JPEG 2000 stsd dimensions {}x{} do not match jp2h ihdr dimensions {}x{}",
+                            parsed.width, parsed.height, hdr.width, hdr.height
+                        ));
+                    }
+                }
+                let eff_width = parsed
+                    .jp2_header
+                    .as_ref()
+                    .map(|h| h.width)
+                    .filter(|&w| w > 0)
+                    .unwrap_or(parsed.width);
+                let eff_height = parsed
+                    .jp2_header
+                    .as_ref()
+                    .map(|h| h.height)
+                    .filter(|&h| h > 0)
+                    .unwrap_or(parsed.height);
                 return Ok(Self {
                     file,
                     major_brand,
                     sample_entry_fourcc: parsed.fourcc,
-                    width: parsed.width,
-                    height: parsed.height,
+                    width: eff_width,
+                    height: eff_height,
                     timescale: parsed.timescale,
                     duration_ticks: parsed.duration_ticks,
                     fps_num: parsed.fps_num,
@@ -781,6 +964,7 @@ impl Mjp2Reader {
                     has_provenance: has_provenance || parsed.has_provenance,
                     sample_offsets: parsed.sample_offsets,
                     sample_sizes: parsed.sample_sizes,
+                    first_frame_sig: None,
                 });
             }
         }
@@ -794,6 +978,16 @@ impl Mjp2Reader {
 
     /// Reads the raw container sample bytes for frame `index`.
     pub fn read_sample_bytes(&mut self, index: usize) -> Result<Vec<u8>, String> {
+        self.read_sample_bytes_with_options(index, false)
+    }
+
+    /// Reads the raw container sample bytes for frame `index` while enforcing
+    /// the active runtime memory policy.
+    pub fn read_sample_bytes_with_options(
+        &mut self,
+        index: usize,
+        yolo: bool,
+    ) -> Result<Vec<u8>, String> {
         if index >= self.sample_sizes.len() {
             return Err(format!(
                 "frame index {index} out of bounds ({})",
@@ -802,19 +996,139 @@ impl Mjp2Reader {
         }
         let offset = self.sample_offsets[index];
         let size = self.sample_sizes[index] as usize;
+        let (mut buf, _sample_lease) = try_alloc_zeroed::<u8>(
+            size,
+            "jpeg2000.mjp2_sample",
+            "Motion JPEG 2000 frame sample",
+            yolo,
+        )?;
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(|e| format!("seek to frame {index} failed: {e}"))?;
-        let mut buf = vec![0u8; size];
         self.file
             .read_exact(&mut buf)
             .map_err(|e| format!("read frame {index} failed: {e}"))?;
         Ok(buf)
     }
 
+    fn validate_codestream_against_track(
+        &mut self,
+        index: usize,
+        cs: &CodestreamInfo,
+    ) -> Result<(), String> {
+        if self.width > 0
+            && self.height > 0
+            && (cs.width as u32 != self.width || cs.height as u32 != self.height)
+        {
+            return Err(format!(
+                "Motion JPEG 2000 frame {index} codestream dimensions {}x{} do not match track dimensions {}x{}",
+                cs.width, cs.height, self.width, self.height
+            ));
+        }
+        if let Some(ref hdr) = self.jp2_header {
+            if hdr.width > 0
+                && hdr.height > 0
+                && (cs.width as u32 != hdr.width || cs.height as u32 != hdr.height)
+            {
+                return Err(format!(
+                    "Motion JPEG 2000 frame {index} codestream dimensions {}x{} do not match jp2h ihdr {}x{}",
+                    cs.width, cs.height, hdr.width, hdr.height
+                ));
+            }
+            if hdr.palette.is_none() {
+                if hdr.num_components as usize != cs.components.len() {
+                    return Err(format!(
+                        "Motion JPEG 2000 frame {index} codestream has {} component(s), but jp2h ihdr declares {}",
+                        cs.components.len(),
+                        hdr.num_components
+                    ));
+                }
+                for (c, comp) in cs.components.iter().enumerate() {
+                    let bpc_byte = if hdr.bpc == 0xFF {
+                        hdr.bpcc.get(c).copied()
+                    } else {
+                        Some(hdr.bpc)
+                    };
+                    if let Some(b) = bpc_byte {
+                        let exp_bd = (b & 0x7F) + 1;
+                        let exp_signed = (b & 0x80) != 0;
+                        if comp.bit_depth != exp_bd || comp.signed != exp_signed {
+                            return Err(format!(
+                                "Motion JPEG 2000 frame {index} component {c} (depth={} signed={}) contradicts jp2h (depth={exp_bd} signed={exp_signed})",
+                                comp.bit_depth, comp.signed
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref first) = self.first_frame_sig {
+            if cs.width != first.width
+                || cs.height != first.height
+                || cs.components.len() != first.components.len()
+            {
+                return Err(format!(
+                    "Motion JPEG 2000 frame {index} geometry ({}x{}x{}) is inconsistent with frame 0 ({}x{}x{})",
+                    cs.width,
+                    cs.height,
+                    cs.components.len(),
+                    first.width,
+                    first.height,
+                    first.components.len()
+                ));
+            }
+            for (c, (got, exp)) in cs.components.iter().zip(first.components.iter()).enumerate() {
+                if got.bit_depth != exp.bit_depth
+                    || got.signed != exp.signed
+                    || got.xrsiz != exp.xrsiz
+                    || got.yrsiz != exp.yrsiz
+                {
+                    return Err(format!(
+                        "Motion JPEG 2000 frame {index} component {c} (depth={} signed={} sub={}x{}) is inconsistent with frame 0 (depth={} signed={} sub={}x{})",
+                        got.bit_depth,
+                        got.signed,
+                        got.xrsiz,
+                        got.yrsiz,
+                        exp.bit_depth,
+                        exp.signed,
+                        exp.xrsiz,
+                        exp.yrsiz
+                    ));
+                }
+            }
+        } else if index == 0 {
+            self.first_frame_sig = Some(cs.clone());
+        }
+        Ok(())
+    }
+
+    fn ensure_first_frame_sig(&mut self) -> Result<(), String> {
+        if self.first_frame_sig.is_none() && !self.sample_sizes.is_empty() {
+            let (cs_start, cs_end) = self.locate_frame_codestream(0)?;
+            let first = probe_codestream_stream(&mut self.file, cs_start, cs_end)?;
+            self.validate_codestream_against_track(0, &first)?;
+        }
+        Ok(())
+    }
+
+    /// Streams every frame's J2K SIZ main header and validates that all frames
+    /// share consistent geometry, component count, bit depths, signedness, and
+    /// subsampling matching the track `stsd`/`jp2h` metadata.
+    pub fn validate_all_frame_headers(&mut self) -> Result<(), String> {
+        if self.sample_sizes.is_empty() {
+            return Err("Motion JPEG 2000 track contains zero frames".into());
+        }
+        for idx in 0..self.sample_sizes.len() {
+            let (cs_start, cs_end) = self.locate_frame_codestream(idx)?;
+            let cs = probe_codestream_stream(&mut self.file, cs_start, cs_end)?;
+            self.validate_codestream_against_track(idx, &cs)?;
+        }
+        Ok(())
+    }
+
     /// Decodes frame `index` into a full-precision `J2kImage`.
     pub fn decode_frame(&mut self, index: usize, workers: usize) -> Result<J2kImage, String> {
-        self.decode_frame_with_stats(index, workers)
+        self.decode_frame_with_options(index, workers, false)
             .map(|(img, _)| img)
     }
 
@@ -824,8 +1138,24 @@ impl Mjp2Reader {
         index: usize,
         workers: usize,
     ) -> Result<(J2kImage, CodestreamExecStats), String> {
-        let sample = self.read_sample_bytes(index)?;
-        let (mut img, stats) = decode_jp2_or_j2k_with_stats(&sample, workers)?;
+        self.decode_frame_with_options(index, workers, false)
+    }
+
+    /// Decodes frame `index` into a full-precision `J2kImage` while enforcing
+    /// frame metadata consistency and the active runtime memory policy.
+    pub fn decode_frame_with_options(
+        &mut self,
+        index: usize,
+        workers: usize,
+        yolo: bool,
+    ) -> Result<(J2kImage, CodestreamExecStats), String> {
+        self.ensure_first_frame_sig()?;
+        let (cs_start, cs_end) = self.locate_frame_codestream(index)?;
+        let cs_info = probe_codestream_stream(&mut self.file, cs_start, cs_end)?;
+        self.validate_codestream_against_track(index, &cs_info)?;
+
+        let sample = self.read_sample_bytes_with_options(index, yolo)?;
+        let (mut img, stats) = decode_jp2_or_j2k_with_options(&sample, workers, yolo)?;
         // Apply track-level jp2h metadata (colr / cdef) if the sample itself had only a raw codestream or jp2c box.
         if let Some(ref hdr) = self.jp2_header {
             if img.color_space == ColorSpace::Unspecified
@@ -923,13 +1253,15 @@ impl Mjp2Reader {
         Ok(total)
     }
 
-    /// Probes the container and streams only the main header of frame 0.
+    /// Probes the container and streams only the main header of frame 0,
+    /// validating that frame 0 agrees with the container track metadata.
     pub fn probe(&mut self) -> Result<Mjp2ProbeInfo, String> {
         if self.sample_sizes.is_empty() {
             return Err("Motion JPEG 2000 track contains zero frames".into());
         }
         let (cs_start, cs_end) = self.locate_frame_codestream(0)?;
         let first_frame = probe_codestream_stream(&mut self.file, cs_start, cs_end)?;
+        self.validate_codestream_against_track(0, &first_frame)?;
         Ok(Mjp2ProbeInfo {
             major_brand: self.major_brand.clone(),
             sample_entry_fourcc: self.sample_entry_fourcc.clone(),
@@ -961,7 +1293,11 @@ struct ParsedMjp2Track {
     sample_sizes: Vec<u32>,
 }
 
-fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String> {
+fn parse_mjp2_track(
+    trak_body: &[u8],
+    file_len: u64,
+    yolo: bool,
+) -> Result<Option<ParsedMjp2Track>, String> {
     let trak_boxes = parse_boxes(trak_body)?;
     let mut has_provenance = false;
     let mut mdia_body: Option<&[u8]> = None;
@@ -1086,23 +1422,34 @@ fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String>
             b"stsc" => {
                 if body.len() >= 8 {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                    let needed = count
+                        .checked_mul(12)
+                        .and_then(|v| v.checked_add(8))
+                        .ok_or("MP4/MOV stsc entry count overflow")?;
+                    if needed > body.len() {
+                        return Err(format!(
+                            "truncated MP4/MOV stsc box: declared {count} entries ({needed} bytes), have {}",
+                            body.len()
+                        ));
+                    }
+                    stsc_entries
+                        .try_reserve_exact(count)
+                        .map_err(|e| format!("cannot allocate stsc table: {e}"))?;
                     for i in 0..count {
                         let off = 8 + i * 12;
-                        if off + 12 <= body.len() {
-                            let fc = u32::from_be_bytes([
-                                body[off],
-                                body[off + 1],
-                                body[off + 2],
-                                body[off + 3],
-                            ]);
-                            let spc = u32::from_be_bytes([
-                                body[off + 4],
-                                body[off + 5],
-                                body[off + 6],
-                                body[off + 7],
-                            ]);
-                            stsc_entries.push((fc, spc));
-                        }
+                        let fc = u32::from_be_bytes([
+                            body[off],
+                            body[off + 1],
+                            body[off + 2],
+                            body[off + 3],
+                        ]);
+                        let spc = u32::from_be_bytes([
+                            body[off + 4],
+                            body[off + 5],
+                            body[off + 6],
+                            body[off + 7],
+                        ]);
+                        stsc_entries.push((fc, spc));
                     }
                 }
             }
@@ -1111,19 +1458,51 @@ fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String>
                     let fixed = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
                     let count = u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
                     if fixed > 0 {
-                        sample_sizes = vec![fixed; count];
+                        let total_payload = (count as u64)
+                            .checked_mul(fixed as u64)
+                            .ok_or("MP4/MOV stsz fixed sample payload overflow")?;
+                        if total_payload > file_len {
+                            return Err(format!(
+                                "invalid MP4/MOV stsz box: {count} fixed samples of {fixed} bytes exceed file size {file_len}"
+                            ));
+                        }
+                        let table_bytes = (count as u64)
+                            .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
+                            .ok_or("MP4/MOV sample table memory overflow")?;
+                        let _table_lease =
+                            reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
+                        sample_sizes = Vec::new();
+                        sample_sizes
+                            .try_reserve_exact(count)
+                            .map_err(|e| format!("cannot allocate stsz sample table: {e}"))?;
+                        sample_sizes.resize(count, fixed);
                     } else {
-                        sample_sizes.reserve(count);
+                        let needed = count
+                            .checked_mul(4)
+                            .and_then(|v| v.checked_add(12))
+                            .ok_or("MP4/MOV stsz entry count overflow")?;
+                        if needed > body.len() {
+                            return Err(format!(
+                                "truncated MP4/MOV stsz box: declared {count} samples ({needed} bytes), have {}",
+                                body.len()
+                            ));
+                        }
+                        let table_bytes = (count as u64)
+                            .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
+                            .ok_or("MP4/MOV sample table memory overflow")?;
+                        let _table_lease =
+                            reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
+                        sample_sizes
+                            .try_reserve_exact(count)
+                            .map_err(|e| format!("cannot allocate stsz sample table: {e}"))?;
                         for i in 0..count {
                             let off = 12 + i * 4;
-                            if off + 4 <= body.len() {
-                                sample_sizes.push(u32::from_be_bytes([
-                                    body[off],
-                                    body[off + 1],
-                                    body[off + 2],
-                                    body[off + 3],
-                                ]));
-                            }
+                            sample_sizes.push(u32::from_be_bytes([
+                                body[off],
+                                body[off + 1],
+                                body[off + 2],
+                                body[off + 3],
+                            ]));
                         }
                     }
                 }
@@ -1131,31 +1510,51 @@ fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String>
             b"stco" => {
                 if body.len() >= 8 {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
-                    chunk_offsets.reserve(count);
+                    let needed = count
+                        .checked_mul(4)
+                        .and_then(|v| v.checked_add(8))
+                        .ok_or("MP4/MOV stco entry count overflow")?;
+                    if needed > body.len() {
+                        return Err(format!(
+                            "truncated MP4/MOV stco box: declared {count} entries ({needed} bytes), have {}",
+                            body.len()
+                        ));
+                    }
+                    chunk_offsets
+                        .try_reserve_exact(count)
+                        .map_err(|e| format!("cannot allocate stco table: {e}"))?;
                     for i in 0..count {
                         let off = 8 + i * 4;
-                        if off + 4 <= body.len() {
-                            chunk_offsets.push(u32::from_be_bytes([
-                                body[off],
-                                body[off + 1],
-                                body[off + 2],
-                                body[off + 3],
-                            ]) as u64);
-                        }
+                        chunk_offsets.push(u32::from_be_bytes([
+                            body[off],
+                            body[off + 1],
+                            body[off + 2],
+                            body[off + 3],
+                        ]) as u64);
                     }
                 }
             }
             b"co64" => {
                 if body.len() >= 8 {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
-                    chunk_offsets.reserve(count);
+                    let needed = count
+                        .checked_mul(8)
+                        .and_then(|v| v.checked_add(8))
+                        .ok_or("MP4/MOV co64 entry count overflow")?;
+                    if needed > body.len() {
+                        return Err(format!(
+                            "truncated MP4/MOV co64 box: declared {count} entries ({needed} bytes), have {}",
+                            body.len()
+                        ));
+                    }
+                    chunk_offsets
+                        .try_reserve_exact(count)
+                        .map_err(|e| format!("cannot allocate co64 table: {e}"))?;
                     for i in 0..count {
                         let off = 8 + i * 8;
-                        if off + 8 <= body.len() {
-                            chunk_offsets.push(u64::from_be_bytes(
-                                body[off..off + 8].try_into().unwrap(),
-                            ));
-                        }
+                        chunk_offsets.push(u64::from_be_bytes(
+                            body[off..off + 8].try_into().unwrap(),
+                        ));
                     }
                 }
             }
@@ -1168,7 +1567,10 @@ fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String>
     }
 
     // Expand (chunk_offsets, stsc, sample_sizes) into per-sample file offsets.
-    let mut sample_offsets = Vec::with_capacity(sample_sizes.len());
+    let mut sample_offsets = Vec::new();
+    sample_offsets
+        .try_reserve_exact(sample_sizes.len())
+        .map_err(|e| format!("cannot allocate sample offset table: {e}"))?;
     let mut sample_idx = 0usize;
     let num_chunks = chunk_offsets.len();
     for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
@@ -1184,8 +1586,17 @@ fn parse_mjp2_track(trak_body: &[u8]) -> Result<Option<ParsedMjp2Track>, String>
             if sample_idx >= sample_sizes.len() {
                 break;
             }
+            let sz = sample_sizes[sample_idx] as u64;
+            let end = cursor
+                .checked_add(sz)
+                .ok_or("MP4/MOV sample file offset overflow")?;
+            if end > file_len {
+                return Err(format!(
+                    "MP4/MOV sample {sample_idx} range [{cursor}, {end}) exceeds file size {file_len}"
+                ));
+            }
             sample_offsets.push(cursor);
-            cursor += sample_sizes[sample_idx] as u64;
+            cursor = end;
             sample_idx += 1;
         }
         if sample_idx >= sample_sizes.len() || ci + 1 >= num_chunks {
@@ -1277,6 +1688,11 @@ pub fn encode_frames_to_mjp2(
         return Err("at least one frame is required to encode Motion JPEG 2000 video".into());
     }
     let first = &frames[0];
+    first.validate()?;
+    for (idx, frame) in frames.iter().enumerate().skip(1) {
+        frame.validate()?;
+        validate_frame_metadata_compatible(first, frame, idx)?;
+    }
     let frame_working = super::estimate_frame_working_bytes(
         first.width,
         first.height,

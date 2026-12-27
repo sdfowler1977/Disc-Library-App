@@ -13,26 +13,52 @@ use std::fs;
 use std::path::Path;
 
 use super::codestream::{ChannelRole, ColorSpace, Component, J2kImage};
+use super::{reserve_decode_memory, try_alloc_zeroed};
 
 /// Reads an image from disk (detecting J2K, JP2, PAM, PPM, PGM, or PNG by magic bytes).
 pub fn read_image_file(path: &Path, workers: usize) -> Result<J2kImage, String> {
+    read_image_file_with_options(path, workers, false)
+}
+
+/// Reads an image from disk while enforcing the active runtime memory policy
+/// (or lifting software budget caps when `yolo` is true).
+pub fn read_image_file_with_options(
+    path: &Path,
+    workers: usize,
+    yolo: bool,
+) -> Result<J2kImage, String> {
+    let file_len = fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    let _file_lease = reserve_decode_memory("jpeg2000.read_file", file_len, yolo)?;
     let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    read_image_bytes(&bytes, workers)
+    read_image_bytes_with_options(&bytes, workers, yolo)
 }
 
 /// Reads an image from bytes (J2K, JP2, PAM, PPM, PGM, or PNG).
 pub fn read_image_bytes(data: &[u8], workers: usize) -> Result<J2kImage, String> {
+    read_image_bytes_with_options(data, workers, false)
+}
+
+/// Reads an image from bytes while enforcing the active runtime memory policy
+/// (or lifting software budget caps when `yolo` is true).
+pub fn read_image_bytes_with_options(
+    data: &[u8],
+    workers: usize,
+    yolo: bool,
+) -> Result<J2kImage, String> {
     if super::jp2::is_j2k_codestream(data) || super::jp2::is_jp2(data) {
-        return super::jp2::decode_jp2_or_j2k(data, workers);
+        return super::jp2::decode_jp2_or_j2k_with_options(data, workers, yolo)
+            .map(|(img, _)| img);
     }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return decode_png(data);
+        return decode_png_with_options(data, yolo);
     }
     if data.starts_with(b"P7") {
-        return decode_pam(data);
+        return decode_pam_with_options(data, yolo);
     }
     if data.starts_with(b"P6") || data.starts_with(b"P5") {
-        return decode_pnm(data);
+        return decode_pnm_with_options(data, yolo);
     }
     Err("unsupported image format (expected J2K, JP2, PNG, PAM, PPM, or PGM)".into())
 }
@@ -130,7 +156,7 @@ fn read_pnm_token(data: &[u8], pos: &mut usize) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&data[start..*pos]).into_owned())
 }
 
-fn decode_pnm(data: &[u8]) -> Result<J2kImage, String> {
+fn decode_pnm_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, String> {
     let mut pos = 0usize;
     let magic = read_pnm_token(data, &mut pos)?;
     let nc = match magic.as_str() {
@@ -156,16 +182,33 @@ fn decode_pnm(data: &[u8]) -> Result<J2kImage, String> {
     }
     let bit_depth = (32 - maxval.leading_zeros()) as u8;
     let bytes_per_sample = if maxval > 255 { 2usize } else { 1usize };
-    let expected = w * h * nc * bytes_per_sample;
-    if data.len() < pos + expected {
+    let pixels = w.checked_mul(h).ok_or("PNM dimensions overflow")?;
+    let expected = pixels
+        .checked_mul(nc)
+        .and_then(|v| v.checked_mul(bytes_per_sample))
+        .ok_or("PNM payload size overflow")?;
+    if data.len().saturating_sub(pos) < expected {
         return Err(format!(
             "truncated PNM payload: need {expected} bytes, have {}",
             data.len().saturating_sub(pos)
         ));
     }
+    let total_plane_bytes = (pixels as u64)
+        .checked_mul(nc as u64)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+        .ok_or("PNM decoded plane memory overflow")?;
+    let _planes_lease = reserve_decode_memory("jpeg2000.pnm_decode", total_plane_bytes, yolo)?;
+
     let payload = &data[pos..pos + expected];
-    let mut planes = vec![vec![0i64; w * h]; nc];
-    for i in 0..(w * h) {
+    let mut planes = Vec::with_capacity(nc);
+    for _ in 0..nc {
+        let mut p = Vec::new();
+        p.try_reserve_exact(pixels)
+            .map_err(|e| format!("cannot allocate PNM component plane: {e}"))?;
+        p.resize(pixels, 0i64);
+        planes.push(p);
+    }
+    for i in 0..pixels {
         for c in 0..nc {
             let off = (i * nc + c) * bytes_per_sample;
             let v = if bytes_per_sample == 1 {
@@ -257,7 +300,7 @@ pub fn encode_pgm(image: &J2kImage) -> Result<Vec<u8>, String> {
 // PAM (P7): full multi-channel & high-bit-depth (up to 16-bit) with alpha
 // ---------------------------------------------------------------------------
 
-fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
+fn decode_pam_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, String> {
     let mut pos = 0usize;
     let mut w = 0usize;
     let mut h = 0usize;
@@ -285,15 +328,23 @@ fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
         if line.is_empty() || line.starts_with('#') || line == "P7" {
             continue;
         }
-        let mut parts = line.split_whitespace();
+        let mut parts = line.splitn(2, char::is_whitespace);
         let key = parts.next().unwrap_or("");
-        let val = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim();
+        let val = rest.split_whitespace().next().unwrap_or("");
         match key {
             "WIDTH" => w = val.parse().map_err(|_| "invalid PAM WIDTH")?,
             "HEIGHT" => h = val.parse().map_err(|_| "invalid PAM HEIGHT")?,
             "DEPTH" => depth = val.parse().map_err(|_| "invalid PAM DEPTH")?,
             "MAXVAL" => maxval = val.parse().map_err(|_| "invalid PAM MAXVAL")?,
-            "TUPLTYPE" => tupltype = val.to_owned(),
+            "TUPLTYPE" => {
+                if !rest.is_empty() {
+                    if !tupltype.is_empty() {
+                        tupltype.push(' ');
+                    }
+                    tupltype.push_str(rest);
+                }
+            }
             _ => {}
         }
     }
@@ -302,13 +353,30 @@ fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
     }
     let bit_depth = (32 - maxval.leading_zeros()) as u8;
     let bps = if maxval > 255 { 2usize } else { 1usize };
-    let expected = w * h * depth * bps;
-    if data.len() < pos + expected {
+    let pixels = w.checked_mul(h).ok_or("PAM dimensions overflow")?;
+    let expected = pixels
+        .checked_mul(depth)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or("PAM payload size overflow")?;
+    if data.len().saturating_sub(pos) < expected {
         return Err("truncated PAM payload".into());
     }
+    let total_plane_bytes = (pixels as u64)
+        .checked_mul(depth as u64)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+        .ok_or("PAM decoded plane memory overflow")?;
+    let _planes_lease = reserve_decode_memory("jpeg2000.pam_decode", total_plane_bytes, yolo)?;
+
     let payload = &data[pos..pos + expected];
-    let mut planes = vec![vec![0i64; w * h]; depth];
-    for i in 0..(w * h) {
+    let mut planes = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        let mut p = Vec::new();
+        p.try_reserve_exact(pixels)
+            .map_err(|e| format!("cannot allocate PAM component plane: {e}"))?;
+        p.resize(pixels, 0i64);
+        planes.push(p);
+    }
+    for i in 0..pixels {
         for c in 0..depth {
             let off = (i * depth + c) * bps;
             planes[c][i] = if bps == 1 {
@@ -318,14 +386,36 @@ fn decode_pam(data: &[u8]) -> Result<J2kImage, String> {
             };
         }
     }
-    let has_alpha = tupltype.contains("ALPHA") || depth == 2 || depth == 4;
-    let color_space = if depth <= 2 {
-        ColorSpace::Grayscale
-    } else if depth <= 4 {
-        ColorSpace::Srgb
-    } else {
-        ColorSpace::Unspecified
+
+    // Interpret PAM TUPLTYPE strictly per Netpbm PAM specification:
+    // non-alpha tuple types (such as CMYK, MULTICHANNEL, YCBCR, RGB, GRAYSCALE,
+    // BLACKANDWHITE, or omitted TUPLTYPE) must never fabricate an Alpha channel.
+    let norm_tupl = tupltype.trim().to_ascii_uppercase();
+    let (has_alpha, color_space) = match norm_tupl.as_str() {
+        "BLACKANDWHITE" | "GRAYSCALE" => (false, ColorSpace::Grayscale),
+        "BLACKANDWHITE_ALPHA" | "GRAYSCALE_ALPHA" => (depth >= 2, ColorSpace::Grayscale),
+        "RGB" => (false, ColorSpace::Srgb),
+        "RGB_ALPHA" => (depth >= 4, ColorSpace::Srgb),
+        "YCBCR" | "SYCC" => (false, ColorSpace::Sycc),
+        "YCBCR_ALPHA" | "SYCC_ALPHA" => (depth >= 2, ColorSpace::Sycc),
+        "" => {
+            let cs = match depth {
+                1 => ColorSpace::Grayscale,
+                3 => ColorSpace::Srgb,
+                _ => ColorSpace::Unspecified,
+            };
+            (false, cs)
+        }
+        other => {
+            let is_alpha = (other == "ALPHA" && depth == 1)
+                || (depth >= 2
+                    && other
+                        .split_whitespace()
+                        .any(|tok| tok == "ALPHA" || tok.ends_with("_ALPHA")));
+            (is_alpha, ColorSpace::Unspecified)
+        }
     };
+
     let components = planes
         .into_iter()
         .enumerate()
@@ -507,6 +597,13 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
 /// RGB 8/16-bit, RGBA 8/16-bit, and Indexed color type 3 1/2/4/8-bit including
 /// `PLTE` + `tRNS` palette transparency).
 pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
+    decode_png_with_options(data, false)
+}
+
+/// Decodes a non-interlaced PNG while strictly bounding zlib inflation to the
+/// declared IHDR scanline size and enforcing the active runtime memory policy
+/// (or lifting software budget caps when `yolo` is true).
+pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, String> {
     if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("invalid PNG signature".into());
     }
@@ -524,7 +621,7 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
             as usize;
         let kind = &data[pos + 4..pos + 8];
-        if pos + 12 + len > data.len() {
+        if len > data.len() - pos - 12 {
             return Err("truncated PNG chunk".into());
         }
         let body = &data[pos + 8..pos + 8 + len];
@@ -569,7 +666,7 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
         ));
     }
 
-    let raw = inflate_zlib(&idat)?;
+    let pixels = w.checked_mul(h).ok_or("PNG dimensions overflow")?;
 
     // Color type 3: Indexed-color (1, 2, 4, or 8-bit palette indices + optional tRNS alpha).
     if color_type == 3 {
@@ -590,19 +687,59 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
             }
         }
         let bpp = 1usize;
-        let row_bytes = (w * bit_depth as usize).div_ceil(8);
-        if raw.len() < h * (1 + row_bytes) {
-            return Err("truncated decompressed indexed PNG scanlines".into());
-        }
+        let row_bytes = w
+            .checked_mul(bit_depth as usize)
+            .ok_or("indexed PNG row width overflow")?
+            .div_ceil(8);
+        let stride = row_bytes
+            .checked_add(1)
+            .ok_or("indexed PNG scanline stride overflow")?;
+        let expected_raw_bytes = h
+            .checked_mul(stride)
+            .ok_or("indexed PNG scanline size overflow")?;
         let has_alpha = trns.is_some();
         let nc = if has_alpha { 4usize } else { 3usize };
-        let mut prev = vec![0u8; row_bytes];
-        let mut cur = vec![0u8; row_bytes];
-        let mut planes = vec![vec![0i64; w * h]; nc];
+        let planes_bytes = (pixels as u64)
+            .checked_mul(nc as u64)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+            .ok_or("indexed PNG decoded plane size overflow")?;
+        let decode_bytes = (expected_raw_bytes as u64)
+            .checked_add((row_bytes as u64).saturating_mul(2))
+            .and_then(|v| v.checked_add(planes_bytes))
+            .ok_or("indexed PNG working memory overflow")?;
+        let _decode_lease = reserve_decode_memory("jpeg2000.png_decode", decode_bytes, yolo)?;
+
+        let raw = inflate_zlib_bounded(&idat, expected_raw_bytes)?;
+        if raw.len() != expected_raw_bytes {
+            return Err(format!(
+                "truncated decompressed indexed PNG scanlines: expected {expected_raw_bytes} bytes, got {}",
+                raw.len()
+            ));
+        }
+        let (mut prev, _prev_l) = try_alloc_zeroed::<u8>(
+            row_bytes,
+            "jpeg2000.png_row",
+            "PNG previous scanline buffer",
+            true,
+        )?;
+        let (mut cur, _cur_l) = try_alloc_zeroed::<u8>(
+            row_bytes,
+            "jpeg2000.png_row",
+            "PNG current scanline buffer",
+            true,
+        )?;
+        let mut planes = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            let mut p = Vec::new();
+            p.try_reserve_exact(pixels)
+                .map_err(|e| format!("cannot allocate indexed PNG plane: {e}"))?;
+            p.resize(pixels, 0i64);
+            planes.push(p);
+        }
 
         for y in 0..h {
-            let ftype = raw[y * (1 + row_bytes)];
-            let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
+            let ftype = raw[y * stride];
+            let src = &raw[y * stride + 1..y * stride + 1 + row_bytes];
             unfilter_png_row(ftype, src, &prev, &mut cur, bpp)?;
             for x in 0..w {
                 let idx = match bit_depth {
@@ -663,10 +800,16 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
     };
     let bits_per_pixel = raw_nc * (bit_depth as usize);
     let bpp = bits_per_pixel.div_ceil(8).max(1);
-    let row_bytes = (w * bits_per_pixel).div_ceil(8);
-    if raw.len() < h * (1 + row_bytes) {
-        return Err("truncated decompressed PNG scanlines".into());
-    }
+    let row_bytes = w
+        .checked_mul(bits_per_pixel)
+        .ok_or("PNG row width overflow")?
+        .div_ceil(8);
+    let stride = row_bytes
+        .checked_add(1)
+        .ok_or("PNG scanline stride overflow")?;
+    let expected_raw_bytes = h
+        .checked_mul(stride)
+        .ok_or("PNG scanline size overflow")?;
 
     // Optional single-color transparency (tRNS) on Grayscale (0) or RGB (2).
     let gray_trns_key: Option<i64> = if color_type == 0 {
@@ -690,14 +833,49 @@ pub fn decode_png(data: &[u8]) -> Result<J2kImage, String> {
     let synth_alpha = gray_trns_key.is_some() || rgb_trns_key.is_some();
     let out_nc = raw_nc + usize::from(synth_alpha);
 
-    let mut prev = vec![0u8; row_bytes];
-    let mut cur = vec![0u8; row_bytes];
-    let mut planes = vec![vec![0i64; w * h]; out_nc];
+    let planes_bytes = (pixels as u64)
+        .checked_mul(out_nc as u64)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+        .ok_or("PNG decoded plane size overflow")?;
+    let decode_bytes = (expected_raw_bytes as u64)
+        .checked_add((row_bytes as u64).saturating_mul(2))
+        .and_then(|v| v.checked_add(planes_bytes))
+        .ok_or("PNG working memory overflow")?;
+    let _decode_lease = reserve_decode_memory("jpeg2000.png_decode", decode_bytes, yolo)?;
+
+    let raw = inflate_zlib_bounded(&idat, expected_raw_bytes)?;
+    if raw.len() != expected_raw_bytes {
+        return Err(format!(
+            "truncated decompressed PNG scanlines: expected {expected_raw_bytes} bytes, got {}",
+            raw.len()
+        ));
+    }
+
+    let (mut prev, _prev_l) = try_alloc_zeroed::<u8>(
+        row_bytes,
+        "jpeg2000.png_row",
+        "PNG previous scanline buffer",
+        true,
+    )?;
+    let (mut cur, _cur_l) = try_alloc_zeroed::<u8>(
+        row_bytes,
+        "jpeg2000.png_row",
+        "PNG current scanline buffer",
+        true,
+    )?;
+    let mut planes = Vec::with_capacity(out_nc);
+    for _ in 0..out_nc {
+        let mut p = Vec::new();
+        p.try_reserve_exact(pixels)
+            .map_err(|e| format!("cannot allocate PNG plane: {e}"))?;
+        p.resize(pixels, 0i64);
+        planes.push(p);
+    }
     let max_sample = (1i64 << bit_depth) - 1;
 
     for y in 0..h {
-        let ftype = raw[y * (1 + row_bytes)];
-        let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
+        let ftype = raw[y * stride];
+        let src = &raw[y * stride + 1..y * stride + 1 + row_bytes];
         unfilter_png_row(ftype, src, &prev, &mut cur, bpp)?;
         if bit_depth < 8 {
             // Sub-byte grayscale (color type 0, bit_depth 1/2/4).
@@ -925,7 +1103,7 @@ impl HuffTable {
     }
 }
 
-fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate_zlib_bounded(data: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("truncated zlib stream".into());
     }
@@ -935,8 +1113,14 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("invalid zlib header".into());
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if start > data.len() {
+        return Err("truncated zlib preset dictionary header".into());
+    }
     let mut r = DeflateBits::new(&data[start..]);
     let mut out = Vec::new();
+    let initial_cap = max_output.min(data.len().saturating_mul(4).max(4096));
+    out.try_reserve(initial_cap)
+        .map_err(|e| format!("cannot allocate PNG inflate buffer: {e}"))?;
 
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -967,6 +1151,13 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
                 if (len as u16) != !nlen {
                     return Err("corrupt stored deflate block".into());
                 }
+                if len > max_output.saturating_sub(out.len()) {
+                    return Err(format!(
+                        "PNG deflate stream exceeds declared scanline size ({max_output} bytes)"
+                    ));
+                }
+                out.try_reserve(len)
+                    .map_err(|e| format!("cannot grow PNG inflate buffer: {e}"))?;
                 for _ in 0..len {
                     out.push(r.read_bits(8)? as u8);
                 }
@@ -997,22 +1188,41 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
                         cl[CL_ORDER[i]] = r.read_bits(3)? as u8;
                     }
                     let cl_tab = HuffTable::from_lengths(&cl)?;
-                    let mut lengths = Vec::with_capacity(hlit + hdist);
-                    while lengths.len() < hlit + hdist {
+                    let total_codes = hlit + hdist;
+                    let mut lengths = Vec::with_capacity(total_codes);
+                    while lengths.len() < total_codes {
                         let sym = cl_tab.decode(&mut r)?;
                         match sym {
                             0..=15 => lengths.push(sym as u8),
                             16 => {
                                 let prev = *lengths.last().ok_or("invalid RLE code length")?;
                                 let rep = r.read_bits(2)? as usize + 3;
+                                if lengths.len() + rep > total_codes {
+                                    return Err(
+                                        "PNG dynamic Huffman code-length table overflows symbol count"
+                                            .into(),
+                                    );
+                                }
                                 lengths.resize(lengths.len() + rep, prev);
                             }
                             17 => {
                                 let rep = r.read_bits(3)? as usize + 3;
+                                if lengths.len() + rep > total_codes {
+                                    return Err(
+                                        "PNG dynamic Huffman code-length table overflows symbol count"
+                                            .into(),
+                                    );
+                                }
                                 lengths.resize(lengths.len() + rep, 0);
                             }
                             18 => {
                                 let rep = r.read_bits(7)? as usize + 11;
+                                if lengths.len() + rep > total_codes {
+                                    return Err(
+                                        "PNG dynamic Huffman code-length table overflows symbol count"
+                                            .into(),
+                                    );
+                                }
                                 lengths.resize(lengths.len() + rep, 0);
                             }
                             _ => return Err("invalid dynamic code-length symbol".into()),
@@ -1020,13 +1230,23 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
                     }
                     (
                         HuffTable::from_lengths(&lengths[..hlit])?,
-                        HuffTable::from_lengths(&lengths[hlit..hlit + hdist])?,
+                        HuffTable::from_lengths(&lengths[hlit..total_codes])?,
                     )
                 };
 
                 loop {
                     let sym = lit_tab.decode(&mut r)? as usize;
                     if sym < 256 {
+                        if out.len() >= max_output {
+                            return Err(format!(
+                                "PNG deflate stream exceeds declared scanline size ({max_output} bytes)"
+                            ));
+                        }
+                        if out.len() == out.capacity() {
+                            let grow = (max_output - out.len()).min(out.capacity().max(4096));
+                            out.try_reserve(grow)
+                                .map_err(|e| format!("cannot grow PNG inflate buffer: {e}"))?;
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -1042,6 +1262,17 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
                             DIST_BASE[di] as usize + r.read_bits(DIST_EXTRA[di] as u32)? as usize;
                         if dist == 0 || dist > out.len() {
                             return Err("invalid deflate back-reference distance".into());
+                        }
+                        if length > max_output.saturating_sub(out.len()) {
+                            return Err(format!(
+                                "PNG deflate stream exceeds declared scanline size ({max_output} bytes)"
+                            ));
+                        }
+                        if out.len() + length > out.capacity() {
+                            let grow = (max_output - out.len())
+                                .min(out.capacity().max(length).max(4096));
+                            out.try_reserve(grow)
+                                .map_err(|e| format!("cannot grow PNG inflate buffer: {e}"))?;
                         }
                         for _ in 0..length {
                             let b = out[out.len() - dist];

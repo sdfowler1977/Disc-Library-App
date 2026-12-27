@@ -29,19 +29,67 @@ use crate::memory_budget::{self, ResourceMode, UNBOUNDED_CEILING, YOLO_DELIVERY_
 
 pub use codec::tier2::ProgressionOrder;
 pub use codestream::{
-    count_codestream_com_markers_stream, decode_codestream, decode_codestream_with_stats,
-    encode_codestream, encode_codestream_with_stats, probe_codestream, probe_codestream_stream,
-    ChannelRole, CodestreamEncodeParams, CodestreamExecStats, CodestreamInfo, ColorSpace,
-    ColorTransformMode, Component, J2kImage, WaveletKind,
+    count_codestream_com_markers_stream, decode_codestream, decode_codestream_with_options,
+    decode_codestream_with_stats, encode_codestream, encode_codestream_with_stats,
+    probe_codestream, probe_codestream_stream, ChannelRole, CodestreamEncodeParams,
+    CodestreamExecStats, CodestreamInfo, ColorSpace, ColorTransformMode, Component, J2kImage,
+    WaveletKind,
 };
-pub use image_io::{read_image_bytes, read_image_file, write_image_file};
+pub use image_io::{
+    read_image_bytes, read_image_bytes_with_options, read_image_file, read_image_file_with_options,
+    write_image_file,
+};
 pub use jp2::{
-    decode_jp2_or_j2k, decode_jp2_or_j2k_with_stats, encode_jp2, encode_jp2_with_stats,
-    is_j2k_codestream, is_jp2, parse_jp2h, probe_jp2, Jp2HeaderInfo,
+    decode_jp2_or_j2k, decode_jp2_or_j2k_with_options, decode_jp2_or_j2k_with_stats, encode_jp2,
+    encode_jp2_with_stats, is_j2k_codestream, is_jp2, parse_jp2h, probe_jp2, Jp2HeaderInfo,
 };
 pub use mjp2::{
     encode_frames_to_mjp2, is_isobmff_video, Mjp2Container, Mjp2ProbeInfo, Mjp2Reader, Mjp2Writer,
 };
+
+/// Reserves resident host memory for a JPEG 2000 / image decode allocation
+/// against the active runtime R16 memory policy (`Standard` / `Performance` /
+/// `Yolo` and configured ceilings). In YOLO mode software ceilings are lifted.
+pub(crate) fn reserve_decode_memory(
+    scope: &str,
+    bytes: u64,
+    yolo: bool,
+) -> Result<memory_budget::BudgetLease, String> {
+    if bytes == 0 {
+        return Ok(memory_budget::BudgetLease::empty());
+    }
+    let yolo_active = yolo || memory_budget::shared_config().mode.is_yolo();
+    if !yolo_active {
+        let policy = memory_budget::shared_system_policy();
+        let ceiling = policy.system_ceiling();
+        if ceiling != UNBOUNDED_CEILING && bytes > ceiling {
+            return Err(format!(
+                "{scope} needs {bytes} bytes of resident memory and the active memory budget allows {ceiling}"
+            ));
+        }
+    }
+    memory_budget::BudgetLease::reserve(scope, bytes, yolo_active)
+}
+
+/// Allocates a zero-initialized `Vec<T>` of length `len` only after reserving
+/// its byte footprint under the active runtime memory policy and performing a
+/// fallible `try_reserve_exact` (safe even in uncapped YOLO mode).
+pub(crate) fn try_alloc_zeroed<T: Copy + Default>(
+    len: usize,
+    scope: &str,
+    what: &str,
+    yolo: bool,
+) -> Result<(Vec<T>, memory_budget::BudgetLease), String> {
+    let bytes = (len as u64)
+        .checked_mul(std::mem::size_of::<T>() as u64)
+        .ok_or_else(|| format!("byte count for {what} overflows memory accounting"))?;
+    let lease = reserve_decode_memory(scope, bytes, yolo)?;
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|e| format!("cannot allocate {what} ({bytes} bytes): {e}"))?;
+    vec.resize(len, T::default());
+    Ok((vec, lease))
+}
 
 /// All supported actions on the `jpeg2000` operation surface.
 pub const ACTIONS: &[&str] = &[
@@ -697,9 +745,14 @@ fn stream_inspect_jp2(path: &Path) -> Result<(Jp2HeaderInfo, (u64, u64)), String
         match &tag {
             b"jp2h" => {
                 let body_len = (blen - hlen) as usize;
+                let (mut body, _jp2h_lease) = try_alloc_zeroed::<u8>(
+                    body_len,
+                    "jpeg2000.jp2h",
+                    "JP2 header box",
+                    false,
+                )?;
                 file.seek(SeekFrom::Start(pos + hlen))
                     .map_err(|e| format!("seek jp2h failed: {e}"))?;
-                let mut body = vec![0u8; body_len];
                 file.read_exact(&mut body)
                     .map_err(|e| format!("read jp2h failed: {e}"))?;
                 header = Some(parse_jp2h(&body)?);
@@ -810,12 +863,13 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
         let mut reader = Mjp2Reader::open(path)?;
         let info = reader.probe()?;
         let cs = &info.first_frame;
-        let has_alpha = info
-            .jp2_header
-            .as_ref()
-            .is_some_and(|h| h.channel_defs.iter().any(|c| c.channel_type == 1 || c.channel_type == 2))
-            || cs.components.len() == 2
-            || cs.components.len() == 4;
+        let has_alpha = match info.jp2_header.as_ref() {
+            Some(h) if !h.channel_defs.is_empty() => h
+                .channel_defs
+                .iter()
+                .any(|c| c.channel_type == 1 || c.channel_type == 2),
+            _ => cs.components.len() == 2 || cs.components.len() == 4,
+        };
         let color_space = info
             .jp2_header
             .as_ref()
@@ -861,12 +915,14 @@ pub fn probe_path(path: &Path) -> Result<Value, String> {
     if is_jp2(head) {
         let (jp2_hdr, (cs_start, cs_end)) = stream_inspect_jp2(path)?;
         let cs = probe_codestream_stream(&mut f, cs_start, cs_end)?;
-        let has_alpha = jp2_hdr
-            .channel_defs
-            .iter()
-            .any(|c| c.channel_type == 1 || c.channel_type == 2)
-            || cs.components.len() == 2
-            || cs.components.len() == 4;
+        let has_alpha = if !jp2_hdr.channel_defs.is_empty() {
+            jp2_hdr
+                .channel_defs
+                .iter()
+                .any(|c| c.channel_type == 1 || c.channel_type == 2)
+        } else {
+            cs.components.len() == 2 || cs.components.len() == 4
+        };
         return Ok(json!({
             "kind": "jp2",
             "container": "jp2",
@@ -999,7 +1055,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let source = Path::new(require_path_field(fields, "source")?);
             let output = Path::new(require_path_field(fields, "output")?);
             let workers_requested = cfg.encode.effective_workers();
-            let mut image = read_image_file(source, workers_requested)?;
+            let yolo = cfg.encode.is_yolo();
+            let mut image = read_image_file_with_options(source, workers_requested, yolo)?;
             apply_precision_policy(&mut image, cfg.bit_depth, cfg.signed_components);
 
             let out_ext = output
@@ -1054,9 +1111,14 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let source = Path::new(require_path_field(fields, "source")?);
             let output = Path::new(require_path_field(fields, "output")?);
             let workers_requested = cfg.encode.effective_workers();
+            let yolo = cfg.encode.is_yolo();
+            let file_len = fs::metadata(source)
+                .map_err(|e| format!("cannot stat {}: {e}", source.display()))?
+                .len();
+            let _file_lease = reserve_decode_memory("jpeg2000.decode_read", file_len, yolo)?;
             let bytes =
                 fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-            let (image, stats) = decode_jp2_or_j2k_with_stats(&bytes, workers_requested)?;
+            let (image, stats) = decode_jp2_or_j2k_with_options(&bytes, workers_requested, yolo)?;
             write_image_file(output, &image)?;
             let out_len = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
             Ok(json!({
@@ -1089,13 +1151,15 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             }
 
             // Read first frame to size the memory-budgeted batch plan accurately.
-            let mut first_img = read_image_file(&frame_paths[0], 1)?;
+            let yolo = cfg.encode.is_yolo();
+            let mut first_img = read_image_file_with_options(&frame_paths[0], 1, yolo)?;
             apply_precision_policy(&mut first_img, cfg.bit_depth, cfg.signed_components);
             let width = first_img.width;
             let height = first_img.height;
             let components = first_img.components.len();
             let bit_depth = first_img.max_bit_depth();
             let has_alpha = first_img.has_alpha();
+            let ref_frame_meta = first_img.clone();
 
             let frame_working_bytes = estimate_frame_working_bytes(width, height, components);
             let plan = compute_video_batch_plan(frame_working_bytes, frame_paths.len(), &cfg.encode);
@@ -1120,8 +1184,9 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                     if idx == 0 {
                         loaded.push(first_opt.take().unwrap());
                     } else {
-                        let mut img = read_image_file(&frame_paths[idx], 1)?;
+                        let mut img = read_image_file_with_options(&frame_paths[idx], 1, yolo)?;
                         apply_precision_policy(&mut img, cfg.bit_depth, cfg.signed_components);
+                        mjp2::validate_frame_metadata_compatible(&ref_frame_meta, &img, idx)?;
                         loaded.push(img);
                     }
                 }
@@ -1248,7 +1313,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             fs::create_dir_all(out_dir)
                 .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
-            let mut reader = Mjp2Reader::open(source)?;
+            let yolo = cfg.encode.is_yolo();
+            let mut reader = Mjp2Reader::open_with_options(source, yolo)?;
             let total = reader.frame_count();
             let start = fields
                 .get("frame_start")
@@ -1275,7 +1341,7 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let mut components = 0usize;
 
             for idx in start..end {
-                let (img, stats) = reader.decode_frame_with_stats(idx, workers_requested)?;
+                let (img, stats) = reader.decode_frame_with_options(idx, workers_requested, yolo)?;
                 max_workers_used = max_workers_used.max(stats.workers_used);
                 if width == 0 {
                     width = img.width;
@@ -1316,7 +1382,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let src_is_video = is_isobmff_video(&head[..n]);
 
             if src_is_video {
-                let mut reader = Mjp2Reader::open(source)?;
+                let yolo = cfg.encode.is_yolo();
+                let mut reader = Mjp2Reader::open_with_options(source, yolo)?;
                 let total = reader.frame_count();
                 let container = match fields.get("container").and_then(Value::as_str) {
                     Some(c) if matches!(c, "mp4" | "mov" | "mj2") => {
@@ -1337,7 +1404,7 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 let mut writer = Mjp2Writer::create(output, container, fps_num, fps_den)?;
                 let workers = cfg.encode.effective_workers();
                 for idx in 0..total {
-                    let mut frame = reader.decode_frame(idx, workers)?;
+                    let (mut frame, _) = reader.decode_frame_with_options(idx, workers, yolo)?;
                     apply_precision_policy(&mut frame, cfg.bit_depth, cfg.signed_components);
                     writer.write_frame(&frame, &cfg.encode)?;
                 }
@@ -1367,6 +1434,11 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let source = Path::new(require_path_field(fields, "source")?);
             let clean = verify_output_clean(source)?;
             let probe = probe_path(source)?;
+            let yolo = cfg.encode.is_yolo();
+            if probe["kind"] == "motion_jpeg2000" {
+                let mut reader = Mjp2Reader::open_with_options(source, yolo)?;
+                reader.validate_all_frame_headers()?;
+            }
 
             let fidelity = if let Some(ref_str) = fields.get("reference").and_then(Value::as_str) {
                 let ref_path = Path::new(ref_str);
@@ -1377,13 +1449,13 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                 let n = std::io::Read::read(&mut f, &mut head)
                     .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
                 if is_isobmff_video(&head[..n]) {
-                    let mut reader = Mjp2Reader::open(source)?;
-                    let dec = reader.decode_frame(0, workers)?;
-                    let orig = read_image_file(ref_path, workers)?;
+                    let mut reader = Mjp2Reader::open_with_options(source, yolo)?;
+                    let (dec, _) = reader.decode_frame_with_options(0, workers, yolo)?;
+                    let orig = read_image_file_with_options(ref_path, workers, yolo)?;
                     Some(compare_images(&orig, &dec)?)
                 } else {
-                    let dec = read_image_file(source, workers)?;
-                    let orig = read_image_file(ref_path, workers)?;
+                    let dec = read_image_file_with_options(source, workers, yolo)?;
+                    let orig = read_image_file_with_options(ref_path, workers, yolo)?;
                     Some(compare_images(&orig, &dec)?)
                 }
             } else {

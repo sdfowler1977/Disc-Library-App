@@ -5,9 +5,10 @@
 //! encoder strings, watermarks, or geodata.
 
 use super::codestream::{
-    decode_codestream_with_stats, encode_codestream_with_stats, probe_codestream, ChannelRole,
+    decode_codestream_with_options, encode_codestream_with_stats, probe_codestream, ChannelRole,
     CodestreamEncodeParams, CodestreamExecStats, CodestreamInfo, ColorSpace, Component, J2kImage,
 };
+use super::{reserve_decode_memory, try_alloc_zeroed};
 
 /// 12-byte JP2 signature box (`jP  ` + `\r\n\x87\n`).
 pub const JP2_SIGNATURE: [u8; 12] = [
@@ -197,8 +198,15 @@ pub fn build_jp2h_payload(image: &J2kImage) -> Vec<u8> {
     }
     write_box(&mut jp2h, b"colr", &colr);
 
-    // 4. cdef (emitted whenever alpha / premultiplied alpha or non-standard roles exist)
-    if image.has_alpha() {
+    // 4. cdef (emitted whenever alpha / premultiplied alpha exists, or whenever
+    // 2-channel / 4-channel non-alpha or unspecified roles need explicit disambiguation)
+    let needs_cdef = image.has_alpha()
+        || matches!(image.components.len(), 2 | 4)
+        || image
+            .components
+            .iter()
+            .any(|c| matches!(c.role, ChannelRole::Unspecified));
+    if needs_cdef {
         let mut cdef = Vec::with_capacity(2 + image.components.len() * 6);
         cdef.extend_from_slice(&(image.components.len() as u16).to_be_bytes());
         for (idx, comp) in image.components.iter().enumerate() {
@@ -267,60 +275,98 @@ pub fn parse_jp2h(payload: &[u8]) -> Result<Jp2HeaderInfo, String> {
                 }
             }
             b"cdef" => {
-                if body.len() >= 2 {
-                    let n = u16::from_be_bytes([body[0], body[1]]) as usize;
-                    for i in 0..n {
-                        let off = 2 + i * 6;
-                        if off + 6 <= body.len() {
-                            channel_defs.push(ChannelDef {
-                                channel_index: u16::from_be_bytes([body[off], body[off + 1]]),
-                                channel_type: u16::from_be_bytes([body[off + 2], body[off + 3]]),
-                                association: u16::from_be_bytes([body[off + 4], body[off + 5]]),
-                            });
-                        }
-                    }
+                if body.len() < 2 {
+                    return Err("truncated JP2 cdef box".into());
+                }
+                let n = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let needed = n
+                    .checked_mul(6)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or("JP2 cdef entry count overflow")?;
+                if needed > body.len() {
+                    return Err(format!(
+                        "truncated JP2 cdef box: declared {n} entries ({needed} bytes), have {}",
+                        body.len()
+                    ));
+                }
+                channel_defs.reserve(n);
+                for i in 0..n {
+                    let off = 2 + i * 6;
+                    channel_defs.push(ChannelDef {
+                        channel_index: u16::from_be_bytes([body[off], body[off + 1]]),
+                        channel_type: u16::from_be_bytes([body[off + 2], body[off + 3]]),
+                        association: u16::from_be_bytes([body[off + 4], body[off + 5]]),
+                    });
                 }
             }
             b"pclr" => {
-                if body.len() >= 3 {
-                    let ne = u16::from_be_bytes([body[0], body[1]]) as usize;
-                    let npc = body[2] as usize;
-                    if body.len() >= 3 + npc {
-                        let mut bit_depths = Vec::with_capacity(npc);
-                        for i in 0..npc {
-                            let b = body[3 + i];
-                            bit_depths.push(((b & 0x7F) + 1, (b & 0x80) != 0));
-                        }
-                        let mut pos = 3 + npc;
-                        let mut table = Vec::with_capacity(ne);
-                        for _ in 0..ne {
-                            let mut row = Vec::with_capacity(npc);
-                            for &(bd, signed) in &bit_depths {
-                                let nbytes = ((bd as usize) + 7) / 8;
-                                if pos + nbytes > body.len() {
-                                    break;
-                                }
-                                let mut v = 0u64;
-                                for k in 0..nbytes {
-                                    v = (v << 8) | (body[pos + k] as u64);
-                                }
-                                pos += nbytes;
-                                let sample = if signed && bd < 64 && (v & (1u64 << (bd - 1))) != 0 {
-                                    (v as i64) - (1i64 << bd)
-                                } else {
-                                    v as i64
-                                };
-                                row.push(sample);
-                            }
-                            table.push(row);
-                        }
-                        palette = Some(PaletteInfo {
-                            num_entries: ne,
-                            bit_depths,
-                            table,
-                        });
-                    }
+                if body.len() < 3 {
+                    return Err("truncated JP2 pclr box".into());
                 }
+                let ne = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let npc = body[2] as usize;
+                if ne == 0 || npc == 0 || body.len() < 3 + npc {
+                    return Err("invalid or truncated JP2 pclr box header".into());
+                }
+                let mut bit_depths = Vec::with_capacity(npc);
+                let mut row_bytes = 0usize;
+                for i in 0..npc {
+                    let b = body[3 + i];
+                    let bd = (b & 0x7F) + 1;
+                    if bd > 38 {
+                        return Err(format!("JP2 pclr column {i} bit depth {bd} exceeds 38"));
+                    }
+                    let nbytes = (bd as usize).div_ceil(8);
+                    row_bytes = row_bytes
+                        .checked_add(nbytes)
+                        .ok_or("JP2 pclr row size overflow")?;
+                    bit_depths.push((bd, (b & 0x80) != 0));
+                }
+                let table_bytes = ne
+                    .checked_mul(row_bytes)
+                    .and_then(|v| v.checked_add(3 + npc))
+                    .ok_or("JP2 pclr table size overflow")?;
+                if table_bytes > body.len() {
+                    return Err(format!(
+                        "truncated JP2 pclr table: need {table_bytes} bytes, have {}",
+                        body.len()
+                    ));
+                }
+                let mem_bytes = (ne as u64)
+                    .checked_mul(npc as u64)
+                    .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+                    .ok_or("JP2 pclr memory accounting overflow")?;
+                let _pclr_lease = reserve_decode_memory("jpeg2000.jp2_pclr", mem_bytes, false)?;
+                let mut pos = 3 + npc;
+                let mut table = Vec::new();
+                table
+                    .try_reserve_exact(ne)
+                    .map_err(|e| format!("cannot allocate JP2 pclr table: {e}"))?;
+                for _ in 0..ne {
+                    let mut row = Vec::new();
+                    row.try_reserve_exact(npc)
+                        .map_err(|e| format!("cannot allocate JP2 pclr row: {e}"))?;
+                    for &(bd, signed) in &bit_depths {
+                        let nbytes = (bd as usize).div_ceil(8);
+                        let mut v = 0u64;
+                        for k in 0..nbytes {
+                            v = (v << 8) | (body[pos + k] as u64);
+                        }
+                        pos += nbytes;
+                        let sample = if signed && bd < 64 && (v & (1u64 << (bd - 1))) != 0 {
+                            (v as i64) - (1i64 << bd)
+                        } else {
+                            v as i64
+                        };
+                        row.push(sample);
+                    }
+                    table.push(row);
+                }
+                palette = Some(PaletteInfo {
+                    num_entries: ne,
+                    bit_depths,
+                    table,
+                });
             }
             b"cmap" => {
                 let mut pos = 0;
@@ -426,16 +472,33 @@ pub fn encode_jp2(image: &J2kImage, params: &CodestreamEncodeParams) -> Result<V
 }
 
 /// Decodes a JP2 file, `jp2c` box, or raw J2K codestream into a `J2kImage`,
-/// returning both the decoded image and measured execution statistics.
-pub fn decode_jp2_or_j2k_with_stats(
+/// honoring the active runtime memory policy (or lifting software caps when `yolo` is true).
+pub fn decode_jp2_or_j2k_with_options(
     data: &[u8],
     workers: usize,
+    yolo: bool,
 ) -> Result<(J2kImage, CodestreamExecStats), String> {
     let (header, cs) = unwrap_jp2_or_j2k(data)?;
-    let (mut img, stats) = decode_codestream_with_stats(cs, workers)?;
+    let (mut img, stats) = decode_codestream_with_options(cs, workers, yolo)?;
     if let Some(hdr) = header {
-        // Apply palette expansion if pclr + cmap present.
+        // Apply palette expansion if pclr + cmap present, checking total expanded memory upfront.
         if let (Some(pal), false) = (hdr.palette.as_ref(), hdr.cmap.is_empty()) {
+            let mut total_expanded_samples: usize = 0;
+            for &(cmp, _, _) in &hdr.cmap {
+                let src = img
+                    .components
+                    .get(cmp as usize)
+                    .ok_or("JP2 cmap references out-of-range component")?;
+                total_expanded_samples = total_expanded_samples
+                    .checked_add(src.samples.len())
+                    .ok_or("JP2 palette expansion sample count overflow")?;
+            }
+            let expanded_bytes = (total_expanded_samples as u64)
+                .checked_mul(std::mem::size_of::<i64>() as u64)
+                .ok_or("JP2 palette expansion allocation overflow")?;
+            let _expand_lease =
+                reserve_decode_memory("jpeg2000.jp2_palette_expand", expanded_bytes, yolo)?;
+
             let mut expanded = Vec::with_capacity(hdr.cmap.len());
             for (out_idx, &(cmp, mtyp, pcol)) in hdr.cmap.iter().enumerate() {
                 let src = img
@@ -443,23 +506,43 @@ pub fn decode_jp2_or_j2k_with_stats(
                     .get(cmp as usize)
                     .ok_or("JP2 cmap references out-of-range component")?;
                 if mtyp == 0 {
-                    expanded.push(src.clone());
+                    let (mut samples, _lease) = try_alloc_zeroed::<i64>(
+                        src.samples.len(),
+                        "jpeg2000.jp2_cmap",
+                        "JP2 direct component copy",
+                        yolo,
+                    )?;
+                    samples.copy_from_slice(&src.samples);
+                    expanded.push(Component {
+                        width: src.width,
+                        height: src.height,
+                        bit_depth: src.bit_depth,
+                        signed: src.signed,
+                        xrsiz: src.xrsiz,
+                        yrsiz: src.yrsiz,
+                        role: src.role,
+                        samples,
+                    });
                 } else {
                     let (bd, signed) = pal
                         .bit_depths
                         .get(pcol as usize)
                         .copied()
                         .unwrap_or((8, false));
-                    let mut samples = Vec::with_capacity(src.samples.len());
-                    for &idx in &src.samples {
+                    let (mut samples, _lease) = try_alloc_zeroed::<i64>(
+                        src.samples.len(),
+                        "jpeg2000.jp2_cmap",
+                        "JP2 palette expanded plane",
+                        yolo,
+                    )?;
+                    for (dst, &idx) in samples.iter_mut().zip(src.samples.iter()) {
                         let row = pal
                             .table
                             .get((idx.max(0) as usize).min(pal.num_entries.saturating_sub(1)));
-                        samples.push(
-                            row.and_then(|r| r.get(pcol as usize))
-                                .copied()
-                                .unwrap_or(0),
-                        );
+                        *dst = row
+                            .and_then(|r| r.get(pcol as usize))
+                            .copied()
+                            .unwrap_or(0);
                     }
                     expanded.push(Component {
                         width: src.width,
@@ -493,6 +576,15 @@ pub fn decode_jp2_or_j2k_with_stats(
         }
     }
     Ok((img, stats))
+}
+
+/// Decodes a JP2 file, `jp2c` box, or raw J2K codestream into a `J2kImage`,
+/// returning both the decoded image and measured execution statistics.
+pub fn decode_jp2_or_j2k_with_stats(
+    data: &[u8],
+    workers: usize,
+) -> Result<(J2kImage, CodestreamExecStats), String> {
+    decode_jp2_or_j2k_with_options(data, workers, false)
 }
 
 /// Decodes a JP2 file, `jp2c` box, or raw J2K codestream into a `J2kImage`,

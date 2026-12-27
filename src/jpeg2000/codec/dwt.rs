@@ -19,7 +19,7 @@ const INV_K: f64 = 1.0 / K;
 /// Ceiling division for non-negative integers `a / b`.
 #[inline]
 pub fn ceil_div(a: usize, b: usize) -> usize {
-    (a + b - 1) / b
+    a.div_ceil(b)
 }
 
 /// Floor division by 2 for non-negative integers.

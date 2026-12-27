@@ -91,7 +91,7 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec edited natively by non-linear editors without transcode.
     H264,
     /// Edit-ready all-intra H.264 (every frame is an IDR keyframe).
     H264Intra,
@@ -345,6 +345,45 @@ impl VideoEncodeSettings {
     }
 }
 
+/// Normalize a live hardware CBR bitrate request in kilobits per second.
+///
+/// Hardware encoders honor runtime bitrates down to 1 kbps with no artificial
+/// 128 kbps floor; zero is raised only to 1 kbps so rate-control fields stay
+/// strictly positive.
+pub const fn normalize_live_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    if bitrate_kbps == 0 {
+        1
+    } else {
+        bitrate_kbps
+    }
+}
+
+/// Convert a live hardware CBR bitrate request (kbps) into bits per second for
+/// 32-bit driver fields (NVENC, VA-API, Media Foundation) without an artificial
+/// 128 kbps floor.
+pub const fn live_bitrate_bps_u32(bitrate_kbps: u32) -> u32 {
+    normalize_live_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
+}
+
+/// Convert a live hardware CBR bitrate request (kbps) into bits per second for
+/// 64-bit driver fields (Vulkan Video) without an artificial 128 kbps floor.
+pub const fn live_bitrate_bps_u64(bitrate_kbps: u32) -> u64 {
+    (normalize_live_bitrate_kbps(bitrate_kbps) as u64) * 1_000
+}
+
+/// Convert an applied hardware bitrate in bits per second back to kilobits per
+/// second for truthful receipt reporting.
+pub const fn applied_bitrate_kbps_from_bps(bitrate_bps: u64) -> u32 {
+    let kbps = bitrate_bps / 1_000;
+    if kbps == 0 {
+        1
+    } else if kbps > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        kbps as u32
+    }
+}
+
 /// The start of picture `frame_index` of a constant frame rate recording, in
 /// hundred-nanosecond units.
 ///
@@ -460,5 +499,19 @@ mod tests {
             bitrate_bps: 0,
         };
         assert_eq!(pcm.bytes_per_second(), 48_000 * 2 * 16 / 8);
+    }
+
+    #[test]
+    fn live_hardware_bitrate_honors_sub_128_kbps_without_floor() {
+        for kbps in [1u32, 16, 32, 64, 96, 127, 128, 2_500] {
+            assert_eq!(normalize_live_bitrate_kbps(kbps), kbps);
+            assert_eq!(live_bitrate_bps_u32(kbps), kbps * 1_000);
+            assert_eq!(live_bitrate_bps_u64(kbps), u64::from(kbps) * 1_000);
+            assert_eq!(applied_bitrate_kbps_from_bps(u64::from(kbps) * 1_000), kbps);
+        }
+        assert_eq!(normalize_live_bitrate_kbps(0), 1);
+        assert_eq!(live_bitrate_bps_u32(0), 1_000);
+        assert_eq!(live_bitrate_bps_u64(0), 1_000);
+        assert_eq!(applied_bitrate_kbps_from_bps(0), 1);
     }
 }

@@ -1597,3 +1597,501 @@ fn extended_bit_depths_beyond_16_to_38_bits_encode_decode_and_cli() {
     assert_eq!(dec_38["bit_depth"], 38);
     assert!(dec_38_pam.exists());
 }
+
+fn patch_j2k_siz_geometry(
+    cs: &[u8],
+    xsiz: u32,
+    ysiz: u32,
+    xosiz: u32,
+    yosiz: u32,
+    xtsiz: u32,
+    ytsiz: u32,
+    xtosiz: u32,
+    ytosiz: u32,
+) -> Vec<u8> {
+    let mut out = cs.to_vec();
+    // SOC (2 bytes) + SIZ marker (2 bytes) + Lsiz (2 bytes) + Rsiz (2 bytes) = offset 8.
+    assert_eq!(&out[0..4], &[0xFF, 0x4F, 0xFF, 0x51]);
+    out[8..12].copy_from_slice(&xsiz.to_be_bytes());
+    out[12..16].copy_from_slice(&ysiz.to_be_bytes());
+    out[16..20].copy_from_slice(&xosiz.to_be_bytes());
+    out[20..24].copy_from_slice(&yosiz.to_be_bytes());
+    out[24..28].copy_from_slice(&xtsiz.to_be_bytes());
+    out[28..32].copy_from_slice(&ytsiz.to_be_bytes());
+    out[32..36].copy_from_slice(&xtosiz.to_be_bytes());
+    out[36..40].copy_from_slice(&ytosiz.to_be_bytes());
+    out
+}
+
+#[test]
+fn regression_invalid_siz_tile_origins_rejected_without_panic() {
+    let img = make_gradient_image(32, 32, 8, 3, 1);
+    let base_cs = encode_codestream_with_stats(&img, &CodestreamEncodeParams::default())
+        .unwrap()
+        .0;
+
+    // 1. XTOsiz > XOsiz (within Xsiz): leaves reference grid pixels uncovered.
+    let bad_xto_gt_xo = patch_j2k_siz_geometry(&base_cs, 32, 32, 0, 0, 32, 32, 8, 0);
+    assert!(
+        disc_library::jpeg2000::probe_codestream(&bad_xto_gt_xo).is_err(),
+        "SIZ with XTOsiz > XOsiz must be rejected by probe_codestream"
+    );
+    assert!(
+        disc_library::jpeg2000::decode_codestream(&bad_xto_gt_xo, 1).is_err(),
+        "SIZ with XTOsiz > XOsiz must be rejected by decode_codestream"
+    );
+
+    // 2. XTOsiz > Xsiz: previously panicked on xsiz - xtosiz underflow.
+    let bad_xto_gt_xsiz = patch_j2k_siz_geometry(&base_cs, 32, 32, 0, 0, 32, 32, 64, 0);
+    assert!(
+        disc_library::jpeg2000::probe_codestream(&bad_xto_gt_xsiz).is_err(),
+        "SIZ with XTOsiz > Xsiz must return Err instead of panicking"
+    );
+    assert!(
+        disc_library::jpeg2000::decode_codestream(&bad_xto_gt_xsiz, 1).is_err(),
+        "SIZ with XTOsiz > Xsiz must return Err instead of panicking"
+    );
+
+    // 3. YTOsiz > YOsiz and YTOsiz > Ysiz.
+    let bad_yto = patch_j2k_siz_geometry(&base_cs, 32, 32, 0, 0, 32, 32, 0, 48);
+    assert!(disc_library::jpeg2000::probe_codestream(&bad_yto).is_err());
+    assert!(disc_library::jpeg2000::decode_codestream(&bad_yto, 1).is_err());
+
+    // 4. XTOsiz + XTsiz <= XOsiz: previously panicked on tx1 - tx0 underflow in tile 0.
+    let bad_xto_plus_xtsiz = patch_j2k_siz_geometry(&base_cs, 128, 32, 64, 0, 32, 32, 0, 0);
+    assert!(
+        disc_library::jpeg2000::probe_codestream(&bad_xto_plus_xtsiz).is_err(),
+        "SIZ with XTOsiz + XTsiz <= XOsiz must be rejected"
+    );
+    assert!(
+        disc_library::jpeg2000::decode_codestream(&bad_xto_plus_xtsiz, 1).is_err(),
+        "SIZ with XTOsiz + XTsiz <= XOsiz must return Err instead of panicking"
+    );
+
+    // 5. YTOsiz + YTsiz <= YOsiz.
+    let bad_yto_plus_ytsiz = patch_j2k_siz_geometry(&base_cs, 32, 128, 0, 64, 32, 32, 0, 0);
+    assert!(disc_library::jpeg2000::probe_codestream(&bad_yto_plus_ytsiz).is_err());
+    assert!(disc_library::jpeg2000::decode_codestream(&bad_yto_plus_ytsiz, 1).is_err());
+
+    // 6. CLI probe and decode_image reject invalid SIZ tile origin cleanly (scoped error).
+    let dir = ScratchDir::new("siz-tile-origin-cli");
+    let bad_j2k = dir.file("bad_origin.j2k");
+    let out_pam = dir.file("out.pam");
+    fs::write(&bad_j2k, &bad_xto_plus_xtsiz).unwrap();
+    let probe_fail = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({"action": "probe", "source": bad_j2k}).to_string(),
+        ])
+        .output()
+        .expect("run probe on invalid SIZ");
+    assert!(!probe_fail.status.success(), "CLI probe must reject invalid SIZ tile origin");
+    let dec_fail = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({"action": "decode_image", "source": bad_j2k, "output": out_pam}).to_string(),
+        ])
+        .output()
+        .expect("run decode_image on invalid SIZ");
+    assert!(!dec_fail.status.success(), "CLI decode_image must reject invalid SIZ tile origin");
+}
+
+#[test]
+fn regression_decode_allocations_honour_runtime_memory_policy() {
+    // Encode a real 512x512 RGBA lossless JP2 (~8 MiB decoded i64 planes).
+    let img = make_gradient_image(512, 512, 8, 4, 2);
+    let jp2 = encode_jp2(
+        &img,
+        &CodestreamEncodeParams {
+            lossless: true,
+            decomposition_levels: 2,
+            workers: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let dir = ScratchDir::new("decode-mem-policy");
+    let jp2_path = dir.file("big_512.jp2");
+    fs::write(&jp2_path, &jp2).unwrap();
+    let out_pam = dir.file("decoded.pam");
+
+    // Set a tight Standard ceiling (1 MiB) via CLI settings; decoding 8 MiB must fail cleanly.
+    cli_json(&dir, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_json(
+        &dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=1048576"],
+    );
+
+    let fail_out = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": jp2_path,
+                "output": out_pam
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run constrained decode_image");
+    assert!(
+        !fail_out.status.success(),
+        "decode_image exceeding 1 MiB Standard memory ceiling must fail cleanly, got stdout: {}",
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+
+    // With yolo: true, software memory budget caps are lifted and the exact same decode succeeds!
+    let ok_yolo = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": jp2_path,
+                "output": out_pam,
+                "yolo": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ok_yolo["width"], 512);
+    assert_eq!(ok_yolo["height"], 512);
+    assert!(out_pam.exists());
+
+    // Crafted tiny codestream claiming gigantic 100000x100000x3 image (~240 GB) must be
+    // rejected immediately by runtime memory policy before allocating sample buffers!
+    let tiny = make_gradient_image(16, 16, 8, 3, 1);
+    let tiny_cs = encode_codestream_with_stats(&tiny, &CodestreamEncodeParams::default())
+        .unwrap()
+        .0;
+    let bomb_cs = patch_j2k_siz_geometry(
+        &tiny_cs, 100_000, 100_000, 0, 0, 100_000, 100_000, 0, 0,
+    );
+    let bomb_err = disc_library::jpeg2000::decode_codestream(&bomb_cs, 1)
+        .expect_err("100000x100000x3 codestream must be rejected by runtime memory policy");
+    assert!(
+        bomb_err.contains("memory") || bomb_err.contains("budget") || bomb_err.contains("allocate"),
+        "unexpected error for oversized decode: {bomb_err}"
+    );
+}
+
+#[test]
+fn regression_png_inflation_beyond_declared_size_rejected() {
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(kind);
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&png_crc32(&body).to_be_bytes());
+    }
+
+    // Declare a 2x2 8-bit grayscale PNG (declared scanline bytes = 2 * (1 + 2) = 6 bytes),
+    // but embed a stored-zlib IDAT inflating to 16384 bytes!
+    let bloated = vec![0u8; 16384];
+    let mut z = vec![0x78, 0x01, 1];
+    z.extend_from_slice(&(bloated.len() as u16).to_le_bytes());
+    z.extend_from_slice(&(!(bloated.len() as u16)).to_le_bytes());
+    z.extend_from_slice(&bloated);
+    z.extend_from_slice(&png_adler32(&bloated).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &z);
+    push_chunk(&mut png, b"IEND", &[]);
+
+    let err = read_image_bytes(&png, 1)
+        .expect_err("PNG whose IDAT inflates beyond declared IHDR scanline size must be rejected");
+    assert!(
+        err.to_ascii_lowercase().contains("exceed") || err.to_ascii_lowercase().contains("declared") || err.to_ascii_lowercase().contains("size"),
+        "unexpected error for oversized PNG inflate: {err}"
+    );
+
+    // Also test a fixed-Huffman LZ77 back-reference bomb (small compressed payload expanding
+    // well past the 6-byte declared scanline size of a 2x2 8-bit grayscale PNG).
+    // Fixed Huffman bitstream: BFINAL=1 (1), BTYPE=01 (10 LSB-first -> bits 1, 1, 0),
+    // literal 0x00 (00110000 = 8 bits MSB-first -> 0x0C), length 258 (sym 285 = 11000101),
+    // distance 1 (00000), end-of-block 256 (0000000).
+    let mut bit_buf: u64 = 0;
+    let mut bit_len: u32 = 0;
+    let mut lz_bytes = vec![0x78, 0x01];
+    let mut push_lsb = |val: u32, n: u32| {
+        bit_buf |= (val as u64) << bit_len;
+        bit_len += n;
+        while bit_len >= 8 {
+            lz_bytes.push((bit_buf & 0xFF) as u8);
+            bit_buf >>= 8;
+            bit_len -= 8;
+        }
+    };
+    let push_msb = |val: u32, n: u32, push_lsb: &mut dyn FnMut(u32, u32)| {
+        for shift in (0..n).rev() {
+            push_lsb((val >> shift) & 1, 1);
+        }
+    };
+    push_lsb(1, 1); // BFINAL = 1
+    push_lsb(1, 2); // BTYPE = 1 (fixed Huffman)
+    push_msb(0b0011_0000, 8, &mut push_lsb); // literal 0x00
+    for _ in 0..8 {
+        push_msb(0b1100_0101, 8, &mut push_lsb); // sym 285 -> length 258
+        push_msb(0b00000, 5, &mut push_lsb); // dist code 0 -> dist 1
+    }
+    push_msb(0b0000000, 7, &mut push_lsb); // sym 256 -> EOB
+    if bit_len > 0 {
+        lz_bytes.push((bit_buf & 0xFF) as u8);
+    }
+    lz_bytes.extend_from_slice(&[0, 0, 0, 1]); // Adler-32 placeholder
+
+    let mut png_lz = b"\x89PNG\r\n\x1a\n".to_vec();
+    push_chunk(&mut png_lz, b"IHDR", &ihdr);
+    push_chunk(&mut png_lz, b"IDAT", &lz_bytes);
+    push_chunk(&mut png_lz, b"IEND", &[]);
+
+    let lz_err = read_image_bytes(&png_lz, 1)
+        .expect_err("PNG with LZ77 back-reference inflating beyond declared size must be rejected");
+    assert!(
+        lz_err.to_ascii_lowercase().contains("exceed") || lz_err.to_ascii_lowercase().contains("declared"),
+        "unexpected error for LZ77 PNG inflate bomb: {lz_err}"
+    );
+}
+
+#[test]
+fn regression_pam_non_alpha_tuple_types_preserve_non_alpha_channels() {
+    // 1. 4-channel CMYK PAM must NOT mark channel 3 as Alpha or force sRGB.
+    let mut cmyk = b"P7\nWIDTH 4\nHEIGHT 3\nDEPTH 4\nMAXVAL 255\nTUPLTYPE CMYK\nENDHDR\n".to_vec();
+    for i in 0..(4 * 3 * 4) {
+        cmyk.push(((i * 19) % 256) as u8);
+    }
+    let img_cmyk = read_image_bytes(&cmyk, 1).unwrap();
+    assert_eq!(img_cmyk.components.len(), 4);
+    assert!(
+        !img_cmyk.has_alpha(),
+        "PAM TUPLTYPE CMYK must not be misclassified as alpha"
+    );
+    assert_eq!(img_cmyk.color_space, ColorSpace::Unspecified);
+    for (idx, c) in img_cmyk.components.iter().enumerate() {
+        assert_eq!(c.role, ChannelRole::Color((idx + 1) as u16));
+    }
+
+    // 2. 2-channel MULTICHANNEL PAM (e.g. stereo/dual-band sensor) must NOT mark channel 1 as Alpha.
+    let mut dual = b"P7\nWIDTH 4\nHEIGHT 3\nDEPTH 2\nMAXVAL 65535\nTUPLTYPE MULTICHANNEL\nENDHDR\n".to_vec();
+    for i in 0..(4 * 3 * 2) {
+        dual.extend_from_slice(&(((i * 513) % 65536) as u16).to_be_bytes());
+    }
+    let img_dual = read_image_bytes(&dual, 1).unwrap();
+    assert_eq!(img_dual.components.len(), 2);
+    assert!(
+        !img_dual.has_alpha(),
+        "PAM TUPLTYPE MULTICHANNEL (depth 2) must not be misclassified as alpha"
+    );
+    assert_eq!(img_dual.color_space, ColorSpace::Unspecified);
+
+    // 3. Round-trip 4-channel non-alpha PAM -> JP2 -> probe -> decode -> PAM preserves non-alpha!
+    let dir = ScratchDir::new("pam-non-alpha-rt");
+    let src = dir.file("cmyk.pam");
+    let jp2 = dir.file("cmyk.jp2");
+    let dec = dir.file("cmyk_dec.pam");
+    fs::write(&src, &cmyk).unwrap();
+
+    let enc = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({"action": "encode_image", "source": src, "output": jp2, "mode": "lossless"})
+                .to_string(),
+        ],
+    );
+    assert_eq!(enc["has_alpha"], false);
+
+    let probe = cli_json(
+        &dir,
+        &["--jpeg2000", &json!({"action": "probe", "source": jp2}).to_string()],
+    );
+    assert_eq!(probe["has_alpha"], false);
+
+    let dec_res = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({"action": "decode_image", "source": jp2, "output": dec}).to_string(),
+        ],
+    );
+    assert_eq!(dec_res["has_alpha"], false);
+    let dec_img = read_image_file(&dec, 1).unwrap();
+    assert!(!dec_img.has_alpha());
+    let cmp = compare_images(&img_cmyk, &dec_img).unwrap();
+    assert_eq!(cmp["bit_exact"], true);
+
+    // 4. Omitted TUPLTYPE with DEPTH 4 and DEPTH 2 also must not fabricate Alpha,
+    //    while explicit RGB_ALPHA and GRAYSCALE_ALPHA still report has_alpha() == true.
+    let mut no_tupl = b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nENDHDR\n".to_vec();
+    no_tupl.extend_from_slice(&[10u8; 16]);
+    let img_no_tupl = read_image_bytes(&no_tupl, 1).unwrap();
+    assert!(!img_no_tupl.has_alpha(), "PAM without TUPLTYPE must not assume alpha");
+
+    let mut real_rgba =
+        b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+    real_rgba.extend_from_slice(&[200u8; 16]);
+    let img_real_rgba = read_image_bytes(&real_rgba, 1).unwrap();
+    assert!(img_real_rgba.has_alpha(), "PAM TUPLTYPE RGB_ALPHA must report alpha");
+    assert_eq!(img_real_rgba.color_space, ColorSpace::Srgb);
+}
+
+#[test]
+fn regression_inconsistent_mjp2_frame_metadata_rejected() {
+    let dir = ScratchDir::new("mjp2-inconsistent");
+
+    // 1. Mixed component counts (frame 0 = 3-comp RGB, frame 1 = 4-comp RGBA)
+    let f0_rgb = make_gradient_image(32, 24, 8, 3, 1);
+    let f1_rgba = make_gradient_image(32, 24, 8, 4, 2);
+    let out_comps = dir.file("mixed_comps.mp4");
+    assert!(
+        encode_frames_to_mjp2(
+            &[f0_rgb.clone(), f1_rgba],
+            &out_comps,
+            Mjp2Container::Mp4,
+            24,
+            1,
+            &CodestreamEncodeParams::default(),
+        )
+        .is_err(),
+        "MJP2 must reject frames with inconsistent component counts"
+    );
+
+    // 2. Mixed bit depths (frame 0 = 8-bit, frame 1 = 12-bit)
+    let f1_12bit = make_gradient_image(32, 24, 12, 3, 2);
+    let out_bd = dir.file("mixed_bitdepth.mov");
+    assert!(
+        encode_frames_to_mjp2(
+            &[f0_rgb.clone(), f1_12bit],
+            &out_bd,
+            Mjp2Container::Mov,
+            24,
+            1,
+            &CodestreamEncodeParams::default(),
+        )
+        .is_err(),
+        "MJP2 must reject frames with inconsistent bit depths"
+    );
+
+    // 3. Mixed signedness (frame 0 = unsigned, frame 1 = signed)
+    let mut f1_signed = make_gradient_image(32, 24, 8, 3, 2);
+    for c in &mut f1_signed.components {
+        c.signed = true;
+        for s in &mut c.samples {
+            *s -= 128;
+        }
+    }
+    let out_signed = dir.file("mixed_signed.mj2");
+    assert!(
+        encode_frames_to_mjp2(
+            &[f0_rgb.clone(), f1_signed],
+            &out_signed,
+            Mjp2Container::Mj2,
+            24,
+            1,
+            &CodestreamEncodeParams::default(),
+        )
+        .is_err(),
+        "MJP2 must reject frames with inconsistent component signedness"
+    );
+
+    // 4. Mixed alpha/channel roles (frame 0 = 4-ch RGBA, frame 1 = 4-ch non-alpha CMYK/MULTICHANNEL)
+    let f0_rgba = make_gradient_image(32, 24, 8, 4, 1);
+    let mut f1_non_alpha = make_gradient_image(32, 24, 8, 4, 2);
+    f1_non_alpha.components[3].role = ChannelRole::Color(4);
+    f1_non_alpha.color_space = ColorSpace::Unspecified;
+    let out_roles = dir.file("mixed_roles.mp4");
+    assert!(
+        encode_frames_to_mjp2(
+            &[f0_rgba, f1_non_alpha],
+            &out_roles,
+            Mjp2Container::Mp4,
+            24,
+            1,
+            &CodestreamEncodeParams::default(),
+        )
+        .is_err(),
+        "MJP2 must reject frames with inconsistent channel roles / color space"
+    );
+
+    // 5. CLI encode_video rejects mixed frame files on disk (RGB frame 0 + RGBA frame 1).
+    let mixed_dir = dir.file("cli_mixed_frames");
+    fs::create_dir_all(&mixed_dir).unwrap();
+    write_image_file(&mixed_dir.join("f_000.pam"), &f0_rgb).unwrap();
+    write_image_file(
+        &mixed_dir.join("f_001.pam"),
+        &make_gradient_image(32, 24, 12, 3, 2),
+    )
+    .unwrap();
+    let cli_bad_out = dir.file("cli_bad.mp4");
+    let cli_fail = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({
+                "action": "encode_video",
+                "source": mixed_dir,
+                "output": cli_bad_out
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run encode_video on mixed frames");
+    assert!(
+        !cli_fail.status.success(),
+        "CLI encode_video must reject mixed bit-depth frame sequence"
+    );
+
+    // 6. Mjp2Reader & CLI verify reject a container where frame 1's codestream SIZ header
+    //    was tampered to contradict frame 0 / track jp2h metadata!
+    let valid_mp4 = dir.file("valid_2f.mp4");
+    let f1_rgb = make_gradient_image(32, 24, 8, 3, 2);
+    encode_frames_to_mjp2(
+        &[f0_rgb.clone(), f1_rgb],
+        &valid_mp4,
+        Mjp2Container::Mp4,
+        24,
+        1,
+        &CodestreamEncodeParams::default(),
+    )
+    .unwrap();
+    let mut mp4_bytes = fs::read(&valid_mp4).unwrap();
+    // Locate the second J2K SOC+SIZ (`FF 4F FF 51`) inside mdat and mutate frame 1's component 0 bit depth from 8 (ssiz=7) to 12 (ssiz=11).
+    let soc_positions: Vec<usize> = mp4_bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0xFF, 0x4F, 0xFF, 0x51]).then_some(i))
+        .collect();
+    assert_eq!(soc_positions.len(), 2, "expected 2 J2K frames in mdat");
+    let f1_ssiz_off = soc_positions[1] + 42; // SOC(2)+SIZ(2)+Lsiz(2)+Rsiz(2)+8*u32(32)+Csiz(2) = 42
+    assert_eq!(mp4_bytes[f1_ssiz_off], 7, "expected 8-bit unsigned ssiz=7");
+    mp4_bytes[f1_ssiz_off] = 11; // mutate frame 1 comp 0 to 12-bit!
+    let tampered_mp4 = dir.file("tampered_frame1.mp4");
+    fs::write(&tampered_mp4, &mp4_bytes).unwrap();
+
+    let mut tampered_reader = Mjp2Reader::open(&tampered_mp4).unwrap();
+    assert!(
+        tampered_reader.validate_all_frame_headers().is_err(),
+        "Mjp2Reader::validate_all_frame_headers must reject inconsistent frame 1 SIZ metadata"
+    );
+    assert!(
+        tampered_reader.decode_frame(1, 1).is_err(),
+        "Mjp2Reader::decode_frame(1) must reject frame contradicting track jp2h/frame 0 metadata"
+    );
+    let verify_fail = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({"action": "verify", "source": tampered_mp4}).to_string(),
+        ])
+        .output()
+        .expect("run verify on tampered mjp2");
+    assert!(
+        !verify_fail.status.success(),
+        "CLI verify must reject MJP2 file with inconsistent frame metadata"
+    );
+}
