@@ -1355,3 +1355,181 @@ fn running_cancel_prevents_publication_and_move() {
     assert!(!s.out.join("music.m4a").exists());
     assert_eq!(s.action("scan", &request)["counts"]["queued"],0);
 }
+
+/// A DVD folder whose outer directory is already older than the settle window
+/// must still wait while a nested VIDEO_TS file is being written, and convert
+/// cleanly once the nested writes finish and settle.
+#[test]
+fn nested_dvd_folder_waits_for_active_vob_writes_before_converting() {
+    let scratch = Scratch::new("nested-dvd-settle");
+    let dvd = scratch.inbox().join("MOVIE");
+    write_video_ts(&dvd);
+    let vob_path = dvd.join("VIDEO_TS/VTS_01_1.VOB");
+    let full_vob = fs::read(&vob_path).unwrap();
+    let half_len = (full_vob.len() / 2).max(2048);
+
+    // Let the outer MOVIE directory age past the settle window before writing
+    // chunks into the nested VOB file.
+    let settle_ms = 1_200u64;
+    std::thread::sleep(Duration::from_millis(settle_ms + 150));
+
+    // Write only the first chunk of the VOB while MOVIE's own mtime stays old.
+    fs::write(&vob_path, &full_vob[..half_len]).unwrap();
+    let mut body = scratch.body();
+    body["settle_ms"] = json!(settle_ms);
+
+    let first_scan = scratch.action("scan", &body);
+    let settling = first_scan["scan"]["settling"]
+        .as_array()
+        .expect("settling list");
+    assert_eq!(
+        settling.len(),
+        1,
+        "partial nested VOB write must hold DVD folder in settling: {first_scan}"
+    );
+    assert_eq!(first_scan["scan"]["finished"], json!(0), "{first_scan}");
+    assert_eq!(first_scan["counts"]["queued"], json!(0), "{first_scan}");
+
+    // Finish writing the complete VOB payload; it is still fresh and must stay
+    // held until the settle window elapses after the final write.
+    fs::write(&vob_path, &full_vob).unwrap();
+    let second_scan = scratch.action("scan", &body);
+    assert_eq!(
+        second_scan["scan"]["settling"].as_array().unwrap().len(),
+        1,
+        "just-finished nested VOB must wait out settle window: {second_scan}"
+    );
+    assert_eq!(second_scan["counts"]["queued"], json!(0), "{second_scan}");
+
+    // Once the settle window passes after the final nested write, the DVD
+    // folder enqueues and converts cleanly end-to-end.
+    std::thread::sleep(Duration::from_millis(settle_ms + 150));
+    let ready_scan = scratch.action("scan", &body);
+    assert!(
+        ready_scan["scan"]["settling"].as_array().unwrap().is_empty(),
+        "settled DVD folder should release: {ready_scan}"
+    );
+    assert_eq!(ready_scan["counts"]["queued"], json!(1), "{ready_scan}");
+
+    let run = scratch.action("run", &body);
+    assert_eq!(run["counts"]["completed"], json!(1), "{run}");
+    assert_eq!(run["jobs"][0]["kind"], json!("disc image"), "{run}");
+    assert_mp4_delivers(&scratch, &scratch.out().join("MOVIE.mp4"), "nested-dvd");
+}
+
+/// An indefinite watch (no `duration_ms`) streams events to stdout and to its
+/// durable JSONL event log, updates live status for CLI and MCP while running,
+/// and avoids duplicating idle polling scans.
+#[test]
+fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp() {
+    let scratch = Scratch::new("indefinite-stream");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+    let mut watch_body = scratch.body();
+    watch_body["poll_ms"] = json!(20);
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        scratch
+            .command()
+            .args(["--watch-folder-auto-convert", "watch", &watch_body.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn indefinite watch"),
+    );
+    let mut reader = BufReader::new(child.0.stdout.take().expect("watch stdout"));
+
+    let mut next_event = || -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read streamed watch line");
+        assert!(n > 0, "indefinite watch closed stdout unexpectedly");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|err| panic!("invalid JSONL event {line:?}: {err}"))
+    };
+
+    // Round 1 scan streams immediately on startup.
+    let first = next_event();
+    assert_eq!(first["event"], json!("scan"), "{first}");
+    assert_eq!(first["round"], json!(1), "{first}");
+
+    // Drop a real video file and wait for the streamed job completion event.
+    write_video_clip(&scratch.inbox().join("clip.m2v"));
+    let video_event = loop {
+        let ev = next_event();
+        if ev["event"] == json!("job") {
+            break ev;
+        }
+    };
+    assert_eq!(video_event["job"]["state"], json!("completed"), "{video_event}");
+    assert_mp4_delivers(&scratch, &scratch.out().join("clip.mp4"), "indef-video");
+
+    // While the indefinite watch is still running, both CLI and MCP status
+    // report live watch progress and the durable watch log path.
+    let cli_status = scratch.action("status", &scratch.body());
+    let mut mcp_req = scratch.body().as_object().unwrap().clone();
+    mcp_req["folders"] = json!(scratch.inbox().display().to_string());
+    mcp_req.insert("action".into(), json!("status"));
+    let mcp_status = server.ok("watch_folder_auto_convert", Value::Object(mcp_req));
+    for (label, status) in [("cli", &cli_status), ("mcp", &mcp_status)] {
+        assert_eq!(status["counts"]["completed"], json!(1), "{label}: {status}");
+        assert_eq!(status["watch"]["active"], json!(true), "{label}: {status}");
+        assert_eq!(
+            status["watch"]["totals"]["completed"],
+            json!(1),
+            "{label}: {status}"
+        );
+        assert!(
+            Path::new(status["watch_log"].as_str().expect("watch_log")).is_file(),
+            "{label}: watch_log missing: {status}"
+        );
+    }
+
+    // Let many idle polling rounds pass, then drop a second real audio file.
+    std::thread::sleep(Duration::from_millis(350));
+    write_tone_wav(&scratch.inbox().join("tone.wav"));
+    let audio_event = loop {
+        let ev = next_event();
+        if ev["event"] == json!("job") {
+            break ev;
+        }
+    };
+    assert_eq!(audio_event["job"]["state"], json!("completed"), "{audio_event}");
+    assert_audio_delivers(&scratch.out().join("tone.m4a"));
+
+    // Interrupt the indefinite watch process and verify clean lock release and
+    // durable persisted event history without idle-scan spam.
+    drop(child);
+
+    let after = scratch.action("status", &scratch.body());
+    assert_eq!(after["watch"]["active"], json!(false), "{after}");
+    assert_eq!(after["counts"]["completed"], json!(2), "{after}");
+
+    let log_path = PathBuf::from(after["watch_log"].as_str().unwrap());
+    let log_lines: Vec<Value> = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let job_events: Vec<&Value> = log_lines
+        .iter()
+        .filter(|ev| ev["event"] == json!("job"))
+        .collect();
+    assert_eq!(job_events.len(), 2, "both jobs must be persisted: {log_lines:?}");
+    let scan_events: Vec<&Value> = log_lines
+        .iter()
+        .filter(|ev| ev["event"] == json!("scan"))
+        .collect();
+    // 350ms at 20ms poll is ~17+ idle rounds; only state transitions should be logged.
+    assert!(
+        scan_events.len() <= 8,
+        "idle polling rounds bloated the persisted watch log ({} scans): {scan_events:?}",
+        scan_events.len()
+    );
+}

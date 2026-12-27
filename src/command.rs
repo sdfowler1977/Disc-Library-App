@@ -118,6 +118,15 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
+        let watch_folder_stream = name == "watch_folder_auto_convert"
+            && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
+                value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
+            });
+        if watch_folder_stream {
+            let resolved = crate::engine_cli::operation_input(name, &input, false)?;
+            let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
+            return Ok(summary.to_string());
+        }
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
         // Run loudness analysis with the same binary64 math environment as

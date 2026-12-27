@@ -10,9 +10,12 @@
 
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +36,213 @@ use crate::watch_folder_convert::{
 
 /// The durable checkpoint file under the data home.
 pub const CHECKPOINT_FILE: &str = "watch-folder-convert-queue.json";
+
+/// Monotonic per-process watch session counter so sequential or concurrent
+/// sessions sharing one append-only event log remain cleanly distinguishable.
+static NEXT_WATCH_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Append-only JSONL stream of watch-folder scan and job events alongside
+/// the durable queue checkpoint.
+pub fn watch_log_path(queue_path: &Path) -> PathBuf {
+    queue_path.with_added_extension("events.jsonl")
+}
+
+/// Compact O(1) live watch snapshot persisted alongside the queue checkpoint
+/// so concurrent CLI, RPC, and GUI `status` calls see live watch progress.
+fn watch_state_path(queue_path: &Path) -> PathBuf {
+    queue_path.with_added_extension("watch.json")
+}
+
+fn watch_is_active(store: &QueueStore) -> bool {
+    let lock_path = store.path.with_added_extension("watch");
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(handle) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    matches!(handle.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+fn read_watch_state(queue_path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(watch_state_path(queue_path)).ok()?;
+    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+}
+
+fn write_watch_state(queue_path: &Path, state: &Value) -> R<()> {
+    let path = watch_state_path(queue_path);
+    let text = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("serialize watch state: {e}"))?;
+    crate::render_queue::write_atomic(&path, &text)
+}
+
+/// Streaming append-only JSONL event sink for watch-folder runs.
+/// Holds only a constant-size writer buffer in memory regardless of watch duration.
+struct WatchEventLog {
+    path: PathBuf,
+    session_id: String,
+    start_offset: u64,
+    writer: Mutex<BufWriter<fs::File>>,
+    stdout_stream: bool,
+}
+
+impl WatchEventLog {
+    fn open(queue_path: &Path, stdout_stream: bool) -> R<Self> {
+        let path = watch_log_path(queue_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let start_offset = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let seq = NEXT_WATCH_SESSION.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("watch-{}-{}-{seq}", now_ms(), std::process::id());
+        Ok(Self {
+            path,
+            session_id,
+            start_offset,
+            writer: Mutex::new(BufWriter::new(file)),
+            stdout_stream,
+        })
+    }
+
+    fn emit(&self, event: &Value) -> R<()> {
+        let line = self.emit_log_only(event)?;
+        if self.stdout_stream {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            out.write_all(line.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("stream watch event to stdout: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn emit_log_only(&self, event: &Value) -> R<String> {
+        let mut line =
+            serde_json::to_string(event).map_err(|e| format!("serialize watch event: {e}"))?;
+        line.push('\n');
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        Ok(line)
+    }
+
+    /// Read back only this bounded session's persisted scan and job events
+    /// from the append-only journal, starting at `start_offset`.
+    fn read_session_events(&self) -> R<(Vec<Value>, Vec<Value>)> {
+        let mut file = fs::File::open(&self.path)
+            .map_err(|e| format!("open {}: {e}", self.path.display()))?;
+        file.seek(SeekFrom::Start(self.start_offset))
+            .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
+        let reader = BufReader::new(file);
+        let mut scans = Vec::new();
+        let mut jobs = Vec::new();
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("read {}: {e}", self.path.display()))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if entry.get("session").and_then(Value::as_str) != Some(self.session_id.as_str()) {
+                continue;
+            }
+            match entry.get("event").and_then(Value::as_str) {
+                Some("scan") => {
+                    scans.push(json!({
+                        "round": entry["round"],
+                        "timestamp_ms": entry["timestamp_ms"],
+                        "summary": entry["summary"],
+                        "seen": entry["seen"],
+                        "finished": entry["finished"],
+                        "enqueued": entry["enqueued"],
+                        "duplicates": entry["duplicates"],
+                        "renamed": entry["renamed"],
+                        "partial": entry["partial"],
+                        "unsupported": entry["unsupported"],
+                        "settling": entry["settling"],
+                        "unreadable": entry["unreadable"],
+                    }));
+                }
+                Some("job") => {
+                    if let Some(job) = entry.get("job") {
+                        jobs.push(job.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((scans, jobs))
+    }
+}
+
+/// Strictly O(1) running summary kept in memory during a watch loop.
+#[derive(Default)]
+struct WatchStats {
+    rounds: u64,
+    idle_rounds: u64,
+    logged_scans: u64,
+    enqueued: u64,
+    renamed: u64,
+    jobs: u64,
+    completed: u64,
+    failed: u64,
+    cancelled: u64,
+    requeued: u64,
+    last_scan: Option<Value>,
+    last_job: Option<Value>,
+}
+
+impl WatchStats {
+    fn record_job(&mut self, row: &Value) {
+        self.jobs += 1;
+        match row.get("state").and_then(Value::as_str) {
+            Some("completed") => self.completed += 1,
+            Some("failed") => self.failed += 1,
+            Some("cancelled") => self.cancelled += 1,
+            Some("queued") => self.requeued += 1,
+            _ => {}
+        }
+        self.last_job = Some(row.clone());
+    }
+
+    fn totals_json(&self) -> Value {
+        json!({
+            "logged_scans": self.logged_scans,
+            "enqueued": self.enqueued,
+            "renamed": self.renamed,
+            "jobs": self.jobs,
+            "completed": self.completed,
+            "failed": self.failed,
+            "cancelled": self.cancelled,
+            "requeued": self.requeued,
+        })
+    }
+
+    fn snapshot_json(&self, session_id: &str, watch_log: &Path, active: bool) -> Value {
+        json!({
+            "session": session_id,
+            "active": active,
+            "watch_log": watch_log.display().to_string(),
+            "rounds": self.rounds,
+            "idle_rounds": self.idle_rounds,
+            "totals": self.totals_json(),
+            "last_scan": self.last_scan,
+            "last_job": self.last_job,
+            "updated_ms": now_ms(),
+        })
+    }
+}
 
 /// One sector of an ISO 9660 image, in bytes.
 const ISO_SECTOR_BYTES: u64 = 2048;
@@ -235,7 +445,13 @@ fn scan_into(live: &Live) -> R<WatchScanReport> {
     let scan = live.scanner.prepare_scan()?;
     let (_lock, mut guard) = live.queue.transaction()?;
     let report = live.scanner.enqueue(&mut guard, scan);
-    guard.checkpoint()?;
+    if !report.enqueued.is_empty()
+        || !report.renamed.is_empty()
+        || guard.counts()["queued"] > 0
+        || !guard.path().exists()
+    {
+        guard.checkpoint()?;
+    }
     Ok(report)
 }
 
@@ -254,8 +470,10 @@ fn scan(input: &Value) -> R<Value> {
 fn status(input: &Value) -> R<Value> {
     let live = live(input)?;
     let (_lock, guard) = live.queue.transaction()?;
-    Ok(json!({
+    let log_path = watch_log_path(guard.path());
+    let mut response = json!({
         "queue": guard.path().display().to_string(),
+        "watch_log": log_path.display().to_string(),
         "counts": guard.counts(),
         "max_attempts": guard.max_attempts(),
         "resource_mode": live.mode.label(),
@@ -267,7 +485,12 @@ fn status(input: &Value) -> R<Value> {
             .map(|folder| json!(folder.display().to_string()))
             .collect::<Vec<_>>(),
         "output_dir": live.scanner.settings().output_dir.display().to_string(),
-    }))
+    });
+    if let Some(mut watch_state) = read_watch_state(guard.path()) {
+        watch_state["active"] = json!(watch_is_active(&live.queue));
+        response["watch"] = watch_state;
+    }
+    Ok(response)
 }
 
 /// List every job the queue holds.
@@ -305,33 +528,173 @@ fn run(input: &Value) -> R<Value> {
 
 /// Watch the folders in a loop: scan, convert, settle, repeat. With
 /// `duration_ms` the loop stops once that long has passed; without it the
-/// watch runs until the process is interrupted.
+/// watch runs until interrupted.
+///
+/// Scan and job events are streamed directly to the durable JSONL event log
+/// alongside the queue checkpoint while memory stays O(1) across the entire
+/// watch lifetime.
 fn watch(input: &Value) -> R<Value> {
+    watch_with_options(input, false, None)
+}
+
+/// Indefinite CLI watch entry: streams every scan and job event as JSONL to
+/// stdout as well as to the durable event log on disk, keeping memory O(1).
+pub fn watch_cli_stream(input: &Value) -> R<Value> {
+    watch_with_options(input, true, None)
+}
+
+fn watch_with_options(
+    input: &Value,
+    stdout_stream: bool,
+    stop: Option<&AtomicBool>,
+) -> R<Value> {
     let live = live(input)?;
     let duration_ms = input.get("duration_ms").and_then(Value::as_u64);
+    let stream_only =
+        duration_ms.is_none() || input.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let poll_ms = live.poll_ms;
     let started = Instant::now();
-    let mut scans: Vec<Value> = Vec::new();
-    let mut jobs: Vec<Value> = Vec::new();
+    let event_log = WatchEventLog::open(&live.queue.path, stdout_stream)?;
+    let _watch_lock = live
+        .queue
+        .handle("watch")
+        .ok()
+        .and_then(|file| file.try_lock().ok().map(|()| file));
+
+    let stats = Mutex::new(WatchStats::default());
+    let mut last_signature: Option<(String, Vec<(PathBuf, String)>)> = None;
+    let mut last_snapshot = Instant::now();
+    let mut round = 0u64;
+
     loop {
+        round += 1;
         let report = scan_into(&live)?;
-        scans.push(json!({
+        let ts = now_ms();
+        let scan_row = json!({
+            "round": round,
+            "timestamp_ms": ts,
             "summary": report.summary(),
+            "seen": report.seen,
+            "finished": report.finished,
             "enqueued": report.enqueued.len(),
             "duplicates": report.duplicates.len(),
             "renamed": report.renamed.len(),
-        }));
-        jobs.extend(drain(&live)?);
-        if duration_ms.is_some_and(|limit| started.elapsed().as_millis() as u64 >= limit) {
+            "partial": report.partial.len(),
+            "unsupported": report.unsupported.len(),
+            "settling": report.settling.len(),
+            "unreadable": report.unreadable.len(),
+        });
+        let signature = (report.summary(), report.unreadable.clone());
+        let has_action = !report.enqueued.is_empty() || !report.renamed.is_empty();
+        let scan_changed =
+            round == 1 || has_action || last_signature.as_ref() != Some(&signature);
+        if scan_changed {
+            let mut event = scan_row.clone();
+            if let Value::Object(map) = &mut event {
+                map.insert("event".into(), json!("scan"));
+                map.insert("session".into(), json!(event_log.session_id));
+            }
+            event_log.emit(&event)?;
+            last_signature = Some(signature);
+        }
+
+        let round_jobs = AtomicU64::new(0);
+        drain_with(&live, &|row| {
+            round_jobs.fetch_add(1, Ordering::Relaxed);
+            let snapshot = {
+                let mut guard = stats
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.rounds = round;
+                guard.record_job(&row);
+                guard.snapshot_json(&event_log.session_id, &event_log.path, true)
+            };
+            let _ = write_watch_state(&live.queue.path, &snapshot);
+            let event = json!({
+                "event": "job",
+                "session": event_log.session_id,
+                "round": round,
+                "timestamp_ms": now_ms(),
+                "job": row,
+            });
+            event_log.emit(&event)?;
+            Ok(())
+        })?;
+        let ran_jobs = round_jobs.load(Ordering::Relaxed);
+
+        let snapshot_to_write = {
+            let mut guard = stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.rounds = round;
+            if scan_changed {
+                guard.logged_scans += 1;
+            } else if ran_jobs == 0 {
+                guard.idle_rounds += 1;
+            }
+            guard.enqueued += report.enqueued.len() as u64;
+            guard.renamed += report.renamed.len() as u64;
+            guard.last_scan = Some(scan_row);
+            if scan_changed
+                || ran_jobs > 0
+                || last_snapshot.elapsed() >= Duration::from_secs(1)
+            {
+                last_snapshot = Instant::now();
+                Some(guard.snapshot_json(&event_log.session_id, &event_log.path, true))
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = snapshot_to_write {
+            let _ = write_watch_state(&live.queue.path, &snapshot);
+        }
+
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || duration_ms.is_some_and(|limit| started.elapsed().as_millis() as u64 >= limit)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(poll_ms));
     }
+
     let (_lock, guard) = live.queue.transaction()?;
+    let counts = guard.counts();
+    drop(_lock);
+
+    let stats = stats
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let final_snapshot = stats.snapshot_json(&event_log.session_id, &event_log.path, false);
+    let _ = write_watch_state(&live.queue.path, &final_snapshot);
+
+    if stream_only {
+        let summary = json!({
+            "event": "watch_stopped",
+            "session": event_log.session_id,
+            "streaming": true,
+            "watch_log": event_log.path.display().to_string(),
+            "rounds": stats.rounds,
+            "idle_rounds": stats.idle_rounds,
+            "totals": stats.totals_json(),
+            "last_scan": stats.last_scan,
+            "last_job": stats.last_job,
+            "counts": counts,
+        });
+        let _ = event_log.emit_log_only(&summary);
+        return Ok(summary);
+    }
+
+    let (scans, jobs) = event_log.read_session_events()?;
     Ok(json!({
         "scans": scans,
         "jobs": jobs,
-        "counts": guard.counts(),
+        "rounds": stats.rounds,
+        "idle_rounds": stats.idle_rounds,
+        "totals": stats.totals_json(),
+        "last_scan": stats.last_scan,
+        "last_job": stats.last_job,
+        "watch_log": event_log.path.display().to_string(),
+        "counts": counts,
     }))
 }
 
@@ -400,6 +763,24 @@ fn retry(input: &Value) -> R<Value> {
 /// Convert every job the queue can run, with one worker per slot the
 /// resource mode allows. Returns one row per job handled.
 fn drain(live: &Live) -> R<Vec<Value>> {
+    let results = Mutex::new(Vec::new());
+    drain_with(live, &|row| {
+        let mut rows = results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rows.push(row);
+        Ok(())
+    })?;
+    let mut rows = results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    rows.sort_by_key(|row| row["id"].as_u64());
+    Ok(rows)
+}
+
+/// Convert every job the queue can run, streaming each finished job row to
+/// `on_job` immediately so long-running watches never buffer batches in RAM.
+fn drain_with(live: &Live, on_job: &(dyn Fn(Value) -> R<()> + Sync)) -> R<()> {
     // One pool owns dispatch for this queue. Other requests can still
     // inspect, enqueue and cancel while encoding is in progress.
     let _runner = live.queue.lock("runner")?;
@@ -407,10 +788,12 @@ fn drain(live: &Live) -> R<Vec<Value>> {
         let _lock = live.queue.lock("lock")?;
         let queue = ConvertQueue::open(live.queue.path.clone(), live.queue.attempts)?;
         let workers = live.workers.min(queue.counts()["queued"]);
+        if workers == 0 {
+            return Ok(());
+        }
         queue.checkpoint()?;
         workers
     };
-    let results = Mutex::new(Vec::new());
     thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -460,10 +843,7 @@ fn drain(live: &Live) -> R<Vec<Value>> {
                         guard.checkpoint()?;
                     }
                     drop(_lock);
-                    let mut results = results
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    results.push(row);
+                    on_job(row)?;
                 }
             }));
         }
@@ -486,11 +866,7 @@ fn drain(live: &Live) -> R<Vec<Value>> {
         if let Some(error) = first_error {
             return Err(error);
         }
-        let mut rows = results
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rows.sort_by_key(|row| row["id"].as_u64());
-        Ok(std::mem::take(&mut *rows))
+        Ok(())
     })
 }
 
@@ -907,5 +1283,72 @@ mod iso_staging_tests {
             b"disc"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indefinite_watch_streams_events_without_accumulating_in_memory() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch-indefinite-stream-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let inbox = dir.join("inbox");
+        let out = dir.join("out");
+        let queue_file = dir.join("watch-folder-convert-queue.json");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        let input = json!({
+            "action": "watch",
+            "folders": [inbox.display().to_string()],
+            "output_dir": out.display().to_string(),
+            "delivery_profile": "archival-master",
+            "settle_ms": 0,
+            "poll_ms": 2,
+            "queue": queue_file.display().to_string(),
+        });
+        let stop = AtomicBool::new(false);
+        let summary = thread::scope(|scope| {
+            let handle = scope.spawn(|| watch_with_options(&input, false, Some(&stop)));
+            let log_path = watch_log_path(&queue_file);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !log_path.is_file() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(log_path.is_file(), "watch event log was not created while running");
+            // Let many idle polling rounds execute before stopping cleanly.
+            thread::sleep(Duration::from_millis(250));
+            stop.store(true, Ordering::Relaxed);
+            handle.join().unwrap().unwrap()
+        });
+
+        assert_eq!(summary["streaming"], json!(true), "{summary}");
+        assert!(
+            summary.get("scans").is_none(),
+            "indefinite watch must not accumulate scans in memory: {summary}"
+        );
+        assert!(
+            summary.get("jobs").is_none(),
+            "indefinite watch must not accumulate jobs in memory: {summary}"
+        );
+        let rounds = summary["rounds"].as_u64().unwrap_or(0);
+        let idle_rounds = summary["idle_rounds"].as_u64().unwrap_or(0);
+        assert!(rounds >= 20, "expected many poll rounds, got {rounds}: {summary}");
+        assert!(
+            idle_rounds >= rounds.saturating_sub(2),
+            "expected idle rounds tracked without logging spam: {summary}"
+        );
+
+        let log_text = fs::read_to_string(watch_log_path(&queue_file)).unwrap();
+        let lines: Vec<Value> = log_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Round 1 scan + watch_stopped summary only — no unbounded idle log growth.
+        assert_eq!(lines.len(), 2, "idle rounds should not bloat event log: {lines:?}");
+        assert_eq!(lines[0]["event"], json!("scan"));
+        assert_eq!(lines[0]["round"], json!(1));
+        assert_eq!(lines[1]["event"], json!("watch_stopped"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

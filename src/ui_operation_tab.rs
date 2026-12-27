@@ -8561,6 +8561,26 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
             counts["cancelled"].as_u64().unwrap_or(0),
         ))
     }
+    fn job_line(job: &OperationValue) -> String {
+        if let Some(summary) = job["summary"].as_str() {
+            return summary.to_owned();
+        }
+        let id = job["id"].as_u64().unwrap_or(0);
+        let state = job["state"].as_str().unwrap_or("done");
+        let kind = job["kind"].as_str().unwrap_or("file");
+        let source = job["source"].as_str().unwrap_or("?");
+        let mut line = format!("#{id} {state}  ·  {kind}  ·  {source}");
+        if let Some(output) = job["output"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ->  {output}"));
+        }
+        if let Some(moved) = job["moved_original"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ·  original moved to {moved}"));
+        }
+        if let Some(error) = job["error"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ·  {error}"));
+        }
+        line
+    }
     let mut lines = Vec::new();
     if value["workers"].is_number() && value["folders"].is_array() {
         let folders = value["folders"].as_array().map_or(0, Vec::len);
@@ -8578,6 +8598,26 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
         }
         if let Some(queue) = value["queue"].as_str() {
             push_wrapped(&mut lines, format!("Queue: {queue}"));
+        }
+        if let Some(log) = value["watch_log"].as_str().filter(|text| !text.is_empty()) {
+            push_wrapped(&mut lines, format!("Watch log: {log}"));
+        }
+        if let Some(watch) = value.get("watch").filter(|item| item.is_object()) {
+            let state = if watch["active"].as_bool().unwrap_or(false) {
+                "active"
+            } else {
+                "idle"
+            };
+            let rounds = watch["rounds"].as_u64().unwrap_or(0);
+            let idle = watch["idle_rounds"].as_u64().unwrap_or(0);
+            let jobs = watch["totals"]["jobs"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Watch: {state}  ·  {rounds} round(s) ({idle} idle)  ·  {jobs} job(s)"),
+            );
+            if let Some(summary) = watch["last_scan"]["summary"].as_str() {
+                push_wrapped(&mut lines, format!("Last scan: {summary}"));
+            }
         }
         if let Some(line) = counts_line(&value["counts"]) {
             push_wrapped(&mut lines, line);
@@ -8604,12 +8644,30 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
         }
         return lines;
     }
+    if let Some(rounds) = value["rounds"].as_u64() {
+        let idle = value["idle_rounds"].as_u64().unwrap_or(0);
+        let jobs = value["totals"]["jobs"].as_u64().unwrap_or(0);
+        let completed = value["totals"]["completed"].as_u64().unwrap_or(0);
+        let failed = value["totals"]["failed"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Watch: {rounds} round(s) ({idle} idle)  ·  {jobs} job(s) ({completed} completed, {failed} failed)"
+            ),
+        );
+    }
+    if let Some(log) = value["watch_log"].as_str().filter(|text| !text.is_empty()) {
+        push_wrapped(&mut lines, format!("Watch log: {log}"));
+    }
     if let Some(scans) = value["scans"].as_array() {
-        for (round, scan) in scans.iter().enumerate() {
+        for (index, scan) in scans.iter().enumerate() {
             if let Some(summary) = scan["summary"].as_str() {
-                push_wrapped(&mut lines, format!("Scan round {}: {summary}", round + 1));
+                let round = scan["round"].as_u64().unwrap_or((index + 1) as u64);
+                push_wrapped(&mut lines, format!("Scan round {round}: {summary}"));
             }
         }
+    } else if let Some(summary) = value["last_scan"]["summary"].as_str() {
+        push_wrapped(&mut lines, format!("Last scan: {summary}"));
     }
     if let Some(scan) = value.get("scan") {
         if let Some(summary) = scan["summary"].as_str() {
@@ -8646,28 +8704,11 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
             push_wrapped(&mut lines, "Queue: no jobs".to_owned());
         } else {
             for job in jobs {
-                if let Some(summary) = job["summary"].as_str() {
-                    push_wrapped(&mut lines, summary.to_owned());
-                    continue;
-                }
-                let id = job["id"].as_u64().unwrap_or(0);
-                let state = job["state"].as_str().unwrap_or("done");
-                let kind = job["kind"].as_str().unwrap_or("file");
-                let source = job["source"].as_str().unwrap_or("?");
-                let mut line = format!("#{id} {state}  ·  {kind}  ·  {source}");
-                if let Some(output) = job["output"].as_str().filter(|text| !text.is_empty()) {
-                    line.push_str(&format!("  ->  {output}"));
-                }
-                if let Some(moved) = job["moved_original"].as_str().filter(|text| !text.is_empty())
-                {
-                    line.push_str(&format!("  ·  original moved to {moved}"));
-                }
-                if let Some(error) = job["error"].as_str().filter(|text| !text.is_empty()) {
-                    line.push_str(&format!("  ·  {error}"));
-                }
-                push_wrapped(&mut lines, line);
+                push_wrapped(&mut lines, job_line(job));
             }
         }
+    } else if let Some(last_job) = value.get("last_job").filter(|item| item.is_object()) {
+        push_wrapped(&mut lines, format!("Last job: {}", job_line(last_job)));
     }
     if let Some(line) = counts_line(&value["counts"]) {
         push_wrapped(&mut lines, line);
@@ -12804,6 +12845,34 @@ mod operation_tests {
             }),
             serde_json::json!({"cancelled": [1, 2], "counts": counts}),
             serde_json::json!({"retried": [], "counts": counts}),
+            serde_json::json!({
+                "streaming": true,
+                "watch_log": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json.events.jsonl",
+                "rounds": 120,
+                "idle_rounds": 118,
+                "totals": {"logged_scans": 2, "enqueued": 1, "renamed": 0, "jobs": 1, "completed": 1, "failed": 0, "cancelled": 0, "requeued": 0},
+                "last_scan": {"round": 120, "summary": "watch scan: 1 file(s) seen, 1 finished, 0 enqueued, 1 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling"},
+                "last_job": {"id": 1, "state": "completed", "kind": "video", "source": "/in/a.mp4", "output": "/out/a.mp4"},
+                "counts": counts
+            }),
+            serde_json::json!({
+                "queue": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json",
+                "watch_log": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json.events.jsonl",
+                "counts": counts,
+                "max_attempts": 3,
+                "resource_mode": "YOLO",
+                "workers": 8,
+                "delivery_profile": "archival-master",
+                "folders": ["/home/user/inbox"],
+                "output_dir": "/home/user/out",
+                "watch": {
+                    "active": true,
+                    "rounds": 45,
+                    "idle_rounds": 43,
+                    "totals": {"jobs": 2},
+                    "last_scan": {"summary": "watch scan: 2 file(s) seen, 2 finished, 0 enqueued, 2 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling"}
+                }
+            }),
         ];
         for sample in &samples {
             let lines = format_watch_folder_convert_lines(sample);
@@ -12899,6 +12968,32 @@ mod operation_tests {
                 .iter()
                 .any(|l| l.contains("Retried: no jobs")),
             "{retry_lines:?}"
+        );
+        let stream_lines = format_watch_folder_convert_lines(&samples[8]);
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.contains("120 round(s) (118 idle)")),
+            "{stream_lines:?}"
+        );
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.starts_with("Watch log: ")),
+            "{stream_lines:?}"
+        );
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.starts_with("Last job: #1 completed")),
+            "{stream_lines:?}"
+        );
+        let live_status_lines = format_watch_folder_convert_lines(&samples[9]);
+        assert!(
+            live_status_lines
+                .iter()
+                .any(|l| l.contains("Watch: active") && l.contains("45 round(s)")),
+            "{live_status_lines:?}"
         );
         let err_lines = operation_result_lines(
             "watch_folder_auto_convert",

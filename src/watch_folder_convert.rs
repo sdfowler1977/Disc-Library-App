@@ -123,16 +123,12 @@ pub fn classify_file(path: &Path) -> Option<ConvertKind> {
     }
 }
 
-/// True when a writer is still producing this file: a partial suffix or a
-/// hidden (dot) name. Such files are never queued until released.
-pub fn is_partial(path: &Path) -> bool {
+/// True when `path` carries a known partial-writer suffix (`.part`, `.tmp`, …).
+fn has_partial_suffix(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name.starts_with('.') {
-        return true;
-    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -146,6 +142,19 @@ pub fn is_partial(path: &Path) -> bool {
         || name.ends_with(".temp")
         || name.ends_with(".!ut")
         || name.ends_with(".!qB")
+}
+
+/// True when a writer is still producing this file: a partial suffix or a
+/// hidden (dot) name. Such files are never queued until released.
+pub fn is_partial(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.starts_with('.') {
+        return true;
+    }
+    has_partial_suffix(path)
 }
 
 /// True when `path` is a VIDEO_TS folder, or a folder that carries one as a
@@ -447,12 +456,43 @@ fn ms_of(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Modification time in milliseconds, or `None` when it cannot be read.
-fn mtime_ms(path: &Path) -> Option<u64> {
-    local_metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(ms_of)
+enum CandidateActivity {
+    Partial,
+    Modified(Option<u64>),
+}
+
+/// Latest modification timestamp in milliseconds across a candidate file or
+/// an entire disc directory tree (including nested `VIDEO_TS` files and
+/// subdirectories). Refuses symbolic links and non-regular entries identically
+/// to [`directory_fingerprint`], and flags any nested partial writer file.
+fn candidate_latest_mtime_ms(path: &Path) -> R<CandidateActivity> {
+    let root_meta = local_metadata(path)?;
+    let mut latest = root_meta.modified().ok().map(ms_of);
+    if !root_meta.is_dir() {
+        return Ok(CandidateActivity::Modified(latest));
+    }
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let entries = fs::read_dir(&folder)
+            .map_err(|e| format!("read {}: {e}", folder.display()))?;
+        for child in entries {
+            let child_path = child.map_err(|e| e.to_string())?.path();
+            let meta = local_metadata(&child_path)?;
+            if has_partial_suffix(&child_path) {
+                return Ok(CandidateActivity::Partial);
+            }
+            if let Ok(modified) = meta.modified() {
+                let ms = ms_of(modified);
+                latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+            }
+            if meta.is_dir() {
+                pending.push(child_path);
+            } else if !meta.is_file() {
+                return Err(format!("non-regular disc entry: {}", child_path.display()));
+            }
+        }
+    }
+    Ok(CandidateActivity::Modified(latest))
 }
 
 // ---------------------------------------------------------------------------
@@ -959,7 +999,6 @@ impl WatchScanner {
     }
 
     pub fn prepare_scan(&self) -> R<PreparedScan> {
-        let now = now_ms();
         let mut report = WatchScanReport::default();
         let mut ready = Vec::new();
         let mut candidates = Vec::new();
@@ -1013,28 +1052,61 @@ impl WatchScanner {
                 }
             };
             // A file counts as finished when its modification time has stood
-            // still for the whole settle window. A directory counts as
-            // finished when its own modification time has stood still, which
-            // is what happens once its last file lands.
-            match mtime_ms(&path) {
-                Some(mtime) if now.saturating_sub(mtime) >= self.settings.settle_ms => {}
-                Some(_) => {
+            // still for the whole settle window. A disc directory counts as
+            // finished only when the latest modification across the entire
+            // directory tree (including nested VIDEO_TS files) has stood still
+            // for the whole settle window and no nested partial file remains.
+            let check_now = now_ms();
+            let latest_before = match candidate_latest_mtime_ms(&path) {
+                Ok(CandidateActivity::Partial) => {
+                    report.partial.push(path);
+                    continue;
+                }
+                Ok(CandidateActivity::Modified(Some(mtime)))
+                    if check_now.saturating_sub(mtime) >= self.settings.settle_ms =>
+                {
+                    mtime
+                }
+                Ok(CandidateActivity::Modified(_)) => {
                     report.settling.push(path);
                     continue;
                 }
-                None => {
-                    report.settling.push(path);
-                    continue;
-                }
-            }
-            report.finished += 1;
-            let content_key = match fingerprint_path(&path) {
-                Ok(key) => key,
                 Err(error) => {
                     report.unreadable.push((path, error));
                     continue;
                 }
             };
+            let content_key = match fingerprint_path(&path) {
+                Ok(key) => key,
+                Err(error) => {
+                    if self.settings.settle_ms > 0 && error.contains("changed while being read") {
+                        report.settling.push(path);
+                    } else {
+                        report.unreadable.push((path, error));
+                    }
+                    continue;
+                }
+            };
+            if kind == ConvertKind::DiscImage && path.is_dir() && self.settings.settle_ms > 0 {
+                match candidate_latest_mtime_ms(&path) {
+                    Ok(CandidateActivity::Partial) => {
+                        report.partial.push(path);
+                        continue;
+                    }
+                    Ok(CandidateActivity::Modified(Some(latest_after)))
+                        if latest_after == latest_before
+                            && now_ms().saturating_sub(latest_after) >= self.settings.settle_ms => {}
+                    Ok(CandidateActivity::Modified(_)) => {
+                        report.settling.push(path);
+                        continue;
+                    }
+                    Err(error) => {
+                        report.unreadable.push((path, error));
+                        continue;
+                    }
+                }
+            }
+            report.finished += 1;
             ready.push((path, kind, content_key));
         }
         Ok(PreparedScan { report, ready })
@@ -1357,6 +1429,79 @@ mod tests {
         assert!(second.duplicates.contains(&movie));
         assert!(second.duplicates.contains(&watched.join("movie-copy.mkv")));
         assert_eq!(queue.jobs().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_disc_file_writes_hold_the_settle_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_nested_disc_settle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let movie = watched.join("MOVIE");
+        let video_ts = movie.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let vob = video_ts.join("VTS_01_1.VOB");
+        fs::write(video_ts.join("VIDEO_TS.IFO"), b"ifo bytes").unwrap();
+        fs::write(&vob, b"initial chunk").unwrap();
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&output_dir).unwrap();
+
+        // Let the outer MOVIE directory age past the settle window, then write
+        // to the nested VOB file. On Linux/POSIX, modifying a nested file does
+        // not update the outer MOVIE directory's modification time.
+        let settle_ms = 400;
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms + 100));
+        fs::write(&vob, b"initial chunk + newly written vob payload").unwrap();
+
+        let mut settings = test_settings(watched.clone(), output_dir);
+        settings.settle_ms = settle_ms;
+        let scanner = WatchScanner::new(settings);
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+
+        let held = scanner.scan(&mut queue).unwrap();
+        assert_eq!(held.settling, vec![movie.clone()], "nested write must hold settle: {held:?}");
+        assert!(held.enqueued.is_empty(), "growing DVD folder must not enqueue: {held:?}");
+        assert_eq!(held.finished, 0, "growing DVD folder is not finished: {held:?}");
+
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms + 100));
+        let ready = scanner.scan(&mut queue).unwrap();
+        assert!(ready.settling.is_empty(), "settled DVD folder should release: {ready:?}");
+        assert_eq!(ready.enqueued.len(), 1, "settled DVD folder should enqueue: {ready:?}");
+        assert_eq!(ready.finished, 1, "settled DVD folder should count finished: {ready:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_partial_file_inside_video_ts_holds_disc_as_partial() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_nested_disc_partial_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let movie = watched.join("MOVIE");
+        let video_ts = movie.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        fs::write(video_ts.join("VIDEO_TS.IFO"), b"ifo bytes").unwrap();
+        let partial_vob = video_ts.join("VTS_01_1.VOB.part");
+        fs::write(&partial_vob, b"partial vob bytes").unwrap();
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&output_dir).unwrap();
+
+        let scanner = WatchScanner::new(test_settings(watched.clone(), output_dir));
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+
+        let held = scanner.scan(&mut queue).unwrap();
+        assert_eq!(held.partial, vec![movie.clone()], "nested .part must hold disc: {held:?}");
+        assert!(held.enqueued.is_empty());
+
+        fs::rename(&partial_vob, video_ts.join("VTS_01_1.VOB")).unwrap();
+        let ready = scanner.scan(&mut queue).unwrap();
+        assert!(ready.partial.is_empty(), "released VOB should scan clean: {ready:?}");
+        assert_eq!(ready.enqueued.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
