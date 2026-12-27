@@ -2320,6 +2320,96 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
         rpc_chunk_res["execution"]["decode_chunk_bytes"].as_u64(),
         Some(32_766)
     );
+
+    // 6. Validation and decoding consistency for decode_chunk_bytes:
+    //    1..=5 are rejected consistently across settings, CLI, and RPC/MCP; 6 and 7 succeed on 16-bit PPM.
+    for bad in 1..=5usize {
+        let bad_set = Command::new(binary())
+            .current_dir(&root)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--settings-set",
+                &format!("preview_viewport.decode_chunk_bytes={bad}"),
+            ])
+            .output()
+            .expect("settings-set invalid decode_chunk_bytes");
+        assert!(
+            !bad_set.status.success(),
+            "settings-set must reject decode_chunk_bytes={bad}"
+        );
+
+        let bad_payload = json!({
+            "action": "inspect",
+            "source": ppm16,
+            "decode_chunk_bytes": bad
+        })
+        .to_string();
+        let bad_cli = Command::new(binary())
+            .current_dir(&root)
+            .env("DISC_LIBRARY_DATA", &data)
+            .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
+            .args(["--memory-budget-mode", "standard", "--preview-viewport", &bad_payload])
+            .output()
+            .expect("run inspect with invalid chunk");
+        assert!(
+            !bad_cli.status.success(),
+            "CLI preview_viewport must reject decode_chunk_bytes={bad}"
+        );
+        let bad_stderr = String::from_utf8_lossy(&bad_cli.stderr);
+        assert!(
+            !bad_stderr.contains("memory budget"),
+            "CLI refusal for decode_chunk_bytes={bad} must not blame memory budget: {bad_stderr}"
+        );
+
+        let bad_rpc = server.call(
+            "preview_viewport",
+            json!({
+                "input": {
+                    "action": "inspect",
+                    "source": ppm16,
+                    "decode_chunk_bytes": bad
+                }
+            }),
+        );
+        assert_eq!(
+            bad_rpc["isError"].as_bool(),
+            Some(true),
+            "RPC/MCP must reject decode_chunk_bytes={bad}, got {bad_rpc}"
+        );
+        let rpc_err_text = bad_rpc["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            rpc_err_text.contains("decode_chunk_bytes")
+                && !rpc_err_text.contains("memory budget")
+                && !rpc_err_text.contains("Unknown tool"),
+            "RPC/MCP refusal for decode_chunk_bytes={bad} should cite decode_chunk_bytes validation, got: {bad_rpc}"
+        );
+    }
+
+    for (good, expected_chunk) in [(6usize, 6u64), (7usize, 6u64)] {
+        let good_payload = json!({
+            "action": "inspect",
+            "source": ppm16,
+            "decode_chunk_bytes": good
+        })
+        .to_string();
+        let good_cli = Command::new(binary())
+            .current_dir(&root)
+            .env("DISC_LIBRARY_DATA", &data)
+            .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
+            .args(["--memory-budget-mode", "standard", "--preview-viewport", &good_payload])
+            .output()
+            .expect("run inspect with minimum valid chunk");
+        assert!(
+            good_cli.status.success(),
+            "16-bit PPM inspect with decode_chunk_bytes={good} failed: {}",
+            String::from_utf8_lossy(&good_cli.stderr)
+        );
+        let good_json: Value = serde_json::from_slice(&good_cli.stdout).expect("JSON");
+        assert_eq!(
+            good_json["execution"]["decode_chunk_bytes"].as_u64(),
+            Some(expected_chunk)
+        );
+    }
 }
 
 #[test]

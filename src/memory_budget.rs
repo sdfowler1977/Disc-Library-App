@@ -1245,6 +1245,11 @@ pub fn reserve_host_chunk(
     unreserved_resident: u64,
 ) -> Result<(HostMemoryLease, u64), String> {
     let align = align_bytes.max(1);
+    if preferred_bytes < min_bytes {
+        return Err(format!(
+            "Requested decode chunk size ({preferred_bytes} bytes) is smaller than the minimum {min_bytes} bytes"
+        ));
+    }
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
     let granted = if ledger.policy.mode.is_yolo() {
         let aligned = (preferred_bytes / align).saturating_mul(align);

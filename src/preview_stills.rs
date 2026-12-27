@@ -13,8 +13,9 @@
 //! 100% pure Rust, zero `unsafe`, zero external crates or binaries (R1).
 
 use crate::preview_media_io::{
-    checked_u16_buffer, format_smpte_timecode, inflate_zlib_public, ColorMetadata, FrameData,
-    FrameSelector, MediaMetadata,
+    format_smpte_timecode, inflate_zlib_into_public, reserve_byte_buffer, reserve_preview_memory,
+    reserve_u16_buffer, reserve_u32_buffer, ColorMetadata, FrameData, FrameSelector, LeasedU32,
+    MediaMetadata,
 };
 use std::f64::consts::PI;
 
@@ -269,6 +270,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut restart_interval = 0usize;
     let mut adobe_transform: Option<u8> = None;
     let mut comps: Vec<JpegComp> = Vec::new();
+    let mut comp_block_leases: Vec<crate::memory_budget::HostMemoryLease> = Vec::new();
     let mut max_h = 1usize;
     let mut max_v = 1usize;
     let mut mcu_w = 0usize;
@@ -418,10 +420,25 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 }
                 mcu_w = width.div_ceil(max_h * 8);
                 mcu_h = height.div_ceil(max_v * 8);
+                comp_block_leases.clear();
                 for c in &mut comps {
                     c.blocks_w = mcu_w * c.h_samp;
                     c.blocks_h = mcu_h * c.v_samp;
-                    c.blocks = vec![[0i32; 64]; c.blocks_w * c.blocks_h];
+                    let nblocks = c
+                        .blocks_w
+                        .checked_mul(c.blocks_h)
+                        .ok_or("JPEG block grid overflow")?;
+                    let block_bytes = nblocks
+                        .checked_mul(std::mem::size_of::<[i32; 64]>())
+                        .ok_or("JPEG block buffer overflow")?;
+                    let lease = reserve_preview_memory(block_bytes, resident)?;
+                    let mut blocks = Vec::new();
+                    blocks
+                        .try_reserve_exact(nblocks)
+                        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+                    blocks.resize(nblocks, [0i32; 64]);
+                    c.blocks = blocks;
+                    comp_block_leases.push(lease);
                 }
             }
             0xDA => {
@@ -673,12 +690,14 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     }
 
     // Reconstruct spatial component planes via 8x8 IDCT.
-    let mut planes: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(comps.len());
+    let mut planes: Vec<(usize, usize, crate::preview_media_io::LeasedBytes)> =
+        Vec::with_capacity(comps.len());
     for c in &comps {
         let qt = qtables[c.qt_id].ok_or("JPEG component references missing quantization table")?;
         let pw = c.blocks_w * 8;
         let ph = c.blocks_h * 8;
-        let mut plane = vec![0u8; pw * ph];
+        let plane_bytes = pw.checked_mul(ph).ok_or("JPEG plane overflow")?;
+        let mut plane = reserve_byte_buffer(plane_bytes, resident)?;
         for by in 0..c.blocks_h {
             for bx in 0..c.blocks_w {
                 let sp = jpeg_idct_8x8(&c.blocks[by * c.blocks_w + bx], &qt);
@@ -690,26 +709,30 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         }
         planes.push((pw, ph, plane));
     }
+    // Release DCT coefficient blocks before reserving final RGBA16 output.
+    let comp_meta: Vec<(u8, usize, usize)> = comps.iter().map(|c| (c.id, c.h_samp, c.v_samp)).collect();
+    drop(comps);
+    drop(comp_block_leases);
 
     let pixels = width
         .checked_mul(height)
         .ok_or("JPEG dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
-    let is_rgb_3 = comps.len() == 3
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    let is_rgb_3 = comp_meta.len() == 3
         && (adobe_transform == Some(0)
-            || (comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B'));
+            || (comp_meta[0].0 == b'R' && comp_meta[1].0 == b'G' && comp_meta[2].0 == b'B'));
 
     let sample_comp = |ci: usize, x: usize, y: usize| -> f64 {
-        let c = &comps[ci];
+        let (_, h_samp, v_samp) = comp_meta[ci];
         let (pw, ph, ref pl) = planes[ci];
-        let sx = (x * c.h_samp / max_h).min(pw - 1);
-        let sy = (y * c.v_samp / max_v).min(ph - 1);
+        let sx = (x * h_samp / max_h).min(pw - 1);
+        let sy = (y * v_samp / max_v).min(ph - 1);
         f64::from(pl[sy * pw + sx])
     };
 
     for y in 0..height {
         for x in 0..width {
-            let (r, g, b) = match comps.len() {
+            let (r, g, b) = match comp_meta.len() {
                 1 => {
                     let l = sample_comp(0, x, y);
                     (l, l, l)
@@ -759,6 +782,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         }
     }
 
+    drop(planes);
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "jpeg".to_owned(),
@@ -768,7 +792,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -992,13 +1016,21 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         rows_per_strip = height;
     }
 
-    let mut raw = Vec::with_capacity(row_bytes * height);
+    let total_raw_bytes = row_bytes
+        .checked_mul(height)
+        .ok_or("TIFF raster size overflow")?;
+    let raw_lease = reserve_preview_memory(total_raw_bytes, resident)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(total_raw_bytes)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
     for (si, &off) in strip_offsets.iter().enumerate() {
         let rows_in_strip = rows_per_strip.min(height.saturating_sub(si * rows_per_strip));
         if rows_in_strip == 0 {
             break;
         }
-        let expected = rows_in_strip * row_bytes;
+        let expected = rows_in_strip
+            .checked_mul(row_bytes)
+            .ok_or("TIFF strip size overflow")?;
         let slen = strip_counts
             .get(si)
             .copied()
@@ -1006,10 +1038,24 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         let slice = data
             .get(off..off.saturating_add(slen).min(data.len()))
             .ok_or("Truncated TIFF strip")?;
+        let strip_cap = expected.max(4096);
+        let _strip_lease = reserve_preview_memory(strip_cap, resident)?;
         let mut strip = match compression {
-            1 => slice.to_vec(),
+            1 => {
+                let mut s = Vec::new();
+                s.try_reserve_exact(slice.len().max(expected))
+                    .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+                s.extend_from_slice(slice);
+                s
+            }
             5 => tiff_lzw_decode(slice, expected)?,
-            8 | 32946 => inflate_zlib_public(slice, expected.max(4096))?,
+            8 | 32946 => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(strip_cap)
+                    .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+                inflate_zlib_into_public(slice, &mut out, strip_cap)?;
+                out
+            }
             32773 => packbits_decode(slice, expected),
             other => return Err(format!("Unsupported TIFF compression {other}")),
         };
@@ -1052,7 +1098,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let pixels = width
         .checked_mul(height)
         .ok_or("TIFF dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = matches!(samples_per_pixel, 2 | 4);
 
     let read_s16 = |idx: usize| -> u16 {
@@ -1139,7 +1185,9 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    drop(raw);
+    drop(raw_lease);
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -1169,7 +1217,7 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     let pixels = width
         .checked_mul(height)
         .ok_or("QOI dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let mut index = [[0u8; 4]; 64];
     let mut px = [0u8, 0u8, 0u8, 255u8];
     let mut p = 14usize;
@@ -1248,7 +1296,7 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -1301,7 +1349,8 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     let pixels = width
         .checked_mul(height)
         .ok_or("TGA dimensions overflow")?;
-    let mut raw = vec![0u8; pixels * bpp];
+    let raw_bytes = pixels.checked_mul(bpp).ok_or("TGA raster size overflow")?;
+    let mut raw = reserve_byte_buffer(raw_bytes, resident)?;
     let rle = img_type >= 9;
     if !rle {
         let need = pixels * bpp;
@@ -1345,7 +1394,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         }
     }
 
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = depth == 32 || (depth == 16 && (desc & 0x0F) > 0);
     let base_type = if rle { img_type - 8 } else { img_type };
 
@@ -1409,7 +1458,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -1468,7 +1517,7 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     let pixels = width
         .checked_mul(height)
         .ok_or("DPX dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = matches!(descriptor, 51 | 52);
     let channels: usize = match descriptor {
         6 => 1,
@@ -1576,7 +1625,7 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -1693,8 +1742,12 @@ pub fn decode_gif_bytes(
         None
     };
 
-    let mut canvas = vec![0u8; width * height * 4];
-    let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+    let canvas_bytes = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("GIF dimensions overflow")?;
+    let mut canvas = reserve_byte_buffer(canvas_bytes, resident)?;
+    let mut frames: Vec<(u64, crate::preview_media_io::LeasedBytes)> = Vec::new();
     let mut total_ms = 0u64;
     let mut trans_idx: Option<u8> = None;
     let mut delay_ms = 100u64;
@@ -1771,8 +1824,16 @@ pub fn decode_gif_bytes(
                     lzw_data.extend_from_slice(&data[pos..end]);
                     pos = end;
                 }
-                let indices = gif_lzw_decode(min_code, &lzw_data, fw * fh)?;
-                let prev_canvas = if disposal == 3 { Some(canvas.clone()) } else { None };
+                let indices_bytes = fw.checked_mul(fh).ok_or("GIF frame dimensions overflow")?;
+                let _idx_lease = reserve_preview_memory(indices_bytes, resident)?;
+                let indices = gif_lzw_decode(min_code, &lzw_data, indices_bytes)?;
+                let prev_canvas = if disposal == 3 {
+                    let mut snap = reserve_byte_buffer(canvas_bytes, resident)?;
+                    snap.copy_from_slice(&canvas);
+                    Some(snap)
+                } else {
+                    None
+                };
                 let interlaced = (fpacked & 0x40) != 0;
                 let row_order: Vec<usize> = if !interlaced {
                     (0..fh).collect()
@@ -1811,7 +1872,9 @@ pub fn decode_gif_bytes(
                         }
                     }
                 }
-                frames.push((total_ms, canvas.clone()));
+                let mut frame_copy = reserve_byte_buffer(canvas_bytes, resident)?;
+                frame_copy.copy_from_slice(&canvas);
+                frames.push((total_ms, frame_copy));
                 total_ms = total_ms.saturating_add(delay_ms);
                 if disposal == 2 {
                     for r in 0..fh {
@@ -1863,8 +1926,9 @@ pub fn decode_gif_bytes(
             frames.len() - 1
         ));
     }
+    drop(canvas);
     let (time_ms, ref rgba8) = frames[target];
-    let mut rgba16 = checked_u16_buffer(width * height * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(width * height * 4, resident)?;
     for (dst, &src) in rgba16.iter_mut().zip(rgba8.iter()) {
         *dst = u16::from(src) * 257;
     }
@@ -1886,7 +1950,7 @@ pub fn decode_gif_bytes(
         interlaced: false,
     };
     drop(frames);
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -1954,7 +2018,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         if data.len().saturating_sub(at) < need {
             return Err("Truncated PFM float raster".into());
         }
-        let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+        let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
         let payload = &data[at..];
         let rf = |idx: usize| -> f32 {
             let p = idx * 4;
@@ -2005,7 +2069,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             has_alpha: false,
             ..Default::default()
         };
-        return FrameData::from_rgba16_within_budget(
+        return FrameData::from_leased_rgba16(
             width as u32,
             height as u32,
             rgba16,
@@ -2017,7 +2081,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         );
     }
 
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let mut bit_depth = 8u8;
     let container = match magic {
         "P1" | "P4" => "pbm",
@@ -2114,7 +2178,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -2324,7 +2388,8 @@ fn vp8l_decode_image_stream(
     width: usize,
     height: usize,
     top_level: bool,
-) -> Result<Vec<u32>, String> {
+    resident: usize,
+) -> Result<LeasedU32, String> {
     let mut color_cache_bits = 0u32;
     if br.read_bits(1)? == 1 {
         color_cache_bits = br.read_bits(4)?;
@@ -2334,19 +2399,20 @@ fn vp8l_decode_image_stream(
     }
     let mut meta_bits = 0usize;
     let mut meta_w = 1usize;
-    let mut meta_img: Vec<u32> = Vec::new();
+    let mut meta_img: Option<LeasedU32> = None;
     let mut num_groups = 1usize;
     if top_level && br.read_bits(1)? == 1 {
         meta_bits = br.read_bits(3)? as usize + 2;
         meta_w = width.div_ceil(1 << meta_bits);
         let meta_h = height.div_ceil(1 << meta_bits);
-        meta_img = vp8l_decode_image_stream(br, meta_w, meta_h, false)?;
+        let m = vp8l_decode_image_stream(br, meta_w, meta_h, false, resident)?;
         let mut max_id = 0usize;
-        for &px in &meta_img {
+        for &px in m.iter() {
             let gid = ((px >> 8) & 0xFFFF) as usize;
             max_id = max_id.max(gid);
         }
         num_groups = max_id + 1;
+        meta_img = Some(m);
     }
 
     let green_size = 256 + 24 + if color_cache_bits > 0 { 1usize << color_cache_bits } else { 0 };
@@ -2378,14 +2444,14 @@ fn vp8l_decode_image_stream(
     } else {
         Vec::new()
     };
-    let mut out = vec![0u32; width * height];
+    let total = width.checked_mul(height).ok_or("VP8L dimensions overflow")?;
+    let mut out = reserve_u32_buffer(total, resident)?;
     let mut idx = 0usize;
-    let total = width * height;
     while idx < total {
         let gid = if meta_bits > 0 {
             let x = idx % width;
             let y = idx / width;
-            let m = meta_img[(y >> meta_bits) * meta_w + (x >> meta_bits)];
+            let m = meta_img.as_deref().unwrap()[(y >> meta_bits) * meta_w + (x >> meta_bits)];
             (((m >> 8) & 0xFFFF) as usize).min(groups.len() - 1)
         } else {
             0
@@ -2443,10 +2509,10 @@ fn vp8l_decode_image_stream(
 }
 
 enum Vp8lTransform {
-    Predictor { bits: usize, data: Vec<u32>, tw: usize },
-    Color { bits: usize, data: Vec<u32>, tw: usize },
+    Predictor { bits: usize, data: LeasedU32, tw: usize },
+    Color { bits: usize, data: LeasedU32, tw: usize },
     SubtractGreen,
-    ColorIndexing { palette: Vec<u32>, width_bits: usize, orig_w: usize },
+    ColorIndexing { palette: LeasedU32, width_bits: usize, orig_w: usize },
 }
 
 fn add_argb(a: u32, b: u32) -> u32 {
@@ -2524,20 +2590,20 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
                 let bits = br.read_bits(3)? as usize + 2;
                 let tw = cur_w.div_ceil(1 << bits);
                 let th = orig_h.div_ceil(1 << bits);
-                let tdata = vp8l_decode_image_stream(&mut br, tw, th, false)?;
+                let tdata = vp8l_decode_image_stream(&mut br, tw, th, false, resident)?;
                 transforms.push(Vp8lTransform::Predictor { bits, data: tdata, tw });
             }
             1 => {
                 let bits = br.read_bits(3)? as usize + 2;
                 let tw = cur_w.div_ceil(1 << bits);
                 let th = orig_h.div_ceil(1 << bits);
-                let tdata = vp8l_decode_image_stream(&mut br, tw, th, false)?;
+                let tdata = vp8l_decode_image_stream(&mut br, tw, th, false, resident)?;
                 transforms.push(Vp8lTransform::Color { bits, data: tdata, tw });
             }
             2 => transforms.push(Vp8lTransform::SubtractGreen),
             3 => {
                 let pal_size = br.read_bits(8)? as usize + 1;
-                let mut pal = vp8l_decode_image_stream(&mut br, pal_size, 1, false)?;
+                let mut pal = vp8l_decode_image_stream(&mut br, pal_size, 1, false, resident)?;
                 for i in 1..pal.len() {
                     pal[i] = add_argb(pal[i], pal[i - 1]);
                 }
@@ -2562,12 +2628,12 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         }
     }
 
-    let mut pixels = vp8l_decode_image_stream(&mut br, cur_w, orig_h, true)?;
+    let mut pixels = vp8l_decode_image_stream(&mut br, cur_w, orig_h, true, resident)?;
     let mut w = cur_w;
     for tr in transforms.into_iter().rev() {
         match tr {
             Vp8lTransform::SubtractGreen => {
-                for px in &mut pixels {
+                for px in pixels.iter_mut() {
                     let g = (*px >> 8) & 0xFF;
                     let r = (((*px >> 16) & 0xFF) + g) & 0xFF;
                     let b = ((*px & 0xFF) + g) & 0xFF;
@@ -2632,7 +2698,10 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
                 }
             }
             Vp8lTransform::ColorIndexing { palette, width_bits, orig_w: next_w } => {
-                let mut unpacked = vec![0u32; next_w * orig_h];
+                let unpack_len = next_w
+                    .checked_mul(orig_h)
+                    .ok_or("VP8L color-indexing dimensions overflow")?;
+                let mut unpacked = reserve_u32_buffer(unpack_len, resident)?;
                 let step = 1usize << width_bits;
                 let bits_per_idx = 8 >> width_bits;
                 let mask = (1u32 << bits_per_idx) - 1;
@@ -2651,7 +2720,7 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         }
     }
 
-    let mut rgba16 = checked_u16_buffer(orig_w * orig_h * 4, resident)?;
+    let mut rgba16 = reserve_u16_buffer(orig_w * orig_h * 4, resident)?;
     for (i, &argb) in pixels.iter().take(orig_w * orig_h).enumerate() {
         let a = ((argb >> 24) & 0xFF) as u16;
         let r = ((argb >> 16) & 0xFF) as u16;
@@ -2672,7 +2741,7 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16_within_budget(
+    FrameData::from_leased_rgba16(
         orig_w as u32,
         orig_h as u32,
         rgba16,
@@ -2712,7 +2781,7 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 range: "limited".to_owned(),
                 ..Default::default()
             };
-            let rgba16 = crate::preview_media_io::yuv420p_to_rgba16_public(
+            let rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
                 &y, &u, &v, w, h, &color, resident,
             )?;
             let media = MediaMetadata {
@@ -2724,7 +2793,7 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 has_alpha: false,
                 ..Default::default()
             };
-            return FrameData::from_rgba16_within_budget(
+            return FrameData::from_leased_rgba16(
                 w as u32,
                 h as u32,
                 rgba16,

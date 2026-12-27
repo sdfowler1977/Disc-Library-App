@@ -34,11 +34,30 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Minimum positive streaming I/O chunk size in bytes for 16-bit RGB PPM
+/// decoding (one 16-bit RGB pixel = 6 bytes). `0` selects automatic headroom
+/// sizing; positive values smaller than this cannot hold a single pixel.
+pub const MIN_PREVIEW_DECODE_CHUNK_BYTES: usize = 6;
+
 /// Default streaming I/O chunk size in bytes for 16-bit PPM decoding in
 /// Standard and Performance modes (`256 KiB`). Runtime-configurable via
-/// `preview_viewport.decode_chunk_bytes` (0 = automatic headroom sizing);
-/// YOLO mode lifts this software chunk cap.
+/// `preview_viewport.decode_chunk_bytes` (0 = automatic headroom sizing, or
+/// >= 6 bytes); YOLO mode lifts this software chunk cap.
 pub const DEFAULT_PREVIEW_DECODE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Validate a configured `decode_chunk_bytes` value (`0` = automatic headroom,
+/// or at least [`MIN_PREVIEW_DECODE_CHUNK_BYTES`] bytes).
+pub fn validate_decode_chunk_bytes(bytes: i64) -> Result<usize, String> {
+    if bytes < 0 {
+        return Err("The decode_chunk_bytes must not be negative".into());
+    }
+    if bytes > 0 && (bytes as usize) < MIN_PREVIEW_DECODE_CHUNK_BYTES {
+        return Err(format!(
+            "The decode_chunk_bytes must be 0 (automatic) or at least {MIN_PREVIEW_DECODE_CHUNK_BYTES} bytes"
+        ));
+    }
+    usize::try_from(bytes).map_err(|_| "The decode_chunk_bytes is out of range".into())
+}
 
 static PREVIEW_DECODE_CHUNK_BYTES: AtomicUsize =
     AtomicUsize::new(DEFAULT_PREVIEW_DECODE_CHUNK_BYTES);
@@ -361,30 +380,35 @@ pub struct FrameData {
     memory_lease: Option<crate::memory_budget::HostMemoryLease>,
 }
 
-impl Clone for FrameData {
-    fn clone(&self) -> Self {
-        let bytes = self.retained_bytes() as u64;
-        let memory_lease = if self.memory_lease.is_some() && bytes > 0 {
-            Some(crate::memory_budget::record_host_memory(bytes))
-        } else {
-            None
-        };
-        Self {
+impl FrameData {
+    /// Clone this frame while atomically reserving its retained pixel buffers
+    /// against the process-wide R16 memory ledger BEFORE allocating (uncapped
+    /// in YOLO mode while still recording live bytes and recovering on OOM).
+    pub fn try_clone(&self) -> Result<Self, String> {
+        let bytes = self.retained_bytes();
+        let lease = reserve_preview_memory(bytes, self.unreserved_resident_bytes())?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(self.rgb.len())
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgb.extend_from_slice(&self.rgb);
+        let mut rgba16 = Vec::new();
+        rgba16
+            .try_reserve_exact(self.rgba16.len())
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        rgba16.extend_from_slice(&self.rgba16);
+        Ok(Self {
             width: self.width,
             height: self.height,
-            rgb: self.rgb.clone(),
-            rgba16: self.rgba16.clone(),
+            rgb,
+            rgba16,
             bit_depth: self.bit_depth,
             has_alpha: self.has_alpha,
             color: self.color.clone(),
             media: self.media.clone(),
             decode: self.decode,
-            memory_lease,
-        }
+            memory_lease: Some(lease),
+        })
     }
-}
-
-impl FrameData {
     /// Total pixel buffer bytes currently retained by this frame (`rgba16` + `rgb`).
     pub fn retained_bytes(&self) -> usize {
         self.rgba16
@@ -628,24 +652,25 @@ impl FrameData {
     }
 
     /// Pack into `0x00RRGGBB` display pixels while enforcing the active R16 memory
-    /// budget across `resident_bytes`, this frame's retained buffers, and the output
-    /// XRGB allocation (uncapped in YOLO).
-    pub fn to_xrgb_with_checkerboard_within_budget(
+    /// budget and tying an RAII [`LeasedU32`] reservation to the returned buffer's
+    /// full lifetime (uncapped in YOLO).
+    pub fn to_xrgb_with_checkerboard_leased(
         &self,
         checkerboard: bool,
         resident_bytes: usize,
-    ) -> Result<Vec<u32>, String> {
-        self.to_xrgb_composited_within_budget(checkerboard, PREVIEW_BACKDROP_XRGB, resident_bytes)
+    ) -> Result<LeasedU32, String> {
+        self.to_xrgb_composited_leased(checkerboard, PREVIEW_BACKDROP_XRGB, resident_bytes)
     }
 
     /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
-    /// alpha compositing while checking the active R16 memory budget before allocating.
-    pub fn to_xrgb_composited_within_budget(
+    /// alpha compositing, reserving atomically BEFORE allocation and transferring
+    /// the live reservation for the output buffer into the returned [`LeasedU32`].
+    pub fn to_xrgb_composited_leased(
         &self,
         checkerboard: bool,
         backdrop: u32,
         resident_bytes: usize,
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<LeasedU32, String> {
         let w = self.width as usize;
         let h = self.height as usize;
         let pixels = w.checked_mul(h).ok_or("Picture dimensions overflow")?;
@@ -662,7 +687,7 @@ impl FrameData {
         let live = resident_bytes
             .checked_add(self.unreserved_resident_bytes())
             .ok_or("Picture buffer overflow")?;
-        let _xrgb_lease = reserve_preview_memory(
+        let mut xrgb_lease = reserve_preview_memory(
             out_bytes
                 .checked_add(scratch_bytes)
                 .ok_or("Picture buffer overflow")?,
@@ -677,13 +702,24 @@ impl FrameData {
                     (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
                 );
             }
-            return Ok(out);
+            return Ok(LeasedU32 {
+                data: out,
+                lease: xrgb_lease,
+            });
         }
         let bg_r = (((backdrop >> 16) & 0xff) as u16) * 257;
         let bg_g = (((backdrop >> 8) & 0xff) as u16) * 257;
         let bg_b = ((backdrop & 0xff) as u16) * 257;
-        let mut bg_row = vec![0u16; w * 3];
-        let mut dst_row = vec![0u16; w * 4];
+        let mut bg_row = Vec::new();
+        bg_row
+            .try_reserve_exact(w * 3)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        bg_row.resize(w * 3, 0u16);
+        let mut dst_row = Vec::new();
+        dst_row
+            .try_reserve_exact(w * 4)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        dst_row.resize(w * 4, 0u16);
         for y in 0..h {
             if checkerboard {
                 let cy = (y as u32) / PREVIEW_CHECKERBOARD_CELL;
@@ -716,7 +752,37 @@ impl FrameData {
                 out.push((r << 16) | (g << 8) | b);
             }
         }
-        Ok(out)
+        drop(bg_row);
+        drop(dst_row);
+        xrgb_lease.shrink(out_bytes as u64);
+        Ok(LeasedU32 {
+            data: out,
+            lease: xrgb_lease,
+        })
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels while enforcing the active R16 memory
+    /// budget across `resident_bytes`, this frame's retained buffers, and the output
+    /// XRGB allocation (uncapped in YOLO).
+    pub fn to_xrgb_with_checkerboard_within_budget(
+        &self,
+        checkerboard: bool,
+        resident_bytes: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.to_xrgb_with_checkerboard_leased(checkerboard, resident_bytes)
+            .map(|buf| buf.into_parts().0)
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
+    /// alpha compositing while checking the active R16 memory budget before allocating.
+    pub fn to_xrgb_composited_within_budget(
+        &self,
+        checkerboard: bool,
+        backdrop: u32,
+        resident_bytes: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.to_xrgb_composited_leased(checkerboard, backdrop, resident_bytes)
+            .map(|buf| buf.into_parts().0)
     }
 
     /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
@@ -1193,6 +1259,83 @@ impl DerefMut for LeasedU16 {
     }
 }
 
+/// Owned `u32` display pixel buffer paired with its live RAII R16 memory reservation.
+#[derive(Debug)]
+pub struct LeasedU32 {
+    pub data: Vec<u32>,
+    lease: crate::memory_budget::HostMemoryLease,
+}
+
+impl LeasedU32 {
+    pub fn into_parts(self) -> (Vec<u32>, crate::memory_budget::HostMemoryLease) {
+        (self.data, self.lease)
+    }
+
+    pub fn from_parts(data: Vec<u32>, lease: crate::memory_budget::HostMemoryLease) -> Self {
+        Self { data, lease }
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.data.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    pub fn leased_bytes(&self) -> usize {
+        self.lease.bytes() as usize
+    }
+
+    /// Clone this XRGB buffer while atomically reserving its bytes against the
+    /// active R16 memory budget BEFORE allocating (uncapped in YOLO).
+    pub fn try_clone(&self, unreserved_resident: usize) -> Result<Self, String> {
+        let bytes = self.retained_bytes();
+        let lease = reserve_preview_memory(bytes, unreserved_resident)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.data.len())
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        data.extend_from_slice(&self.data);
+        Ok(Self { data, lease })
+    }
+}
+
+impl Deref for LeasedU32 {
+    type Target = [u32];
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DerefMut for LeasedU32 {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+/// Reserve `len * 4` bytes in the shared R16 ledger and allocate a `Vec<u32>`
+/// with exact capacity `len` backed by an RAII lease.
+pub fn reserve_u32_capacity(
+    len: usize,
+    unreserved_resident: usize,
+) -> Result<LeasedU32, String> {
+    let byte_len = len
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or("Picture size overflow")?;
+    let lease = reserve_preview_memory(byte_len, unreserved_resident)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    Ok(LeasedU32 { data, lease })
+}
+
+/// Reserve `len * 4` bytes in the shared R16 ledger and allocate a zeroed
+/// `u32` buffer backed by an RAII lease.
+pub fn reserve_u32_buffer(
+    len: usize,
+    unreserved_resident: usize,
+) -> Result<LeasedU32, String> {
+    let mut buf = reserve_u32_capacity(len, unreserved_resident)?;
+    buf.data.resize(len, 0);
+    Ok(buf)
+}
+
 /// Reserve `len` bytes in the shared R16 ledger and allocate a zeroed byte buffer
 /// backed by an RAII lease.
 pub fn reserve_byte_buffer(
@@ -1343,6 +1486,13 @@ pub fn read_source_frame_with_chunk(
     resident_bytes: usize,
     decode_chunk_bytes: Option<usize>,
 ) -> Result<FrameData, String> {
+    if let Some(chunk) = decode_chunk_bytes {
+        if chunk > 0 && chunk < MIN_PREVIEW_DECODE_CHUNK_BYTES {
+            return Err(format!(
+                "The decode_chunk_bytes must be 0 (automatic) or at least {MIN_PREVIEW_DECODE_CHUNK_BYTES} bytes, got {chunk}"
+            ));
+        }
+    }
     let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut file = std::fs::File::open(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
@@ -1706,6 +1856,24 @@ fn resolve_frame_index(
 }
 
 /// Public crate helper exposing exact YUV420p -> RGBA16 matrix/range conversion.
+pub(crate) fn yuv420p_to_rgba16_leased(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    width: usize,
+    height: usize,
+    color: &ColorMetadata,
+    resident_bytes: usize,
+) -> Result<LeasedU16, String> {
+    let samples = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Video frame dimensions overflow")?;
+    let mut out = reserve_u16_buffer(samples, resident_bytes)?;
+    fill_yuv420p_to_rgba16(y_plane, u_plane, v_plane, width, height, color, &mut out);
+    Ok(out)
+}
+
 pub(crate) fn yuv420p_to_rgba16_public(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -1734,6 +1902,19 @@ fn yuv420p_to_rgba16(
         .and_then(|p| p.checked_mul(4))
         .ok_or("Video frame dimensions overflow")?;
     let mut out = checked_u16_buffer(samples, resident_bytes)?;
+    fill_yuv420p_to_rgba16(y_plane, u_plane, v_plane, width, height, color, &mut out);
+    Ok(out)
+}
+
+fn fill_yuv420p_to_rgba16(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    width: usize,
+    height: usize,
+    color: &ColorMetadata,
+    out: &mut [u16],
+) {
     let (kr, kb) = match color.matrix.as_str() {
         "bt2020nc" | "bt2020" => (0.2627, 0.0593),
         "bt601" => (0.2990, 0.1140),
@@ -1781,7 +1962,6 @@ fn yuv420p_to_rgba16(
             dst_row[base + 3] = 65_535;
         }
     }
-    Ok(out)
 }
 
 fn rgb24_to_rgba16(rgb: &[u8], resident_bytes: usize) -> Result<Vec<u16>, String> {
@@ -3387,24 +3567,32 @@ fn read_ppm(
         // headroom alongside `frame_lease`) and uncapped chunking in YOLO mode
         // (reading the full payload in one pass when OS memory allows, with
         // truthful allocation-failure recovery if physical RAM is tight).
+        let configured = decode_chunk_override.unwrap_or_else(preview_decode_chunk_bytes);
+        if configured > 0 && configured < MIN_PREVIEW_DECODE_CHUNK_BYTES {
+            return Err(format!(
+                "The decode_chunk_bytes must be 0 (automatic) or at least {MIN_PREVIEW_DECODE_CHUNK_BYTES} bytes, got {configured}"
+            ));
+        }
         let is_yolo = crate::memory_budget::shared_mode().is_yolo();
         let (chunk_lease, mut chunk_buf) = if is_yolo {
-            let mut desired = payload_len.max(6);
+            let mut desired = payload_len.max(MIN_PREVIEW_DECODE_CHUNK_BYTES);
             let mut buf = Vec::new();
             loop {
-                let aligned = (desired / 6).max(1).saturating_mul(6);
+                let aligned = (desired / MIN_PREVIEW_DECODE_CHUNK_BYTES)
+                    .max(1)
+                    .saturating_mul(MIN_PREVIEW_DECODE_CHUNK_BYTES);
+                let lease = reserve_preview_memory(aligned, resident)?;
                 if buf.try_reserve_exact(aligned).is_ok() {
                     buf.resize(aligned, 0);
-                    let lease = crate::memory_budget::record_host_memory(aligned as u64);
                     break (lease, buf);
                 }
-                if aligned <= 6 {
+                drop(lease);
+                if aligned <= MIN_PREVIEW_DECODE_CHUNK_BYTES {
                     return Err("Cannot allocate preview: out of memory".into());
                 }
-                desired = (aligned / 2).max(6);
+                desired = (aligned / 2).max(MIN_PREVIEW_DECODE_CHUNK_BYTES);
             }
         } else {
-            let configured = decode_chunk_override.unwrap_or_else(preview_decode_chunk_bytes);
             let preferred = if configured == 0 {
                 payload_len
             } else {
@@ -3412,8 +3600,8 @@ fn read_ppm(
             };
             let (lease, granted) = crate::memory_budget::reserve_host_chunk(
                 preferred as u64,
-                6,
-                6,
+                MIN_PREVIEW_DECODE_CHUNK_BYTES as u64,
+                MIN_PREVIEW_DECODE_CHUNK_BYTES as u64,
                 resident as u64,
             )?;
             let granted_len = usize::try_from(granted)
@@ -3876,11 +4064,15 @@ impl HuffTable {
     }
 }
 
-pub(crate) fn inflate_zlib_public(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
-    inflate_zlib(data, max_bytes)
+pub(crate) fn inflate_zlib_into_public(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), String> {
+    inflate_zlib_into(data, out, max_bytes)
 }
 
-fn inflate_zlib(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+fn inflate_zlib_into(data: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result<(), String> {
     if data.len() < 6 {
         return Err("Truncated PNG zlib stream".into());
     }
@@ -3893,7 +4085,6 @@ fn inflate_zlib(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         return Err("Preset zlib dictionary in PNG is unsupported".into());
     }
     let mut bits = BitStream::new(&data[2..]);
-    let mut out = Vec::new();
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -4047,11 +4238,11 @@ fn inflate_zlib(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
             bits.data[bits.byte + 2],
             bits.data[bits.byte + 3],
         ]);
-        if adler32_zlib(&out) != expected {
+        if adler32_zlib(out) != expected {
             return Err("PNG zlib checksum mismatch".into());
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -4112,6 +4303,51 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         return Err(format!("{}: invalid PNG signature", path.display()));
     }
 
+    // Pre-scan chunk lengths from the already-leased file buffer so IDAT/PLTE/tRNS
+    // allocations are atomically reserved in the R16 ledger BEFORE allocating.
+    let mut scan_off = 8usize;
+    let mut idat_total = 0usize;
+    let mut aux_total = 0usize;
+    while scan_off + 12 <= data.len() {
+        let clen = u32::from_be_bytes([
+            data[scan_off],
+            data[scan_off + 1],
+            data[scan_off + 2],
+            data[scan_off + 3],
+        ]) as usize;
+        let kind = [
+            data[scan_off + 4],
+            data[scan_off + 5],
+            data[scan_off + 6],
+            data[scan_off + 7],
+        ];
+        if scan_off.checked_add(12).and_then(|n| n.checked_add(clen)).is_none_or(|end| end > data.len()) {
+            return Err(format!("{}: truncated PNG chunk", path.display()));
+        }
+        match &kind {
+            b"IDAT" => {
+                idat_total = idat_total
+                    .checked_add(clen)
+                    .ok_or("PNG IDAT size overflow")?;
+            }
+            b"PLTE" | b"tRNS" => {
+                aux_total = aux_total
+                    .checked_add(clen)
+                    .ok_or("PNG ancillary chunk size overflow")?;
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        scan_off += 12 + clen;
+    }
+
+    let compressed_lease = reserve_preview_memory(idat_total, resident)?;
+    let aux_lease = reserve_preview_memory(aux_total, resident)?;
+    let mut compressed = Vec::new();
+    compressed
+        .try_reserve_exact(idat_total)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+
     let mut offset = 8usize;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -4120,7 +4356,6 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     let mut interlace = 0u8;
     let mut palette = Vec::new();
     let mut trns = None;
-    let mut compressed = Vec::new();
     let mut ended = false;
     let mut color = ColorMetadata::default();
 
@@ -4164,13 +4399,21 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                 }
                 interlace = payload[12];
             }
-            b"PLTE" => palette = payload.to_vec(),
-            b"tRNS" => trns = Some(payload.to_vec()),
+            b"PLTE" => {
+                palette.clear();
+                palette
+                    .try_reserve_exact(payload.len())
+                    .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+                palette.extend_from_slice(payload);
+            }
+            b"tRNS" => {
+                let mut t = Vec::new();
+                t.try_reserve_exact(payload.len())
+                    .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+                t.extend_from_slice(payload);
+                trns = Some(t);
+            }
             b"IDAT" => {
-                check_preview_allocation(
-                    compressed.len().saturating_add(payload.len()),
-                    resident.saturating_add(data.len()),
-                )?;
                 compressed.extend_from_slice(payload);
             }
             b"cICP" if clen == 4 => {
@@ -4245,9 +4488,10 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     }
 
     let file_len = data.len();
-    let compressed_lease = reserve_preview_memory(compressed.len(), resident)?;
     drop(data);
-    let mut peak_bytes = file_len.saturating_add(compressed.len());
+    let mut peak_bytes = file_len
+        .saturating_add(compressed.len())
+        .saturating_add(aux_total);
 
     if !ended || width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return Err(format!("{}: invalid or incomplete PNG", path.display()));
@@ -4275,19 +4519,69 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("PNG dimensions overflow")?;
-    let max_inflate = match active_preview_headroom(resident)? {
-        None => usize::MAX,
-        Some(rem) => usize::try_from(rem).unwrap_or(usize::MAX),
+    const ADAM7: [(usize, usize, usize, usize); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    let (expected_raw_len, max_stride) = if interlace == 0 {
+        let bits_per_row = (width as usize)
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(usize::from(depth)))
+            .ok_or("PNG raster size overflow")?;
+        let stride = bits_per_row.div_ceil(8);
+        let expected = stride
+            .checked_add(1)
+            .and_then(|s| s.checked_mul(height as usize))
+            .ok_or("PNG raster size overflow")?;
+        (expected, stride)
+    } else {
+        let mut total = 0usize;
+        let mut max_s = 0usize;
+        for (x0, y0, dx, dy) in ADAM7 {
+            if x0 >= width as usize || y0 >= height as usize {
+                continue;
+            }
+            let pw = (width as usize - x0).div_ceil(dx);
+            let ph = (height as usize - y0).div_ceil(dy);
+            let bits_per_row = pw
+                .checked_mul(channels)
+                .and_then(|n| n.checked_mul(usize::from(depth)))
+                .ok_or("PNG Adam7 size overflow")?;
+            let stride = bits_per_row.div_ceil(8);
+            let need = stride
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(ph))
+                .ok_or("PNG Adam7 size overflow")?;
+            total = total.checked_add(need).ok_or("PNG Adam7 size overflow")?;
+            max_s = max_s.max(stride);
+        }
+        (total, max_s)
     };
-    let raw = inflate_zlib(&compressed, max_inflate)?;
-    let raw_lease = reserve_preview_memory(raw.len(), resident)?;
+
+    // Reserve the exact inflated scanline buffer BEFORE calling inflate_zlib_into
+    // so decompression never allocates unreserved bytes.
+    let raw_lease = reserve_preview_memory(expected_raw_len, resident)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(expected_raw_len)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    inflate_zlib_into(&compressed, &mut raw, expected_raw_len)?;
     peak_bytes = peak_bytes.max(compressed.len().saturating_add(raw.len()));
     drop(compressed);
     drop(compressed_lease);
     let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    let scratch_len = max_stride
+        .checked_mul(2)
+        .ok_or("PNG scanline scratch overflow")?;
+    let mut scanline_scratch = reserve_byte_buffer(scratch_len, resident)?;
     peak_bytes = peak_bytes.max(
         raw.len()
-            .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>())),
+            .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()))
+            .saturating_add(scratch_len),
     );
     let bpp = (channels * usize::from(depth)).div_ceil(8).max(1);
     let has_alpha = matches!(color_type, 4 | 6) || trns.is_some();
@@ -4371,38 +4665,26 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
 
     let mut pos = 0usize;
     if interlace == 0 {
-        let stride = (width as usize * channels * usize::from(depth)).div_ceil(8);
-        let expected = (stride + 1)
-            .checked_mul(height as usize)
-            .ok_or("PNG raster size overflow")?;
-        if raw.len() < expected {
+        let stride = max_stride;
+        if raw.len() < expected_raw_len {
             return Err(format!("{}: truncated PNG raster", path.display()));
         }
-        let mut prev = vec![0u8; stride];
-        let mut curr = vec![0u8; stride];
+        let (prev, curr) = scanline_scratch.split_at_mut(stride);
+        prev.fill(0);
         for y in 0..height as usize {
             let filter = raw[pos];
             pos += 1;
             curr.copy_from_slice(&raw[pos..pos + stride]);
             pos += stride;
-            png_defilter(filter, &mut curr, &prev, bpp)?;
+            png_defilter(filter, curr, prev, bpp)?;
             for x in 0..width as usize {
-                let px = decode_pixel(&curr, x)?;
+                let px = decode_pixel(curr, x)?;
                 let dst = (y * width as usize + x) * 4;
                 rgba16[dst..dst + 4].copy_from_slice(&px);
             }
-            prev.copy_from_slice(&curr);
+            prev.copy_from_slice(curr);
         }
     } else {
-        const ADAM7: [(usize, usize, usize, usize); 7] = [
-            (0, 0, 8, 8),
-            (4, 0, 8, 8),
-            (0, 4, 4, 8),
-            (2, 0, 4, 4),
-            (0, 2, 2, 4),
-            (1, 0, 2, 2),
-            (0, 1, 1, 2),
-        ];
         for (x0, y0, dx, dy) in ADAM7 {
             if x0 >= width as usize || y0 >= height as usize {
                 continue;
@@ -4416,28 +4698,34 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
             if pos + need > raw.len() {
                 return Err(format!("{}: truncated interlaced PNG raster", path.display()));
             }
-            let mut prev = vec![0u8; stride];
-            let mut curr = vec![0u8; stride];
+            let (prev_full, curr_full) = scanline_scratch.split_at_mut(max_stride);
+            let prev = &mut prev_full[..stride];
+            let curr = &mut curr_full[..stride];
+            prev.fill(0);
             for py in 0..ph {
                 let filter = raw[pos];
                 pos += 1;
                 curr.copy_from_slice(&raw[pos..pos + stride]);
                 pos += stride;
-                png_defilter(filter, &mut curr, &prev, bpp)?;
+                png_defilter(filter, curr, prev, bpp)?;
                 let y = y0 + py * dy;
                 for px_i in 0..pw {
-                    let px = decode_pixel(&curr, px_i)?;
+                    let px = decode_pixel(curr, px_i)?;
                     let x = x0 + px_i * dx;
                     let dst = (y * width as usize + x) * 4;
                     rgba16[dst..dst + 4].copy_from_slice(&px);
                 }
-                prev.copy_from_slice(&curr);
+                prev.copy_from_slice(curr);
             }
         }
     }
 
+    drop(scanline_scratch);
     drop(raw);
     drop(raw_lease);
+    drop(palette);
+    drop(trns);
+    drop(aux_lease);
     let bit_depth = if depth == 16 { 16 } else { 8 };
     let media = MediaMetadata {
         kind: "image".to_owned(),
@@ -4740,6 +5028,7 @@ mod tests {
 
     #[test]
     fn to_xrgb_composites_alpha_over_checkerboard_and_backdrop() {
+        let _test_lock = budget_test_lock();
         // 16x8 image: (0,0) alpha=0, (8,0) alpha=0, (0,1) 50% red, (1,1) opaque green
         let (w, h) = (16u32, 8u32);
         let mut rgba16 = vec![0u16; (w * h * 4) as usize];
@@ -4781,6 +5070,7 @@ mod tests {
 
     #[test]
     fn broad_still_and_mezzanine_decoders_round_trip_cleanly() {
+        let _test_lock = budget_test_lock();
         // 1. QOI RGBA
         let qoi_path = tmp_file("test.qoi");
         let mut qoi = Vec::new();
@@ -4939,6 +5229,7 @@ mod tests {
 
     #[test]
     fn mkv_h264_b_frames_return_in_presentation_order_for_pts_and_poc() {
+        let _test_lock = budget_test_lock();
         use crate::media_pipeline::{
             compute::ComputeTopology,
             h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
@@ -5129,9 +5420,17 @@ mod tests {
         assert!(err2.contains(".."), "unexpected error: {err2}");
     }
 
+    fn budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn ppm_streaming_decode_accounts_all_live_buffers_and_parallelizes_conversion() {
         use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
         struct BudgetGuard(BudgetConfig);
         impl Drop for BudgetGuard {
             fn drop(&mut self) {
@@ -5371,6 +5670,7 @@ mod tests {
     fn concurrent_preview_reservations_enforce_shared_budget_and_release_on_drop() {
         use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
         use std::sync::{Arc, Barrier};
+        let _test_lock = budget_test_lock();
         struct BudgetGuard(BudgetConfig);
         impl Drop for BudgetGuard {
             fn drop(&mut self) {
@@ -5453,6 +5753,232 @@ mod tests {
             .expect("headroom must recover after RAII leases drop");
         assert_eq!(after.retained_bytes(), frame_bytes);
         drop(after);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn still_decoders_try_clone_leased_xrgb_and_chunk_validation_are_consistent() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+        struct BudgetGuard(BudgetConfig);
+        impl Drop for BudgetGuard {
+            fn drop(&mut self) {
+                let _ = crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _guard = BudgetGuard(crate::memory_budget::shared_config());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "disc_preview_leases_and_chunks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. Real 64x32 16-bit RGBA PNG written by our encoder.
+        let w = 64u32;
+        let h = 32u32;
+        let pixels = (w * h) as usize;
+        let frame_bytes = pixels * 11; // 22,528 bytes
+        let png_path = tmp.join("real16.png");
+        {
+            let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(16 << 20),
+                reserve: None,
+            });
+            let mut rgba16 = vec![0u16; pixels * 4];
+            for i in 0..pixels {
+                rgba16[i * 4] = ((i * 29) % 65_536) as u16;
+                rgba16[i * 4 + 1] = ((i * 53) % 65_536) as u16;
+                rgba16[i * 4 + 2] = ((i * 97) % 65_536) as u16;
+                rgba16[i * 4 + 3] = 48_000;
+            }
+            let src = FrameData::from_rgba16(
+                w,
+                h,
+                rgba16,
+                16,
+                true,
+                ColorMetadata::default(),
+                MediaMetadata::default(),
+            )
+            .unwrap();
+            write_output_frame(&png_path, &src, 16).unwrap();
+        }
+        let png_file_len = std::fs::metadata(&png_path).unwrap().len() as usize;
+        let png_expected_raw = (w as usize * 4 * 2 + 1) * (h as usize); // 16,416 bytes
+
+        // Ceiling allows reading the PNG file alone, NOT file + IDAT copy -> must refuse before allocating IDAT!
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes((png_file_len + 256) as u64),
+            reserve: None,
+        });
+        let err_png_idat = read_source_frame(&png_path, &FrameSelector::default(), 0)
+            .expect_err("PNG IDAT reservation must refuse before allocating when over budget");
+        assert!(
+            err_png_idat.contains("memory budget"),
+            "unexpected PNG IDAT error: {err_png_idat}"
+        );
+
+        // Ceiling allows file + IDAT, NOT IDAT + inflated raw scanlines -> must refuse before inflate!
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes((png_file_len + png_expected_raw / 2) as u64),
+            reserve: None,
+        });
+        let err_png_raw = read_source_frame(&png_path, &FrameSelector::default(), 0)
+            .expect_err("PNG inflate reservation must refuse before inflating when over budget");
+        assert!(
+            err_png_raw.contains("memory budget"),
+            "unexpected PNG inflate error: {err_png_raw}"
+        );
+
+        // Generous Standard ceiling decodes PNG and ties lease to FrameData.
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(256 * 1024),
+            reserve: None,
+        });
+        let base_reserved = crate::memory_budget::shared_reserved_host_bytes();
+        let png_frame = read_source_frame(&png_path, &FrameSelector::default(), 0)
+            .expect("real 16-bit PNG decodes within budget");
+        assert_eq!(png_frame.retained_bytes(), frame_bytes);
+        assert!(
+            crate::memory_budget::shared_reserved_host_bytes()
+                >= base_reserved + frame_bytes as u64,
+            "decoded PNG FrameData must hold its RAII lease"
+        );
+
+        // 2. FrameData::try_clone enforces Standard budget before allocating, and YOLO stays uncapped.
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base_reserved + frame_bytes as u64 + 1024),
+            reserve: None,
+        });
+        let clone_err = png_frame
+            .try_clone()
+            .expect_err("FrameData::try_clone must refuse when second copy exceeds Standard ceiling");
+        assert!(
+            clone_err.contains("memory budget"),
+            "unexpected clone error: {clone_err}"
+        );
+
+        // Raise ceiling to fit 2 copies -> try_clone succeeds and reserves both copies.
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base_reserved + (frame_bytes as u64) * 2 + 1024),
+            reserve: None,
+        });
+        let cloned = png_frame
+            .try_clone()
+            .expect("FrameData::try_clone succeeds when 2 copies fit");
+        assert!(
+            crate::memory_budget::shared_reserved_host_bytes()
+                >= base_reserved + (frame_bytes as u64) * 2
+        );
+        drop(cloned);
+
+        // YOLO lifts the software ceiling for FrameData::try_clone too.
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let yolo_cloned = png_frame
+            .try_clone()
+            .expect("YOLO must keep FrameData::try_clone uncapped");
+        assert_eq!(yolo_cloned.rgba16, png_frame.rgba16);
+        drop(yolo_cloned);
+
+        // 3. Leased XRGB display buffer holds its RAII lease for its full retained lifetime.
+        let xrgb_bytes = pixels * std::mem::size_of::<u32>(); // 8,192 bytes
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base_reserved + (frame_bytes as u64) + 64 * 1024),
+            reserve: None,
+        });
+        let leased_xrgb = png_frame
+            .to_xrgb_with_checkerboard_leased(true, 0)
+            .expect("leased XRGB conversion succeeds");
+        assert_eq!(leased_xrgb.retained_bytes(), xrgb_bytes);
+        assert_eq!(leased_xrgb.leased_bytes(), xrgb_bytes);
+        drop(png_frame);
+        // After FrameData is dropped, the XRGB buffer's lease MUST remain live in the shared ledger!
+        assert!(
+            crate::memory_budget::shared_reserved_host_bytes()
+                >= base_reserved + xrgb_bytes as u64,
+            "retained XRGB display buffer must not outlive its RAII lease"
+        );
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base_reserved + (xrgb_bytes as u64) + 2048),
+            reserve: None,
+        });
+        assert!(
+            reserve_u32_buffer(pixels, 0).is_err(),
+            "second XRGB buffer must be blocked while first LeasedU32 holds its lease"
+        );
+        drop(leased_xrgb);
+        let second_xrgb = reserve_u32_buffer(pixels, 0)
+            .expect("headroom must recover immediately once LeasedU32 drops");
+        drop(second_xrgb);
+
+        // 4. decode_chunk_bytes validation and 16-bit PPM decoding are consistent:
+        //    values 1..=5 are rejected cleanly (never bogus memory-budget failure); 0, 6, 7 succeed.
+        let ppm16_path = tmp.join("chunk_consistency16.ppm");
+        {
+            let mut raw = format!("P6\n16 8\n65535\n").into_bytes();
+            for i in 0..(16 * 8) {
+                let v = ((i * 257) % 65_536) as u16;
+                raw.extend_from_slice(&v.to_be_bytes());
+                raw.extend_from_slice(&v.to_be_bytes());
+                raw.extend_from_slice(&v.to_be_bytes());
+            }
+            std::fs::write(&ppm16_path, raw).unwrap();
+        }
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(4 << 20),
+            reserve: None,
+        });
+        for bad in 1..=5usize {
+            assert!(
+                validate_decode_chunk_bytes(bad as i64).is_err(),
+                "decode_chunk_bytes={bad} must fail validation"
+            );
+            let err = read_source_frame_with_chunk(
+                &ppm16_path,
+                &FrameSelector::default(),
+                0,
+                Some(bad),
+            )
+            .expect_err("16-bit PPM decode must reject decode_chunk_bytes in 1..=5");
+            assert!(
+                !err.contains("memory budget"),
+                "decode_chunk_bytes={bad} must return a validation error, not a budget error: {err}"
+            );
+            let chunk_err = crate::memory_budget::reserve_host_chunk(bad as u64, 6, 6, 0)
+                .expect_err("reserve_host_chunk must reject preferred < min cleanly");
+            assert!(
+                !chunk_err.contains("memory budget"),
+                "reserve_host_chunk({bad}) must not blame memory budget: {chunk_err}"
+            );
+        }
+        for (good, expected_chunk) in [(6usize, 6usize), (7usize, 6usize), (0usize, 16 * 8 * 6)] {
+            assert_eq!(validate_decode_chunk_bytes(good as i64).unwrap(), good);
+            let frame = read_source_frame_with_chunk(
+                &ppm16_path,
+                &FrameSelector::default(),
+                0,
+                Some(good),
+            )
+            .unwrap_or_else(|e| panic!("decode_chunk_bytes={good} must succeed: {e}"));
+            assert_eq!(frame.decode_chunk_bytes(), Some(expected_chunk));
+            assert_eq!(frame.rgba16[4], 257);
+            drop(frame);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -409,6 +409,24 @@ impl App {
             false,
             if self.title.is_empty() { MUTED } else { WHITE },
         );
+        if can {
+            let title_text = self.title.clone();
+            self.record_text_caret(
+                c,
+                x,
+                t + 119,
+                s,
+                44,
+                x + 14,
+                t + 128,
+                (s - 28).max(20),
+                24,
+                &title_text,
+                16,
+                false,
+                false,
+            );
+        }
         let sel = j.options.get(j.pick);
         c.txt(
             x,
@@ -1270,6 +1288,10 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.is_cursor_mid_string() && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\u{1b}')) {
+            self.input_at_mid_cursor(s);
+            return;
+        }
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),
@@ -1388,7 +1410,10 @@ impl App {
             }
             return;
         }
-        if self.page == Page::Library && self.lib.library_view && !self.lib.field.is_empty() {
+        if self.page == Page::Library
+            && (self.lib.library_view || self.lib.resync_view)
+            && !self.lib.field.is_empty()
+        {
             self.batch_text(s);
             return;
         }

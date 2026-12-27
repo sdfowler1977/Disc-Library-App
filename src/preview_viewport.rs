@@ -21,7 +21,8 @@ pub use crate::preview_media_io::{
 };
 use crate::preview_media_io::{
     read_source_frame_with_chunk, reserve_preview_memory, reserve_u16_buffer, rgba16_to_rgb8_into,
-    write_output_frame, LeasedU16, DEFAULT_PREVIEW_DECODE_CHUNK_BYTES,
+    validate_decode_chunk_bytes, write_output_frame, LeasedU16, LeasedU32,
+    DEFAULT_PREVIEW_DECODE_CHUNK_BYTES,
 };
 use disc_os_ffi::simd_kernels::{
     active_vector_backend, composite_over_opaque_bg_rgba16, detected_cpu_isa, diff_metrics_rgba16,
@@ -1126,8 +1127,10 @@ pub struct PreviewOperationOutput {
 /// Lifted in R16 YOLO mode and runtime-configurable via `preview_viewport.cache_max_frames`.
 pub const DEFAULT_PREVIEW_CACHE_MAX_FRAMES: usize = 240;
 
-/// One cached XRGB preview frame retained for live playback and scrubbing.
-#[derive(Clone, Debug)]
+/// One cached XRGB preview frame retained for live playback and scrubbing,
+/// paired with RAII R16 host memory leases for the full lifetime of its
+/// retained display buffers.
+#[derive(Debug)]
 pub struct CachedPreviewFrame {
     /// Exact zero-based source frame index when decoded by frame selector
     /// (`None` for unindexed live stream frames).
@@ -1142,6 +1145,10 @@ pub struct CachedPreviewFrame {
     pub before: Vec<u32>,
     /// Optional comparison/after XRGB display buffer (`0x00RRGGBB`).
     pub after: Option<Vec<u32>>,
+    /// RAII reservation covering `before` while retained in cache or display state.
+    before_lease: Option<crate::memory_budget::HostMemoryLease>,
+    /// RAII reservation covering `after` while retained in cache or display state.
+    after_lease: Option<crate::memory_budget::HostMemoryLease>,
 }
 
 impl CachedPreviewFrame {
@@ -1161,6 +1168,38 @@ impl CachedPreviewFrame {
             checkerboard,
             before,
             after,
+            before_lease: None,
+            after_lease: None,
+        }
+    }
+
+    /// Construct a cached preview frame by transferring already-leased XRGB
+    /// display buffers directly without cloning or releasing their leases.
+    pub fn from_leased(
+        frame_index: Option<u64>,
+        ms: i64,
+        size: Size,
+        checkerboard: bool,
+        before: LeasedU32,
+        after: Option<LeasedU32>,
+    ) -> Self {
+        let (before_data, before_lease) = before.into_parts();
+        let (after_data, after_lease) = match after {
+            Some(buf) => {
+                let (d, l) = buf.into_parts();
+                (Some(d), Some(l))
+            }
+            None => (None, None),
+        };
+        Self {
+            frame_index,
+            ms,
+            size,
+            checkerboard,
+            before: before_data,
+            after: after_data,
+            before_lease: Some(before_lease),
+            after_lease,
         }
     }
 
@@ -1175,6 +1214,44 @@ impl CachedPreviewFrame {
                     .map_or(0, |buf| buf.len().saturating_mul(std::mem::size_of::<u32>())),
             )
     }
+
+    /// Total bytes of this entry currently backed by live RAII R16 leases.
+    pub fn leased_bytes(&self) -> usize {
+        self.before_lease
+            .as_ref()
+            .map_or(0, |l| l.bytes() as usize)
+            .saturating_add(
+                self.after_lease
+                    .as_ref()
+                    .map_or(0, |l| l.bytes() as usize),
+            )
+    }
+
+    /// Bytes of this entry not yet covered by a live RAII R16 lease.
+    pub fn unreserved_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
+    }
+
+    /// Atomically acquire RAII R16 memory leases for any unleased pixel buffers
+    /// held by this entry (uncapped in YOLO mode).
+    pub fn ensure_leased(&mut self, unreserved_resident: usize) -> Result<(), String> {
+        if self.before_lease.is_none() && !self.before.is_empty() {
+            let bytes = self
+                .before
+                .len()
+                .saturating_mul(std::mem::size_of::<u32>());
+            self.before_lease = Some(reserve_preview_memory(bytes, unreserved_resident)?);
+        }
+        if self.after_lease.is_none() {
+            if let Some(ref after) = self.after {
+                if !after.is_empty() {
+                    let bytes = after.len().saturating_mul(std::mem::size_of::<u32>());
+                    self.after_lease = Some(reserve_preview_memory(bytes, unreserved_resident)?);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Byte-accounted, runtime-configurable preview frame cache.
@@ -1183,7 +1260,7 @@ impl CachedPreviewFrame {
 /// `preview_viewport.cache_max_frames` (`0` = byte-budget only) and
 /// `preview_viewport.cache_max_bytes` (`0` = automatic R16 headroom).
 /// In R16 YOLO mode, both software frame-count and byte caps are lifted.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct PreviewFrameCache {
     entries: Vec<CachedPreviewFrame>,
     retained_bytes: usize,
@@ -1210,6 +1287,20 @@ impl PreviewFrameCache {
     /// Total heap pixel bytes currently retained across all cached frames.
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
+    }
+
+    /// Total bytes across all cached frames currently covered by live RAII R16 leases.
+    pub fn leased_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |sum, entry| sum.saturating_add(entry.leased_bytes()))
+    }
+
+    /// Total bytes across all cached frames not covered by a live RAII R16 lease.
+    pub fn unreserved_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |sum, entry| {
+            sum.saturating_add(entry.unreserved_bytes())
+        })
     }
 
     pub fn entries(&self) -> &[CachedPreviewFrame] {
@@ -1603,9 +1694,7 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
     if settings.cache_max_bytes < 0 {
         return Err("The cache_max_bytes must not be negative".into());
     }
-    if settings.decode_chunk_bytes < 0 {
-        return Err("The decode_chunk_bytes must not be negative".into());
-    }
+    validate_decode_chunk_bytes(settings.decode_chunk_bytes)?;
     let zoom = field_float(input, "zoom", 100.0)?;
     if !zoom.is_finite() || zoom <= 0.0 {
         return Err("The zoom must be finite and positive".into());
@@ -1951,17 +2040,18 @@ fn row_bands_generic<E: Send, T: Send>(
 
 /// Apply HDR tone mapping and/or colour space conversion via [`crate::hdr_color`]
 /// across the multicore CPU pool while preserving exact 16-bit alpha.
-fn apply_color_management(
+/// Returns `Ok(None)` without cloning when no conversion is required.
+fn apply_color_management_if_needed(
     picture: &FrameData,
     tone_map_mode: &str,
     target_color_space: &str,
     display_peak_nits: f64,
-) -> Result<FrameData, String> {
+) -> Result<Option<FrameData>, String> {
     let should_tone_map = picture.color.hdr && tone_map_mode != "none";
     let should_convert_space = target_color_space != "source"
         && target_color_space != picture.color.space;
     if !should_tone_map && !should_convert_space {
-        return Ok(picture.clone());
+        return Ok(None);
     }
     let mapper = match tone_map_mode {
         "hable" => ToneMapper::Hable,
@@ -2076,6 +2166,33 @@ fn apply_color_management(
         picture.media.clone(),
         src_unreserved,
     )
+    .map(Some)
+}
+
+/// Apply HDR tone mapping and/or colour space conversion by taking ownership of
+/// `picture`, avoiding any clone when no conversion is required.
+fn apply_color_management_owned(
+    picture: FrameData,
+    tone_map_mode: &str,
+    target_color_space: &str,
+    display_peak_nits: f64,
+) -> Result<FrameData, String> {
+    match apply_color_management_if_needed(
+        &picture,
+        tone_map_mode,
+        target_color_space,
+        display_peak_nits,
+    )? {
+        Some(mut converted) => {
+            converted.decode.workers = converted.decode.workers.max(picture.decode.workers);
+            converted.decode.peak_bytes = converted.decode.peak_bytes.max(picture.decode.peak_bytes);
+            if converted.decode.chunk_bytes.is_none() {
+                converted.decode.chunk_bytes = picture.decode.chunk_bytes;
+            }
+            Ok(converted)
+        }
+        None => Ok(picture),
+    }
 }
 
 /// Filter weight kernel for high-precision resampling.
@@ -3468,12 +3585,13 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
     )?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
-    let managed_picture = apply_color_management(
+    let managed_owned = apply_color_management_if_needed(
         &raw_picture,
         &settings.tone_map,
         &target_cs,
         display_peak,
     )?;
+    let managed_picture = managed_owned.as_ref().unwrap_or(&raw_picture);
     let area = viewport_area(input, Some(&managed_picture), "transform")?;
     let (fit, zoom, pan) = framing_request(input, settings)?;
     let framing = frame(
@@ -3557,6 +3675,8 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
     if include_scopes {
         result["scopes"] = scopes_report(&out_frame)?;
     }
+    // Release any intermediate color-managed copy before reserving comparison views.
+    drop(managed_owned);
     // Prepare aligned before/after frames when the raw picture was tone-mapped or scaled.
     let before_view = if raw_picture.width == area.width && raw_picture.height == area.height {
         Some(raw_picture)
@@ -3581,7 +3701,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         )
         .ok()
     };
-    let after_view = Some(out_frame.clone());
+    let after_view = out_frame.try_clone().ok();
     Ok(PreviewOperationOutput {
         receipt: result,
         rendered: Some(out_frame),
@@ -3591,13 +3711,13 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
 }
 
 fn align_frame_for_compare(
-    source: &FrameData,
+    source: FrameData,
     target: Size,
     fit_mode: &str,
     settings: &RunSettings,
 ) -> Result<FrameData, String> {
     if source.width == target.width && source.height == target.height {
-        return Ok(source.clone());
+        return Ok(source);
     }
     let framing = frame(
         target,
@@ -3608,7 +3728,7 @@ fn align_frame_for_compare(
     )?;
     let (rgba16, _) = render_framed_rgba16(
         target,
-        source,
+        &source,
         &framing,
         settings.checkerboard,
         &settings.resampler,
@@ -3641,8 +3761,24 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
         raw_before.unreserved_resident_bytes(),
         decode_chunk,
     )?;
-    let before_managed = apply_color_management(&raw_before, &settings.tone_map, &target_cs, display_peak)?;
-    let after_managed = apply_color_management(&raw_after, &settings.tone_map, &target_cs, display_peak)?;
+    let raw_before_w = raw_before.width;
+    let raw_before_h = raw_before.height;
+    let raw_before_media = raw_before.media.to_json();
+    let raw_after_w = raw_after.width;
+    let raw_after_h = raw_after.height;
+    let raw_after_media = raw_after.media.to_json();
+    let before_managed = apply_color_management_owned(
+        raw_before,
+        &settings.tone_map,
+        &target_cs,
+        display_peak,
+    )?;
+    let after_managed = apply_color_management_owned(
+        raw_after,
+        &settings.tone_map,
+        &target_cs,
+        display_peak,
+    )?;
 
     let align = field_text(input, "compare_align", "strict")?;
     let (before_aligned, after_aligned) = if before_managed.width == after_managed.width
@@ -3659,12 +3795,12 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
             }
             "match_a" => {
                 let t = Size::new(before_managed.width, before_managed.height);
-                let aligned_b = align_frame_for_compare(&after_managed, t, "fit", settings)?;
+                let aligned_b = align_frame_for_compare(after_managed, t, "fit", settings)?;
                 (before_managed, aligned_b)
             }
             "match_b" => {
                 let t = Size::new(after_managed.width, after_managed.height);
-                let aligned_a = align_frame_for_compare(&before_managed, t, "fit", settings)?;
+                let aligned_a = align_frame_for_compare(before_managed, t, "fit", settings)?;
                 (aligned_a, after_managed)
             }
             fit_mode => {
@@ -3672,8 +3808,8 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
                     before_managed.width.max(after_managed.width),
                     before_managed.height.max(after_managed.height),
                 );
-                let aligned_a = align_frame_for_compare(&before_managed, t, fit_mode, settings)?;
-                let aligned_b = align_frame_for_compare(&after_managed, t, fit_mode, settings)?;
+                let aligned_a = align_frame_for_compare(before_managed, t, fit_mode, settings)?;
+                let aligned_b = align_frame_for_compare(after_managed, t, fit_mode, settings)?;
                 (aligned_a, aligned_b)
             }
         }
@@ -3706,15 +3842,15 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
             "has_alpha": composed.has_alpha,
         },
         "source_a": {
-            "width": raw_before.width,
-            "height": raw_before.height,
-            "media": raw_before.media.to_json(),
+            "width": raw_before_w,
+            "height": raw_before_h,
+            "media": raw_before_media,
             "color": before_aligned.color.to_json(),
         },
         "source_b": {
-            "width": raw_after.width,
-            "height": raw_after.height,
-            "media": raw_after.media.to_json(),
+            "width": raw_after_w,
+            "height": raw_after_h,
+            "media": raw_after_media,
             "color": after_aligned.color.to_json(),
         },
         "split": {
@@ -3789,7 +3925,7 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     )?;
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
-    let picture = apply_color_management(&raw, &settings.tone_map, &target_cs, display_peak)?;
+    let picture = apply_color_management_owned(raw, &settings.tone_map, &target_cs, display_peak)?;
     let scopes = scopes_report(&picture)?;
     let workers = crate::memory_budget::host_cpu_cores().max(picture.decode_workers());
     let scope_planes = if picture.has_alpha { 4usize } else { 3usize };
@@ -3818,7 +3954,7 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
         &accels,
         discovered,
     );
-    exec.decode_chunk_bytes = raw.decode_chunk_bytes();
+    exec.decode_chunk_bytes = picture.decode_chunk_bytes();
     let receipt = json!({
         "action": "scopes",
         "picture": {
