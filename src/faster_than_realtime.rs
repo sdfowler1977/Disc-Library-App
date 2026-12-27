@@ -20,7 +20,8 @@
 //! source and not the length of the session that recorded it.
 
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The pace of a recording relative to real time.
@@ -187,39 +188,330 @@ fn rgb24_to_bgra(rgb: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Compare two filesystem paths semantically (resolving symlinks, `.`,
+/// relative prefixes, parent directories, Unix `(dev, ino)` identity, and
+/// Windows case-insensitive path identity).
+fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    fn resolve(path: &Path) -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return canon_parent.join(name);
+            }
+        }
+        let mut normalized = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+    let resolved_left = resolve(left);
+    let resolved_right = resolve(right);
+    #[cfg(windows)]
+    {
+        resolved_left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&resolved_right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved_left == resolved_right
+    }
+}
+
+/// Refuse any existing symbolic link or non-directory ancestor along `path`.
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if ancestor.components().count() == 1
+                && matches!(ancestor.components().next(), Some(Component::Prefix(_)))
+            {
+                break;
+            }
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "The output {} must not traverse a symbolic link ({})",
+                            path.display(),
+                            ancestor.display()
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "The output parent {} is not a directory",
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot inspect output ancestor {}: {error}",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate the output target before any filesystem mutation.
+///
+/// Refuses parent directory traversal, missing file names, symbolic link
+/// ancestors, symbolic link targets (even with `overwrite`), directories,
+/// source/output identity, and existing files when `overwrite` is false.
+fn validate_output_target(source: &Path, output: &Path, overwrite: bool) -> Result<(), String> {
+    if output
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "The output {} must not contain parent directory traversal (..)",
+            output.display()
+        ));
+    }
+    if output.file_name().is_none() {
+        return Err(format!("The output {} must name a file", output.display()));
+    }
+    reject_symlink_ancestors(output)?;
+    let output_exists = match std::fs::symlink_metadata(output) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "The output {} must not be a symbolic link",
+                output.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("The output {} is a directory", output.display()));
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect output {}: {error}",
+                output.display()
+            ));
+        }
+    };
+    if same_path(source, output) {
+        return Err("The source and the output are the same file".into());
+    }
+    match std::fs::metadata(source) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("The source {} is a directory", source.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("The source {} does not exist", source.display()));
+        }
+        Err(error) => {
+            return Err(format!(
+                "The source {} could not be read: {error}",
+                source.display()
+            ));
+        }
+    }
+    if output_exists && !overwrite {
+        return Err("The output already exists".into());
+    }
+    Ok(())
+}
+
+/// Allocate a unique sibling staging path beside `output` so an existing
+/// output file is never removed before the replacement recording finishes.
+fn staging_path_for(output: &Path) -> Result<PathBuf, String> {
+    let stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recording");
+    let ext = output
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tmp");
+    let pid = std::process::id();
+    let parent = output.parent().unwrap_or_else(|| Path::new(""));
+    for _ in 0..1024 {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.recording-{pid}-{seq}.{ext}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Could not allocate a staging file beside {}",
+        output.display()
+    ))
+}
+
+/// Publish a finished staging file into `target` after verifying `target` is
+/// still a safe non-symlink destination distinct from `source`.
+fn publish_staged_output(source: &Path, staged: &Path, target: &Path) -> Result<(), String> {
+    if same_path(source, target) {
+        return Err("The source and the output are the same file".into());
+    }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "The output {} must not be a symbolic link",
+                target.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("The output {} is a directory", target.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect output {}: {error}",
+                target.display()
+            ));
+        }
+    }
+    if let Err(err) = std::fs::rename(staged, target) {
+        #[cfg(windows)]
+        {
+            if matches!(
+                std::fs::symlink_metadata(target),
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink()
+            ) {
+                std::fs::remove_file(target).map_err(|remove_err| {
+                    format!(
+                        "The existing output {} could not be replaced: {remove_err} (after {err})",
+                        target.display()
+                    )
+                })?;
+                std::fs::rename(staged, target).map_err(|rename_err| {
+                    format!(
+                        "The recorded output could not be moved into {}: {rename_err}",
+                        target.display()
+                    )
+                })?;
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "The existing output {} could not be replaced: {err}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a temporary or partial output file if the recording returns early
+/// with an error, leaving any pre-existing target untouched.
+struct CleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl CleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The interleaved audio samples belonging to picture `frame` on the source timeline.
+fn audio_slice_for_frame<'a>(
+    pace: &CapturePace,
+    track: &'a crate::audio_mastering::Soundtrack,
+    frame: u64,
+    frame_count: u64,
+) -> &'a [f32] {
+    let channels = track.channels.max(1);
+    let total_frames = track.samples.len() / channels;
+    let start_frame = audio_start_frame(pace, track.sample_rate, frame, total_frames);
+    let end_frame = if frame + 1 >= frame_count {
+        total_frames
+    } else {
+        audio_start_frame(pace, track.sample_rate, frame + 1, total_frames)
+    };
+    if end_frame > start_frame {
+        &track.samples[start_frame * channels..end_frame * channels]
+    } else {
+        &[]
+    }
+}
+
 /// Record a source into a file at the requested pace.
 ///
 /// The finished file carries the duration and the timestamps of the source:
 /// every source frame is written once, stamped with its place on the source
-/// timeline, and the sound follows the same timeline, so the picture and the
-/// sound stay together whatever pace the recording kept.
+/// timeline, and every soundtrack the container accepts follows the same
+/// timeline, so the picture and the sound stay together whatever pace the
+/// recording kept.
 pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, String> {
-    if options.source == options.output {
-        return Err("The source and the output are the same file".into());
-    }
-    if !options.source.exists() {
-        return Err(format!(
-            "The source {} does not exist",
-            options.source.display()
-        ));
-    }
-    if options.output.exists() && !options.overwrite {
-        return Err("The output already exists".into());
-    }
+    validate_output_target(&options.source, &options.output, options.overwrite)?;
     let container = container_for(&options.output)?;
     let clip = crate::footage::read(&options.source)?;
     if clip.frames.is_empty() {
         return Err("The source has no pictures to record".into());
     }
-    if clip.width < 2 || clip.height < 2 || clip.width % 2 != 0 || clip.height % 2 != 0 {
+    if clip.width < 16 || clip.height < 16 || clip.width % 2 != 0 || clip.height % 2 != 0 {
         return Err("The source picture size is not an even size the encoder accepts".into());
     }
     let pace = CapturePace::from_frame_rate(options.multiplier, clip.fps.0, clip.fps.1)?;
     let frame_count = clip.frames.len() as u64;
     let source_duration_ms = pace.media_time_us(frame_count) / 1_000;
-    let sound = clip.audio.first();
-    let audio_format = sound.map(|track| (track.sample_rate, track.channels));
-    let audio_frames = sound.map(|track| track.samples.len() / track.channels.max(1));
+    let valid_tracks: Vec<&crate::audio_mastering::Soundtrack> = clip
+        .audio
+        .iter()
+        .filter(|track| track.sample_rate > 0 && track.channels > 0)
+        .collect();
+    let primary_track = valid_tracks.first().copied();
+    let extra_tracks = if valid_tracks.len() > 1 {
+        &valid_tracks[1..]
+    } else {
+        &[]
+    };
+    let audio_format = primary_track.map(|track| (track.sample_rate, track.channels));
     let mut options_for_sink = crate::container_recording::ContainerEncodeOptions::basic_default(
         container,
         clip.width,
@@ -229,12 +521,36 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
         audio_format,
     );
     options_for_sink.cfr = false;
-    if let Some(track) = sound {
+    if let Some(track) = primary_track {
         options_for_sink.primary_audio_name = track.name.clone();
         options_for_sink.primary_audio_language = track.language;
     }
+    for (index, track) in extra_tracks.iter().enumerate() {
+        let name = if track.name.trim().is_empty() {
+            format!("Sound {}", index + 2)
+        } else {
+            track.name.clone()
+        };
+        options_for_sink
+            .extra_audio_tracks
+            .push(crate::container_recording::ExtraAudioTrackConfig {
+                name: name.clone(),
+                language: track.language,
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                source: crate::container_recording::AudioTrackSource::MixBus(name),
+            });
+    }
+    let write_path = if options.overwrite {
+        staging_path_for(&options.output)?
+    } else {
+        options.output.clone()
+    };
     let mut sink =
-        crate::container_recording::ContainerMediaSink::create(&options.output, options_for_sink)?;
+        crate::container_recording::ContainerMediaSink::create(&write_path, options_for_sink)?;
+    let mut cleanup = CleanupGuard::new(write_path.clone());
+    let carried_extra = sink.extra_audio_tracks_carried().min(extra_tracks.len());
+    let written_audio_tracks = usize::from(primary_track.is_some()) + carried_extra;
     let mut bgra: Vec<u8> = Vec::with_capacity(clip.width * clip.height * 4);
     let start = Instant::now();
     for (index, rgb) in clip.frames.iter().enumerate() {
@@ -242,18 +558,16 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
         let media_us = pace.media_time_us(frame);
         rgb24_to_bgra(rgb, &mut bgra);
         sink.push_bgra_vfr(&bgra, media_us, pace.frame_duration_us())?;
-        if let Some((track, total_frames)) = sound.zip(audio_frames) {
-            let channels = track.channels.max(1);
-            let start_frame = audio_start_frame(&pace, track.sample_rate, frame, total_frames);
-            let end_frame = if frame + 1 >= frame_count {
-                total_frames
-            } else {
-                audio_start_frame(&pace, track.sample_rate, frame + 1, total_frames)
-            };
-            if end_frame > start_frame {
-                let from = start_frame * channels;
-                let to = end_frame * channels;
-                sink.push_audio(&track.samples[from..to.min(track.samples.len())])?;
+        if let Some(track) = primary_track {
+            let slice = audio_slice_for_frame(&pace, track, frame, frame_count);
+            if !slice.is_empty() {
+                sink.push_audio(slice)?;
+            }
+        }
+        for (extra_index, track) in extra_tracks[..carried_extra].iter().enumerate() {
+            let slice = audio_slice_for_frame(&pace, track, frame, frame_count);
+            if !slice.is_empty() {
+                sink.push_extra_audio(extra_index, slice)?;
             }
         }
         // The pace is the deadline: a recorder that keeps up waits for the
@@ -267,17 +581,24 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
     }
     let wall = start.elapsed();
     sink.finish()?;
+    if options.overwrite {
+        publish_staged_output(&options.source, &write_path, &options.output)?;
+    }
+    cleanup.disarm();
     let wall_time_ms = wall.as_millis() as u64;
     let achieved_multiplier = if wall_time_ms == 0 {
         0.0
     } else {
         source_duration_ms as f64 / wall_time_ms as f64
     };
-    let audio_duration_ms = sound
+    let audio_duration_ms = primary_track
+        .into_iter()
+        .chain(extra_tracks[..carried_extra].iter().copied())
         .map(|track| {
             let channels = track.channels.max(1);
             (track.samples.len() / channels) as u64 * 1_000 / u64::from(track.sample_rate.max(1))
         })
+        .max()
         .unwrap_or(0);
     Ok(SpeedReport {
         source: options.source.clone(),
@@ -290,7 +611,7 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
         source_duration_ms,
         recorded_duration_ms: source_duration_ms,
         wall_time_ms,
-        audio_tracks: clip.audio.len(),
+        audio_tracks: written_audio_tracks,
         audio_duration_ms,
         width: clip.width,
         height: clip.height,
@@ -349,13 +670,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         .get("overwrite")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if output.exists() && overwrite {
-        std::fs::remove_file(&output)
-            .map_err(|error| format!("The existing output could not be replaced: {error}"))?;
-    }
     let report = record_at_speed(&SpeedRecordOptions {
         source,
-        output: output.clone(),
+        output,
         multiplier,
         bitrate_kbps,
         overwrite,
@@ -523,5 +840,159 @@ mod tests {
             crate::container_recording::RecordingContainer::Matroska
         );
         assert!(container_for(Path::new("recording.bin")).is_err());
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "faster-than-realtime-unit-{}-{stamp}-{tag}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_overwrite_with_missing_source_preserves_existing_output() {
+        let dir = ScratchDir::new("missing-source");
+        let missing = dir.path("missing.mp4");
+        let existing = dir.path("existing.mp4");
+        let sentinel = b"existing-output-must-survive";
+        std::fs::write(&existing, sentinel).unwrap();
+
+        let err = record_at_speed(&SpeedRecordOptions {
+            source: missing.clone(),
+            output: existing.clone(),
+            multiplier: SpeedMultiplier::new(4.0).unwrap(),
+            bitrate_kbps: 4_000,
+            overwrite: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("does not exist"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+
+        let op_err = operation(&json!({
+            "source": missing,
+            "output": existing,
+            "speed_multiplier": 4.0,
+            "overwrite": true,
+        }))
+        .unwrap_err();
+        assert!(
+            op_err.to_lowercase().contains("does not exist"),
+            "unexpected operation error: {op_err}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn failed_overwrite_targeting_source_preserves_source() {
+        let dir = ScratchDir::new("same-file");
+        let source = dir.path("source.mp4");
+        let alias = dir.0.join(".").join("source.mp4");
+        let sentinel = b"source-must-survive";
+        std::fs::write(&source, sentinel).unwrap();
+
+        for target in [source.clone(), alias] {
+            let err = record_at_speed(&SpeedRecordOptions {
+                source: source.clone(),
+                output: target.clone(),
+                multiplier: SpeedMultiplier::new(4.0).unwrap(),
+                bitrate_kbps: 4_000,
+                overwrite: true,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_lowercase().contains("same file"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), sentinel);
+
+            let op_err = operation(&json!({
+                "source": source,
+                "output": target,
+                "speed_multiplier": 4.0,
+                "overwrite": true,
+            }))
+            .unwrap_err();
+            assert!(
+                op_err.to_lowercase().contains("same file"),
+                "unexpected operation error: {op_err}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), sentinel);
+        }
+    }
+
+    #[test]
+    fn failed_overwrite_with_invalid_source_or_container_preserves_existing_output() {
+        let dir = ScratchDir::new("invalid-source");
+        let corrupt = dir.path("corrupt.mp4");
+        let existing_mp4 = dir.path("existing.mp4");
+        let existing_bin = dir.path("existing.bin");
+        let sentinel = b"do-not-delete-existing-output";
+        std::fs::write(&corrupt, b"not a media container").unwrap();
+        std::fs::write(&existing_mp4, sentinel).unwrap();
+        std::fs::write(&existing_bin, sentinel).unwrap();
+
+        assert!(operation(&json!({
+            "source": corrupt,
+            "output": existing_mp4,
+            "speed_multiplier": 4.0,
+            "overwrite": true,
+        }))
+        .is_err());
+        assert_eq!(std::fs::read(&existing_mp4).unwrap(), sentinel);
+
+        assert!(operation(&json!({
+            "source": corrupt,
+            "output": existing_bin,
+            "speed_multiplier": 4.0,
+            "overwrite": true,
+        }))
+        .is_err());
+        assert_eq!(std::fs::read(&existing_bin).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn audio_slice_for_frame_partitions_every_soundtrack_without_gaps() {
+        let pace = CapturePace::from_frame_rate(SpeedMultiplier::new(4.0).unwrap(), 25, 1).unwrap();
+        let stereo = crate::audio_mastering::Soundtrack::new(
+            48_000,
+            2,
+            (0..96_000).map(|i| i as f32).collect(),
+        );
+        let mono = crate::audio_mastering::Soundtrack::new(
+            44_100,
+            1,
+            (0..44_100).map(|i| i as f32).collect(),
+        );
+        for track in [&stereo, &mono] {
+            let mut collected = Vec::new();
+            for frame in 0..25u64 {
+                let slice = audio_slice_for_frame(&pace, track, frame, 25);
+                assert_eq!(slice.len() % track.channels, 0);
+                collected.extend_from_slice(slice);
+            }
+            assert_eq!(collected, track.samples);
+        }
     }
 }

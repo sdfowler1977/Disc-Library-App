@@ -805,3 +805,186 @@ fn a_recording_refuses_to_replace_a_file_unless_it_is_told_to() {
     );
     assert_eq!(result["frames"], 10, "{result}");
 }
+
+#[test]
+fn failed_overwrite_never_deletes_an_existing_output_or_the_source() {
+    let work = Work::new("safe-overwrite");
+    let source = source_movie(&work, "source.mp4", 10);
+    let source_bytes = fs::read(&source).unwrap();
+    let existing = work.file("existing.mp4");
+    let sentinel = b"existing-recording-must-stay-intact";
+    fs::write(&existing, sentinel).unwrap();
+
+    // Missing source with overwrite=true must fail without removing the existing output.
+    let missing = work.file("missing.mp4");
+    let err = work.cli_fail(
+        "faster_than_realtime",
+        &json!({
+            "source": missing,
+            "output": existing,
+            "speed_multiplier": 4.0,
+            "overwrite": true
+        })
+        .to_string(),
+    );
+    assert!(
+        err.to_lowercase().contains("does not exist"),
+        "expected missing-source refusal, got: {err}"
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        sentinel,
+        "failed overwrite deleted or modified the existing output"
+    );
+
+    // Output equal to source (directly and via a `.` path alias) with overwrite=true
+    // must fail without touching the source.
+    for target in [source.clone(), work.0.join(".").join("source.mp4")] {
+        let err = work.cli_fail(
+            "faster_than_realtime",
+            &json!({
+                "source": source,
+                "output": target,
+                "speed_multiplier": 4.0,
+                "overwrite": true
+            })
+            .to_string(),
+        );
+        assert!(
+            err.to_lowercase().contains("same file"),
+            "expected same-file refusal, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            source_bytes,
+            "failed overwrite targeting the source deleted or modified the source"
+        );
+    }
+
+    // Corrupt source with overwrite=true must fail without removing the existing output.
+    let corrupt = work.file("corrupt.mp4");
+    fs::write(&corrupt, b"not valid media").unwrap();
+    let _ = work.cli_fail(
+        "faster_than_realtime",
+        &json!({
+            "source": corrupt,
+            "output": existing,
+            "speed_multiplier": 4.0,
+            "overwrite": true
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        sentinel,
+        "corrupt source with overwrite=true deleted the existing output"
+    );
+
+    // Unsupported container extension with overwrite=true must leave the existing file intact.
+    let existing_bin = work.file("existing.bin");
+    fs::write(&existing_bin, sentinel).unwrap();
+    let _ = work.cli_fail(
+        "faster_than_realtime",
+        &json!({
+            "source": source,
+            "output": existing_bin,
+            "speed_multiplier": 4.0,
+            "overwrite": true
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        fs::read(&existing_bin).unwrap(),
+        sentinel,
+        "unsupported container with overwrite=true deleted the existing file"
+    );
+}
+
+#[test]
+fn multi_track_recording_preserves_every_soundtrack_and_reports_written_count() {
+    let work = Work::new("multitrack");
+    let frames = 25usize;
+    let sample_rate = 48_000u32;
+    let channels = 2usize;
+    let audio_frames = frames * sample_rate as usize / 25;
+    let mut clip = synth_clip(64, 32, frames, (25, 1), sample_rate, channels, audio_frames, 3);
+    clip.audio[0].name = "Main".into();
+    clip.audio[0].language = *b"eng";
+
+    let make_track = |name: &str, lang: [u8; 3], freq_hz: f32| {
+        let samples = (0..audio_frames)
+            .flat_map(|index| {
+                (0..channels).map(move |channel| {
+                    let t = index as f32 / sample_rate as f32;
+                    (t * freq_hz * (channel as f32 + 1.0) * std::f32::consts::TAU).sin() * 0.2
+                })
+            })
+            .collect();
+        let mut track = Soundtrack::new(sample_rate, channels, samples);
+        track.name = name.into();
+        track.language = lang;
+        track
+    };
+    clip.audio.push(make_track("French", *b"fra", 660.0));
+    clip.audio.push(make_track("Commentary", *b"spa", 880.0));
+
+    let source = work.file("multitrack-source.mp4");
+    footage::write(&source, &clip, 600).unwrap();
+
+    // MP4 carries every soundtrack and reports the exact written track count.
+    let mp4_out = work.file("multitrack-recorded.mp4");
+    let mp4_result = work.cli(
+        "faster_than_realtime",
+        json!({"source": source, "output": mp4_out, "speed_multiplier": 4.0}),
+    );
+    assert_eq!(mp4_result["audio_tracks"], 3, "{mp4_result}");
+    let tracks = media_pipeline::mp4::read_tracks(&mp4_out).unwrap();
+    let sound_tracks: Vec<_> = tracks
+        .iter()
+        .filter(|track| &track.handler == b"soun")
+        .collect();
+    assert_eq!(
+        sound_tracks.len(),
+        3,
+        "MP4 output dropped soundtracks: {:?}",
+        sound_tracks.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sound_tracks
+            .iter()
+            .map(|t| (t.name.as_str(), t.language))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Main", *b"eng"),
+            ("French", *b"fra"),
+            ("Commentary", *b"spa"),
+        ]
+    );
+    let reopened = footage::read(&mp4_out).unwrap();
+    assert_eq!(reopened.audio.len(), 3, "reopened MP4 lost soundtracks");
+    assert_clean_output(&work, &mp4_out);
+
+    // Matroska carries every soundtrack and reports the exact written track count.
+    let mkv_out = work.file("multitrack-recorded.mkv");
+    let mkv_result = work.cli(
+        "faster_than_realtime",
+        json!({"source": source, "output": mkv_out, "speed_multiplier": 4.0}),
+    );
+    assert_eq!(mkv_result["audio_tracks"], 3, "{mkv_result}");
+    let reopened_mkv = footage::read(&mkv_out).unwrap();
+    assert_eq!(
+        reopened_mkv.audio.len(),
+        3,
+        "reopened MKV lost soundtracks"
+    );
+    assert_clean_output(&work, &mkv_out);
+
+    // FLV only supports a single audio stream, so the response reports the actual
+    // written track count (1) rather than over-reporting dropped source tracks.
+    let flv_out = work.file("multitrack-recorded.flv");
+    let flv_result = work.cli(
+        "faster_than_realtime",
+        json!({"source": source, "output": flv_out, "speed_multiplier": 4.0}),
+    );
+    assert_eq!(flv_result["audio_tracks"], 1, "{flv_result}");
+}
