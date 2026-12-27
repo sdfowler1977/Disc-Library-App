@@ -3624,15 +3624,35 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
 #[cfg(windows)]
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+#[cfg(windows)]
+use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+mod per_app_audio {
+    #[path = "../../src/per_app_audio/source.rs"]
+    mod source;
+    pub(crate) use source::AppStream;
+    type R<T> = Result<T, String>;
+    fn text<'a>(input: &'a serde_json::Value, key: &str) -> R<Option<&'a str>> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
+                Ok(Some(s.trim()))
+            }
+            Some(serde_json::Value::String(_)) => {
+                Err(format!("The {key} must not be blank or contain NUL."))
+            }
+            _ => Err(format!("The {key} must be text.")),
+        }
+    }
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

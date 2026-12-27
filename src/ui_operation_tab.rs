@@ -845,6 +845,73 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    push_wrapped(&mut lines, format!("Broadcast capture: {action}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        push_wrapped(
+            &mut lines,
+            format!("Resource mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(stations) = response["stations_count"].as_u64() {
+        let wishlist = response["wishlist_count"].as_u64().unwrap_or(0);
+        let podcasts = response["podcasts_count"].as_u64().unwrap_or(0);
+        let schedules = response["schedules_count"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Stations: {stations}  ·  Wish list: {wishlist}  ·  Podcasts: {podcasts}  ·  Schedules: {schedules}"
+            ),
+        );
+    }
+    if let Some(next_utc) = response["next_scheduled_utc"].as_str() {
+        push_wrapped(&mut lines, format!("Next scheduled recording: {next_utc}"));
+    }
+    if let Some(station) = response["station"].as_str() {
+        let tracks = response["tracks_written"].as_u64().unwrap_or(0);
+        let bytes = response["bytes_received"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Station: {station}  ·  Tracks written: {tracks}  ·  Bytes received: {bytes}"),
+        );
+    }
+    if let Some(downloaded) = response["downloaded"].as_u64() {
+        let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Downloaded episodes: {downloaded}  ·  Bytes written: {bytes}"),
+        );
+    }
+    if let Some(ran) = response["executed_count"].as_u64() {
+        push_wrapped(&mut lines, format!("Due schedules executed: {ran}"));
+    }
+    if let Some(sched) = response["scheduler"].as_object() {
+        let running = sched
+            .get("running")
+            .and_then(OperationValue::as_bool)
+            .unwrap_or(false);
+        let cont = response["continuation_mode"]
+            .as_str()
+            .or_else(|| sched.get("continuation_mode").and_then(OperationValue::as_str))
+            .unwrap_or("one-shot-cli");
+        let auto_ran = sched
+            .get("auto_executed_count")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let mut line = format!(
+            "Schedule runner: {} ({cont})  ·  Auto-executed: {auto_ran}",
+            if running { "running" } else { "stopped" }
+        );
+        if let Some(poll_ms) = sched.get("poll_interval_ms").and_then(OperationValue::as_u64) {
+            line.push_str(&format!("  ·  Poll: {poll_ms} ms"));
+        }
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -4770,6 +4837,161 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn audio_session_pid(session: &OperationValue) -> Option<u32> {
+    u32::try_from(session["pid"].as_u64()?).ok().filter(|pid| *pid > 0)
+}
+
+fn audio_session_choices(sessions: &[OperationValue]) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+    sessions.iter().enumerate().flat_map(|(index, session)| {
+        let windows = session["windows"].as_array().into_iter().flatten()
+            .enumerate().filter_map(move |(n, window)| {
+                window["window"].as_str().filter(|s| !s.is_empty()).map(|_| (index, Some(n)))
+            });
+        std::iter::once((index, None)).chain(windows)
+    })
+}
+
+fn audio_session_label(session: &OperationValue) -> String {
+    let pid = audio_session_pid(session)
+        .map(|pid| format!("PID {pid}"))
+        .unwrap_or_else(|| "PID unavailable".to_owned());
+    let name = session["name"].as_str().unwrap_or("Unknown application");
+    let mut line = format!("{pid}  ·  {name}");
+    for key in ["window", "executable", "detail"] {
+        if let Some(detail) = session[key].as_str().filter(|s| !s.is_empty() && *s != name) {
+            line.push_str(&format!("  ·  {detail}"));
+        }
+    }
+    if let Some(rate) = session["sample_rate"].as_u64().filter(|&r| r > 0) {
+        line.push_str(&format!("  ·  {rate} Hz"));
+    }
+    if let Some(ch) = session["channels"].as_u64().filter(|&c| c > 0) {
+        let layout = session["channel_layout"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('_', " "))
+            .unwrap_or_else(|| format!("{ch}ch"));
+        line.push_str(&format!("  ·  {layout} ({ch}ch)"));
+    }
+    if let Some(node) = session["node_id"].as_u64() {
+        line.push_str(&format!("  ·  node {node}"));
+    }
+    line
+}
+
+fn audio_track_label(track: &OperationValue) -> String {
+    let mut parts = Vec::new();
+    if let Some(label) = track["label"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(label.to_owned());
+    }
+    if let Some(pid) = track["pid"].as_u64() {
+        parts.push(format!("PID {pid}"));
+    }
+    if let Some(mode) = track["mode"].as_str() {
+        parts.push(mode.replace('_', " "));
+    }
+    if let Some(format) = track["format"].as_str() {
+        parts.push(format.to_ascii_uppercase());
+        if format == "aac" {
+            if let Some(rate) = track["bitrate_kbps"].as_u64() {
+                parts.push(format!("{rate} kbps"));
+            }
+        } else if let Some(depth) = track["bit_depth"].as_u64() {
+            parts.push(format!("{depth}-bit"));
+        }
+    }
+    if let Some(sr) = track["sample_rate"].as_u64().filter(|&r| r > 0) {
+        parts.push(format!("{sr} Hz"));
+    }
+    if let Some(ch) = track["channels"].as_u64().filter(|&c| c > 0) {
+        let layout = track["channel_layout"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('_', " "))
+            .unwrap_or_else(|| format!("{ch}ch"));
+        parts.push(format!("{layout} ({ch}ch)"));
+    }
+    parts.join("  ·  ")
+}
+
+fn audio_recording_lines(lines: &mut Vec<String>, track: &OperationValue) {
+    let mut line = format!("Recording  ·  {}", audio_track_label(track));
+    if let Some(output) = track["output"].as_str() {
+        line.push_str(&format!("  ·  {output}"));
+    }
+    if let Some(frames) = track["frames_captured"].as_u64() {
+        line.push_str(&format!("  ·  {frames} frame(s) captured"));
+    }
+    if let Some(elapsed) = track["elapsed_ms"].as_u64() {
+        line.push_str(&format!("  ·  {:.1}s elapsed", elapsed as f64 / 1000.0));
+    }
+    if track["muted_speakers"].as_bool().unwrap_or(false) {
+        line.push_str("  ·  speakers muted");
+    }
+    if track["attached"] == false {
+        line.push_str("  ·  waiting for application audio");
+    }
+    push_wrapped(lines, line);
+}
+
+fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let tracks = response["tracks"].as_array().map(Vec::as_slice)
+        .filter(|rows| !rows.is_empty()).unwrap_or_else(|| std::slice::from_ref(response));
+    for track in tracks {
+        audio_track_lines(&mut lines, track);
+    }
+    lines
+}
+
+fn audio_track_lines(lines: &mut Vec<String>, response: &OperationValue) {
+    match response["status"].as_str().unwrap_or("") {
+        "ok" => {
+            let Some(sessions) = response["sessions"].as_array() else { return };
+            let count = sessions.len();
+            push_wrapped(
+                lines,
+                format!("{count} audio-producing process{} reported", if count == 1 { "" } else { "es" }),
+            );
+            for session in sessions {
+                push_wrapped(lines, audio_session_label(session));
+            }
+        }
+        "recording" => audio_recording_lines(lines, response),
+        "stopped" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(lines, format!("Recording stopped  ·  {}", audio_track_label(response)));
+            push_wrapped(lines, output);
+            push_wrapped(
+                lines,
+                format!(
+                    "{frames} frame(s)  ·  {duration:.3}s  ·  {}",
+                    format_bytes_human(bytes)
+                ),
+            );
+            if response["interrupted"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    lines,
+                    "The recording was cut short by an interrupt signal.".to_owned(),
+                );
+            }
+            if response["mute_held_by_other_track"] == true {
+                push_wrapped(lines, "Another recording still has the speakers muted.");
+            } else if response["muted_speakers"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    lines,
+                    "Speakers restored to their previous mute state.".to_owned(),
+                );
+            }
+        }
+        "idle" => push_wrapped(lines, "No matching per-app audio recording is active."),
+        _ => {}
+    }
+}
+
 fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if report["action"] == "keymap" {
@@ -4862,13 +5084,30 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
-
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "time_remap" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64().or_else(|| resp["frames"].as_u64()) {
+                let tracks = resp["audio_tracks"].as_u64().unwrap_or_default();
+                let unit = if tracks == 1 { "track" } else { "tracks" };
+                lines.push(format!("{frames} audio frames   ·   {tracks} {unit}"));
+            }
+            if let Some(rate) = resp["sample_rate"].as_u64() {
+                lines.push(format!("{rate} Hz   ·   {} channels", resp["channels"]));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -4892,6 +5131,12 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "per_app_audio" {
+            let lines = format_per_app_audio_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -4940,6 +5185,12 @@ fn operation_result_lines(
         }
         if kind == "whep_studio" {
             let lines = format_whep_studio_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "broadcast_capture" {
+            let lines = format_broadcast_capture_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -5095,6 +5346,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "per_app_audio"
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
@@ -5229,6 +5481,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    remap_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -5283,6 +5536,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
+            remap_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -5368,6 +5622,19 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     _ => key == "directory",
+                }
+            });
+        } else if self.kind == "per_app_audio" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "start" => match key {
+                        "bit_depth" => self.field("format") != "aac",
+                        "bitrate_kbps" => self.field("format") == "aac",
+                        _ => true,
+                    },
+                    "stop" | "status" => key == "label",
+                    _ => false,
                 }
             });
         } else if self.kind == "output_projector" {
@@ -5737,6 +6004,10 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
+        if self.kind == "per_app_audio" && editing == "output" {
+            // Overwrite consent is specific to the path on screen.
+            self.fields.remove("overwrite");
+        }
         if let Some(field) = self.field_mut(&editing) {
             for ch in s.chars() {
                 if ch == '\u{8}' {
@@ -5763,6 +6034,7 @@ impl OperationPanel {
                 | "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
+                | "per_app_audio"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
@@ -5778,6 +6050,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5807,7 +6080,10 @@ impl OperationPanel {
                     _ => {}
                 }
             }
-            let raw = self.field(key);
+            let raw = match (self.kind, key, self.field(key)) {
+                ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
+                (_, _, raw) => raw,
+            };
             if raw.is_empty() {
                 continue;
             }
@@ -5845,7 +6121,11 @@ impl OperationPanel {
                             options.split('|').collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    OperationValue::String(raw.to_owned())
+                    if self.kind == "per_app_audio" && key == "bit_depth" {
+                        OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
+                    } else {
+                        OperationValue::String(raw.to_owned())
+                    }
                 }
                 "list" => continue,
                 _ => {
@@ -5922,6 +6202,32 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "per_app_audio" && key == "match_priority"
+                && self.field("window").trim().is_empty()
+            {
+                continue;
+            }
+            if self.kind == "per_app_audio" && key == "channel_layout"
+                && raw == "source"
+                && (!self.field("channels").trim().is_empty()
+                    || !self.field("channel_map").trim().is_empty())
+            {
+                continue;
+            }
+            let value = if self.kind == "per_app_audio" && key == "channel_map" {
+                let items: Vec<OperationValue> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| OperationValue::String(s.to_ascii_uppercase()))
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                OperationValue::Array(items)
+            } else {
+                value
+            };
             if self.kind == "audio_track_splitter" {
                 let keep = match self.action {
                     "analyze" => matches!(
@@ -6055,6 +6361,42 @@ impl OperationPanel {
                 }
             }
             values.insert(key.to_owned(), value);
+        }
+        if self.kind == "per_app_audio" && self.action == "start" {
+            let targets = ["pid", "window", "executable"]
+                .iter()
+                .filter(|key| !self.field(key).trim().is_empty())
+                .count();
+            if targets != 1 {
+                return Err("Choose one audio target using a PID, window or executable.".into());
+            }
+            if let Some(pid) = values.get("pid").and_then(OperationValue::as_u64) {
+                if !(1..=u64::from(u32::MAX)).contains(&pid) {
+                    return Err("PID must be between 1 and 4294967295.".into());
+                }
+            }
+            if self.output.trim().is_empty() {
+                return Err("Enter an output file for this recording.".into());
+            }
+            if let Some(rate) = values.get("bitrate_kbps").and_then(OperationValue::as_u64) {
+                if !(16..=4608).contains(&rate) {
+                    return Err("AAC bitrate must be between 16 and 4608 kbps.".into());
+                }
+            }
+            if let Some(sr) = values.get("sample_rate").and_then(OperationValue::as_u64) {
+                if !(1..=u64::from(u32::MAX)).contains(&sr) {
+                    return Err("Sample rate must be between 1 and 4294967295 Hz.".into());
+                }
+            }
+            if let Some(ch) = values.get("channels").and_then(OperationValue::as_u64) {
+                if !(1..=64).contains(&ch) {
+                    return Err("Channels must be between 1 and 64.".into());
+                }
+            }
+            if values.get("duration_ms").and_then(OperationValue::as_u64) == Some(0) {
+                return Err("Enter a positive duration or leave it blank to stop manually.".into());
+            }
+            crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
@@ -6358,6 +6700,34 @@ impl App {
             self.operation.result = "An operation is running".into();
             return Ok(());
         }
+        if let Some(selection) = key.strip_prefix("op:audio-session:") {
+            if self.operation.kind != "per_app_audio" || self.operation.action != "list_sessions" {
+                return Err("List audio sessions before choosing an application.".into());
+            }
+            let (index, target) = selection.split_once(':').unwrap_or((selection, "pid"));
+            let index = index.parse::<usize>().map_err(|_| "Invalid session")?;
+            let session = self.operation.last_response.as_ref()
+                .and_then(|response| response["sessions"].get(index))
+                .ok_or("Refresh the sessions list to select a current application.")?;
+            let (field, value) = match target {
+                "pid" => ("pid", audio_session_pid(session).ok_or("No PID available")?.to_string()),
+                "executable" => ("executable", session["executable"].as_str()
+                    .filter(|s| !s.is_empty()).ok_or("No executable available")?.to_owned()),
+                _ => {
+                    let n = target.strip_prefix("window:").and_then(|s| s.parse::<usize>().ok())
+                        .ok_or("Invalid window selection")?;
+                    let window = session["windows"][n]["window"].as_str()
+                        .filter(|s| !s.is_empty()).ok_or("No window available")?;
+                    ("window", window.to_owned())
+                }
+            };
+            self.operation_action_inner("op:action:start")?;
+            for key in ["pid", "window", "executable"] {
+                self.operation.fields.remove(key);
+            }
+            self.operation.fields.insert(field.into(), value);
+            return Ok(());
+        }
         if let Some(button) = key.strip_prefix("op:remote:") {
             if self.operation.kind != "dvd_remote" || self.operation.action != "press"
                 || !crate::dvd_remote::BUTTONS.contains(&button)
@@ -6540,6 +6910,15 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
+                if self.operation.kind == "time_remap"
+                    && matches!(field.as_str(), "speed_points" | "segments")
+                {
+                    let mut rows = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    rows.push(OperationValue::Object(row.clone()));
+                    let mut options = serde_json::Map::new();
+                    options.insert(field.clone(), OperationValue::Array(rows));
+                    crate::sound::validate_remap_options(&options)?;
+                }
                 self.operation
                     .rows
                     .entry(field)
@@ -6584,6 +6963,7 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "library_catalog"
+                || value == "per_app_audio"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
                 || value == "radio_hub"
@@ -6613,8 +6993,33 @@ impl App {
                 "render"
             };
             self.operation.fields.clear();
+            // Defaults are hints only. Leaving a field untouched lets the
+            // engine resolve current settings again at execution time.
+            self.operation.remap_defaults = if value == "time_remap" {
+                crate::engine_cli::operation_input(value, "{}", true)?
+            } else {
+                OperationValue::Null
+            };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "time_remap" {
+                let cfr = self
+                    .operation
+                    .remap_defaults
+                    .get("cfr")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                let preserve_alpha = self
+                    .operation
+                    .remap_defaults
+                    .get("preserve_alpha")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                self.operation.bool_defaults.insert("cfr".into(), cfr);
+                self.operation
+                    .bool_defaults
+                    .insert("preserve_alpha".into(), preserve_alpha);
+            }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
@@ -6803,6 +7208,47 @@ impl App {
                     .unwrap_or(false);
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
+            if value == "per_app_audio" {
+                // This operation always starts with application audio. Leave
+                // the global source used by system recordings untouched.
+                let settings = crate::engine_cli::runtime_settings()?;
+                self.operation.output.clear();
+                let fields = &mut self.operation.fields;
+                fields.insert("audio_source".into(), "per_application".into());
+                fields.insert("match_priority".into(), "executable".into());
+                let mode = settings.get_text("capture.per_app_audio_mode").map_err(|e| e.to_string())?;
+                // A saved exclude_tree was PID-only before explicit mix exclusion
+                // existed. Never broaden a saved recording to unrelated programs.
+                fields.insert("mode".into(), if mode == "exclude_tree" { "single_pid".into() } else { mode });
+                let format = settings.get_text("capture.per_app_audio_format").map_err(|e| e.to_string())?;
+                fields.insert("format".into(), format);
+                for (field, setting) in [
+                    ("bit_depth", "capture.per_app_audio_bit_depth"),
+                    ("default_bitrate", "capture.per_app_audio_bitrate_kbps"),
+                ] {
+                    let n = settings.get_int(setting).map_err(|e| e.to_string())?;
+                    fields.insert(field.into(), n.to_string());
+                }
+                let sample_rate = settings
+                    .get_int("capture.per_app_audio_sample_rate_hz")
+                    .map_err(|e| e.to_string())?;
+                if sample_rate > 0 {
+                    fields.insert("sample_rate".into(), sample_rate.to_string());
+                }
+                let channel_layout = settings
+                    .get_text("capture.per_app_audio_channel_layout")
+                    .map_err(|e| e.to_string())?;
+                fields.insert("channel_layout".into(), channel_layout);
+                let channels = settings
+                    .get_int("capture.per_app_audio_channels")
+                    .map_err(|e| e.to_string())?;
+                if channels > 0 {
+                    fields.insert("channels".into(), channels.to_string());
+                }
+                let mute = settings.get_bool("capture.mute_speakers_while_recording")
+                    .map_err(|e| e.to_string())?;
+                self.operation.bool_defaults.insert("mute_speakers".into(), mute);
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "dvd_remote" {
                 self.operation.last_remote_key = None;
@@ -6916,6 +7362,10 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
+            if self.operation.kind == "per_app_audio" {
+                self.operation.editing = "";
+                self.operation.dynamic_editing.clear();
+            }
             return Ok(());
         }
         if let Some(page) = key.strip_prefix("op:page:") {
@@ -6978,6 +7428,11 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "per_app_audio" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             self.operation.editing = "";
             self.operation.dynamic_editing.clear();
             self.operation.menu_frame = None;
@@ -7009,6 +7464,7 @@ impl App {
                 "watch_start" => "watch_start",
                 "watch_status" => "watch_status",
                 "watch_stop" => "watch_stop",
+                "list_sessions" => "list_sessions",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "inspect" if self.operation.kind == "dvd_remote" => "inspect",
@@ -7191,6 +7647,10 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
+            if name == "per_app_audio" {
+                // A retry must never silently replace a completed recording.
+                self.operation.fields.remove("overwrite");
+            }
             let (tx, rx) = mpsc::channel();
             self.operation.receiver = Some(rx);
             self.operation.running = true;
@@ -7264,6 +7724,30 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
+        let hint = if self.operation.kind == "time_remap" {
+            let defaults = &self.operation.remap_defaults;
+            match key {
+                "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
+                    "Saved curve".to_owned()
+                }
+                _ if defaults[key].is_number() => format!("Default   {}", defaults[key]),
+                _ if defaults[key].as_str().is_some_and(|s| !s.is_empty()) => {
+                    format!("Default   {}", defaults[key].as_str().unwrap_or_default())
+                }
+                "search_radius"
+                | "window_radius"
+                | "bitrate_kbps"
+                | "max_bitrate_kbps"
+                | "audio_bitrate_kbps"
+                | "keyframe_interval"
+                | "target_fps" => "Automatic".to_owned(),
+                "audio_sync_max_offset_ms" => "Uncapped (0)".to_owned(),
+                "audio_resync_horizon_ms" => "Default   5000".to_owned(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else {
+            "Click to enter".to_owned()
+        };
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -7281,7 +7765,7 @@ impl App {
             35,
             &format!("op:field:{key}"),
             if value.is_empty() {
-                "Click to enter"
+                &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -7289,6 +7773,30 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            let shown = if value.is_empty() {
+                ""
+            } else if key == "passphrase" || key == "stream_key" {
+                "••••••••"
+            } else {
+                &value
+            };
+            self.record_text_caret(
+                c,
+                x,
+                y + 22,
+                entry_width,
+                35,
+                x + 4,
+                y + 22,
+                (entry_width - 8).max(20),
+                35,
+                shown,
+                13,
+                true,
+                true,
+            );
+        }
         if browse {
             self.btn(
                 c,
@@ -7300,6 +7808,50 @@ impl App {
                 "Browse",
                 0,
             );
+        }
+    }
+    fn draw_audio_sessions(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
+        let Some(sessions) = self.operation.last_response.as_ref()
+            .and_then(|v| v["sessions"].as_array())
+        else { return };
+        let per_page = ((bottom - y - 40) / 38).max(1) as usize;
+        let count = audio_session_choices(sessions).count();
+        let page = self.operation.job_page.min(count.saturating_sub(1) / per_page);
+        let rows: Vec<_> = audio_session_choices(sessions).skip(page * per_page).take(per_page)
+            .map(|(index, window)| {
+                let session = &sessions[index];
+                if let Some(n) = window {
+                    let key = session["windows"][n]["window"].as_str().unwrap_or_default();
+                    return (format!("op:audio-session:{index}:window:{n}"), format!("Window  ·  {key}"), None);
+                }
+                let action = match audio_session_pid(session) {
+                    Some(_) => format!("op:audio-session:{index}"),
+                    None => String::new(),
+                };
+                let app = session["executable"].as_str().filter(|s| !s.is_empty())
+                    .map(|_| format!("op:audio-session:{index}:executable"));
+                (action, audio_session_label(session), app)
+            })
+            .collect();
+        let heading = if count == 0 {
+            "No active audio sessions found.".to_owned()
+        } else {
+            format!("Choose a process, executable or window  ·  Page {} of {}", page + 1, count.div_ceil(per_page))
+        };
+        c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
+        if page > 0 {
+            self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);
+        }
+        if (page + 1) * per_page < count {
+            self.btn(c, x + width - 100, y, 70, 32, &format!("op:jobs:{}", page + 1), "Next", 0);
+        }
+        for (i, (action, label, app)) in rows.iter().enumerate() {
+            let top = y + 40 + i as i32 * 38;
+            let row_width = if app.is_some() { width - 182 } else { width - 48 };
+            self.btn(c, x + 24, top, row_width, 33, action, label, 0);
+            if let Some(action) = app {
+                self.btn(c, x + width - 150, top, 126, 33, action, "By executable", 0);
+            }
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
@@ -7647,6 +8199,8 @@ impl App {
                 let label = match (self.operation.kind, *name) {
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
+                    ("time_remap", "bezier_first") => "Bezier first speed".into(),
+                    ("time_remap", "bezier_second") => "Bezier second speed".into(),
                     _ => name.replace('_', " "),
                 };
                 c.txt(left, top, col, &label, 14, true, SOFT);
@@ -7681,11 +8235,13 @@ impl App {
                     &value
                 };
                 let action = if toggle { "column" } else { "cell" };
+                let cell_w = col - if path { 80 } else { 0 };
+                let cell_active = !toggle && self.operation.dynamic_editing == key;
                 self.btn(
                     c,
                     left,
                     top + 22,
-                    col - if path { 80 } else { 0 },
+                    cell_w,
                     36,
                     &format!("op:{action}:{name}"),
                     label,
@@ -7695,6 +8251,23 @@ impl App {
                         0
                     },
                 );
+                if cell_active {
+                    self.record_text_caret(
+                        c,
+                        left,
+                        top + 22,
+                        cell_w,
+                        36,
+                        left + 4,
+                        top + 22,
+                        (cell_w - 8).max(20),
+                        36,
+                        &value,
+                        13,
+                        true,
+                        true,
+                    );
+                }
                 if path {
                     self.btn(
                         c,
@@ -7765,9 +8338,14 @@ impl App {
             x + 24,
             140,
             width - 48,
-            if self.operation.kind == "photo_slideshow" {
-                "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo."
-            } else { "Choose an operation. Run it now or add a step for the next render or recording." },
+            match (self.operation.kind, self.operation.action) {
+                ("per_app_audio", "start") => "Enter one target or pick from Sessions. Use Fields for audio quality, duration and speaker mute.",
+                ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
+                ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
+                ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
+                ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
+                _ => "Choose an operation. Run it now or add a step for the next render or recording.",
+            },
             14,
             false,
             SOFT,
@@ -7841,6 +8419,9 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("per_app_audio", "list_sessions") => "Sessions",
+                ("per_app_audio", "start") => "Start",
+                ("per_app_audio", "stop") => "Stop",
                 ("dvd_nav", "play") => "Play DVD",
                 ("dvd_nav", "next_chapter") => "Next chapter",
                 ("dvd_nav", "previous_chapter") => "Previous chapter",
@@ -7955,6 +8536,11 @@ impl App {
             }
         }
         let action_rows = actions.len().div_ceil(action_cols) as i32;
+        if self.operation.kind == "time_remap" {
+            c.txt(x + 24, 233, width - 48,
+                "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
+                14, false, SOFT);
+        }
         let top = if self.operation.kind == "transport_srt" {
             316
         } else if action_rows > 1 {
@@ -8018,7 +8604,18 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                let label = if self.operation.kind == "photo_slideshow" { "Photos in order".into() } else { key.replace('_', " ") };
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "speed_points" => "Speed points",
+                        "segments" => "Timeline segments",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "photo_slideshow" {
+                    "Photos in order".into()
+                } else {
+                    key.replace('_', " ")
+                };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 self.btn(
                     c,
@@ -8051,17 +8648,55 @@ impl App {
                     },
                 );
             } else if kind == "choice" {
-                let label = match (self.operation.kind, key) {
-                    ("photo_slideshow", "fit") => "Framing".into(),
-                    ("photo_slideshow", "controls") => "Controls".into(),
-                    ("photo_slideshow", "transition") => "Transition".into(),
-                    ("photo_slideshow", "motion") => "Motion".into(),
-                    ("photo_slideshow", "codec") => "Video codec".into(),
-                    ("photo_slideshow", "container") => "Container".into(),
-                    _ => key.replace('_', " "),
+                let label = if self.operation.kind == "time_remap" {
+                    match key {
+                        "interpolation" => "Interpolation",
+                        "direction" => "Playback direction",
+                        "ramp_shape" => "Ramp curve",
+                        "audio_mode" => "Audio stretch",
+                        "audio_resync" => "Audio resync",
+                        "container" => "Container",
+                        "video_codec" => "Video codec",
+                        "audio_codec" => "Audio codec",
+                        "rate_control" => "Rate control",
+                        "bit_depth" => "Bit depth",
+                        "chroma" => "Chroma sampling",
+                        "accelerator" => "Compute route",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else {
+                    match (self.operation.kind, key) {
+                        ("per_app_audio", "match_priority") => "Window match priority".to_owned(),
+                        ("per_app_audio", "mode") => "Audio to record".to_owned(),
+                        ("photo_slideshow", "fit") => "Framing".into(),
+                        ("photo_slideshow", "controls") => "Controls".into(),
+                        ("photo_slideshow", "transition") => "Transition".into(),
+                        ("photo_slideshow", "motion") => "Motion".into(),
+                        ("photo_slideshow", "codec") => "Video codec".into(),
+                        ("photo_slideshow", "container") => "Container".into(),
+                        _ => key.replace('_', " "),
+                    }
                 };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if self.operation.kind == "per_app_audio" && key == "mode" {
+                    let mode = self.operation.field(key);
+                    self.seg_row(c, fx, fy + 22, col, 35, &[
+                        ("op:choice:mode:single_pid", "PID only", mode == "single_pid"),
+                        ("op:choice:mode:include_tree", "Tree", mode == "include_tree"),
+                        ("op:choice:mode:exclude_from_system_mix", "Mix − tree", mode == "exclude_from_system_mix"),
+                    ]);
+                    continue;
+                }
+                if self.operation.kind == "per_app_audio" && key == "audio_source" {
+                    // System loopback belongs to the general capture workflow.
+                    self.seg_row(c, fx, fy + 22, col, 35, &[
+                        ("op:choice:audio_source:per_application", "Application", self.operation.field(key) == "per_application"),
+                        ("", "System", false),
+                    ]);
+                    continue;
+                }
                 if key == "output_format" {
                     // The format cycle presents the codec layer's canonical
                     // order; identifiers the cycle does not name keep their
@@ -8081,12 +8716,24 @@ impl App {
                         .iter()
                         .position(|&option| option == current)
                         .map_or(0, |i| (i + 1) % choices.len());
-                    let label = if current.is_empty() {
-                        "Choose"
+                    let label = if self.operation.kind == "per_app_audio" && key == "channel_layout" {
+                        match current {
+                            "" | "source" => "Preserve source".to_owned(),
+                            "mono" => "Mono (1.0)".to_owned(),
+                            "stereo" => "Stereo (2.0)".to_owned(),
+                            "surround_2_1" => "2.1".to_owned(),
+                            "surround_3_0" => "3.0".to_owned(),
+                            "surround_4_0" => "4.0 (Quad)".to_owned(),
+                            "surround_5_0" => "5.0".to_owned(),
+                            "surround_5_1" => "5.1 Surround".to_owned(),
+                            "surround_7_1" => "7.1 Surround".to_owned(),
+                            other => other.replace('_', " "),
+                        }
+                    } else if current.is_empty() {
+                        "Choose".to_owned()
                     } else {
-                        current
-                    }
-                    .replace('_', " ");
+                        current.replace('_', " ")
+                    };
                     self.btn(
                         c,
                         fx,
@@ -8125,7 +8772,17 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "photo_slideshow" {
+                    let choice_label = if self.operation.kind == "per_app_audio" {
+                        match *choice {
+                            "class" => "Class",
+                            "executable" => "App",
+                            "title" => "Title only",
+                            "wav" => "WAV",
+                            "flac" => "FLAC",
+                            "aac" => "AAC",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "photo_slideshow" {
                         match *choice {
                             "auto" => "Auto", "professional" => "Professional",
                             "fit" => "Fit", "fill" => "Fill", "still" => "Still",
@@ -8152,7 +8809,11 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if self.operation.field(key) == *choice {
+                        if self.operation.field(key) == *choice
+                            || (self.operation.kind == "time_remap"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.remap_defaults[key] == *choice)
+                        {
                             2
                         } else {
                             0
@@ -8160,7 +8821,44 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "dvd_remote" {
+                let label = if self.operation.kind == "per_app_audio" {
+                    match key {
+                        "pid" => "Process ID (PID)".to_owned(),
+                        "window" => "Window (title:class:executable)".to_owned(),
+                        "executable" => "Executable name".to_owned(),
+                        "label" => "Recording label".to_owned(),
+                        "output" => "Output file".to_owned(),
+                        "sample_rate" => "Sample rate Hz (blank = source)".to_owned(),
+                        "channels" => "Channels 1–64 (blank = layout/source)".to_owned(),
+                        "channel_map" => "Channel map (e.g. FL,FR,FC,LFE,SL,SR)".to_owned(),
+                        "bitrate_kbps" => format!("AAC kbps (16–4608, default {})", self.operation.field("default_bitrate")),
+                        "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
+                        _ => key.replace('_', " "),
+                    }
+                } else if self.operation.kind == "time_remap" {
+                    match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "speed" => "Duration ratio",
+                        "refinements" => "Motion refinements",
+                        "bitrate_kbps" => "Target bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps)",
+                        "search_radius" => "Search radius (px)",
+                        "window_radius" => "Window radius (px)",
+                        "audio_sync_offset_ms" => "Audio sync offset (ms)",
+                        "audio_sync_max_offset_ms" => "Max sync offset (ms, 0=uncapped)",
+                        "audio_resync_horizon_ms" => "Resync search horizon (ms)",
+                        "sync_reference" => "Sync reference",
+                        "target_fps" => "Target frame rate",
+                        "qp" => "Quantizer (QP)",
+                        "crf" => "Quality factor (CRF)",
+                        "passes" => "VBR passes (1 or 2)",
+                        "keyframe_interval" => "Keyframe interval",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        "audio_bit_depth" => "Audio bit depth (16/24)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "dvd_remote" {
                     match key {
                         "button" if self.operation.action == "press" => "Button or alias",
                         "repeat_delay_ms" => "Repeat delay (ms)",
@@ -8256,6 +8954,10 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "per_app_audio" && self.operation.action == "stop"
+                && self.operation.field("label").is_empty()
+            {
+                "Stop all recordings"
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else {
@@ -8333,6 +9035,13 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "per_app_audio"
+                && self.operation.action == "list_sessions"
+                && self.operation.last_response.as_ref().is_some_and(|v| v["sessions"].is_array())
+            {
+                self.draw_audio_sessions(c, x, result_y, width, result_bottom);
+                return;
+            }
             if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
             }
@@ -8563,6 +9272,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "per_app_audio"
                                     | "output_projector"
                                     | "layout_scaling"
                                     | "vhs_calibration"
@@ -9657,6 +10367,213 @@ mod operation_tests {
             app.draw(canvas);
         }
     }
+    fn audio_panel_snapshot(canvas: &mut Canvas, name: &str) {
+        if let Some(root) = std::env::var_os("DISC_AUDIO_PANEL_SNAPSHOTS") {
+            let path = PathBuf::from(root).join(format!("{name}.png"));
+            canvas.save_snapshot(path.to_str().unwrap(), name);
+        }
+    }
+    #[test]
+    fn per_app_audio_form_scopes_targets_codec_options_and_overwrite() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("application-audio-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:per_app_audio").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.action, "status");
+        assert!(app.hits.iter().any(|h| h.action == "op:field:label"));
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["status"], "idle");
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "recording");
+        for key in [
+            "op:field:pid", "op:field:window", "op:field:executable", "op:toggle:overwrite",
+            "op:choice:match_priority:class", "op:choice:match_priority:executable",
+            "op:choice:match_priority:title", "op:choice:mode:single_pid",
+            "op:choice:mode:include_tree", "op:choice:mode:exclude_from_system_mix",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        assert_eq!(app.operation.field("audio_source"), "per_application");
+        assert_eq!(app.operation.field("match_priority"), "executable");
+        assert_eq!(
+            crate::engine_cli::runtime_settings().unwrap().get_text("capture.audio_source").unwrap(),
+            "system_loopback"
+        );
+        app.action("op:execute").unwrap();
+        assert!(app.operation.result.contains("one audio target"));
+        assert!(!app.operation.running);
+        for (key, text) in [
+            ("window", "Meeting:Window:chat"), ("label", "Meeting"), ("output", "speech.wav"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:match_priority:title").unwrap();
+        app.action("op:choice:mode:exclude_from_system_mix").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "quality");
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:bit_depth:24"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
+        app.action("op:choice:bit_depth:24").unwrap();
+        app.action("op:field:duration_ms").unwrap();
+        app.input("3600001");
+        let payload = app.operation.payload().unwrap();
+        let input = crate::engine_cli::operation_input("per_app_audio", &payload, true).unwrap();
+        assert_eq!(input["audio_source"], "per_application");
+        assert_eq!(input["mode"], "exclude_from_system_mix");
+        assert_eq!(input["window"], "Meeting:Window:chat");
+        assert_eq!(input["match_priority"], "title");
+        assert_eq!(input["bit_depth"], 24);
+        assert_eq!(input["overwrite"], true);
+        assert_eq!(input["duration_ms"], 3600001);
+        assert!(input.get("pid").is_none() && input.get("bitrate_kbps").is_none());
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}aac");
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:choice:format:aac").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        let defaults: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(defaults["bitrate_kbps"], 192);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:choice:bit_depth:24"));
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("15");
+        assert!(app.operation.payload().is_err());
+        app.input("\u{8}\u{8}320");
+        let aac: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(aac["bitrate_kbps"], 320);
+        assert_eq!(aac["output"], "speech.aac");
+        assert!(aac.get("bit_depth").is_none() && aac.get("overwrite").is_none());
+        // Multichannel layout, custom sample rate and channel map round-trip through the form.
+        app.action("op:choice:format:wav").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}wav");
+        app.action("op:choice:channel_layout:surround_5_1").unwrap();
+        app.action("op:field:sample_rate").unwrap();
+        app.input("96000");
+        let multi = app.operation.payload().unwrap();
+        let multi_input = crate::engine_cli::operation_input("per_app_audio", &multi, true).unwrap();
+        assert_eq!(multi_input["sample_rate"], 96000);
+        assert_eq!(multi_input["channel_layout"], "surround_5_1");
+        app.action("op:choice:channel_layout:source").unwrap();
+        app.action("op:field:channels").unwrap();
+        app.input("6");
+        app.action("op:field:channel_map").unwrap();
+        app.input("FL, FR, FC, LFE, RL, RR");
+        let custom = app.operation.payload().unwrap();
+        let custom_input = crate::engine_cli::operation_input("per_app_audio", &custom, true).unwrap();
+        assert_eq!(custom_input["channels"], 6);
+        assert_eq!(custom_input["channel_map"], serde_json::json!(["FL","FR","FC","LFE","RL","RR"]));
+        assert!(custom_input.get("channel_layout").is_none());
+        // WAV accepts sample rates above 655,350 Hz (no artificial FLAC ceiling on WAV),
+        // while FLAC and AAC retain their real format limits.
+        app.action("op:field:sample_rate").unwrap();
+        app.input("\u{8}\u{8}\u{8}\u{8}\u{8}768000");
+        let wav_high = app.operation.payload().unwrap();
+        let wav_high_input = crate::engine_cli::operation_input("per_app_audio", &wav_high, true).unwrap();
+        assert_eq!(wav_high_input["sample_rate"], 768_000);
+        app.action("op:choice:format:flac").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}flac");
+        assert!(app.operation.payload().is_err(), "FLAC rejects sample rates above 655350 Hz");
+        app.action("op:choice:format:aac").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}\u{8}aac");
+        assert!(app.operation.payload().is_err(), "AAC rejects sample rates outside ADTS table");
+        app.action("op:choice:format:wav").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}wav");
+        assert!(app.operation.payload().is_ok());
+        for action in ["status", "stop"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(value, serde_json::json!({"action": action, "label": "Meeting"}));
+        }
+        app.action("op:action:list_sessions").unwrap();
+        let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"action":"list_sessions"}));
+    }
+
+    #[test]
+    fn per_app_audio_session_selection_and_track_labels() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("application-audio-sessions");
+        for setting in [
+            "capture.per_app_audio_mode=exclude_tree",
+            "capture.per_app_audio_bit_depth=32",
+            "capture.mute_speakers_while_recording=false",
+        ] {
+            crate::engine_cli::settings_command(&["--settings-set".into(), setting.into()]).unwrap();
+        }
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:per_app_audio").unwrap();
+        app.action("op:action:start").unwrap();
+        assert!(!app.operation.effective_bool("mute_speakers"));
+        app.action("op:field:output").unwrap();
+        app.input("music.wav");
+        app.action("op:field:executable").unwrap();
+        app.input("player");
+        let data: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(data["executable"], "player");
+        assert_eq!(data["mode"], "single_pid");
+        assert_eq!(data["bit_depth"], 32);
+        assert!(data.get("match_priority").is_none());
+        app.action("op:field:pid").unwrap();
+        app.input("17");
+        assert!(app.operation.payload().is_err());
+        app.action("op:action:list_sessions").unwrap();
+        app.operation.last_response = Some(serde_json::json!({
+            "status": "ok", "sessions": [{"pid":0, "name":"Unavailable"}, {
+                "pid":72,"name":"Player","executable":"player",
+                "windows":[{"window":"Music: Track:Player:player"}]
+            }]
+        }));
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "sessions");
+        assert!(!app.hits.iter().any(|h| h.action == "op:audio-session:0"));
+        assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1"));
+        assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1:executable"));
+        assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1:window:0"));
+        let sessions = app.operation.last_response.clone();
+        app.action("op:audio-session:1:window:0").unwrap();
+        assert_eq!(app.operation.field("window"), "Music: Track:Player:player");
+        assert!(app.operation.field("pid").is_empty() && app.operation.field("executable").is_empty());
+        app.action("op:action:list_sessions").unwrap();
+        app.operation.last_response = sessions;
+        app.action("op:audio-session:1").unwrap();
+        assert_eq!(app.operation.action, "start");
+        assert!(!app.operation.running);
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["pid"], 72);
+        assert!(request.get("executable").is_none() && request.get("window").is_none());
+        let tracks = serde_json::json!({"status":"recording","tracks":[
+            {"status":"recording","label":"Music","pid":72,"format":"wav","bit_depth":32},
+            {"status":"recording","label":"Speech","pid":314,"format":"aac","bitrate_kbps":256}
+        ]});
+        let lines = operation_result_lines("per_app_audio", Some(&tracks), "").unwrap().0;
+        assert!(lines[0].contains("Music") && lines[0].contains("32-bit"));
+        assert!(lines[1].contains("Speech") && lines[1].contains("256 kbps"));
+        let stopped = serde_json::json!({"status":"stopped","tracks":[
+            {"status":"stopped","label":"Music","pid":72,"format":"wav","frames":48000,
+             "duration_seconds":1.0,"bytes":192044,"mute_held_by_other_track":true},
+            {"status":"stopped","label":"Speech","pid":314,"format":"aac","frames":96000,
+             "duration_seconds":2.0,"bytes":63800,"muted_speakers":true}
+        ]});
+        let lines = format_per_app_audio_lines(&stopped);
+        assert_eq!(lines.iter().filter(|s| s.starts_with("Recording stopped")).count(), 2);
+        assert!(lines.iter().any(|s| s.contains("Another recording")));
+    }
+
     #[test]
     fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
         let _lock = crate::overrides::test_env_lock();
@@ -9974,6 +10891,380 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn time_remap_panel_uses_live_defaults_and_explicit_edits() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remap-panel");
+        let source = data.path.join("original.m2v");
+        let output = data.path.join("retimed.mp4");
+        fs::write(&source, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 8,
+            telecined: false, letterboxed: false, luma_level: 100,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("cfg:open_nle").unwrap();
+        let items = app.settings_category_keys(3);
+        for field in [
+            "speed",
+            "interpolation",
+            "refinements",
+            "search_radius",
+            "window_radius",
+            "target_fps",
+            "audio_sync_offset_ms",
+            "audio_sync_max_offset_ms",
+            "audio_resync_horizon_ms",
+        ] {
+            assert!(items.iter().any(|row| row.key == format!("time_remap.{field}")));
+        }
+        for action in [
+            r#"cfg:set:time_remap:{"speed":2,"interpolation":"motion","refinements":6}"#,
+            "cfg:set:time_remap.refinements:8", "cfg:set:time_remap.search_radius:7",
+            "cfg:set:time_remap.target_fps:2400", "cfg:set:time_remap.target_fps:",
+            "cfg:set:time_remap.audio_sync_offset_ms:65000", "cfg:set:time_remap.audio_sync_offset_ms:0",
+            "cfg:set:time_remap.audio_sync_max_offset_ms:90000", "cfg:set:time_remap.audio_sync_max_offset_ms:0",
+            "cfg:set:time_remap.audio_resync_horizon_ms:12000", "cfg:set:time_remap.audio_resync_horizon_ms:5000",
+        ] {
+            app.action(action).unwrap();
+        }
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for action in [
+            r#"cfg:set:time_remap:{"source":"redirect.mp4"}"#,
+            "cfg:set:time_remap.speed:0", "cfg:set:time_remap.interpolation:invalid",
+            "cfg:set:time_remap.refinements:4294967296",
+        ] {
+            assert!(app.action(action).is_err());
+            assert_eq!(fs::read(&settings).unwrap(), saved);
+        }
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:field:speed", "op:list:speed_points", "op:field:refinements",
+            "op:field:search_radius", "op:field:window_radius", "op:field:bitrate_kbps",
+            "op:choice:interpolation:motion", "op:choice:interpolation:blend", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert_eq!(app.operation.remap_defaults["refinements"], 8);
+        assert_eq!(app.operation.remap_defaults["search_radius"], 7);
+        assert!(app.operation.remap_defaults.get("window_radius").is_none());
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("speed", "1.5"), ("refinements", "2"), ("bitrate_kbps", "600"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:interpolation:blend").unwrap();
+        let request = app.operation.payload().unwrap();
+        let resolved = crate::engine_cli::operation_input("time_remap", &request, true).unwrap();
+        assert_eq!(resolved["speed"], 1.5);
+        assert_eq!(resolved["refinements"], 2);
+        assert_eq!(resolved["interpolation"], "blend");
+        assert_eq!(resolved["bitrate_kbps"], 600);
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["video_frames"], 12);
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 12);
+        let lines = operation_result_lines("time_remap", Some(result), "").unwrap().0;
+        assert!(lines.iter().any(|line| line.contains("12 video frames")));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        if let Some(path) = std::env::var_os("DISC_REMAP_PANEL_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:preview").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.viewport.stats().published == 0 {
+            app.poll();
+            assert!(app.prev_error.is_empty() && Instant::now() < deadline,
+                "Retimed preview failed {}", app.prev_error);
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.action("close").unwrap();
+        assert!(app.page == Page::Operations);
+
+        let before = fs::read(&output).unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("new path"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.preview.is_none());
+        assert_eq!(fs::read(&output).unwrap(), before);
+        app.action("op:list:speed_points").unwrap();
+        app.action("op:cell:at_seconds").unwrap();
+        app.input("0");
+        assert!(app.action("op:row").is_err());
+        app.action("op:cell:speed").unwrap();
+        app.input("0.5");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.operation.output = data.path.join("curve.mp4").to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["video_frames"], 4);
+        let steps = serde_json::json!([{"operation":"time_remap","speed":0.5}]);
+        let delivered = crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps).unwrap();
+        assert_eq!(delivered["steps"][0]["frames"], 4);
+        assert_eq!(delivered["frames"], 4);
+
+        // Pages 1-3 expose curve, resync, container/codec/rate-control, precision,
+        // and accelerator controls without scrolling, and build valid payloads.
+        app.action("op:kind:time_remap").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:choice:direction:reverse",
+            "op:list:segments",
+            "op:choice:audio_mode:wsola",
+            "op:choice:audio_resync:auto",
+            "op:field:audio_sync_offset_ms",
+            "op:field:target_fps",
+            "op:toggle:cfr",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 1 missing {hit}");
+        }
+        app.action("op:choice:direction:reverse").unwrap();
+        app.action("op:choice:audio_mode:wsola").unwrap();
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:max_bitrate_kbps",
+            "op:field:qp",
+            "op:field:crf",
+            "op:field:passes",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 2 missing {hit}");
+        }
+        app.action("op:fields:3").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:toggle:preserve_alpha",
+            "op:field:audio_bitrate_kbps",
+            "op:field:audio_bit_depth",
+            "op:field:audio_sync_max_offset_ms",
+            "op:field:audio_resync_horizon_ms",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 3 missing {hit}");
+        }
+        app.action("op:field:audio_sync_max_offset_ms").unwrap();
+        app.input("90000");
+        app.action("op:field:audio_resync_horizon_ms").unwrap();
+        app.input("12000");
+        let payload = app.operation.payload().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["direction"], "reverse");
+        assert_eq!(parsed["audio_mode"], "wsola");
+        assert_eq!(parsed["audio_sync_max_offset_ms"], 90000);
+        assert_eq!(parsed["audio_resync_horizon_ms"], 12000);
+    }
+
+    #[test]
+    fn time_remap_gui_exposes_and_executes_bezier_handles_for_speed_points_and_segments() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remap-bezier-gui");
+        let source = data.path.join("source.m2v");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 8,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+
+        // Verify operations widget declaration digest and list columns for both lists.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        for list_name in ["speed_points", "segments"] {
+            let cols = list_columns("time_remap", list_name);
+            assert!(
+                cols.contains(&("bezier_first", "float")),
+                "time_remap.{list_name} missing bezier_first.float"
+            );
+            assert!(
+                cols.contains(&("bezier_second", "float")),
+                "time_remap.{list_name} missing bezier_second.float"
+            );
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+
+        // 1. Speed points popup exposes bezier_first and bezier_second, validates them,
+        // and drives real retimed output on the MPEG-2 fixture.
+        app.action("op:list:speed_points").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_first"));
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_second"));
+
+        // Reject invalid bezier handles without mutating rows.
+        for (bad_key, bad_val) in [("bezier_first", "0"), ("bezier_first", "-1"), ("bezier_second", "abc")] {
+            app.operation.fields.retain(|k, _| !k.starts_with("cell."));
+            for (k, v) in [("at_seconds", "0"), ("speed", "1"), ("shape", "bezier"), (bad_key, bad_val)] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            assert!(
+                app.action("op:row").is_err(),
+                "speed_points must reject {bad_key}={bad_val}"
+            );
+            assert!(app.operation.rows.get("speed_points").map_or(true, Vec::is_empty));
+        }
+        app.action("op:row-close").unwrap();
+
+        let run_speed_points = |app: &mut App,
+                                canvas: &mut Canvas,
+                                b1: &str,
+                                b2: &str,
+                                out: &std::path::Path| -> usize {
+            app.action("op:kind:time_remap").unwrap();
+            app.operation.source.clear();
+            app.operation.output.clear();
+            app.operation.rows.clear();
+            app.action("op:list:speed_points").unwrap();
+            for (k, v) in [
+                ("at_seconds", "0"),
+                ("speed", "1"),
+                ("shape", "bezier"),
+                ("bezier_first", b1),
+                ("bezier_second", b2),
+            ] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            for (k, v) in [("at_seconds", "0.25"), ("speed", "1")] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+            for (k, v) in [
+                ("source", source.to_str().unwrap()),
+                ("output", out.to_str().unwrap()),
+                ("bitrate_kbps", "600"),
+            ] {
+                app.action(&format!("op:field:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:choice:interpolation:blend").unwrap();
+            let payload = app.operation.payload().unwrap();
+            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(resolved["speed_points"][0]["bezier_first"], b1.parse::<f64>().unwrap());
+            assert_eq!(resolved["speed_points"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            execute(app, canvas);
+            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let frames = resp["video_frames"].as_u64().unwrap() as usize;
+            assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
+            frames
+        };
+
+        let sp_high_out = data.path.join("sp_bezier_high.mp4");
+        let sp_low_out = data.path.join("sp_bezier_low.mp4");
+        let sp_high_frames = run_speed_points(&mut app, &mut canvas, "3.0", "3.0", &sp_high_out);
+        let sp_low_frames = run_speed_points(&mut app, &mut canvas, "0.25", "0.25", &sp_low_out);
+        assert!(
+            sp_high_frames > sp_low_frames,
+            "expected higher bezier control speeds to produce more frames ({sp_high_frames} vs {sp_low_frames})"
+        );
+
+        // 2. Segments popup exposes bezier_first and bezier_second for play segments,
+        // rejects them on hold segments, and drives real retimed output.
+        app.action("op:kind:time_remap").unwrap();
+        app.operation.rows.clear();
+        app.action("op:list:segments").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_first"));
+        assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_second"));
+
+        for (k, v) in [
+            ("kind", "hold"),
+            ("at", "0"),
+            ("duration", "0.1"),
+            ("bezier_first", "1.5"),
+        ] {
+            app.action(&format!("op:cell:{k}")).unwrap();
+            app.input(v);
+        }
+        assert!(
+            app.action("op:row").is_err(),
+            "hold segment must reject bezier_first"
+        );
+        assert!(app.operation.rows.get("segments").map_or(true, Vec::is_empty));
+        app.action("op:row-close").unwrap();
+
+        let run_segment = |app: &mut App,
+                           canvas: &mut Canvas,
+                           b1: &str,
+                           b2: &str,
+                           out: &std::path::Path| -> usize {
+            app.action("op:kind:time_remap").unwrap();
+            app.operation.source.clear();
+            app.operation.output.clear();
+            app.operation.rows.clear();
+            app.action("op:list:segments").unwrap();
+            for (k, v) in [
+                ("kind", "play"),
+                ("start", "0"),
+                ("end", "0.25"),
+                ("from_speed", "1"),
+                ("to_speed", "1"),
+                ("direction", "forward"),
+                ("shape", "bezier"),
+                ("bezier_first", b1),
+                ("bezier_second", b2),
+            ] {
+                app.action(&format!("op:cell:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+            for (k, v) in [
+                ("source", source.to_str().unwrap()),
+                ("output", out.to_str().unwrap()),
+                ("bitrate_kbps", "600"),
+            ] {
+                app.action(&format!("op:field:{k}")).unwrap();
+                app.input(v);
+            }
+            app.action("op:choice:interpolation:blend").unwrap();
+            let payload = app.operation.payload().unwrap();
+            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(resolved["segments"][0]["bezier_first"], b1.parse::<f64>().unwrap());
+            assert_eq!(resolved["segments"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            execute(app, canvas);
+            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let frames = resp["video_frames"].as_u64().unwrap() as usize;
+            assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
+            frames
+        };
+
+        let seg_high_out = data.path.join("seg_bezier_high.mp4");
+        let seg_low_out = data.path.join("seg_bezier_low.mp4");
+        let seg_high_frames = run_segment(&mut app, &mut canvas, "3.0", "3.0", &seg_high_out);
+        let seg_low_frames = run_segment(&mut app, &mut canvas, "0.25", "0.25", &seg_low_out);
+        assert!(
+            seg_high_frames > seg_low_frames,
+            "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
+        );
     }
 
     #[test]

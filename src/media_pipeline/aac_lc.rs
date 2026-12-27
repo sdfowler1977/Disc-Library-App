@@ -1942,11 +1942,18 @@ impl AacLcStreamDecoder {
         })
     }
 
+    pub fn state_bytes(&self) -> u64 {
+        (self.states.len() * std::mem::size_of::<ChannelState>()) as u64
+    }
+
     /// Decode one raw AAC-LC access unit and append `1024 * channels`
     /// interleaved `f32` PCM samples to `output`.
     pub fn decode_frame(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
         let stride = 1024 * self.channels;
         let offset = output.len();
+        output
+            .try_reserve(stride)
+            .map_err(|_| "Unable to allocate AAC samples")?;
         output.resize(offset + stride, 0.0);
         let mut reader = AudioBits { bytes, bit: 0 };
         let mut ch_idx = 0usize;
@@ -1993,10 +2000,8 @@ impl AacLcStreamDecoder {
                         let info = read_ics_info(&mut reader, self.swb_long, self.swb_short)?;
                         ms_mode = reader.take(2)?;
                         if ms_mode == 1 {
-                            for (g, ms_row) in ms_used
-                                .iter_mut()
-                                .enumerate()
-                                .take(info.num_window_groups)
+                            for (g, ms_row) in
+                                ms_used.iter_mut().enumerate().take(info.num_window_groups)
                             {
                                 for slot in ms_row.iter_mut().take(info.max_sfb) {
                                     *slot = reader.take(1)? != 0;
@@ -2142,6 +2147,7 @@ pub fn decode_audio_with_rate(
                 .ok_or("AAC length overflow")?,
         )
         .map_err(|_| "Unable to allocate AAC samples")?;
+
     for bytes in samples {
         decoder.decode_frame(bytes, &mut output)?;
     }

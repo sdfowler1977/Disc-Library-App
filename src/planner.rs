@@ -1929,6 +1929,10 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         }
         crate::operation_contract::check(name, &V::Object(options.clone()), false)
             .map_err(|e| format!("steps[{i}]: {e}"))?;
+        if name == "time_remap" {
+            crate::sound::validate_remap_options(&options)
+                .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
+        }
         plan.push((name, options));
     }
     Ok(plan)
