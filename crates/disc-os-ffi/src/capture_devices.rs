@@ -330,6 +330,18 @@ pub struct SdiDevice {
     pub key_fill: bool,
 }
 
+/// One OS-level SDI capture endpoint combining device capabilities with the
+/// live OS video/audio capture handles when the driver publishes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdiEndpoint {
+    pub id: String,
+    pub device: SdiDevice,
+    pub video_device: Option<CameraInfo>,
+    pub audio_device: Option<CameraInfo>,
+    pub node_path: Option<String>,
+    pub transport_kind: &'static str,
+}
+
 /// What this platform can do, so the engine can disable paths honestly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureCapabilities {
@@ -409,6 +421,100 @@ pub fn owning_monitor(monitors: &[MonitorInfo], window: &CaptureRect) -> Option<
         }
     }
     best.map(|(_, index)| index)
+}
+
+/// Classify an OS capture device friendly name as an SDI hardware vendor.
+/// Returns `None` for ordinary webcams, virtual cameras, and non-SDI adapters.
+pub fn classify_sdi_vendor(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("virtual") {
+        return None;
+    }
+    if lower.contains("decklink")
+        || lower.contains("ultrastudio")
+        || lower.contains("blackmagic")
+        || lower.contains("intensity pro")
+    {
+        return Some("DeckLink");
+    }
+    if lower.contains("aja ")
+        || lower.starts_with("aja")
+        || lower.contains("kona")
+        || lower.contains("corvid")
+        || lower.contains("io 4k")
+        || lower.contains("io xt")
+    {
+        return Some("AJA");
+    }
+    if lower.contains("magewell") && has_sdi_token(&lower) {
+        return Some("Magewell");
+    }
+    if lower.contains("bluefish") {
+        return Some("Bluefish444");
+    }
+    if lower.contains("deltacast") {
+        return Some("Deltacast");
+    }
+    if lower.contains("matrox") && has_sdi_token(&lower) {
+        return Some("Matrox");
+    }
+    if lower.contains("yuan") && has_sdi_token(&lower) {
+        return Some("Yuan");
+    }
+    if has_sdi_token(&lower) {
+        return Some("SDI");
+    }
+    None
+}
+
+fn has_sdi_token(lower: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            tok == "sdi"
+                || tok == "hdsdi"
+                || tok == "3gsdi"
+                || tok == "6gsdi"
+                || tok == "12gsdi"
+                || tok == "sdi1"
+                || tok == "sdi2"
+                || tok == "sdi3"
+                || tok == "sdi4"
+        })
+}
+
+/// True when an OS capture device friendly name identifies SDI hardware.
+pub fn is_sdi_capture_name(name: &str) -> bool {
+    classify_sdi_vendor(name).is_some()
+}
+
+/// Pair an OS SDI video capture device with its matching embedded audio capture
+/// device from the enumerated microphone/audio-capture list.
+pub fn pair_sdi_audio_device(video: &CameraInfo, audio_devices: &[CameraInfo]) -> Option<CameraInfo> {
+    let video_lower = video.name.trim().to_ascii_lowercase();
+    let video_vendor = classify_sdi_vendor(&video.name)?;
+    let mut best: Option<(u8, &CameraInfo)> = None;
+    for candidate in audio_devices {
+        if candidate.kind != DeviceKind::Microphone {
+            continue;
+        }
+        let cand_lower = candidate.name.trim().to_ascii_lowercase();
+        let score = if cand_lower == video_lower {
+            4
+        } else if cand_lower.contains(&video_lower) || video_lower.contains(&cand_lower) {
+            3
+        } else if classify_sdi_vendor(&candidate.name) == Some(video_vendor) {
+            2
+        } else if has_sdi_token(&cand_lower) {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, cam)| cam.clone())
 }
 
 /// Canonical SDI vendor entry with the documented SDK capability flags.
@@ -2566,6 +2672,99 @@ pub fn probe_sdi_devices() -> Vec<SdiDevice> {
     }
 }
 
+/// Probe OS-level SDI capture endpoints (live Media Foundation / V4L2 handles
+/// paired with embedded audio endpoints plus any driver-registered SDI boards).
+pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
+    let mut endpoints = Vec::new();
+    let cameras = list_cameras();
+    let audio_devices: Vec<CameraInfo> = cameras
+        .iter()
+        .filter(|c| c.kind == DeviceKind::Microphone)
+        .cloned()
+        .collect();
+
+    #[cfg(windows)]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            if let Some(vendor) = classify_sdi_vendor(&cam.name) {
+                let audio = pair_sdi_audio_device(cam, &audio_devices);
+                let idx = endpoints.len();
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: SdiDevice {
+                        vendor: vendor.to_owned(),
+                        model: cam.name.clone(),
+                        timecode_in: true,
+                        timecode_out: true,
+                        key_fill: true,
+                    },
+                    video_device: Some(cam.clone()),
+                    audio_device: audio,
+                    node_path: None,
+                    transport_kind: "media_foundation",
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            let sys_name = std::fs::read_to_string(format!(
+                "/sys/class/video4linux/video{}/name",
+                cam.index
+            ))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+            if let Some(vendor) = classify_sdi_vendor(&sys_name) {
+                let idx = endpoints.len();
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: SdiDevice {
+                        vendor: vendor.to_owned(),
+                        model: if sys_name.is_empty() {
+                            cam.name.clone()
+                        } else {
+                            sys_name
+                        },
+                        timecode_in: true,
+                        timecode_out: true,
+                        key_fill: true,
+                    },
+                    video_device: Some(cam.clone()),
+                    audio_device: None,
+                    node_path: Some(cam.name.clone()),
+                    transport_kind: "v4l2",
+                });
+            }
+        }
+    }
+
+    // Include driver-probed SDI devices that did not already surface through
+    // Media Foundation / V4L2 so inventory remains complete and truthful.
+    for dev in probe_sdi_devices() {
+        let already = endpoints.iter().any(|ep| {
+            ep.device.vendor.eq_ignore_ascii_case(&dev.vendor)
+                && ep.device.model.eq_ignore_ascii_case(&dev.model)
+        });
+        if !already {
+            let idx = endpoints.len();
+            endpoints.push(SdiEndpoint {
+                id: format!("sdi:{idx}"),
+                device: dev,
+                video_device: None,
+                audio_device: None,
+                node_path: None,
+                transport_kind: "driver_only",
+            });
+        }
+    }
+
+    let _ = audio_devices;
+    endpoints
+}
+
 /// Enumerate cameras and microphones.
 pub fn list_cameras() -> Vec<CameraInfo> {
     #[cfg(windows)]
@@ -2712,6 +2911,40 @@ mod tests {
         assert_eq!(vendors, vec!["AJA", "DeckLink", "DeckLink"]);
         assert!(found.iter().all(|d| d.timecode_in && d.timecode_out && d.key_fill));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sdi_capture_name_classification_and_audio_pairing() {
+        assert_eq!(classify_sdi_vendor("DeckLink Duo 2 (1)"), Some("DeckLink"));
+        assert_eq!(classify_sdi_vendor("Blackmagic UltraStudio 4K Mini"), Some("DeckLink"));
+        assert_eq!(classify_sdi_vendor("AJA KONA 5 Capture"), Some("AJA"));
+        assert_eq!(classify_sdi_vendor("Magewell Pro Capture Quad SDI"), Some("Magewell"));
+        assert_eq!(classify_sdi_vendor("Broadcast 12G-SDI Input 1"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("Integrated Webcam"), None);
+        assert_eq!(classify_sdi_vendor("DeckLink Virtual Camera"), None);
+        assert_eq!(classify_sdi_vendor("Obsidian USB Capture"), None);
+        assert!(is_sdi_capture_name("AJA Corvid 44"));
+        assert!(!is_sdi_capture_name("Logitech BRIO"));
+
+        let vid = CameraInfo {
+            index: 0,
+            name: "DeckLink Duo 2 (1)".into(),
+            kind: DeviceKind::Camera,
+        };
+        let audio = vec![
+            CameraInfo {
+                index: 0,
+                name: "Headset Microphone".into(),
+                kind: DeviceKind::Microphone,
+            },
+            CameraInfo {
+                index: 1,
+                name: "DeckLink Duo 2 (1) Audio".into(),
+                kind: DeviceKind::Microphone,
+            },
+        ];
+        let paired = pair_sdi_audio_device(&vid, &audio).expect("must pair SDI audio");
+        assert_eq!(paired.index, 1);
     }
 
     #[test]

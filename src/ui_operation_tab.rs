@@ -912,6 +912,62 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_sdi_input_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let status = response["status"].as_str().unwrap_or("ok");
+    push_wrapped(&mut lines, format!("SDI input ({action}): {status}"));
+    if let Some(hw) = response["hardware_available"].as_bool() {
+        let count = response["device_count"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            if hw {
+                format!("Hardware: {count} SDI device(s) detected")
+            } else {
+                "Hardware: no SDI capture device detected on this host".to_owned()
+            },
+        );
+    }
+    if let Some(sel) = response["selected_device"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Selected device: {sel}"));
+    }
+    if let Some(dev) = response["device"].as_str().filter(|s| !s.is_empty()) {
+        let backend = response["source_backend"].as_str().unwrap_or("sdi");
+        push_wrapped(&mut lines, format!("Source ({backend}): {dev}"));
+    }
+    if let Some(cfg) = response.get("config").and_then(OperationValue::as_object) {
+        let fmt = cfg.get("input_format").and_then(OperationValue::as_str).unwrap_or("auto");
+        let kf = cfg.get("key_fill_mode").and_then(OperationValue::as_str).unwrap_or("external_key_fill");
+        let aud = cfg.get("audio_channels").and_then(OperationValue::as_str).unwrap_or("1+2");
+        let tc = cfg.get("timecode_source").and_then(OperationValue::as_str).unwrap_or("auto");
+        let df = cfg.get("timecode_drop_frame").and_then(OperationValue::as_str).unwrap_or("auto");
+        push_wrapped(
+            &mut lines,
+            format!("Format: {fmt}  ·  Key/Fill: {kf}  ·  Audio: {aud}  ·  TC: {tc} ({df})"),
+        );
+    }
+    if let (Some(w), Some(h)) = (response["width"].as_u64(), response["height"].as_u64()) {
+        let kf = response["key_fill_mode"].as_str().unwrap_or("auto");
+        push_wrapped(&mut lines, format!("Frame: {w}x{h}  ·  Key/Fill: {kf}"));
+    }
+    if let Some(tc) = response["timecode"].as_str() {
+        let carrier = response["timecode_carrier"].as_str().unwrap_or("auto");
+        push_wrapped(&mut lines, format!("Timecode: {tc} ({carrier})"));
+    } else if let (Some(stc), Some(etc)) = (
+        response["start_timecode"].as_str(),
+        response["end_timecode"].as_str(),
+    ) {
+        push_wrapped(&mut lines, format!("Timecode span: {stc} -> {etc}"));
+    }
+    if let Some(ch) = response["audio_channels"].as_u64().filter(|&c| c > 0) {
+        push_wrapped(&mut lines, format!("Embedded audio: {ch} channel(s)"));
+    }
+    if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -4948,6 +5004,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "sdi_input" {
+            let lines = format_sdi_input_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "broadcast_capture" {
             let lines = format_broadcast_capture_lines(resp);
             if !lines.is_empty() {
@@ -5796,6 +5858,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "sdi_input"
                 | "broadcast_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -5823,6 +5886,88 @@ impl OperationPanel {
                     "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
                     "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
                     "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "sdi_input" {
+                match self.action {
+                    "probe" | "status" if key != "device" => continue,
+                    "configure" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                    ) => continue,
+                    "capture_frame" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                    ) => continue,
+                    "record" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "loop_fixture"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                            | "frames"
+                            | "bitrate_kbps"
+                    ) => continue,
+                    "create_fixture" if !matches!(
+                        key,
+                        "output"
+                            | "key_output"
+                            | "width"
+                            | "height"
+                            | "fps_num"
+                            | "fps_den"
+                            | "frames"
+                            | "pixel_format"
+                            | "include_key"
+                            | "embedded_audio_channels"
+                            | "start_timecode"
+                    ) => continue,
+                    "register_scene" if !matches!(
+                        key,
+                        "scene"
+                            | "layer"
+                            | "source_id"
+                            | "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                    ) => continue,
                     _ => {}
                 }
             }

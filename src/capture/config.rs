@@ -372,8 +372,24 @@ pub struct StudioSettings {
     /// SDI device selection by the name the driver reports; empty means the
     /// first supported device.
     pub sdi_device: String,
+    /// Optional paired SDI key/matte device for dual-link key/fill capture.
+    pub sdi_key_device: String,
+    /// SDI input raster/frame-rate format (`auto`, `1080p59.94`, `2160p30`, or `WxH@FPS`).
+    pub sdi_input_format: String,
     pub sdi_timecode: bool,
+    /// SDI timecode carrier (`auto`, `rp188_vitc`, `rp188_ltc`, `ltc`, `free_run`, `record_run`, `off`).
+    pub sdi_timecode_source: String,
+    /// SDI timecode drop-frame mode (`auto`, `drop_frame`, `non_drop_frame`).
+    pub sdi_timecode_drop_frame: String,
     pub sdi_key_fill: bool,
+    /// SDI key/fill compositing mode (`off`, `internal_key`, `external_key_fill`, `external_key_inverted`, `premultiplied_key_fill`).
+    pub sdi_key_fill_mode: String,
+    /// SDI embedded audio channel selection (`off`, `1+2`, `3+4`, ..., `1-8`, `1-16`, `all`).
+    pub sdi_audio_channels: String,
+    /// Optional recorded SDI fixture file path for testing the SDI capture path without hardware.
+    pub sdi_fixture_path: String,
+    /// Optional paired recorded SDI key fixture file path.
+    pub sdi_key_fixture_path: String,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -400,8 +416,16 @@ impl Default for StudioSettings {
             camera_effects: true,
             mic_effects: true,
             sdi_device: String::new(),
+            sdi_key_device: String::new(),
+            sdi_input_format: "auto".to_owned(),
             sdi_timecode: true,
+            sdi_timecode_source: "auto".to_owned(),
+            sdi_timecode_drop_frame: "auto".to_owned(),
             sdi_key_fill: true,
+            sdi_key_fill_mode: "external_key_fill".to_owned(),
+            sdi_audio_channels: "1+2".to_owned(),
+            sdi_fixture_path: String::new(),
+            sdi_key_fixture_path: String::new(),
             audio_tracks: Vec::new(),
         }
     }
@@ -551,8 +575,32 @@ impl EngineSettings {
         if !a.sdi_device.is_empty() {
             out.push_str(&format!("cap.adv.sdi_device={}\n", a.sdi_device));
         }
+        if !a.sdi_key_device.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_device={}\n", a.sdi_key_device));
+        }
+        if a.sdi_input_format != "auto" {
+            out.push_str(&format!("cap.adv.sdi_input_format={}\n", a.sdi_input_format));
+        }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
+        if a.sdi_timecode_source != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_source={}\n", a.sdi_timecode_source));
+        }
+        if a.sdi_timecode_drop_frame != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_drop_frame={}\n", a.sdi_timecode_drop_frame));
+        }
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        if a.sdi_key_fill_mode != "external_key_fill" {
+            out.push_str(&format!("cap.adv.sdi_key_fill_mode={}\n", a.sdi_key_fill_mode));
+        }
+        if a.sdi_audio_channels != "1+2" {
+            out.push_str(&format!("cap.adv.sdi_audio_channels={}\n", a.sdi_audio_channels));
+        }
+        if !a.sdi_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_fixture_path={}\n", a.sdi_fixture_path));
+        }
+        if !a.sdi_key_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_fixture_path={}\n", a.sdi_key_fixture_path));
+        }
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -655,8 +703,16 @@ impl EngineSettings {
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
+                "cap.adv.sdi_key_device" => self.studio.sdi_key_device = v.to_owned(),
+                "cap.adv.sdi_input_format" => self.studio.sdi_input_format = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
+                "cap.adv.sdi_timecode_source" => self.studio.sdi_timecode_source = v.to_owned(),
+                "cap.adv.sdi_timecode_drop_frame" => self.studio.sdi_timecode_drop_frame = v.to_owned(),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.sdi_key_fill_mode" => self.studio.sdi_key_fill_mode = v.to_owned(),
+                "cap.adv.sdi_audio_channels" => self.studio.sdi_audio_channels = v.to_owned(),
+                "cap.adv.sdi_fixture_path" => self.studio.sdi_fixture_path = v.to_owned(),
+                "cap.adv.sdi_key_fixture_path" => self.studio.sdi_key_fixture_path = v.to_owned(),
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
                 _ => {}
             }

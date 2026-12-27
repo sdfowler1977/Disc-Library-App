@@ -185,6 +185,7 @@ pub struct StudioSession {
     mic_fx: MicEffects,
     live_vsr: upscale::LiveVsrUpscaler,
     sdi: SdiSurface,
+    sdi_telemetry: Vec<std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>>,
     frames: u64,
     pictures: FrameRing,
     source_failures: HashMap<String, u32>,
@@ -231,6 +232,7 @@ impl StudioSession {
             mic_fx: MicEffects::default(),
             live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             sdi,
+            sdi_telemetry: Vec::new(),
             frames: 0,
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
             source_failures: HashMap::new(),
@@ -382,6 +384,22 @@ impl StudioSession {
         &self.sdi
     }
 
+    /// Attach a live SDI source telemetry handle so `timecode_at` and status
+    /// queries reflect the active SDI stream's decoded SMPTE timecode.
+    pub fn track_sdi_telemetry(
+        &mut self,
+        telemetry: std::sync::Arc<std::sync::Mutex<sdi::SdiLiveTelemetry>>,
+    ) {
+        self.sdi_telemetry.push(telemetry);
+    }
+
+    /// Latest SMPTE timecode decoded from an active registered SDI source.
+    pub fn live_sdi_timecode(&self) -> Option<Timecode> {
+        self.sdi_telemetry.iter().rev().find_map(|tel| {
+            tel.lock().ok().and_then(|t| t.latest_timecode)
+        })
+    }
+
     /// How many steps this session has rendered.
     pub fn frames(&self) -> u64 {
         self.frames
@@ -432,6 +450,11 @@ impl StudioSession {
     /// SDI timecode and a timecode-carrying device is present; otherwise the
     /// label is non-drop.
     pub fn timecode_at(&self, pts_ms: u64) -> R<Timecode> {
+        if self.settings.studio.sdi_timecode {
+            if let Some(live) = self.live_sdi_timecode() {
+                return Ok(live);
+            }
+        }
         let fps = self.settings.studio.fps;
         let frames = pts_ms.saturating_mul(u64::from(fps)) / 1_000;
         let frames = i64::try_from(frames).unwrap_or(i64::MAX);

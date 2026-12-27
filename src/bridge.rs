@@ -6665,6 +6665,54 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "sdi_input" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"]
+                    },
+                    "device": {"type": "string"},
+                    "key_device": {"type": "string"},
+                    "input_format": {"type": "string"},
+                    "key_fill_mode": {
+                        "type": "string",
+                        "enum": ["off", "internal_key", "external_key_fill", "external_key_inverted", "premultiplied_key_fill"]
+                    },
+                    "audio_channels": {"type": "string"},
+                    "timecode_source": {
+                        "type": "string",
+                        "enum": ["auto", "rp188_vitc", "rp188_ltc", "ltc", "free_run", "record_run", "off"]
+                    },
+                    "timecode_drop_frame": {
+                        "type": "string",
+                        "enum": ["auto", "drop_frame", "non_drop_frame"]
+                    },
+                    "start_timecode": {"type": "string"},
+                    "fixture_path": {"type": "string"},
+                    "key_fixture_path": {"type": "string"},
+                    "loop_fixture": {"type": "boolean"},
+                    "backdrop_color": {"type": "string"},
+                    "output": {"type": "string"},
+                    "key_output": {"type": "string"},
+                    "audio_output": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 2},
+                    "height": {"type": "integer", "minimum": 2},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "frames": {"type": "integer", "minimum": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "pixel_format": {
+                        "type": "string",
+                        "enum": ["bgra8", "uyvy8", "v210"]
+                    },
+                    "include_key": {"type": "boolean"},
+                    "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},
+                    "scene": {"type": "string"},
+                    "layer": {"type": "string"},
+                    "source_id": {"type": "string"}
+                });
             } else if name == "broadcast_capture" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut bc_props = serde_json::Map::new();

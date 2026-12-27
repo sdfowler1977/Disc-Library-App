@@ -9,6 +9,8 @@ pub mod layout_scaling;
 pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
+pub mod sdi_config;
+pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;

@@ -1,0 +1,866 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Device selection, key device pairing, input format, key/fill mode, embedded audio channel selection, and timecode controls appear and bind directly to the SDI input engine.",
+        "Probing hardware reports available SDI devices honestly and reports a clear scoped status when no SDI device is present."
+      ],
+      "id": "acceptance.widget.sdi-input.controls",
+      "statement": "The SDI Input widget exposes runtime SDI device, format, key/fill, audio channel, and timecode controls."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "tool_use",
+      "evidence",
+      "cancellation"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "surface_class",
+      "intent_outcomes"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.sdi-input"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration"
+    ],
+    "data_contracts": [
+      "sdi.input.audio_channels",
+      "sdi.input.device",
+      "sdi.input.format",
+      "sdi.input.key_device",
+      "sdi.input.key_fill_mode",
+      "sdi.input.status",
+      "sdi.input.status.audio",
+      "sdi.input.status.device",
+      "sdi.input.status.key_fill",
+      "sdi.input.status.signal",
+      "sdi.input.status.timecode",
+      "sdi.input.timecode_drop_frame",
+      "sdi.input.timecode_source"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply"
+    ],
+    "remote_web": {
+      "authorized_projection": "prohibited"
+    },
+    "required_groups": [
+      "accessibility.complete_native",
+      "data.typed_contracts",
+      "host.versioned_universal",
+      "layout.responsive_constraints"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:5071e7a80eb8d93debe6303deca578d65e02709318715cdf0f48922fb3ac909e",
+  "declaration_kind": "widget",
+  "description": "Broadcast SDI input configuration surface: fill and key device selection, input format, key/fill matte compositing mode, embedded audio channel selection, SMPTE timecode options, and live signal status.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "sdi_status",
+      "sdi_config"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.sdi-input"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.sdi-input",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.sdi-input.decoration.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 240,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "SDI Input & Key/Fill Panel",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Frame carrying the broadcast SDI input and key/fill controls.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "SDI Input & Key/Fill Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102001",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.device",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_device",
+              "control": "choice_list",
+              "data_contract": "sdi.input.device",
+              "empty_state": "No SDI device detected.",
+              "label": "SDI Fill Device",
+              "title": "SDI Fill Device"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select the primary broadcast SDI fill capture device.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "SDI Fill Device",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102002",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.key-device",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_key_device",
+              "control": "choice_list",
+              "data_contract": "sdi.input.key_device",
+              "empty_state": "Automatic paired key port.",
+              "label": "SDI Key Device",
+              "title": "SDI Key Device"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select the secondary SDI key matte device for external key/fill pairing.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "SDI Key Device",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102003",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.input-format",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_input_format",
+              "control": "choice_list",
+              "data_contract": "sdi.input.format",
+              "empty_state": "Auto detect SDI format.",
+              "label": "Input Format",
+              "title": "Input Format"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select the broadcast SDI raster and frame rate or auto detection.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Input Format",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102004",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.key-fill-mode",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_key_fill_mode",
+              "control": "choice_list",
+              "data_contract": "sdi.input.key_fill_mode",
+              "empty_state": "Key/fill mode not set.",
+              "label": "Key/Fill Mode",
+              "title": "Key/Fill Mode"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select fill-only, internal key, external key/fill, inverted key, or premultiplied key/fill compositing.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Key/Fill Mode",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102005",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.audio-channels",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_audio_channels",
+              "control": "choice_list",
+              "data_contract": "sdi.input.audio_channels",
+              "empty_state": "Embedded audio channels 1+2.",
+              "label": "Embedded Audio Channels",
+              "title": "Embedded Audio Channels"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select embedded SDI audio pairs or channel groups (1+2 through 15+16, 1-8, 1-16, or off).",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Embedded Audio Channels",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102006",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.timecode-source",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_timecode_source",
+              "control": "choice_list",
+              "data_contract": "sdi.input.timecode_source",
+              "empty_state": "Automatic RP 188 / LTC timecode.",
+              "label": "Timecode Source",
+              "title": "Timecode Source"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select the SDI timecode carrier (RP 188 VITC, RP 188 LTC, LTC, free run, record run, or off).",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Timecode Source",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102007",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.timecode-drop-frame",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 6,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_timecode_drop_frame",
+              "control": "choice_list",
+              "data_contract": "sdi.input.timecode_drop_frame",
+              "empty_state": "Auto drop-frame.",
+              "label": "Timecode Drop-Frame",
+              "title": "Timecode Drop-Frame"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select drop-frame or non-drop-frame timecode counting.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Timecode Drop-Frame",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102008",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          }
+        ],
+        "id": "widget.disc-library.sdi-input.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 320,
+          "minimum_width_dip": 360,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "SDI Input Controls",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Controls for SDI device selection, format, key/fill mode, audio channels, and timecode.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "SDI Input Controls",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102009",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.status.device",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 20,
+              "minimum_width_dip": 180,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "status",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "sdi.input.status.device",
+              "enabled": true,
+              "label": "Selected SDI Device",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Selected SDI Device",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Active SDI device or truthful unavailable status.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Selected SDI Device",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "status",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102010",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.status.signal",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 20,
+              "minimum_width_dip": 180,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "status",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "sdi.input.status.signal",
+              "enabled": true,
+              "label": "SDI Signal",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "SDI Signal",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Measured SDI raster resolution, frame rate, and lock status.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "SDI Signal",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "status",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102011",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.status.key-fill",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 20,
+              "minimum_width_dip": 180,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "status",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "sdi.input.status.key_fill",
+              "enabled": true,
+              "label": "Key/Fill",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Key/Fill",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Active SDI key/fill compositing mode and pairing state.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Key/Fill",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "status",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102012",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.status.audio",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 20,
+              "minimum_width_dip": 180,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "status",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "sdi.input.status.audio",
+              "enabled": true,
+              "label": "Embedded Audio",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Embedded Audio",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Selected embedded SDI audio channels.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Embedded Audio",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "status",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102013",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.status.timecode",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 20,
+              "minimum_width_dip": 180,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "status",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "sdi.input.status.timecode",
+              "enabled": true,
+              "label": "Timecode",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Timecode",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Decoded SMPTE timecode from the SDI source.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Timecode",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "status",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102014",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          }
+        ],
+        "id": "widget.disc-library.sdi-input.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 96,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "data_contract": "sdi.input.status",
+          "empty_state": "No SDI hardware detected.",
+          "enabled": true,
+          "format": "labelled_values",
+          "label": "SDI Input Status",
+          "offset_dip": 6,
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Live SDI hardware, signal, key/fill, embedded audio, and timecode status.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "SDI Input Status",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102015",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.sdi-input.actions.probe",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 130,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "probe_sdi_devices",
+          "icon": "controls",
+          "label": "Probe SDI Devices"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Scan the host for broadcast SDI capture hardware.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Probe SDI Devices",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102016",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.sdi-input.actions.apply",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 130,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "apply_sdi_settings",
+          "icon": "controls",
+          "label": "Apply SDI Settings"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Persist the selected SDI device, format, key/fill mode, audio channels, and timecode options.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Apply SDI Settings",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102017",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.sdi-input.root",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 480,
+      "minimum_width_dip": 380,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "content",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "SDI Input & Key/Fill",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "Root container for the broadcast SDI input widget.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "SDI Input & Key/Fill",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "content",
+    "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102000",
+    "type": "component.v3.layout.group",
+    "widget_class": "group"
+  },
+  "title": "SDI Input & Key/Fill"
+}

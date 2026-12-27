@@ -115,6 +115,8 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         crate::scaling_widgets::validate_shipped_scaling_declarations()
             .map_err(|e| format!("display scale declaration: {e}"))?;
+        disc_library::sdi_widgets::diagnose_shipped_declaration()
+            .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
         return Ok("Widget declarations verified".to_owned());
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
@@ -177,7 +179,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes"
-            | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
+            | "streaming_outputs" | "disc_mastering" | "broadcast_capture" | "sdi_input") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

@@ -397,7 +397,11 @@ pub fn audio_sources(scenes: &super::scene::SceneSet) -> Vec<String> {
             if layer.visible && layer.source.kind == SourceKind::Camera && layer.source.id == super::deck::ID {
                 return true;
             }
-            layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt)
+            layer.visible
+                && matches!(
+                    layer.source.kind,
+                    SourceKind::MediaFile | SourceKind::Srt | SourceKind::Sdi
+                )
         })
         .filter(|layer| seen.insert(&layer.source.id))
         .map(|layer| layer.source.id.clone()).collect()
@@ -4368,6 +4372,19 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::Sdi => {
+                let reg = crate::engine_cli::runtime_settings().ok();
+                if let Ok(mut cfg) = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                ) {
+                    if cfg.apply_source_id(&id).is_ok() {
+                        if let Ok(tel) = session.registry_mut().register_sdi(&id, &cfg) {
+                            session.track_sdi_telemetry(tel);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -4501,6 +4518,19 @@ fn register_scene_sources(
                             .register_whep_url(&id, &url, None, stop.clone())?;
                     }
                 }
+            }
+            SourceKind::Sdi if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let reg = crate::engine_cli::runtime_settings().ok();
+                let mut cfg = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                )?;
+                cfg.apply_source_id(&id)?;
+                let tel = session.registry_mut().register_sdi(&id, &cfg)?;
+                session.track_sdi_telemetry(tel);
             }
             _ => {}
         }

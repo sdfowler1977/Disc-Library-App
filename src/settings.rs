@@ -453,6 +453,17 @@ pub fn apply_studio(
             ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
             ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
             ("cap.pro.mic_effects", SettingValue::Bool(v)) => studio.mic_effects = v,
+            ("cap.pro.sdi_device", SettingValue::Text(v)) => studio.sdi_device = v,
+            ("cap.pro.sdi_key_device", SettingValue::Text(v)) => studio.sdi_key_device = v,
+            ("cap.pro.sdi_input_format", SettingValue::Text(v)) => studio.sdi_input_format = v,
+            ("cap.pro.sdi_timecode", SettingValue::Bool(v)) => studio.sdi_timecode = v,
+            ("cap.pro.sdi_timecode_source", SettingValue::Text(v)) => studio.sdi_timecode_source = v,
+            ("cap.pro.sdi_timecode_drop_frame", SettingValue::Text(v)) => studio.sdi_timecode_drop_frame = v,
+            ("cap.pro.sdi_key_fill", SettingValue::Bool(v)) => studio.sdi_key_fill = v,
+            ("cap.pro.sdi_key_fill_mode", SettingValue::Text(v)) => studio.sdi_key_fill_mode = v,
+            ("cap.pro.sdi_audio_channels", SettingValue::Text(v)) => studio.sdi_audio_channels = v,
+            ("cap.pro.sdi_fixture_path", SettingValue::Text(v)) => studio.sdi_fixture_path = v,
+            ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => studio.sdi_key_fixture_path = v,
             _ => {}
         }
     }

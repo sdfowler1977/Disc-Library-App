@@ -1,0 +1,488 @@
+//! Rust binding for `design/widgets/widget.disc-library.sdi-input.dzv3`.
+//!
+//! Validates the shipped broadcast SDI input `.dzv3` widget declaration
+//! diagnostically (`--widget-diagnostics` and tests) without gating runtime
+//! execution on bookkeeping hashes, and binds every declared control command
+//! and data contract directly to `sdi_config`, OS SDI endpoint probing, and
+//! `SettingsRegistry`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use disc_os_ffi::capture_devices::{probe_sdi_endpoints, SdiEndpoint};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::layout_scaling::{FocusItem, FocusNavigator};
+use crate::sdi_config::{
+    SdiAudioChannelSelection, SdiDropFrameMode, SdiInputFormat, SdiKeyFillMode, SdiTimecodeSource,
+};
+use crate::settings_registry::{SettingValue, SettingsRegistry};
+
+pub const SDI_INPUT_WIDGET_ID: &str = "widget.disc-library.sdi-input";
+pub const SDI_INPUT_DOCUMENT_PATH: &str = "design/widgets/widget.disc-library.sdi-input.dzv3";
+pub const SDI_INPUT_EMBEDDED_DECLARATION: &str =
+    include_str!("../design/widgets/widget.disc-library.sdi-input.dzv3");
+
+pub const SDI_INPUT_COMMANDS: [&str; 9] = [
+    "select_sdi_device",
+    "select_sdi_key_device",
+    "select_sdi_input_format",
+    "select_sdi_key_fill_mode",
+    "select_sdi_audio_channels",
+    "select_sdi_timecode_source",
+    "select_sdi_timecode_drop_frame",
+    "probe_sdi_devices",
+    "apply_sdi_settings",
+];
+
+pub const SDI_INPUT_CONTRACTS: [&str; 13] = [
+    "sdi.input.audio_channels",
+    "sdi.input.device",
+    "sdi.input.format",
+    "sdi.input.key_device",
+    "sdi.input.key_fill_mode",
+    "sdi.input.status",
+    "sdi.input.status.audio",
+    "sdi.input.status.device",
+    "sdi.input.status.key_fill",
+    "sdi.input.status.signal",
+    "sdi.input.status.timecode",
+    "sdi.input.timecode_drop_frame",
+    "sdi.input.timecode_source",
+];
+
+/// Compute the canonical SHA-256 `content_digest` of a `.dzv3` declaration
+/// (compact JSON with sorted keys and `content_digest` removed).
+pub fn canonical_digest(document: &Value) -> String {
+    fn sort_value(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut sorted = BTreeMap::new();
+                for (k, v) in map {
+                    sorted.insert(k.clone(), sort_value(v));
+                }
+                let mut out = serde_json::Map::new();
+                for (k, v) in sorted {
+                    out.insert(k, v);
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut stripped = document.clone();
+    if let Some(obj) = stripped.as_object_mut() {
+        obj.remove("content_digest");
+    }
+    let canonical = serde_json::to_string(&sort_value(&stripped)).unwrap_or_default();
+    format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+fn collect_commands(node: &Value, out: &mut Vec<String>) {
+    if let Some(cmd) = node
+        .get("properties")
+        .and_then(|p| p.get("command"))
+        .and_then(Value::as_str)
+    {
+        out.push(cmd.to_owned());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_commands(child, out);
+        }
+    }
+}
+
+fn collect_contracts(node: &Value, out: &mut BTreeSet<String>) {
+    if let Some(c) = node
+        .get("properties")
+        .and_then(|p| p.get("data_contract"))
+        .and_then(Value::as_str)
+    {
+        out.insert(c.to_owned());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_contracts(child, out);
+        }
+    }
+}
+
+fn collect_focusable(node: &Value, out: &mut Vec<String>) {
+    if node
+        .get("semantics")
+        .and_then(|s| s.get("focusable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        if let Some(id) = node.get("id").and_then(Value::as_str) {
+            out.push(id.to_owned());
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_focusable(child, out);
+        }
+    }
+}
+
+/// Validate the `.dzv3` SDI input widget declaration structurally (no
+/// bookkeeping hash gating for production calls).
+pub fn validate_declaration_structure(document: &Value) -> Result<(), String> {
+    if document.get("format").and_then(Value::as_str) != Some("dazzle.source.v3") {
+        return Err("SDI input widget format must be dazzle.source.v3".into());
+    }
+    if document.get("id").and_then(Value::as_str) != Some(SDI_INPUT_WIDGET_ID) {
+        return Err(format!(
+            "SDI input widget id must be {SDI_INPUT_WIDGET_ID}"
+        ));
+    }
+    if document
+        .pointer("/capabilities/remote_web/authorized_projection")
+        .and_then(Value::as_str)
+        != Some("prohibited")
+    {
+        return Err("SDI input widget must prohibit remote web projection".into());
+    }
+    let tree = document
+        .get("object_tree")
+        .ok_or("SDI input widget is missing object_tree")?;
+    let mut found_commands = Vec::new();
+    collect_commands(tree, &mut found_commands);
+    let expected_commands: Vec<String> = SDI_INPUT_COMMANDS.iter().map(|s| (*s).to_owned()).collect();
+    if found_commands != expected_commands {
+        return Err(format!(
+            "SDI input widget commands mismatch: found {found_commands:?}, expected {expected_commands:?}"
+        ));
+    }
+    let mut found_contracts = BTreeSet::new();
+    collect_contracts(tree, &mut found_contracts);
+    let expected_contracts: BTreeSet<String> =
+        SDI_INPUT_CONTRACTS.iter().map(|s| (*s).to_owned()).collect();
+    if found_contracts != expected_contracts {
+        return Err(format!(
+            "SDI input widget contracts mismatch: found {found_contracts:?}, expected {expected_contracts:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Diagnostic validator used by `--widget-diagnostics` and test suites:
+/// validates structure AND verifies the authoring `content_digest`.
+pub fn diagnose_shipped_declaration() -> Result<(), String> {
+    let document: Value = serde_json::from_str(SDI_INPUT_EMBEDDED_DECLARATION)
+        .map_err(|e| format!("parse {SDI_INPUT_DOCUMENT_PATH}: {e}"))?;
+    validate_declaration_structure(&document)?;
+    let declared = document
+        .get("content_digest")
+        .and_then(Value::as_str)
+        .ok_or("SDI input widget missing content_digest")?;
+    let computed = canonical_digest(&document);
+    if declared != computed {
+        return Err(format!(
+            "SDI input widget content_digest drifted: declared {declared}, computed {computed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministic keyboard focus order for the shipped SDI input widget.
+pub fn focus_order() -> FocusNavigator {
+    let document: Value = serde_json::from_str(SDI_INPUT_EMBEDDED_DECLARATION)
+        .unwrap_or_else(|_| json!({}));
+    let mut ids = Vec::new();
+    if let Some(tree) = document.get("object_tree") {
+        collect_focusable(tree, &mut ids);
+    }
+    FocusNavigator::new(ids.into_iter().map(|_| FocusItem::enabled()).collect())
+}
+
+/// Live Rust surface bound to `widget.disc-library.sdi-input.dzv3`.
+#[derive(Clone, Debug)]
+pub struct SdiInputWidgetSurface {
+    pub endpoints: Vec<SdiEndpoint>,
+    pub device: String,
+    pub key_device: String,
+    pub input_format: SdiInputFormat,
+    pub key_fill_mode: SdiKeyFillMode,
+    pub audio_channels: SdiAudioChannelSelection,
+    pub timecode_source: SdiTimecodeSource,
+    pub timecode_drop_frame: SdiDropFrameMode,
+    pub latest_timecode: Option<String>,
+    pub signal_summary: String,
+}
+
+impl SdiInputWidgetSurface {
+    /// Create a widget surface hydrated from active `SettingsRegistry` values
+    /// and a live OS SDI hardware probe.
+    pub fn from_registry(registry: &SettingsRegistry) -> Self {
+        let endpoints = probe_sdi_endpoints();
+        let device = registry.get_text("cap.pro.sdi_device").unwrap_or_default();
+        let key_device = registry.get_text("cap.pro.sdi_key_device").unwrap_or_default();
+        let input_format = registry
+            .get_text("cap.pro.sdi_input_format")
+            .ok()
+            .and_then(|v| SdiInputFormat::parse(&v).ok())
+            .unwrap_or_default();
+        let key_fill_mode = if !registry.get_bool("cap.pro.sdi_key_fill").unwrap_or(true) {
+            SdiKeyFillMode::Off
+        } else {
+            registry
+                .get_text("cap.pro.sdi_key_fill_mode")
+                .ok()
+                .and_then(|v| SdiKeyFillMode::parse(&v).ok())
+                .unwrap_or_default()
+        };
+        let audio_channels = registry
+            .get_text("cap.pro.sdi_audio_channels")
+            .ok()
+            .and_then(|v| SdiAudioChannelSelection::parse(&v).ok())
+            .unwrap_or_default();
+        let timecode_source = if !registry.get_bool("cap.pro.sdi_timecode").unwrap_or(true) {
+            SdiTimecodeSource::Off
+        } else {
+            registry
+                .get_text("cap.pro.sdi_timecode_source")
+                .ok()
+                .and_then(|v| SdiTimecodeSource::parse(&v).ok())
+                .unwrap_or_default()
+        };
+        let timecode_drop_frame = registry
+            .get_text("cap.pro.sdi_timecode_drop_frame")
+            .ok()
+            .and_then(|v| SdiDropFrameMode::parse(&v).ok())
+            .unwrap_or_default();
+        let signal_summary = if endpoints.is_empty() {
+            "No SDI capture device detected on this host".into()
+        } else {
+            format!("{} SDI device(s) detected", endpoints.len())
+        };
+        Self {
+            endpoints,
+            device,
+            key_device,
+            input_format,
+            key_fill_mode,
+            audio_channels,
+            timecode_source,
+            timecode_drop_frame,
+            latest_timecode: None,
+            signal_summary,
+        }
+    }
+
+    /// Persist the widget's staged SDI selections into `SettingsRegistry`.
+    pub fn apply_to_registry(&self, registry: &mut SettingsRegistry) -> Result<(), String> {
+        if registry.mode() != crate::settings_registry::Mode::Professional {
+            registry.set_mode(crate::settings_registry::Mode::Professional);
+        }
+        registry
+            .set_user("cap.pro.sdi_device", SettingValue::Text(self.device.clone()))
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_key_device",
+                SettingValue::Text(self.key_device.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_input_format",
+                SettingValue::Text(self.input_format.key()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_key_fill",
+                SettingValue::Bool(self.key_fill_mode.is_enabled()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_key_fill_mode",
+                SettingValue::Text(self.key_fill_mode.key().to_owned()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_audio_channels",
+                SettingValue::Text(self.audio_channels.key()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_timecode",
+                SettingValue::Bool(!matches!(self.timecode_source, SdiTimecodeSource::Off)),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_timecode_source",
+                SettingValue::Text(self.timecode_source.key().to_owned()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_timecode_drop_frame",
+                SettingValue::Text(self.timecode_drop_frame.key().to_owned()),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Dispatch any declared command from `widget.disc-library.sdi-input.dzv3`.
+    pub fn dispatch(
+        &mut self,
+        command: &str,
+        value: Option<&Value>,
+        registry: Option<&mut SettingsRegistry>,
+    ) -> Result<Value, String> {
+        let text_arg = || -> Result<String, String> {
+            value
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .ok_or_else(|| format!("command '{command}' requires a string value"))
+        };
+        match command {
+            "probe_sdi_devices" => {
+                self.endpoints = probe_sdi_endpoints();
+                self.signal_summary = if self.endpoints.is_empty() {
+                    "No SDI capture device detected on this host".into()
+                } else {
+                    format!("{} SDI device(s) detected", self.endpoints.len())
+                };
+            }
+            "select_sdi_device" => {
+                self.device = text_arg()?;
+            }
+            "select_sdi_key_device" => {
+                self.key_device = text_arg()?;
+            }
+            "select_sdi_input_format" => {
+                self.input_format = SdiInputFormat::parse(&text_arg()?)?;
+            }
+            "select_sdi_key_fill_mode" => {
+                self.key_fill_mode = SdiKeyFillMode::parse(&text_arg()?)?;
+            }
+            "select_sdi_audio_channels" => {
+                self.audio_channels = SdiAudioChannelSelection::parse(&text_arg()?)?;
+            }
+            "select_sdi_timecode_source" => {
+                self.timecode_source = SdiTimecodeSource::parse(&text_arg()?)?;
+            }
+            "select_sdi_timecode_drop_frame" => {
+                self.timecode_drop_frame = SdiDropFrameMode::parse(&text_arg()?)?;
+            }
+            "apply_sdi_settings" => {
+                if let Some(reg) = registry {
+                    self.apply_to_registry(reg)?;
+                }
+            }
+            other => {
+                return Err(format!("SDI input widget has no command '{other}'"));
+            }
+        }
+        Ok(self.state())
+    }
+
+    /// Render the widget's live bound state mapped to every declared data contract.
+    pub fn state(&self) -> Value {
+        let device_status = if !self.device.is_empty() {
+            self.device.clone()
+        } else if let Some(first) = self.endpoints.first() {
+            format!("{} ({})", first.device.model, first.id)
+        } else {
+            "No SDI device present".to_owned()
+        };
+        json!({
+            "widget": SDI_INPUT_WIDGET_ID,
+            "sdi.input.device": self.device,
+            "sdi.input.key_device": self.key_device,
+            "sdi.input.format": self.input_format.key(),
+            "sdi.input.key_fill_mode": self.key_fill_mode.key(),
+            "sdi.input.audio_channels": self.audio_channels.key(),
+            "sdi.input.timecode_source": self.timecode_source.key(),
+            "sdi.input.timecode_drop_frame": self.timecode_drop_frame.key(),
+            "sdi.input.status": {
+                "hardware_available": !self.endpoints.is_empty(),
+                "device_count": self.endpoints.len(),
+            },
+            "sdi.input.status.device": device_status,
+            "sdi.input.status.signal": self.signal_summary,
+            "sdi.input.status.key_fill": self.key_fill_mode.key(),
+            "sdi.input.status.audio": self.audio_channels.key(),
+            "sdi.input.status.timecode": self
+                .latest_timecode
+                .clone()
+                .unwrap_or_else(|| format!("{} ({})", self.timecode_source.key(), self.timecode_drop_frame.key())),
+            "choices": {
+                "input_formats": SdiInputFormat::STANDARD_KEYS,
+                "key_fill_modes": SdiKeyFillMode::KEYS,
+                "audio_channels": SdiAudioChannelSelection::PRESET_KEYS,
+                "timecode_sources": SdiTimecodeSource::KEYS,
+                "timecode_drop_frames": SdiDropFrameMode::KEYS,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_sdi_widget_declaration_validates_and_binds_all_commands() {
+        diagnose_shipped_declaration().expect("shipped sdi-input.dzv3 must validate cleanly");
+        let nav = focus_order();
+        assert_eq!(nav.count(), 9, "every interactive SDI control is keyboard focusable");
+
+        let mut reg = SettingsRegistry::new();
+        let mut surface = SdiInputWidgetSurface::from_registry(&reg);
+        surface
+            .dispatch("select_sdi_device", Some(&json!("DeckLink Duo 2")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_key_device", Some(&json!("DeckLink Duo 2 (2)")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_input_format", Some(&json!("1080p59.94")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_key_fill_mode", Some(&json!("premultiplied_key_fill")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_audio_channels", Some(&json!("3+4")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_timecode_source", Some(&json!("rp188_vitc")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
+            .unwrap();
+        let state = surface
+            .dispatch("apply_sdi_settings", None, Some(&mut reg))
+            .unwrap();
+        assert_eq!(state["sdi.input.format"], "1080p59.94");
+        assert_eq!(state["sdi.input.key_fill_mode"], "premultiplied_key_fill");
+        assert_eq!(state["sdi.input.audio_channels"], "3+4");
+        assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "DeckLink Duo 2");
+        assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "DeckLink Duo 2 (2)");
+        assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "1080p59.94");
+        assert_eq!(
+            reg.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
+            "premultiplied_key_fill"
+        );
+        assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
+        assert_eq!(reg.get_text("cap.pro.sdi_timecode_source").unwrap(), "rp188_vitc");
+        assert_eq!(
+            reg.get_text("cap.pro.sdi_timecode_drop_frame").unwrap(),
+            "drop_frame"
+        );
+
+        assert!(surface
+            .dispatch("select_sdi_key_fill_mode", Some(&json!("invalid_mode")), None)
+            .is_err());
+        assert!(surface.dispatch("unknown_cmd", None, None).is_err());
+    }
+}

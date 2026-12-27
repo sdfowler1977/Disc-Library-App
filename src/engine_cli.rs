@@ -1788,6 +1788,125 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "sdi_input" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The SDI input action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "probe" | "status" => &["action", "device"],
+                "configure" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                ],
+                "capture_frame" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                ],
+                "record" => &[
+                    "action",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "start_timecode",
+                    "fixture_path",
+                    "key_fixture_path",
+                    "loop_fixture",
+                    "backdrop_color",
+                    "output",
+                    "audio_output",
+                    "frames",
+                    "bitrate_kbps",
+                ],
+                "create_fixture" => &[
+                    "action",
+                    "output",
+                    "key_output",
+                    "width",
+                    "height",
+                    "fps_num",
+                    "fps_den",
+                    "frames",
+                    "pixel_format",
+                    "include_key",
+                    "embedded_audio_channels",
+                    "start_timecode",
+                ],
+                "register_scene" => &[
+                    "action",
+                    "scene",
+                    "layer",
+                    "source_id",
+                    "device",
+                    "key_device",
+                    "input_format",
+                    "key_fill_mode",
+                    "audio_channels",
+                    "timecode_source",
+                    "timecode_drop_frame",
+                    "fixture_path",
+                    "key_fixture_path",
+                ],
+                _ => {
+                    return Err(format!(
+                        "The SDI input operation has no {action} action: probe, status, configure, capture_frame, record, create_fixture or register_scene."
+                    ))
+                }
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "sdi_input", allowed)?;
+            if let Some(v) = fields.get("input_format").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiInputFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("key_fill_mode").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiKeyFillMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("audio_channels").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiAudioChannelSelection::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_source").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiTimecodeSource::parse(v)?;
+            }
+            if let Some(v) = fields.get("timecode_drop_frame").and_then(Value::as_str) {
+                disc_library::sdi_config::SdiDropFrameMode::parse(v)?;
+            }
+            if let Some(v) = fields.get("pixel_format").and_then(Value::as_str) {
+                crate::screen_capture::studio::sdi::SdiPixelFormat::parse(v)?;
+            }
+            if let Some(v) = fields.get("start_timecode").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::Timecode::parse(v)?;
+                }
+            }
+        }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -5176,6 +5295,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "sdi_input"
             | "per_app_audio"
             | "broadcast_capture"
     ) {
@@ -6020,6 +6140,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "sdi_input"
             | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
@@ -6820,6 +6941,7 @@ pub(crate) fn run_operation(
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "sdi_input" => crate::screen_capture::studio::sdi::operation(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
             let mode = effective_memory_budget_policy()?.mode;
