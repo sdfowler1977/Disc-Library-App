@@ -276,6 +276,22 @@ pub fn apply_studio(
         let kbps = pixels_or_rate("output.audio_bitrate_kbps", v)?;
         engine.studio.audio_bitrate_kbps = kbps;
     }
+    if let Some(SettingValue::Int(v)) = is_explicit("capture.ad_skip_enter_frames") {
+        let frames = u64::try_from(v)
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "studio.json: capture.ad_skip_enter_frames must be positive".to_owned())?;
+        engine.studio.ad_skip_enter_frames = frames;
+        engine.studio.ad_skip_enter_frames_explicit = true;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("capture.ad_skip_resume_frames") {
+        let frames = u64::try_from(v)
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "studio.json: capture.ad_skip_resume_frames must be positive".to_owned())?;
+        engine.studio.ad_skip_resume_frames = frames;
+        engine.studio.ad_skip_resume_frames_explicit = true;
+    }
     if is_explicit("video.fps_num").is_some()
         || is_explicit("video.fps_den").is_some()
         || is_explicit("video.fps_mode").is_some()
@@ -536,6 +552,22 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         if !tracks.is_empty() {
             b.audio_tracks = tracks.clone();
             s.audio_tracks = tracks;
+        }
+    }
+    if let Some(v) = top_layer("capture_ad_skip_enter_frames", "DISC_CAPTURE_AD_SKIP_ENTER_FRAMES") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            if n >= 1 {
+                s.ad_skip_enter_frames = n;
+                s.ad_skip_enter_frames_explicit = true;
+            }
+        }
+    }
+    if let Some(v) = top_layer("capture_ad_skip_resume_frames", "DISC_CAPTURE_AD_SKIP_RESUME_FRAMES") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            if n >= 1 {
+                s.ad_skip_resume_frames = n;
+                s.ad_skip_resume_frames_explicit = true;
+            }
         }
     }
     if let Some(v) = top_layer("capture_source", "DISC_CAPTURE_SOURCE")
@@ -923,5 +955,41 @@ mod tests {
                 .rate_control,
             EncodeRateControl::VariableBitrate2Pass
         );
+    }
+
+    #[test]
+    fn ad_skip_debounce_propagates_from_studio_registry_and_cli_without_cap() {
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+        let _lock = env_lock();
+        overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_ENTER_FRAMES");
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_RESUME_FRAMES");
+
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("capture.ad_skip_enter_frames", SettingValue::Int(120_000))
+            .expect("uncapped enter frames accepted");
+        reg.set_user("capture.ad_skip_resume_frames", SettingValue::Int(80_000))
+            .expect("uncapped resume frames accepted");
+        let mut engine = EngineSettings::default();
+        apply_studio(&mut engine, &reg).expect("apply_studio debounce");
+        assert_eq!(engine.studio.ad_skip_enter_frames, 120_000);
+        assert_eq!(engine.studio.ad_skip_resume_frames, 80_000);
+        assert!(engine.studio.ad_skip_enter_frames_explicit);
+        assert!(engine.studio.ad_skip_resume_frames_explicit);
+
+        overrides::set_cli_override(
+            "capture_ad_skip_enter_frames",
+            "--capture-ad-skip-enter-frames",
+            "3",
+        );
+        overrides::set_cli_override(
+            "capture_ad_skip_resume_frames",
+            "--capture-ad-skip-resume-frames",
+            "2",
+        );
+        apply_overrides(&mut engine);
+        assert_eq!(engine.studio.ad_skip_enter_frames, 3);
+        assert_eq!(engine.studio.ad_skip_resume_frames, 2);
+        overrides::clear_cli_overrides();
     }
 }

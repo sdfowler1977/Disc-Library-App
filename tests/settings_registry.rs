@@ -1580,6 +1580,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "stream.podcast_auto_sync",
         "stream.wishlist_auto_match",
         "capture.auto_skip_ads",
+        "capture.ad_skip_enter_frames",
+        "capture.ad_skip_resume_frames",
         "capture.auto_chapter_markers",
         // Optical & legacy tape preservation floor
         "disc.multi_language_audio",
@@ -1721,4 +1723,28 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+    assert_eq!(reg.get_int("capture.ad_skip_resume_frames").unwrap(), 4);
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_enter_frames"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_resume_frames"),
+        "broadcast_output"
+    );
+    for key in ["capture.ad_skip_enter_frames", "capture.ad_skip_resume_frames"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err());
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err());
+        reg.set_user(key, SettingValue::Int(1)).unwrap();
+        reg.set_user(key, SettingValue::Int(1_000_000)).unwrap();
+        reg.set_user(key, SettingValue::Int(i64::MAX)).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), i64::MAX);
+    }
+    assert!(reg.audit().is_empty());
 }

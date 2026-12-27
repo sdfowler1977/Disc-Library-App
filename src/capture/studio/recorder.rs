@@ -366,6 +366,215 @@ pub struct LiveProgramAudioFrame {
     pub tracks: Vec<Vec<i16>>,
 }
 
+pub const DEFAULT_AD_SKIP_ENTER_FRAMES: u64 =
+    super::super::config::DEFAULT_AD_SKIP_ENTER_FRAMES;
+pub const DEFAULT_AD_SKIP_RESUME_FRAMES: u64 =
+    super::super::config::DEFAULT_AD_SKIP_RESUME_FRAMES;
+
+/// Runtime debounce counts for live commercial ad-skip and chapter boundary tracking.
+/// Any positive frame count is accepted with no upper ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdSkipDebounceConfig {
+    /// Consecutive `CommercialAd` frames required before entering an ad break.
+    pub enter_frames: u64,
+    /// Consecutive `ActiveVideo` frames required before exiting an ad break.
+    pub resume_frames: u64,
+}
+
+impl Default for AdSkipDebounceConfig {
+    fn default() -> Self {
+        Self {
+            enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
+            resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
+        }
+    }
+}
+
+impl AdSkipDebounceConfig {
+    pub fn new(enter_frames: u64, resume_frames: u64) -> Self {
+        Self {
+            enter_frames: enter_frames.max(1),
+            resume_frames: resume_frames.max(1),
+        }
+    }
+
+    fn parse_top_layer(cli_key: &str, env_key: &str) -> Option<u64> {
+        if let Some((_, raw)) = crate::overrides::get_cli_override(cli_key) {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                if n >= 1 {
+                    return Some(n);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var(env_key) {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                if n >= 1 {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve effective live ad-skip debounce counts across built-in defaults,
+    /// persisted `studio.json` settings, CLI/environment overrides, and explicit
+    /// per-session `StudioSettings` values.
+    pub fn resolve(
+        settings: &super::super::config::StudioSettings,
+        registry: Option<&disc_library::settings_registry::SettingsRegistry>,
+    ) -> Self {
+        let mut enter = registry
+            .and_then(|r| r.get_int("capture.ad_skip_enter_frames").ok())
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_AD_SKIP_ENTER_FRAMES);
+        let mut resume = registry
+            .and_then(|r| r.get_int("capture.ad_skip_resume_frames").ok())
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_AD_SKIP_RESUME_FRAMES);
+
+        if let Some(n) =
+            Self::parse_top_layer("capture_ad_skip_enter_frames", "DISC_CAPTURE_AD_SKIP_ENTER_FRAMES")
+        {
+            enter = n;
+        }
+        if let Some(n) =
+            Self::parse_top_layer("capture_ad_skip_resume_frames", "DISC_CAPTURE_AD_SKIP_RESUME_FRAMES")
+        {
+            resume = n;
+        }
+
+        if (settings.ad_skip_enter_frames_explicit
+            || settings.ad_skip_enter_frames != DEFAULT_AD_SKIP_ENTER_FRAMES)
+            && settings.ad_skip_enter_frames >= 1
+        {
+            enter = settings.ad_skip_enter_frames;
+        }
+        if (settings.ad_skip_resume_frames_explicit
+            || settings.ad_skip_resume_frames != DEFAULT_AD_SKIP_RESUME_FRAMES)
+            && settings.ad_skip_resume_frames >= 1
+        {
+            resume = settings.ad_skip_resume_frames;
+        }
+        Self::new(enter, resume)
+    }
+}
+
+/// Pure debounced commercial ad-skip and chapter boundary state machine used by
+/// the live Studio recorder loop.
+#[derive(Clone, Debug)]
+pub struct LiveAdSkipTracker {
+    config: AdSkipDebounceConfig,
+    auto_skip_ads: bool,
+    auto_chapter_markers: bool,
+    ad_streak: u64,
+    content_streak: u64,
+    in_ad_break: bool,
+    ads_skipped_frames: u64,
+    last_visual_kind: Option<VisualKind>,
+}
+
+impl LiveAdSkipTracker {
+    pub fn new(
+        config: AdSkipDebounceConfig,
+        auto_skip_ads: bool,
+        auto_chapter_markers: bool,
+    ) -> Self {
+        Self {
+            config: AdSkipDebounceConfig::new(config.enter_frames, config.resume_frames),
+            auto_skip_ads,
+            auto_chapter_markers,
+            ad_streak: 0,
+            content_streak: 0,
+            in_ad_break: false,
+            ads_skipped_frames: 0,
+            last_visual_kind: None,
+        }
+    }
+
+    pub fn config(&self) -> AdSkipDebounceConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: AdSkipDebounceConfig) {
+        self.config = AdSkipDebounceConfig::new(config.enter_frames, config.resume_frames);
+    }
+
+    pub fn in_ad_break(&self) -> bool {
+        self.in_ad_break
+    }
+
+    pub fn ads_skipped_frames(&self) -> u64 {
+        self.ads_skipped_frames
+    }
+
+    /// Observe one analyzed frame and return `Some(true)` when ad-skip gating
+    /// turns on, `Some(false)` when ad-skip gating turns off, or `None` when
+    /// the gate state is unchanged.
+    pub fn observe(
+        &mut self,
+        visual: VisualKind,
+        pts_ms: u64,
+        chapter_markers: &mut Vec<CaptureChapterMarker>,
+    ) -> Option<bool> {
+        let mut gate_change = None;
+        if visual == VisualKind::CommercialAd {
+            self.ad_streak = self.ad_streak.saturating_add(1);
+            self.content_streak = 0;
+            if !self.in_ad_break && self.ad_streak >= self.config.enter_frames {
+                self.in_ad_break = true;
+                if self.auto_skip_ads {
+                    gate_change = Some(true);
+                }
+                if self.auto_chapter_markers {
+                    chapter_markers.push(CaptureChapterMarker {
+                        pts_ms,
+                        label: if self.auto_skip_ads {
+                            "Commercial Break (Auto-Skipped)".into()
+                        } else {
+                            "Commercial Break Detected".into()
+                        },
+                        kind: "commercial_start".into(),
+                    });
+                }
+            }
+        } else if visual == VisualKind::ActiveVideo {
+            self.content_streak = self.content_streak.saturating_add(1);
+            self.ad_streak = 0;
+            if self.in_ad_break && self.content_streak >= self.config.resume_frames {
+                self.in_ad_break = false;
+                gate_change = Some(false);
+                if self.auto_chapter_markers {
+                    chapter_markers.push(CaptureChapterMarker {
+                        pts_ms,
+                        label: "Program Resumed".into(),
+                        kind: "program_resume".into(),
+                    });
+                }
+            } else if self.auto_chapter_markers
+                && self.last_visual_kind == Some(VisualKind::Black)
+                && pts_ms > 3_000
+                && chapter_markers
+                    .last()
+                    .is_none_or(|m| pts_ms.saturating_sub(m.pts_ms) >= 15_000)
+            {
+                let idx = chapter_markers.len() + 1;
+                chapter_markers.push(CaptureChapterMarker {
+                    pts_ms,
+                    label: format!("Chapter {idx}"),
+                    kind: "black_transition".into(),
+                });
+            }
+        }
+        if self.in_ad_break && self.auto_skip_ads {
+            self.ads_skipped_frames = self.ads_skipped_frames.saturating_add(1);
+        }
+        self.last_visual_kind = Some(visual);
+        gate_change
+    }
+}
+
 #[derive(Default)]
 pub struct LiveCaptureControl {
     pub recording_labels: Vec<String>,
@@ -384,6 +593,7 @@ pub struct LiveCaptureControl {
     pub pending_scene_switches: Vec<disc_library::hotkey_macros::SceneSwitch>,
     pub chapter_markers: Vec<CaptureChapterMarker>,
     pub ads_skipped_frames: u64,
+    pub ad_skip_debounce: Option<AdSkipDebounceConfig>,
     pub window_title: String,
     pub window_process: String,
     pub virtual_camera_frames: u64,
@@ -1127,6 +1337,7 @@ fn run(
         .as_ref()
         .and_then(|r| r.get_bool("capture.auto_chapter_markers").ok())
         .unwrap_or(true);
+    let ad_skip_debounce = AdSkipDebounceConfig::resolve(&settings.studio, runtime_reg.as_ref());
     let dynamic_stream_bitrate = runtime_reg
         .as_ref()
         .and_then(|r| r.get_bool("stream.dynamic_bitrate").ok())
@@ -1492,12 +1703,9 @@ fn run(
     let mut last_window_probe_ms: Option<u64> = None;
     let mut os_window_title = String::new();
     let mut os_window_process = String::new();
-    let mut ad_streak: u32 = 0;
-    let mut content_streak: u32 = 0;
-    let mut in_ad_break = false;
-    let mut ads_skipped_frames: u64 = 0;
+    let mut ad_skip_tracker =
+        LiveAdSkipTracker::new(ad_skip_debounce, auto_skip_ads, auto_chapter_markers);
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
-    let mut last_visual_kind: Option<VisualKind> = None;
     let mut step_iters = 0u64;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         step_iters += 1;
@@ -1779,59 +1987,17 @@ fn run(
             }
         }
         let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
+        if let Some(control) = &control {
+            if let Ok(ctrl) = control.lock() {
+                if let Some(updated) = ctrl.ad_skip_debounce {
+                    ad_skip_tracker.set_config(updated);
+                }
+            }
+        }
         // Debounced commercial ad auto-skip & chapter boundary detection.
-        if analysis.visual == VisualKind::CommercialAd {
-            ad_streak = ad_streak.saturating_add(1);
-            content_streak = 0;
-            if !in_ad_break && ad_streak >= 6 {
-                in_ad_break = true;
-                if auto_skip_ads {
-                    ad_skip_gate.store(true, Ordering::Relaxed);
-                }
-                if auto_chapter_markers {
-                    chapter_markers.push(CaptureChapterMarker {
-                        pts_ms: pts,
-                        label: if auto_skip_ads {
-                            "Commercial Break (Auto-Skipped)".into()
-                        } else {
-                            "Commercial Break Detected".into()
-                        },
-                        kind: "commercial_start".into(),
-                    });
-                }
-            }
-        } else if analysis.visual == VisualKind::ActiveVideo {
-            content_streak = content_streak.saturating_add(1);
-            ad_streak = 0;
-            if in_ad_break && content_streak >= 4 {
-                in_ad_break = false;
-                ad_skip_gate.store(false, Ordering::Relaxed);
-                if auto_chapter_markers {
-                    chapter_markers.push(CaptureChapterMarker {
-                        pts_ms: pts,
-                        label: "Program Resumed".into(),
-                        kind: "program_resume".into(),
-                    });
-                }
-            } else if auto_chapter_markers
-                && last_visual_kind == Some(VisualKind::Black)
-                && pts > 3_000
-                && chapter_markers
-                    .last()
-                    .is_none_or(|m| pts.saturating_sub(m.pts_ms) >= 15_000)
-            {
-                let idx = chapter_markers.len() + 1;
-                chapter_markers.push(CaptureChapterMarker {
-                    pts_ms: pts,
-                    label: format!("Chapter {idx}"),
-                    kind: "black_transition".into(),
-                });
-            }
+        if let Some(gate) = ad_skip_tracker.observe(analysis.visual, pts, &mut chapter_markers) {
+            ad_skip_gate.store(gate, Ordering::Relaxed);
         }
-        if in_ad_break && auto_skip_ads {
-            ads_skipped_frames += 1;
-        }
-        last_visual_kind = Some(analysis.visual);
 
         if matches!(analysis.visual, VisualKind::Static | VisualKind::Black) && !analysis.audio_active {
             idle_since_ms.get_or_insert(pts);
@@ -1902,7 +2068,7 @@ fn run(
                     });
                 }
                 ctrl.chapter_markers = chapter_markers.clone();
-                ctrl.ads_skipped_frames = ads_skipped_frames;
+                ctrl.ads_skipped_frames = ad_skip_tracker.ads_skipped_frames();
                 if vcam_enabled {
                     ctrl.virtual_camera_frames += 1;
                     #[cfg(windows)]
@@ -2088,7 +2254,7 @@ fn run(
             .collect();
         let payload = serde_json::json!({
             "recording": output.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-            "ads_skipped_frames": ads_skipped_frames,
+            "ads_skipped_frames": ad_skip_tracker.ads_skipped_frames(),
             "chapters": entries,
         });
         match serde_json::to_string_pretty(&payload)
@@ -10106,5 +10272,183 @@ mod tests {
                 assert!(e.contains("display"), "unexpected error: {e}");
             }
         }
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_honors_custom_uncapped_and_live_updated_counts_on_real_frames() {
+        fn active_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = 60 + (((state >> 24) % 160) as u8) / 2;
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn ad_frame(toggle: bool, pts_ms: u64) -> Frame {
+            let px = if toggle {
+                [255, 60, 60, 255]
+            } else {
+                [60, 200, 255, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+
+        // Verify real frame analysis produces ActiveVideo and CommercialAd on these frames.
+        let p0 = active_frame(1, 0);
+        let p1 = active_frame(2, 33);
+        assert_eq!(analyze_frame(&p1, Some(&p0), None).visual, VisualKind::ActiveVideo);
+        let a0 = ad_frame(false, 66);
+        let a1 = ad_frame(true, 100);
+        assert_eq!(analyze_frame(&a1, Some(&a0), None).visual, VisualKind::CommercialAd);
+
+        // 1. Default debounce remains 6 enter / 4 resume.
+        let mut default_tracker =
+            LiveAdSkipTracker::new(AdSkipDebounceConfig::default(), true, true);
+        let mut default_markers = Vec::new();
+        let mut prev = active_frame(10, 0);
+        for i in 1..=5u64 {
+            let cur = ad_frame(i % 2 == 1, i * 33);
+            let analysis = analyze_frame(&cur, Some(&prev), None);
+            assert_eq!(analysis.visual, VisualKind::CommercialAd);
+            assert_eq!(
+                default_tracker.observe(analysis.visual, i * 33, &mut default_markers),
+                None,
+                "default config must not enter ad break before frame 6"
+            );
+            prev = cur;
+        }
+        let cur6 = ad_frame(false, 6 * 33);
+        let analysis6 = analyze_frame(&cur6, Some(&prev), None);
+        assert_eq!(
+            default_tracker.observe(analysis6.visual, 6 * 33, &mut default_markers),
+            Some(true)
+        );
+        assert!(default_tracker.in_ad_break());
+        prev = cur6;
+        for i in 1..=3u64 {
+            let cur = active_frame(20 + i as u32, (6 + i) * 33);
+            let analysis = analyze_frame(&cur, Some(&prev), None);
+            assert_eq!(analysis.visual, VisualKind::ActiveVideo);
+            assert_eq!(
+                default_tracker.observe(analysis.visual, (6 + i) * 33, &mut default_markers),
+                None,
+                "default config must not resume before frame 4"
+            );
+            prev = cur;
+        }
+        let cur_res = active_frame(99, 10 * 33);
+        let analysis_res = analyze_frame(&cur_res, Some(&prev), None);
+        assert_eq!(
+            default_tracker.observe(analysis_res.visual, 10 * 33, &mut default_markers),
+            Some(false)
+        );
+        assert!(!default_tracker.in_ad_break());
+
+        // 2. Custom short counts (enter=2, resume=1) enter and resume immediately at 2 and 1.
+        let mut fast = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(2, 1), true, true);
+        let mut fast_markers = Vec::new();
+        let prev = active_frame(100, 0);
+        let ad1 = ad_frame(false, 33);
+        let a1_an = analyze_frame(&ad1, Some(&prev), None);
+        assert_eq!(fast.observe(a1_an.visual, 33, &mut fast_markers), None);
+        let ad2 = ad_frame(true, 66);
+        let a2_an = analyze_frame(&ad2, Some(&ad1), None);
+        assert_eq!(fast.observe(a2_an.visual, 66, &mut fast_markers), Some(true));
+        assert!(fast.in_ad_break());
+        assert_eq!(fast.ads_skipped_frames(), 1);
+        let prog1 = active_frame(101, 100);
+        let p1_an = analyze_frame(&prog1, Some(&ad2), None);
+        assert_eq!(fast.observe(p1_an.visual, 100, &mut fast_markers), Some(false));
+        assert!(!fast.in_ad_break());
+        assert_eq!(fast_markers.len(), 2);
+        assert_eq!(fast_markers[0].kind, "commercial_start");
+        assert_eq!(fast_markers[1].kind, "program_resume");
+
+        // 3. High / uncapped counts (enter=12, resume=8; and 100_000 / 50_000) never trigger at 6/4.
+        let mut slow = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(12, 8), true, true);
+        let mut slow_markers = Vec::new();
+        for i in 1..=11u64 {
+            assert_eq!(slow.observe(VisualKind::CommercialAd, i * 33, &mut slow_markers), None);
+        }
+        assert!(!slow.in_ad_break());
+        assert_eq!(slow.observe(VisualKind::CommercialAd, 12 * 33, &mut slow_markers), Some(true));
+        for i in 1..=7u64 {
+            assert_eq!(slow.observe(VisualKind::ActiveVideo, (12 + i) * 33, &mut slow_markers), None);
+        }
+        assert!(slow.in_ad_break());
+        assert_eq!(slow.observe(VisualKind::ActiveVideo, 20 * 33, &mut slow_markers), Some(false));
+
+        let uncapped = AdSkipDebounceConfig::new(100_000, 50_000);
+        assert_eq!(uncapped.enter_frames, 100_000);
+        assert_eq!(uncapped.resume_frames, 50_000);
+
+        // 4. Runtime live update mid-session changes thresholds on subsequent frames.
+        slow.set_config(AdSkipDebounceConfig::new(1, 2));
+        assert_eq!(slow.observe(VisualKind::CommercialAd, 700, &mut slow_markers), Some(true));
+        assert_eq!(slow.observe(VisualKind::ActiveVideo, 733, &mut slow_markers), None);
+        assert_eq!(slow.observe(VisualKind::ActiveVideo, 766, &mut slow_markers), Some(false));
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_resolves_settings_cli_env_and_explicit_precedence() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_ENTER_FRAMES");
+        std::env::remove_var("DISC_CAPTURE_AD_SKIP_RESUME_FRAMES");
+
+        let default_studio = super::super::super::config::StudioSettings::default();
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, None),
+            AdSkipDebounceConfig::new(6, 4)
+        );
+
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        reg.set_user(
+            "capture.ad_skip_enter_frames",
+            disc_library::settings_registry::SettingValue::Int(11),
+        )
+        .unwrap();
+        reg.set_user(
+            "capture.ad_skip_resume_frames",
+            disc_library::settings_registry::SettingValue::Int(7),
+        )
+        .unwrap();
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(11, 7)
+        );
+
+        // CLI overrides outrank persisted studio.json settings with no upper cap.
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_enter_frames",
+            "--capture-ad-skip-enter-frames",
+            "25000",
+        );
+        crate::overrides::set_cli_override(
+            "capture_ad_skip_resume_frames",
+            "--capture-ad-skip-resume-frames",
+            "15000",
+        );
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&default_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(25_000, 15_000)
+        );
+
+        // Explicit per-session StudioSettings outrank both registry and CLI (even back to 6/4).
+        let mut explicit_studio = super::super::super::config::StudioSettings::default();
+        explicit_studio.ad_skip_enter_frames = 6;
+        explicit_studio.ad_skip_enter_frames_explicit = true;
+        explicit_studio.ad_skip_resume_frames = 4;
+        explicit_studio.ad_skip_resume_frames_explicit = true;
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&explicit_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(6, 4)
+        );
+
+        crate::overrides::clear_cli_overrides();
     }
 }

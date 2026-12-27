@@ -6717,6 +6717,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("capture.ad_skip_enter_frames", "Commercial frames before ad skip starts", 6, Unit::Count, Rule::Positive),
+        ("capture.ad_skip_resume_frames", "Active video frames before ad skip resumes", 4, Unit::Count, Rule::Positive),
         ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
@@ -7027,6 +7029,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("capture.")
         || key.starts_with("recording.")
         || key.starts_with("radio.")
         || key.starts_with("podcast.")

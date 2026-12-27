@@ -18486,4 +18486,68 @@ mod operation_tests {
             "the details must never render raw JSON: {lines:?}"
         );
     }
+
+    #[test]
+    fn pro_studio_and_settings_ui_configure_live_ad_skip_debounce_without_cap() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ui-ad-skip-debounce");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 760);
+
+        // 1. Pro Studio NLE/Color dock exposes direct stepper controls for both debounce counts.
+        app.action("capmode:professional").unwrap();
+        app.action("capture_page").unwrap();
+        app.action("pro:layout:nle_color").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "pro:dec:capture.ad_skip_enter_frames",
+            "pro:inc:capture.ad_skip_enter_frames",
+            "pro:dec:capture.ad_skip_resume_frames",
+            "pro:inc:capture.ad_skip_resume_frames",
+            "pro:ad_skip_settings",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "Pro Studio UI must render clickable control {action}"
+            );
+        }
+
+        // Step both counts from Pro Studio and verify persistence.
+        app.action("pro:inc:capture.ad_skip_enter_frames").unwrap();
+        app.action("pro:dec:capture.ad_skip_resume_frames").unwrap();
+        assert_eq!(app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(), 7);
+        assert_eq!(app.studio_settings.get_int("capture.ad_skip_resume_frames").unwrap(), 3);
+
+        // 2. Clicking the Ad In/Out badge jumps straight to Settings Tab 1 filtered to capture.ad_skip_.
+        app.action("pro:ad_skip_settings").unwrap();
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.settings_tab, 1);
+        assert_eq!(app.settings_search, "capture.ad_skip_");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "cfg:edit:capture.ad_skip_enter_frames"));
+        assert!(app.hits.iter().any(|h| h.action == "cfg:edit:capture.ad_skip_resume_frames"));
+
+        // 3. Typing an arbitrarily large positive value into the Settings UI succeeds with no cap.
+        app.action("cfg:edit:capture.ad_skip_enter_frames").unwrap();
+        app.input("50000");
+        app.action("cfg:edit:capture.ad_skip_enter_frames").unwrap();
+        assert_eq!(
+            app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(),
+            50_000
+        );
+        let reloaded = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(reloaded.get_int("capture.ad_skip_enter_frames").unwrap(), 50_000);
+        assert_eq!(reloaded.get_int("capture.ad_skip_resume_frames").unwrap(), 3);
+
+        // 4. Default button restores built-in 6.
+        app.action("cfg:clear:capture.ad_skip_enter_frames").unwrap();
+        assert_eq!(app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+
+        // 5. Operations tab exposes capture_start debounce fields from operations.dzv3.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:capture_start").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_enter_frames"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_resume_frames"));
+    }
 }

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2c79dfc781b80c5029a1a932928c856d574c1e4fad69221cd261e2df319a2fe4",
+  "content_digest": "sha256:04edcaace4da64c367fbb46ff582959debd50e1a76aa74993938e82a83122464",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -712,7 +712,9 @@
       "label": "Recording start",
       "fields": [
         "name:text",
-        "scene:text"
+        "scene:text",
+        "ad_skip_enter_frames:uint",
+        "ad_skip_resume_frames:uint"
       ]
     },
     "capture_stop": {

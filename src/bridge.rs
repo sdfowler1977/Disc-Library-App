@@ -808,9 +808,22 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
 
     match action.command.as_str() {
         "capture_start" => {
-            check_allowed_keys(&["name", "scene"])?;
+            check_allowed_keys(&["name", "scene", "ad_skip_enter_frames", "ad_skip_resume_frames"])?;
             if let Some(name) = find("name").filter(|n| !n.is_empty() && !has_template_placeholder(n)) {
                 sanitize_name(name).map_err(|e| format!("line {}: {e}", action.line))?;
+            }
+            for key in ["ad_skip_enter_frames", "ad_skip_resume_frames"] {
+                if let Some(val) = find(key).filter(|v| !v.is_empty() && !has_template_placeholder(v)) {
+                    let n = val.parse::<u64>().map_err(|_| {
+                        format!("line {}: 'capture_start' {key} must be a positive whole number", action.line)
+                    })?;
+                    if n == 0 {
+                        return Err(format!(
+                            "line {}: 'capture_start' {key} must be a positive whole number",
+                            action.line
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -2148,6 +2161,9 @@ impl Studio {
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
+                "auto_skip_ads": st.limits.get_bool("capture.auto_skip_ads").unwrap_or(false),
+                "ad_skip_enter_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).enter_frames,
+                "ad_skip_resume_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).resume_frames,
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -2214,6 +2230,22 @@ impl Studio {
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
+        self.capture_start_with_debounce(name, scene, None, None)
+    }
+
+    fn capture_start_with_debounce(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        ad_skip_enter_frames: Option<u64>,
+        ad_skip_resume_frames: Option<u64>,
+    ) -> R<V> {
+        if ad_skip_enter_frames == Some(0) {
+            return Err("ad_skip_enter_frames must be a positive whole number".into());
+        }
+        if ad_skip_resume_frames == Some(0) {
+            return Err("ad_skip_resume_frames must be a positive whole number".into());
+        }
         let (result, event) = {
             let mut st = self.lock();
             if st.capture.is_some() {
@@ -2263,12 +2295,28 @@ impl Studio {
             settings.studio.video_codec = st.profile.codec.clone();
             crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
             crate::screen_capture::settings::apply_overrides(&mut settings);
+            if let Some(enter) = ad_skip_enter_frames {
+                settings.studio.ad_skip_enter_frames = enter;
+                settings.studio.ad_skip_enter_frames_explicit = true;
+            }
+            if let Some(resume) = ad_skip_resume_frames {
+                settings.studio.ad_skip_resume_frames = resume;
+                settings.studio.ad_skip_resume_frames_explicit = true;
+            }
+            let ad_skip_debounce =
+                crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(
+                    &settings.studio,
+                    Some(&st.limits),
+                );
             st.settings.studio.fps = settings.studio.fps;
             st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            st.settings.studio.ad_skip_enter_frames = ad_skip_debounce.enter_frames;
+            st.settings.studio.ad_skip_resume_frames = ad_skip_debounce.resume_frames;
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.transition_error = None;
+                ctrl.ad_skip_debounce = Some(ad_skip_debounce);
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -2306,12 +2354,40 @@ impl Studio {
                     "mode": "Studio",
                     "scene": scene_name,
                     "output_directory": out_dir.display().to_string(),
+                    "ad_skip_enter_frames": ad_skip_debounce.enter_frames,
+                    "ad_skip_resume_frames": ad_skip_debounce.resume_frames,
                 }),
                 event,
             )
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
+    }
+
+    fn update_live_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
+        let mut st = self.lock();
+        if let Ok(enter) = reg.get_int("capture.ad_skip_enter_frames") {
+            if let Ok(n) = u64::try_from(enter) {
+                if n >= 1 {
+                    st.settings.studio.ad_skip_enter_frames = n;
+                    st.settings.studio.ad_skip_enter_frames_explicit = false;
+                }
+            }
+        }
+        if let Ok(resume) = reg.get_int("capture.ad_skip_resume_frames") {
+            if let Ok(n) = u64::try_from(resume) {
+                if n >= 1 {
+                    st.settings.studio.ad_skip_resume_frames = n;
+                    st.settings.studio.ad_skip_resume_frames_explicit = false;
+                }
+            }
+        }
+        let resolved = crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(
+            &st.settings.studio,
+            Some(reg),
+        );
+        let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.ad_skip_debounce = Some(resolved);
     }
 
     fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
@@ -4593,7 +4669,26 @@ impl Studio {
                 .ok_or_else(|| format!("Provide {key}"))
         };
         match name {
-            "capture_start" => self.capture_start(find("name"), find("scene")),
+            "capture_start" => {
+                let parse_opt_pos = |key: &str| -> R<Option<u64>> {
+                    match find(key).filter(|v| !v.is_empty()) {
+                        None => Ok(None),
+                        Some(raw) => raw
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{key} must be a positive whole number")),
+                    }
+                };
+                self.capture_start_with_debounce(
+                    find("name"),
+                    find("scene"),
+                    parse_opt_pos("ad_skip_enter_frames")?,
+                    parse_opt_pos("ad_skip_resume_frames")?,
+                )
+            }
             "capture_pause" => self.capture_pause(),
             "capture_resume" => self.capture_resume(),
             "capture_stop" => self.capture_stop(),
@@ -5070,6 +5165,9 @@ impl State {
     pub(crate) fn studio_export_bundle(&self) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
+    }
+    pub(crate) fn studio_update_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
+        self.shared.studio.update_live_ad_skip_debounce(reg);
     }
     /// Drop a chapter marker on the recording running in this process.
     pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
@@ -5628,7 +5726,7 @@ impl Desktop {
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
- tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
+ tool("capture_start","Start a studio capture. Optional name for the recording, scene to make live, and live ad-skip debounce frame counts.","name? scene? ad_skip_enter_frames?:n ad_skip_resume_frames?:n"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
  tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|add|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? name? bitrate_kbps?:n favorite?:b catalog_path?"),
@@ -7327,6 +7425,14 @@ impl App for Desktop {
                     }
                 }
                 if let Some(key) = x.get("key").and_then(V::as_str) {
+                    if matches!(
+                        key,
+                        "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
+                    ) {
+                        if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                            self.studio.update_live_ad_skip_debounce(&reg);
+                        }
+                    }
                     if crate::engine_cli::is_daemon_endpoint_setting(key) {
                         let refreshed = Config::load();
                         let mut guard = self.cfg.lock().unwrap();
@@ -7630,6 +7736,12 @@ impl App for Desktop {
                     }
                 }
                 self.studio.refresh_settings()?;
+                if matches!(
+                    key,
+                    "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
+                ) {
+                    self.studio.update_live_ad_skip_debounce(&reg);
+                }
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
                     let (retention_ms, _) = configured_replay_retention_ms(&reg)?;
                     self.studio.set_replay_retention_ms(retention_ms)?;
@@ -7733,10 +7845,33 @@ impl App for Desktop {
             }
             "guided_start" => self.studio.guided_start(x),
             "studio_status" => self.studio.status(x["track_offset"].as_u64().unwrap_or(0)),
-            "capture_start" => self.studio.capture_start(
-                x["name"].as_str().filter(|v| !v.is_empty()),
-                x["scene"].as_str().filter(|v| !v.is_empty()),
-            ),
+            "capture_start" => {
+                let parse_debounce = |field_name: &str| -> R<Option<u64>> {
+                    match x.get(field_name) {
+                        None | Some(V::Null) => Ok(None),
+                        Some(V::Number(n)) => n
+                            .as_u64()
+                            .filter(|&v| v >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{field_name} must be a positive whole number")),
+                        Some(V::String(s)) if s.trim().is_empty() => Ok(None),
+                        Some(V::String(s)) => s
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&v| v >= 1)
+                            .map(Some)
+                            .ok_or_else(|| format!("{field_name} must be a positive whole number")),
+                        Some(_) => Err(format!("{field_name} must be a positive whole number")),
+                    }
+                };
+                self.studio.capture_start_with_debounce(
+                    x["name"].as_str().filter(|v| !v.is_empty()),
+                    x["scene"].as_str().filter(|v| !v.is_empty()),
+                    parse_debounce("ad_skip_enter_frames")?,
+                    parse_debounce("ad_skip_resume_frames")?,
+                )
+            }
             "capture_pause" | "capture_resume" => {
                 if let Some(object) = x.as_object() {
                     if let Some(key) = object.keys().next() {
@@ -9649,5 +9784,91 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_ad_skip_debounce_settings_status_and_capture_start_validation() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-debounce");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+
+        // 1. tools/list exposes ad_skip_enter_frames and ad_skip_resume_frames on capture_start.
+        let list = client.rpc("tools/list", json!({})).expect("tools/list");
+        let tools = list["tools"].as_array().expect("tools array");
+        let cap_start_tool = tools
+            .iter()
+            .find(|t| t["name"] == "capture_start")
+            .expect("capture_start tool");
+        let props = &cap_start_tool["inputSchema"]["properties"];
+        assert!(props.get("ad_skip_enter_frames").is_some());
+        assert!(props.get("ad_skip_resume_frames").is_some());
+
+        let call = |name: &str, args: V| -> V {
+            client
+                .rpc("tools/call", json!({"name": name, "arguments": args}))
+                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
+        };
+
+        // 2. Default settings_get and studio_status report 6 and 4.
+        let enter_def = call("settings_get", json!({"key": "capture.ad_skip_enter_frames"}));
+        let resume_def = call("settings_get", json!({"key": "capture.ad_skip_resume_frames"}));
+        assert_eq!(enter_def["structuredContent"]["value"], 6);
+        assert_eq!(resume_def["structuredContent"]["value"], 4);
+
+        let st0 = call("studio_status", json!({}));
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 6);
+        assert_eq!(st0["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 4);
+
+        // 3. settings_set accepts custom and uncapped counts and updates live control + studio_status.
+        let set_enter = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_enter_frames", "value": 25_000}),
+        );
+        assert_eq!(set_enter["isError"], false);
+        assert_eq!(set_enter["structuredContent"]["value"], 25_000);
+        let set_resume = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_resume_frames", "value": 12_000}),
+        );
+        assert_eq!(set_resume["isError"], false);
+        assert_eq!(set_resume["structuredContent"]["value"], 12_000);
+
+        let st1 = call("studio_status", json!({}));
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            assert_eq!(
+                ctrl.ad_skip_debounce,
+                Some(crate::screen_capture::studio::recorder::AdSkipDebounceConfig::new(
+                    25_000, 12_000
+                ))
+            );
+        }
+
+        // 4. Scoped failure on invalid counts (0 or negative) does not break studio_status or prior values.
+        let bad_set = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_enter_frames", "value": 0}),
+        );
+        assert_eq!(bad_set["isError"], true);
+        let bad_cap = call(
+            "capture_start",
+            json!({"name": "bad-debounce", "ad_skip_enter_frames": 0}),
+        );
+        assert_eq!(bad_cap["isError"], true);
+        let st2 = call("studio_status", json!({}));
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_enter_frames"], 25_000);
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_resume_frames"], 12_000);
     }
 }

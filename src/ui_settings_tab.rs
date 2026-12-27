@@ -197,7 +197,7 @@ impl App {
             1 => {
                 if v.key.starts_with("output.") { 0 }
                 else if v.key.starts_with("stream.") { 1 }
-                else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
+                else if v.key.starts_with("studio.") || v.key.starts_with("pro.") || v.key.starts_with("capture.") { 2 }
                 else if v.key.starts_with("hotkeys.") || v.key.starts_with("automation.") { 3 }
                 else if v.key == crate::settings_registry::MODE_KEY { 4 }
                 else { 5 }
@@ -379,6 +379,12 @@ impl App {
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
+        }
+        if matches!(
+            key,
+            "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
+        ) {
+            self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
@@ -1927,6 +1933,12 @@ impl App {
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if matches!(
+                    setting_key,
+                    "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
+                ) {
+                    self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

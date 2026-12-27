@@ -334,6 +334,11 @@ impl Default for BasicSettings {
     }
 }
 
+/// Default consecutive commercial-ad frames required before live ad-skip enters an ad break.
+pub const DEFAULT_AD_SKIP_ENTER_FRAMES: u64 = 6;
+/// Default consecutive active-video frames required before live ad-skip resumes recording.
+pub const DEFAULT_AD_SKIP_RESUME_FRAMES: u64 = 4;
+
 /// Studio, streaming and device choices for the Studio mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSettings {
@@ -374,6 +379,14 @@ pub struct StudioSettings {
     pub sdi_device: String,
     pub sdi_timecode: bool,
     pub sdi_key_fill: bool,
+    /// Consecutive `CommercialAd` frames required to enter a live ad break (any positive count).
+    pub ad_skip_enter_frames: u64,
+    /// Consecutive `ActiveVideo` frames required to exit a live ad break (any positive count).
+    pub ad_skip_resume_frames: u64,
+    /// True when `ad_skip_enter_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_enter_frames_explicit: bool,
+    /// True when `ad_skip_resume_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_resume_frames_explicit: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -402,6 +415,10 @@ impl Default for StudioSettings {
             sdi_device: String::new(),
             sdi_timecode: true,
             sdi_key_fill: true,
+            ad_skip_enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
+            ad_skip_resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
+            ad_skip_enter_frames_explicit: false,
+            ad_skip_resume_frames_explicit: false,
             audio_tracks: Vec::new(),
         }
     }
@@ -553,6 +570,8 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        out.push_str(&format!("cap.adv.ad_skip_enter_frames={}\n", a.ad_skip_enter_frames));
+        out.push_str(&format!("cap.adv.ad_skip_resume_frames={}\n", a.ad_skip_resume_frames));
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -657,6 +676,18 @@ impl EngineSettings {
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.ad_skip_enter_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_enter_frames = n;
+                        self.studio.ad_skip_enter_frames_explicit = true;
+                    }
+                }
+                "cap.adv.ad_skip_resume_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_resume_frames = n;
+                        self.studio.ad_skip_resume_frames_explicit = true;
+                    }
+                }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
                 _ => {}
             }
@@ -703,6 +734,12 @@ impl EngineSettings {
         }
         if self.studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
+        }
+        if self.studio.ad_skip_enter_frames == 0 {
+            return Err("The ad-skip enter debounce frame count must be positive".into());
+        }
+        if self.studio.ad_skip_resume_frames == 0 {
+            return Err("The ad-skip resume debounce frame count must be positive".into());
         }
         if let Some((_, _, w, h)) = self.basic.capture_region {
             if w == 0 || h == 0 {
