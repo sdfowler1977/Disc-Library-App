@@ -70,7 +70,6 @@
 //! curve and the same pictures always produce the same result.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt;
 
 // ---------------------------------------------------------------------------
@@ -498,6 +497,14 @@ impl RampLayout {
         self.output_duration
     }
 
+    /// The output timeline pieces as `(output_start, output_length, segment)`.
+    pub fn layout_segments(&self) -> Vec<(f64, f64, RampSegment)> {
+        self.pieces
+            .iter()
+            .map(|piece| (piece.base, piece.length, piece.segment))
+            .collect()
+    }
+
     /// The source time shown at the given place on the output timeline.
     pub fn source_at(&self, position: f64) -> Option<SourceMoment> {
         if self.pieces.is_empty() || !position.is_finite() {
@@ -633,7 +640,10 @@ pub fn sample_frames(
         ((raw - slack).ceil().max(0.0)) as u64
     };
     let last_source = source_frames - 1;
-    let mut samples = Vec::with_capacity(count as usize);
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(usize::try_from(count).map_err(|_| invalid("frame count overflow"))?)
+        .map_err(|_| invalid("cannot allocate the frame timeline"))?;
     for index in 0..count {
         let output_time = index as f64 / output_rate;
         let moment = match layout.source_at(output_time) {
@@ -703,12 +713,14 @@ impl Colour {
     }
 }
 
-/// A picture whose samples are held at 16-bit precision.
+/// A picture whose samples are held at 16-bit precision, with optional
+/// 16-bit alpha channel preservation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
     width: u32,
     height: u32,
     pixels: Vec<Colour>,
+    alpha: Option<Vec<u16>>,
 }
 
 impl Picture {
@@ -718,6 +730,7 @@ impl Picture {
             width,
             height,
             pixels: vec![Colour::default(); width as usize * height as usize],
+            alpha: None,
         }
     }
 
@@ -727,7 +740,114 @@ impl Picture {
             width,
             height,
             pixels: vec![colour; width as usize * height as usize],
+            alpha: None,
         }
+    }
+
+    /// A picture carrying 16-bit colour channels and an optional 16-bit alpha
+    /// channel.
+    pub fn with_alpha(
+        width: u32,
+        height: u32,
+        pixels: Vec<Colour>,
+        alpha: Option<Vec<u16>>,
+    ) -> Result<Picture, TimeRemapError> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| invalid("picture dimensions overflow"))?;
+        if pixels.len() != expected {
+            return Err(mismatch("pixel buffer length does not match picture dimensions"));
+        }
+        if let Some(ref plane) = alpha {
+            if plane.len() != expected {
+                return Err(mismatch("alpha plane length does not match picture dimensions"));
+            }
+        }
+        Ok(Picture {
+            width,
+            height,
+            pixels,
+            alpha,
+        })
+    }
+
+    /// Whether the picture carries an explicit 16-bit alpha channel.
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.is_some()
+    }
+
+    /// The 16-bit alpha samples, row by row, when present.
+    pub fn alpha(&self) -> Option<&[u16]> {
+        self.alpha.as_deref()
+    }
+
+    /// Construct a 16-bit picture from packed 8-bit RGB24 bytes.
+    pub fn from_rgb24(width: usize, height: usize, rgb: &[u8]) -> Result<Picture, TimeRemapError> {
+        let w = u32::try_from(width).map_err(|_| invalid("picture width overflows u32"))?;
+        let h = u32::try_from(height).map_err(|_| invalid("picture height overflows u32"))?;
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| invalid("RGB24 size overflow"))?;
+        if rgb.len() != expected {
+            return Err(mismatch("RGB24 buffer length does not match picture dimensions"));
+        }
+        let mut pixels = Vec::with_capacity(width * height);
+        for px in rgb.chunks_exact(3) {
+            pixels.push(Colour::new(
+                u16::from(px[0]) * 257,
+                u16::from(px[1]) * 257,
+                u16::from(px[2]) * 257,
+            ));
+        }
+        Ok(Picture {
+            width: w,
+            height: h,
+            pixels,
+            alpha: None,
+        })
+    }
+
+    /// Convert this 16-bit picture to packed 8-bit RGB24 bytes.
+    pub fn to_rgb24(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len() * 3);
+        for c in &self.pixels {
+            out.push(((u32::from(c.r) * 255 + 32768) / 65535) as u8);
+            out.push(((u32::from(c.g) * 255 + 32768) / 65535) as u8);
+            out.push(((u32::from(c.b) * 255 + 32768) / 65535) as u8);
+        }
+        out
+    }
+
+    /// Return the 16-bit `[r, g, b]` colour at `(x, y)` (clamped if out of range).
+    pub fn rgb_at(&self, x: usize, y: usize) -> [u16; 3] {
+        let px = self
+            .pixels
+            .get(y * self.width as usize + x)
+            .copied()
+            .unwrap_or_default();
+        [px.r, px.g, px.b]
+    }
+
+    /// The alpha sample at `(x, y)` (65535 when opaque and in bounds).
+    pub fn alpha_at(&self, x: u32, y: u32) -> Option<u16> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = y as usize * self.width as usize + x as usize;
+        Some(self.alpha.as_ref().map_or(65535, |a| a[idx]))
+    }
+
+    /// Sets the 16-bit alpha sample at `(x, y)`, allocating the alpha channel
+    /// initialized to opaque (65535) if needed.
+    pub fn set_alpha(&mut self, x: u32, y: u32, value: u16) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let len = self.width as usize * self.height as usize;
+        let alpha = self.alpha.get_or_insert_with(|| vec![65535; len]);
+        alpha[y as usize * self.width as usize + x as usize] = value;
+        true
     }
 
     /// The width of the picture in pixels.
@@ -797,10 +917,23 @@ pub fn blend(first: &Picture, second: &Picture, fraction: f64) -> Result<Picture
             b: mix(left.b, right.b, share),
         });
     }
+    let alpha = if first.alpha.is_some() || second.alpha.is_some() {
+        let len = first.pixels.len();
+        let mut out = Vec::with_capacity(len);
+        for index in 0..len {
+            let left = first.alpha.as_ref().map_or(65535, |a| a[index]);
+            let right = second.alpha.as_ref().map_or(65535, |a| a[index]);
+            out.push(mix(left, right, share));
+        }
+        Some(out)
+    } else {
+        None
+    };
     Ok(Picture {
         width: first.width,
         height: first.height,
         pixels,
+        alpha,
     })
 }
 
@@ -965,9 +1098,44 @@ impl Level {
     }
 }
 
+/// Optional accelerator-backed horizontal 3-tap `[0.25, 0.5, 0.25]` smoother
+/// used during pyramid construction. Returning `None` triggers exact
+/// deterministic CPU fallback for that level.
+pub type PyramidSmoother<'a> = &'a (dyn Fn(&[f64], u32, u32) -> Option<Vec<f64>> + Sync);
+
+/// Optional accelerator-backed 3x3 cross-correlation operator (unit stride,
+/// 1-pixel zero padding) used for pyramid smoothing and spatial image gradient
+/// extraction (`Ix`, `Iy`) during optical-flow estimation. Returning `None`
+/// triggers exact deterministic CPU fallback for that pass.
+pub type Conv3x3Op<'a> = &'a (dyn Fn(&[f64], u32, u32, &[f32; 9]) -> Option<Vec<f64>> + Sync);
+
+const SMOOTH_HORIZ_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0];
+const GRAD_X_KERNEL: [f32; 9] = [0.0, 0.0, 0.0, -0.5, 0.0, 0.5, 0.0, 0.0, 0.0];
+const GRAD_Y_KERNEL: [f32; 9] = [0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
+
 /// The levels a picture is measured on: the picture itself and the smaller
 /// pictures it is reduced to.
 fn pyramid(luma: Vec<f64>, width: u32, height: u32) -> Vec<Level> {
+    pyramid_with_conv(luma, width, height, None)
+}
+
+fn pyramid_with_smoother(
+    luma: Vec<f64>,
+    width: u32,
+    height: u32,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Vec<Level> {
+    let adapter = |buf: &[f64], w: u32, h: u32, _k: &[f32; 9]| smoother.and_then(|f| f(buf, w, h));
+    let conv: Option<Conv3x3Op<'_>> = smoother.map(|_| &adapter as Conv3x3Op<'_>);
+    pyramid_with_conv(luma, width, height, conv)
+}
+
+fn pyramid_with_conv(
+    luma: Vec<f64>,
+    width: u32,
+    height: u32,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Vec<Level> {
     let mut levels = vec![Level {
         width,
         height,
@@ -978,7 +1146,10 @@ fn pyramid(luma: Vec<f64>, width: u32, height: u32) -> Vec<Level> {
         .map(|level| level.width >= 8 && level.height >= 8)
         == Some(true)
     {
-        let reduced = reduce(levels.last().expect("the last level is there"));
+        let reduced = reduce_with_conv(
+            levels.last().expect("the last level is there"),
+            conv,
+        );
         levels.push(reduced);
     }
     levels
@@ -986,19 +1157,26 @@ fn pyramid(luma: Vec<f64>, width: u32, height: u32) -> Vec<Level> {
 
 /// The next smaller picture: the brightness is smoothed and every other
 /// pixel is kept.
-fn reduce(level: &Level) -> Level {
+fn reduce_with_conv(level: &Level, conv: Option<Conv3x3Op<'_>>) -> Level {
     let width = (level.width / 2).max(1);
     let height = (level.height / 2).max(1);
-    let mut smoothed = vec![0.0; level.width as usize * level.height as usize];
-    for y in 0..level.height as i64 {
-        for x in 0..level.width as i64 {
-            let left = level.at(x - 1, y);
-            let middle = level.at(x, y);
-            let right = level.at(x + 1, y);
-            smoothed[y as usize * level.width as usize + x as usize] =
-                0.25 * left + 0.5 * middle + 0.25 * right;
-        }
-    }
+    let expected = level.width as usize * level.height as usize;
+    let smoothed = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &SMOOTH_HORIZ_KERNEL))
+        .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let mut buf = vec![0.0; expected];
+            for y in 0..level.height as i64 {
+                for x in 0..level.width as i64 {
+                    let left = level.at(x - 1, y);
+                    let middle = level.at(x, y);
+                    let right = level.at(x + 1, y);
+                    buf[y as usize * level.width as usize + x as usize] =
+                        0.25 * left + 0.5 * middle + 0.25 * right;
+                }
+            }
+            buf
+        });
     let mut luma = vec![0.0; width as usize * height as usize];
     for y in 0..height as i64 {
         for x in 0..width as i64 {
@@ -1024,6 +1202,100 @@ fn reduce(level: &Level) -> Level {
     }
 }
 
+/// The motion from one picture to the next, with an optional accelerator-backed
+/// 3x3 convolution operator for both pyramid smoothing and spatial gradients.
+pub fn estimate_motion_with_conv(
+    first: &Picture,
+    second: &Picture,
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Result<Flow, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two pictures are not the same size"));
+    }
+    if first.width == 0 || first.height == 0 {
+        return Err(invalid("a picture must hold at least one pixel"));
+    }
+    let first_levels = pyramid_with_conv(first.brightness(), first.width, first.height, conv);
+    let second_levels = pyramid_with_conv(second.brightness(), second.width, second.height, conv);
+    Ok(estimate_through_levels_with_conv(
+        &first_levels,
+        &second_levels,
+        settings,
+        conv,
+    ))
+}
+
+/// Single-direction optical flow directly on full-bit-depth YUV luma planes,
+/// offloading both pyramid smoothing and spatial gradient passes via `conv`.
+pub fn estimate_motion_yuv_with_conv(
+    first: &YuvPicture,
+    second: &YuvPicture,
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Result<Flow, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two YUV pictures are not the same size"));
+    }
+    let first_levels = pyramid_with_conv(first.brightness(), first.width, first.height, conv);
+    let second_levels = pyramid_with_conv(second.brightness(), second.width, second.height, conv);
+    Ok(estimate_through_levels_with_conv(
+        &first_levels,
+        &second_levels,
+        settings,
+        conv,
+    ))
+}
+
+/// Compute bidirectional occlusion masks from already-estimated forward and
+/// backward motion fields (allowing callers to compute both directions in
+/// parallel across CPU cores and accelerators).
+pub fn occlusion_from_flows(forward: &Flow, backward: &Flow) -> Occlusion {
+    measure_occlusion(forward, backward)
+}
+
+/// The motion from one picture to the next, with an optional accelerator-backed
+/// pyramid smoother.
+pub fn estimate_motion_with_smoother(
+    first: &Picture,
+    second: &Picture,
+    settings: MotionSettings,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Result<Flow, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two pictures are not the same size"));
+    }
+    if first.width == 0 || first.height == 0 {
+        return Err(invalid("a picture must hold at least one pixel"));
+    }
+    let first_levels = pyramid_with_smoother(first.brightness(), first.width, first.height, smoother);
+    let second_levels =
+        pyramid_with_smoother(second.brightness(), second.width, second.height, smoother);
+    Ok(estimate_through_levels(
+        &first_levels,
+        &second_levels,
+        settings,
+    ))
+}
+
+/// Bidirectional motion estimate with an optional accelerator-backed pyramid
+/// smoother.
+pub fn estimate_motion_pair_with_smoother(
+    first: &Picture,
+    second: &Picture,
+    settings: MotionSettings,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Result<MotionPair, TimeRemapError> {
+    let forward = estimate_motion_with_smoother(first, second, settings, smoother)?;
+    let backward = estimate_motion_with_smoother(second, first, settings, smoother)?;
+    let occlusion = measure_occlusion(&forward, &backward);
+    Ok(MotionPair {
+        forward,
+        backward,
+        occlusion,
+    })
+}
+
 /// The motion from one picture to the next.
 pub fn estimate_motion(
     first: &Picture,
@@ -1047,6 +1319,15 @@ pub fn estimate_motion(
 
 /// The motion through a pyramid of two pictures.
 fn estimate_through_levels(first: &[Level], second: &[Level], settings: MotionSettings) -> Flow {
+    estimate_through_levels_with_conv(first, second, settings, None)
+}
+
+fn estimate_through_levels_with_conv(
+    first: &[Level],
+    second: &[Level],
+    settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
+) -> Flow {
     let coarsest = first.len() - 1;
     let mut motion =
         vec![(0.0f64, 0.0f64); (first[coarsest].width * first[coarsest].height) as usize];
@@ -1060,7 +1341,14 @@ fn estimate_through_levels(first: &[Level], second: &[Level], settings: MotionSe
                 first[level].height,
             );
         }
-        measure_level(&first[level], &second[level], level, settings, &mut motion);
+        measure_level_with_conv(
+            &first[level],
+            &second[level],
+            level,
+            settings,
+            conv,
+            &mut motion,
+        );
     }
     let width = first[0].width;
     let height = first[0].height;
@@ -1116,12 +1404,46 @@ fn scale_motion(
     scaled
 }
 
+fn compute_level_gradients(level: &Level, conv: Option<Conv3x3Op<'_>>) -> (Vec<f64>, Vec<f64>) {
+    let w = level.width as usize;
+    let h = level.height as usize;
+    let expected = w * h;
+    let grad_x = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &GRAD_X_KERNEL))
+        .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let mut buf = vec![0.0; expected];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    buf[y as usize * w + x as usize] =
+                        0.5 * (level.at(x + 1, y) - level.at(x - 1, y));
+                }
+            }
+            buf
+        });
+    let grad_y = conv
+        .and_then(|f| f(&level.luma, level.width, level.height, &GRAD_Y_KERNEL))
+        .filter(|out| out.len() == expected && out.iter().all(|v| v.is_finite()))
+        .unwrap_or_else(|| {
+            let mut buf = vec![0.0; expected];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    buf[y as usize * w + x as usize] =
+                        0.5 * (level.at(x, y + 1) - level.at(x, y - 1));
+                }
+            }
+            buf
+        });
+    (grad_x, grad_y)
+}
+
 /// The motion measured at one level of the pyramid.
-fn measure_level(
+fn measure_level_with_conv(
     first: &Level,
     second: &Level,
     level: usize,
     settings: MotionSettings,
+    conv: Option<Conv3x3Op<'_>>,
     motion: &mut [(f64, f64)],
 ) {
     let window = (settings.window_radius >> level).max(1) as i64;
@@ -1160,13 +1482,16 @@ fn measure_level(
             );
         }
     }
+    let (grad_x, grad_y) = compute_level_gradients(first, conv);
     for y in window..height - window {
         for x in window..width - window {
             let index = y as usize * width as usize + x as usize;
             let mut displacement = motion[index];
-            refine_pixel(
+            refine_pixel_with_gradients(
                 first,
                 second,
+                &grad_x,
+                &grad_y,
                 x,
                 y,
                 window,
@@ -1191,34 +1516,30 @@ fn match_block(
 ) -> (f64, f64) {
     let base_x = guess.0.round() as i64;
     let base_y = guess.1.round() as i64;
-    let mut candidates: Vec<(i64, i64)> = Vec::new();
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            candidates.push((dx, dy));
-        }
-    }
-    candidates.sort_by(|left, right| {
-        let left_distance = left.0 * left.0 + left.1 * left.1;
-        let right_distance = right.0 * right.0 + right.1 * right.1;
-        left_distance
-            .cmp(&right_distance)
-            .then_with(|| (left.0.abs() + left.1.abs()).cmp(&(right.0.abs() + right.1.abs())))
-    });
+    // Only whole blocks within the second picture can have finite cost.
+    // Intersect with that rectangle before iterating, even for a very large
+    // requested radius. Keep the original nearest-first tie break in place.
+    let range = |centre: i64, base: i64, size: u32| {
+        (-radius).max(window - centre - base)
+            ..=radius.min(i64::from(size) - 1 - window - centre - base)
+    };
     let mut best = (base_x as f64, base_y as f64);
     let mut best_cost = f64::INFINITY;
-    for (dx, dy) in candidates {
-        let cost = block_cost(
-            first,
-            second,
-            centre_x,
-            centre_y,
-            base_x + dx,
-            base_y + dy,
-            window,
-        );
-        if cost < best_cost {
-            best_cost = cost;
-            best = ((base_x + dx) as f64, (base_y + dy) as f64);
+    let mut best_distance = (i128::MAX, i64::MAX);
+    for dy in range(centre_y, base_y, second.height) {
+        for dx in range(centre_x, base_x, second.width) {
+            let cost = block_cost(
+                first, second, centre_x, centre_y, base_x + dx, base_y + dy, window,
+            );
+            let distance = (
+                i128::from(dx).pow(2) + i128::from(dy).pow(2),
+                dx.abs() + dy.abs(),
+            );
+            if cost < best_cost || (cost == best_cost && distance < best_distance) {
+                best_cost = cost;
+                best_distance = distance;
+                best = ((base_x + dx) as f64, (base_y + dy) as f64);
+            }
         }
     }
     best
@@ -1255,25 +1576,31 @@ fn block_cost(
     cost
 }
 
-/// The motion of one pixel, carried to a part of a pixel.
-fn refine_pixel(
+/// The motion of one pixel, carried to a part of a pixel, using precomputed
+/// horizontal/vertical spatial gradients.
+#[allow(clippy::too_many_arguments)]
+fn refine_pixel_with_gradients(
     first: &Level,
     second: &Level,
+    grad_x: &[f64],
+    grad_y: &[f64],
     x: i64,
     y: i64,
     window: i64,
     refinements: u32,
     displacement: &mut (f64, f64),
 ) {
+    let w = first.width as usize;
     let mut gxx = 0.0;
     let mut gxy = 0.0;
     let mut gyy = 0.0;
     for j in -window..=window {
+        let py = (y + j) as usize;
+        let row_off = py * w;
         for i in -window..=window {
-            let px = x + i;
-            let py = y + j;
-            let ix = 0.5 * (first.at(px + 1, py) - first.at(px - 1, py));
-            let iy = 0.5 * (first.at(px, py + 1) - first.at(px, py - 1));
+            let idx = row_off + (x + i) as usize;
+            let ix = grad_x[idx];
+            let iy = grad_y[idx];
             gxx += ix * ix;
             gxy += ix * iy;
             gyy += iy * iy;
@@ -1288,11 +1615,13 @@ fn refine_pixel(
         let mut bx = 0.0;
         let mut by = 0.0;
         for j in -window..=window {
+            let py = y + j;
+            let row_off = py as usize * w;
             for i in -window..=window {
                 let px = x + i;
-                let py = y + j;
-                let ix = 0.5 * (first.at(px + 1, py) - first.at(px - 1, py));
-                let iy = 0.5 * (first.at(px, py + 1) - first.at(px, py - 1));
+                let idx = row_off + px as usize;
+                let ix = grad_x[idx];
+                let iy = grad_y[idx];
                 let warped =
                     second.at_point(px as f64 + displacement.0, py as f64 + displacement.1);
                 let Some(warped) = warped else { continue };
@@ -1483,6 +1812,41 @@ fn sample_picture(picture: &Picture, x: f64, y: f64) -> Option<Colour> {
     })
 }
 
+/// Bilinear 16-bit sampling of a single u16 plane.
+fn sample_plane_u16(
+    plane: &[u16],
+    width: u32,
+    height: u32,
+    x: f64,
+    y: f64,
+    max_val: f64,
+) -> Option<u16> {
+    if !x.is_finite() || !y.is_finite() || width == 0 || height == 0 {
+        return None;
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    if x < -0.5 || y < -0.5 || x > wf - 0.5 || y > hf - 0.5 {
+        return None;
+    }
+    let x = x.clamp(0.0, wf - 1.0);
+    let y = y.clamp(0.0, hf - 1.0);
+    let left = x.floor() as i64;
+    let top = y.floor() as i64;
+    let share_x = x - left as f64;
+    let share_y = y - top as f64;
+    let mut acc = 0.0;
+    for (row, weight_y) in [(top, 1.0 - share_y), (top + 1, share_y)] {
+        for (column, weight_x) in [(left, 1.0 - share_x), (left + 1, share_x)] {
+            let column = column.clamp(0, width as i64 - 1) as usize;
+            let row = row.clamp(0, height as i64 - 1) as usize;
+            let sample = plane[row * width as usize + column];
+            acc += f64::from(sample) * weight_x * weight_y;
+        }
+    }
+    Some(acc.round().clamp(0.0, max_val) as u16)
+}
+
 /// The picture that lies between two pictures, built from the motion between
 /// them.
 pub fn synthesize(
@@ -1502,7 +1866,13 @@ pub fn synthesize(
     } else {
         0.0
     };
+    let carry_alpha = first.alpha.is_some() || second.alpha.is_some();
     let mut pixels = Vec::with_capacity(first.pixels.len());
+    let mut alpha_out = if carry_alpha {
+        Some(Vec::with_capacity(first.pixels.len()))
+    } else {
+        None
+    };
     for y in 0..first.height {
         for x in 0..first.width {
             let (dx, dy) = motion
@@ -1548,12 +1918,51 @@ pub fn synthesize(
                 Colour::default()
             };
             pixels.push(colour);
+            if let Some(ref mut a_buf) = alpha_out {
+                let first_a = match &first.alpha {
+                    Some(plane) => sample_plane_u16(
+                        plane,
+                        first.width,
+                        first.height,
+                        from_x,
+                        from_y,
+                        65535.0,
+                    ),
+                    None => first_colour.map(|_| 65535),
+                };
+                let second_a = match &second.alpha {
+                    Some(plane) => sample_plane_u16(
+                        plane,
+                        second.width,
+                        second.height,
+                        to_x,
+                        to_y,
+                        65535.0,
+                    ),
+                    None => second_colour.map(|_| 65535),
+                };
+                let a = if total > 0.0 {
+                    mix(
+                        first_a.unwrap_or(65535),
+                        second_a.unwrap_or(65535),
+                        second_weight / total,
+                    )
+                } else if let Some(v) = first_a {
+                    v
+                } else if let Some(v) = second_a {
+                    v
+                } else {
+                    65535
+                };
+                a_buf.push(a);
+            }
         }
     }
     Ok(Picture {
         width: first.width,
         height: first.height,
         pixels,
+        alpha: alpha_out,
     })
 }
 
@@ -1631,11 +2040,41 @@ pub fn render_frames_with_settings(
         }
     }
     let samples = sample_frames(layout, pictures.len() as u64, source_rate, output_rate)?;
-    let mut measured: HashMap<(u64, u64), MotionPair> = HashMap::new();
-    let mut rendered = Vec::with_capacity(samples.len());
+    render_samples(pictures, &samples, method, settings)
+}
+
+/// Render an ordered section of a timeline, retaining only its current
+/// motion field. Independent sections can be assigned to separate workers.
+pub fn render_samples(
+    pictures: &[Picture],
+    samples: &[FrameSample],
+    method: Interpolation,
+    settings: MotionSettings,
+) -> Result<Vec<Picture>, TimeRemapError> {
+    render_samples_with_smoother(pictures, samples, method, settings, None)
+}
+
+/// Render an ordered section of a timeline using an optional accelerator-backed
+/// pyramid smoother during optical-flow estimation.
+pub fn render_samples_with_smoother(
+    pictures: &[Picture],
+    samples: &[FrameSample],
+    method: Interpolation,
+    settings: MotionSettings,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Result<Vec<Picture>, TimeRemapError> {
+    let mut measured = None;
+    let mut rendered = Vec::new();
+    rendered
+        .try_reserve_exact(samples.len())
+        .map_err(|_| invalid("cannot allocate output pictures"))?;
     for sample in samples {
-        let first = &pictures[sample.source_frame as usize];
-        let second = &pictures[sample.next_source_frame as usize];
+        let picture = |index: u64| {
+            usize::try_from(index).ok().and_then(|i| pictures.get(i))
+                .ok_or_else(|| invalid("source frame is out of range"))
+        };
+        let first = picture(sample.source_frame)?;
+        let second = picture(sample.next_source_frame)?;
         if sample.source_frame == sample.next_source_frame || sample.fraction == 0.0 {
             rendered.push(first.clone());
             continue;
@@ -1644,12 +2083,805 @@ pub fn render_frames_with_settings(
             Interpolation::Blend => rendered.push(blend(first, second, sample.fraction)?),
             Interpolation::Motion => {
                 let pair = (sample.source_frame, sample.next_source_frame);
-                if !measured.contains_key(&pair) {
-                    let motion = estimate_motion_pair(first, second, settings)?;
-                    measured.insert(pair, motion);
+                if measured.as_ref().is_none_or(|(key, _)| *key != pair) {
+                    measured = Some((
+                        pair,
+                        estimate_motion_pair_with_smoother(first, second, settings, smoother)?,
+                    ));
                 }
-                let motion = measured.get(&pair).expect("the motion was measured");
+                let (_, motion) = measured.as_ref().expect("the motion was measured");
                 rendered.push(synthesize(first, second, sample.fraction, motion)?);
+            }
+        }
+    }
+    Ok(rendered)
+}
+
+// ---------------------------------------------------------------------------
+// High-precision planar YCbCr (8/10/12/16-bit, 4:2:0 / 4:2:2 / 4:4:4 + HDR)
+// ---------------------------------------------------------------------------
+
+/// Planar chroma subsampling geometry preserved end-to-end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromaSubsampling {
+    Yuv420,
+    Yuv422,
+    Yuv444,
+}
+
+impl ChromaSubsampling {
+    pub fn chroma_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            ChromaSubsampling::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),
+            ChromaSubsampling::Yuv422 => (width.div_ceil(2), height),
+            ChromaSubsampling::Yuv444 => (width, height),
+        }
+    }
+
+    pub fn chroma_scale(self) -> (f64, f64) {
+        match self {
+            ChromaSubsampling::Yuv420 => (0.5, 0.5),
+            ChromaSubsampling::Yuv422 => (0.5, 1.0),
+            ChromaSubsampling::Yuv444 => (1.0, 1.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChromaSubsampling::Yuv420 => "420",
+            ChromaSubsampling::Yuv422 => "422",
+            ChromaSubsampling::Yuv444 => "444",
+        }
+    }
+}
+
+/// ISO/IEC 23091-2 (CICP / nclx) colourimetry carried alongside planar frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorMetadata {
+    /// 1 = BT.709, 6 = BT.601 (SMPTE 170M), 9 = BT.2020.
+    pub primaries: u16,
+    /// 1 = BT.709, 6 = BT.601, 16 = PQ (ST 2084), 18 = HLG (ARIB STD-B67).
+    pub transfer_characteristics: u16,
+    /// 1 = BT.709, 6 = BT.601, 9 = BT.2020 NCL.
+    pub matrix_coefficients: u16,
+    pub full_range: bool,
+}
+
+impl Default for ColorMetadata {
+    fn default() -> Self {
+        Self {
+            primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            full_range: false,
+        }
+    }
+}
+
+impl ColorMetadata {
+    pub fn bt601() -> Self {
+        Self {
+            primaries: 6,
+            transfer_characteristics: 6,
+            matrix_coefficients: 6,
+            full_range: false,
+        }
+    }
+
+    pub fn bt709() -> Self {
+        Self::default()
+    }
+
+    pub fn bt2020_pq() -> Self {
+        Self {
+            primaries: 9,
+            transfer_characteristics: 16,
+            matrix_coefficients: 9,
+            full_range: false,
+        }
+    }
+
+    pub fn bt2020_hlg() -> Self {
+        Self {
+            primaries: 9,
+            transfer_characteristics: 18,
+            matrix_coefficients: 9,
+            full_range: false,
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self.transfer_characteristics, 16 | 18) || self.primaries == 9
+    }
+}
+
+/// High-precision planar YCbCr picture retaining source bit depth (8, 10, 12,
+/// or 16 bits per component), chroma subsampling (4:2:0, 4:2:2, 4:4:4),
+/// optional alpha plane, and HDR colourimetry end-to-end without RGB24 loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YuvPicture {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    color: ColorMetadata,
+    y: Vec<u16>,
+    cb: Vec<u16>,
+    cr: Vec<u16>,
+    alpha: Option<Vec<u16>>,
+}
+
+impl YuvPicture {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        chroma: ChromaSubsampling,
+        color: ColorMetadata,
+        y: Vec<u16>,
+        cb: Vec<u16>,
+        cr: Vec<u16>,
+        alpha: Option<Vec<u16>>,
+    ) -> Result<Self, TimeRemapError> {
+        if width == 0 || height == 0 {
+            return Err(invalid("a YUV picture must hold at least one pixel"));
+        }
+        if !matches!(bit_depth, 8 | 10 | 12 | 16) {
+            return Err(invalid("bit depth must be 8, 10, 12, or 16"));
+        }
+        let luma_len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| invalid("YUV picture dimensions overflow"))?;
+        let (cw, ch) = chroma.chroma_dimensions(width, height);
+        let chroma_len = (cw as usize)
+            .checked_mul(ch as usize)
+            .ok_or_else(|| invalid("YUV chroma dimensions overflow"))?;
+        if y.len() != luma_len || cb.len() != chroma_len || cr.len() != chroma_len {
+            return Err(mismatch("YUV plane sizes do not match picture geometry"));
+        }
+        if let Some(ref a) = alpha {
+            if a.len() != luma_len {
+                return Err(mismatch("YUV alpha plane size does not match luma geometry"));
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            bit_depth,
+            chroma,
+            color,
+            y,
+            cb,
+            cr,
+            alpha,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+    pub fn chroma(&self) -> ChromaSubsampling {
+        self.chroma
+    }
+    pub fn color(&self) -> ColorMetadata {
+        self.color
+    }
+    pub fn y(&self) -> &[u16] {
+        &self.y
+    }
+    pub fn cb(&self) -> &[u16] {
+        &self.cb
+    }
+    pub fn cr(&self) -> &[u16] {
+        &self.cr
+    }
+    pub fn alpha(&self) -> Option<&[u16]> {
+        self.alpha.as_deref()
+    }
+    pub fn chroma_dimensions(&self) -> (u32, u32) {
+        self.chroma.chroma_dimensions(self.width, self.height)
+    }
+    pub fn max_sample(&self) -> u16 {
+        ((1u32 << self.bit_depth) - 1) as u16
+    }
+
+    /// Normalized `[0.0, 1.0]` luma plane preserving full source bit depth.
+    pub fn brightness(&self) -> Vec<f64> {
+        let scale = f64::from(self.max_sample()).max(1.0);
+        self.y.iter().map(|&v| f64::from(v) / scale).collect()
+    }
+
+    /// Build an 8-bit 4:2:0 planar `YuvPicture` directly from 8-bit Y, U, V planes.
+    pub fn from_yuv420p8(
+        width: usize,
+        height: usize,
+        color: ColorMetadata,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> Result<Self, TimeRemapError> {
+        let w = u32::try_from(width).map_err(|_| invalid("YUV width overflows u32"))?;
+        let h = u32::try_from(height).map_err(|_| invalid("YUV height overflows u32"))?;
+        Self::new(
+            w,
+            h,
+            8,
+            ChromaSubsampling::Yuv420,
+            color,
+            y.iter().copied().map(u16::from).collect(),
+            u.iter().copied().map(u16::from).collect(),
+            v.iter().copied().map(u16::from).collect(),
+            None,
+        )
+    }
+
+    /// Convert to 8-bit 4:2:0 planar `(Y, U, V)` byte buffers for H.264 / VP8 encoding.
+    pub fn to_yuv420p8(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let converted;
+        let src = if self.bit_depth == 8 && self.chroma == ChromaSubsampling::Yuv420 {
+            self
+        } else {
+            converted = self.convert(8, ChromaSubsampling::Yuv420);
+            &converted
+        };
+        (
+            src.y.iter().map(|&v| v.min(255) as u8).collect(),
+            src.cb.iter().map(|&v| v.min(255) as u8).collect(),
+            src.cr.iter().map(|&v| v.min(255) as u8).collect(),
+        )
+    }
+
+    /// Resample bit depth (`8 | 10 | 12 | 16`) and chroma subsampling (`4:2:0 | 4:2:2 | 4:4:4`)
+    /// while preserving `ColorMetadata` and optional alpha.
+    pub fn convert(&self, target_bit_depth: u8, target_chroma: ChromaSubsampling) -> Self {
+        let dst_bd = match target_bit_depth {
+            8 | 10 | 12 | 16 => target_bit_depth,
+            _ => self.bit_depth,
+        };
+        if dst_bd == self.bit_depth && target_chroma == self.chroma {
+            return self.clone();
+        }
+        let scale_sample = |v: u16| -> u16 {
+            if dst_bd == self.bit_depth {
+                v
+            } else if dst_bd > self.bit_depth {
+                let shift = dst_bd - self.bit_depth;
+                (u32::from(v) << shift).min((1u32 << dst_bd) - 1) as u16
+            } else {
+                let shift = self.bit_depth - dst_bd;
+                let half = 1u32 << (shift - 1);
+                ((u32::from(v) + half) >> shift).min((1u32 << dst_bd) - 1) as u16
+            }
+        };
+        let y: Vec<u16> = self.y.iter().copied().map(scale_sample).collect();
+        let alpha = self
+            .alpha
+            .as_ref()
+            .map(|a| a.iter().copied().map(scale_sample).collect());
+
+        let (src_cw, src_ch) = self.chroma_dimensions();
+        let (dst_cw, dst_ch) = target_chroma.chroma_dimensions(self.width, self.height);
+        let resample_plane = |plane: &[u16]| -> Vec<u16> {
+            if src_cw == dst_cw && src_ch == dst_ch {
+                return plane.iter().copied().map(scale_sample).collect();
+            }
+            let sw = src_cw as usize;
+            let sh = src_ch as usize;
+            let dw = dst_cw as usize;
+            let dh = dst_ch as usize;
+            let mut out = Vec::with_capacity(dw * dh);
+            let max_v = f64::from(((1u32 << dst_bd) - 1) as u16);
+            for dy in 0..dh {
+                let sy = ((dy as f64 + 0.5) * (sh as f64 / dh as f64) - 0.5)
+                    .clamp(0.0, (sh - 1) as f64);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let fy = sy - y0 as f64;
+                for dx in 0..dw {
+                    let sx = ((dx as f64 + 0.5) * (sw as f64 / dw as f64) - 0.5)
+                        .clamp(0.0, (sw - 1) as f64);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let fx = sx - x0 as f64;
+                    let s00 = f64::from(scale_sample(plane[y0 * sw + x0]));
+                    let s10 = f64::from(scale_sample(plane[y0 * sw + x1]));
+                    let s01 = f64::from(scale_sample(plane[y1 * sw + x0]));
+                    let s11 = f64::from(scale_sample(plane[y1 * sw + x1]));
+                    let top = s00 + (s10 - s00) * fx;
+                    let bot = s01 + (s11 - s01) * fx;
+                    let val = top + (bot - top) * fy;
+                    out.push(val.round().clamp(0.0, max_v) as u16);
+                }
+            }
+            out
+        };
+        let cb = resample_plane(&self.cb);
+        let cr = resample_plane(&self.cr);
+        Self {
+            width: self.width,
+            height: self.height,
+            bit_depth: dst_bd,
+            chroma: target_chroma,
+            color: self.color,
+            y,
+            cb,
+            cr,
+            alpha,
+        }
+    }
+
+    /// Convert a 16-bit RGB(+Alpha) `Picture` into planar `YuvPicture` using
+    /// the exact BT.601 / BT.709 / BT.2020 NCL matrix and range in `color`.
+    pub fn from_picture(
+        pic: &Picture,
+        bit_depth: u8,
+        chroma: ChromaSubsampling,
+        color: ColorMetadata,
+    ) -> Self {
+        let bd = match bit_depth {
+            8 | 10 | 12 | 16 => bit_depth,
+            _ => 10,
+        };
+        let (kr, kb) = match color.matrix_coefficients {
+            1 => (0.2126, 0.0722),        // BT.709
+            9 | 10 => (0.2627, 0.0593),   // BT.2020
+            _ => (0.299, 0.114),          // BT.601
+        };
+        let kg = 1.0 - kr - kb;
+        let max_v = f64::from(((1u32 << bd) - 1) as u16);
+        let shift_scale = f64::from(1u32 << (bd - 8));
+        let (y_off, y_span, c_off, c_span) = if color.full_range {
+            (0.0, max_v, max_v * 0.5 + 0.5, max_v)
+        } else {
+            (
+                16.0 * shift_scale,
+                219.0 * shift_scale,
+                128.0 * shift_scale,
+                224.0 * shift_scale,
+            )
+        };
+        let w = pic.width() as usize;
+        let h = pic.height() as usize;
+        let mut y_plane = Vec::with_capacity(w * h);
+        let mut cb_full = Vec::with_capacity(w * h);
+        let mut cr_full = Vec::with_capacity(w * h);
+        for c in pic.pixels() {
+            let r = f64::from(c.r) / 65535.0;
+            let g = f64::from(c.g) / 65535.0;
+            let b = f64::from(c.b) / 65535.0;
+            let y = kr * r + kg * g + kb * b;
+            let cb = 0.5 * (b - y) / (1.0 - kb);
+            let cr = 0.5 * (r - y) / (1.0 - kr);
+            y_plane.push((y_off + y * y_span).round().clamp(0.0, max_v) as u16);
+            cb_full.push((c_off + cb * c_span).round().clamp(0.0, max_v) as u16);
+            cr_full.push((c_off + cr * c_span).round().clamp(0.0, max_v) as u16);
+        }
+        let alpha = pic.alpha().map(|a| {
+            a.iter()
+                .map(|&v| ((f64::from(v) / 65535.0) * max_v).round().clamp(0.0, max_v) as u16)
+                .collect()
+        });
+        let full444 = Self {
+            width: pic.width(),
+            height: pic.height(),
+            bit_depth: bd,
+            chroma: ChromaSubsampling::Yuv444,
+            color,
+            y: y_plane,
+            cb: cb_full,
+            cr: cr_full,
+            alpha,
+        };
+        if chroma == ChromaSubsampling::Yuv444 {
+            full444
+        } else {
+            full444.convert(bd, chroma)
+        }
+    }
+
+    /// Convert this planar `YuvPicture` to a 16-bit `Picture` using its exact
+    /// bit depth, chroma subsampling, colour matrix, and optional alpha.
+    pub fn to_picture16(&self) -> Picture {
+        let (kr, kb) = match self.color.matrix_coefficients {
+            1 => (0.2126, 0.0722),
+            9 | 10 => (0.2627, 0.0593),
+            _ => (0.299, 0.114),
+        };
+        let kg = 1.0 - kr - kb;
+        let max_v = f64::from(self.max_sample()).max(1.0);
+        let shift_scale = f64::from(1u32 << (self.bit_depth - 8));
+        let (y_off, y_span, c_off, c_span) = if self.color.full_range {
+            (0.0, max_v, max_v * 0.5 + 0.5, max_v)
+        } else {
+            (
+                16.0 * shift_scale,
+                219.0 * shift_scale,
+                128.0 * shift_scale,
+                224.0 * shift_scale,
+            )
+        };
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (cw, ch) = self.chroma_dimensions();
+        let cwu = cw as usize;
+        let chu = ch as usize;
+        let (sub_x, sub_y) = match self.chroma {
+            ChromaSubsampling::Yuv420 => (2usize, 2usize),
+            ChromaSubsampling::Yuv422 => (2usize, 1usize),
+            ChromaSubsampling::Yuv444 => (1usize, 1usize),
+        };
+        let mut pixels = Vec::with_capacity(w * h);
+        for row in 0..h {
+            let cy = (row / sub_y).min(chu.saturating_sub(1));
+            for col in 0..w {
+                let cx = (col / sub_x).min(cwu.saturating_sub(1));
+                let yv = (f64::from(self.y[row * w + col]) - y_off) / y_span;
+                let cb = (f64::from(self.cb[cy * cwu + cx]) - c_off) / c_span;
+                let cr = (f64::from(self.cr[cy * cwu + cx]) - c_off) / c_span;
+                let r = (yv + 2.0 * (1.0 - kr) * cr).clamp(0.0, 1.0);
+                let b = (yv + 2.0 * (1.0 - kb) * cb).clamp(0.0, 1.0);
+                let g = ((yv - kr * r - kb * b) / kg).clamp(0.0, 1.0);
+                pixels.push(Colour::new(
+                    (r * 65535.0).round() as u16,
+                    (g * 65535.0).round() as u16,
+                    (b * 65535.0).round() as u16,
+                ));
+            }
+        }
+        let alpha = self.alpha.as_ref().map(|plane| {
+            plane
+                .iter()
+                .map(|&v| ((f64::from(v) / max_v) * 65535.0).round().clamp(0.0, 65535.0) as u16)
+                .collect()
+        });
+        Picture {
+            width: self.width,
+            height: self.height,
+            pixels,
+            alpha,
+        }
+    }
+
+    /// Convert this planar `YuvPicture` to packed 8-bit RGB24 bytes.
+    pub fn to_rgb24(&self) -> Vec<u8> {
+        self.to_picture16().to_rgb24()
+    }
+}
+
+fn mix_depth(left: u16, right: u16, share: f64, max_val: f64) -> u16 {
+    let value = f64::from(left) + (f64::from(right) - f64::from(left)) * share;
+    value.round().clamp(0.0, max_val) as u16
+}
+
+/// Blend two high-precision planar YCbCr pictures directly at their native bit
+/// depth and chroma subsampling without RGB conversion.
+pub fn blend_yuv(
+    first: &YuvPicture,
+    second: &YuvPicture,
+    fraction: f64,
+) -> Result<YuvPicture, TimeRemapError> {
+    if first.width != second.width
+        || first.height != second.height
+        || first.bit_depth != second.bit_depth
+        || first.chroma != second.chroma
+    {
+        return Err(mismatch("the two YUV pictures do not share geometry, depth, and chroma"));
+    }
+    let share = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let max_val = f64::from(first.max_sample());
+    let y: Vec<u16> = first
+        .y
+        .iter()
+        .zip(&second.y)
+        .map(|(&l, &r)| mix_depth(l, r, share, max_val))
+        .collect();
+    let cb: Vec<u16> = first
+        .cb
+        .iter()
+        .zip(&second.cb)
+        .map(|(&l, &r)| mix_depth(l, r, share, max_val))
+        .collect();
+    let cr: Vec<u16> = first
+        .cr
+        .iter()
+        .zip(&second.cr)
+        .map(|(&l, &r)| mix_depth(l, r, share, max_val))
+        .collect();
+    let alpha = if first.alpha.is_some() || second.alpha.is_some() {
+        let opaque = first.max_sample();
+        let len = first.y.len();
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            let l = first.alpha.as_ref().map_or(opaque, |a| a[idx]);
+            let r = second.alpha.as_ref().map_or(opaque, |a| a[idx]);
+            out.push(mix_depth(l, r, share, max_val));
+        }
+        Some(out)
+    } else {
+        None
+    };
+    Ok(YuvPicture {
+        width: first.width,
+        height: first.height,
+        bit_depth: first.bit_depth,
+        chroma: first.chroma,
+        color: first.color,
+        y,
+        cb,
+        cr,
+        alpha,
+    })
+}
+
+/// Estimate bidirectional optical flow directly on full-bit-depth YUV luma
+/// planes, optionally using an accelerator-backed pyramid smoother.
+pub fn estimate_motion_pair_yuv_with_smoother(
+    first: &YuvPicture,
+    second: &YuvPicture,
+    settings: MotionSettings,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Result<MotionPair, TimeRemapError> {
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two YUV pictures are not the same size"));
+    }
+    let first_levels =
+        pyramid_with_smoother(first.brightness(), first.width, first.height, smoother);
+    let second_levels =
+        pyramid_with_smoother(second.brightness(), second.width, second.height, smoother);
+    let forward = estimate_through_levels(&first_levels, &second_levels, settings);
+    let backward = estimate_through_levels(&second_levels, &first_levels, settings);
+    let occlusion = measure_occlusion(&forward, &backward);
+    Ok(MotionPair {
+        forward,
+        backward,
+        occlusion,
+    })
+}
+
+/// Motion-compensated synthesis directly on high-precision YCbCr planes
+/// (preserving 10/12/16-bit depth, 4:2:0/4:2:2/4:4:4 chroma, alpha, and HDR).
+pub fn synthesize_yuv(
+    first: &YuvPicture,
+    second: &YuvPicture,
+    fraction: f64,
+    motion: &MotionPair,
+) -> Result<YuvPicture, TimeRemapError> {
+    if first.width != second.width
+        || first.height != second.height
+        || first.bit_depth != second.bit_depth
+        || first.chroma != second.chroma
+    {
+        return Err(mismatch("the two YUV pictures do not share geometry, depth, and chroma"));
+    }
+    if motion.forward.width != first.width || motion.forward.height != first.height {
+        return Err(mismatch("the motion was measured on another picture"));
+    }
+    let share = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let max_val = f64::from(first.max_sample());
+    let opaque = first.max_sample();
+    let carry_alpha = first.alpha.is_some() || second.alpha.is_some();
+
+    let mut y_out = Vec::with_capacity(first.y.len());
+    let mut a_out = if carry_alpha {
+        Some(Vec::with_capacity(first.y.len()))
+    } else {
+        None
+    };
+
+    for y in 0..first.height {
+        for x in 0..first.width {
+            let (dx, dy) = motion
+                .forward
+                .at_point(x as f64, y as f64)
+                .unwrap_or((0.0, 0.0));
+            let from_x = x as f64 - share * dx;
+            let from_y = y as f64 - share * dy;
+            let to_x = x as f64 + (1.0 - share) * dx;
+            let to_y = y as f64 + (1.0 - share) * dy;
+            let s1 = sample_plane_u16(&first.y, first.width, first.height, from_x, from_y, max_val);
+            let s2 = sample_plane_u16(&second.y, second.width, second.height, to_x, to_y, max_val);
+            let first_hidden = motion.occlusion.hides_from_second(
+                from_x.round().clamp(0.0, first.width as f64 - 1.0) as u32,
+                from_y.round().clamp(0.0, first.height as f64 - 1.0) as u32,
+            );
+            let second_hidden = motion.occlusion.hides_from_first(
+                to_x.round().clamp(0.0, second.width as f64 - 1.0) as u32,
+                to_y.round().clamp(0.0, second.height as f64 - 1.0) as u32,
+            );
+            let mut w1 = (1.0 - share) * if first_hidden { 0.0 } else { 1.0 };
+            let mut w2 = share * if second_hidden { 0.0 } else { 1.0 };
+            if s1.is_none() {
+                w1 = 0.0;
+            }
+            if s2.is_none() {
+                w2 = 0.0;
+            }
+            let total = w1 + w2;
+            let sample = if total > 0.0 {
+                mix_depth(s1.unwrap_or(0), s2.unwrap_or(0), w2 / total, max_val)
+            } else if let Some(v) = s1 {
+                v
+            } else if let Some(v) = s2 {
+                v
+            } else {
+                0
+            };
+            y_out.push(sample);
+
+            if let Some(ref mut a_buf) = a_out {
+                let a1 = match &first.alpha {
+                    Some(plane) => {
+                        sample_plane_u16(plane, first.width, first.height, from_x, from_y, max_val)
+                    }
+                    None => s1.map(|_| opaque),
+                };
+                let a2 = match &second.alpha {
+                    Some(plane) => {
+                        sample_plane_u16(plane, second.width, second.height, to_x, to_y, max_val)
+                    }
+                    None => s2.map(|_| opaque),
+                };
+                let a = if total > 0.0 {
+                    mix_depth(
+                        a1.unwrap_or(opaque),
+                        a2.unwrap_or(opaque),
+                        w2 / total,
+                        max_val,
+                    )
+                } else if let Some(v) = a1 {
+                    v
+                } else if let Some(v) = a2 {
+                    v
+                } else {
+                    opaque
+                };
+                a_buf.push(a);
+            }
+        }
+    }
+
+    let (cw, ch) = first.chroma_dimensions();
+    let (sx, sy) = first.chroma.chroma_scale();
+    let neutral_chroma = 1u16 << (first.bit_depth - 1);
+    let mut cb_out = Vec::with_capacity(first.cb.len());
+    let mut cr_out = Vec::with_capacity(first.cr.len());
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let lx = (cx as f64 / sx).min(first.width as f64 - 1.0);
+            let ly = (cy as f64 / sy).min(first.height as f64 - 1.0);
+            let (dx, dy) = motion.forward.at_point(lx, ly).unwrap_or((0.0, 0.0));
+            let cdx = dx * sx;
+            let cdy = dy * sy;
+            let from_cx = cx as f64 - share * cdx;
+            let from_cy = cy as f64 - share * cdy;
+            let to_cx = cx as f64 + (1.0 - share) * cdx;
+            let to_cy = cy as f64 + (1.0 - share) * cdy;
+            let from_lx = (lx - share * dx).round().clamp(0.0, first.width as f64 - 1.0) as u32;
+            let from_ly = (ly - share * dy).round().clamp(0.0, first.height as f64 - 1.0) as u32;
+            let to_lx = (lx + (1.0 - share) * dx)
+                .round()
+                .clamp(0.0, second.width as f64 - 1.0) as u32;
+            let to_ly = (ly + (1.0 - share) * dy)
+                .round()
+                .clamp(0.0, second.height as f64 - 1.0) as u32;
+            let first_hidden = motion.occlusion.hides_from_second(from_lx, from_ly);
+            let second_hidden = motion.occlusion.hides_from_first(to_lx, to_ly);
+
+            let cb1 = sample_plane_u16(&first.cb, cw, ch, from_cx, from_cy, max_val);
+            let cb2 = sample_plane_u16(&second.cb, cw, ch, to_cx, to_cy, max_val);
+            let cr1 = sample_plane_u16(&first.cr, cw, ch, from_cx, from_cy, max_val);
+            let cr2 = sample_plane_u16(&second.cr, cw, ch, to_cx, to_cy, max_val);
+
+            let mut w1 = (1.0 - share) * if first_hidden { 0.0 } else { 1.0 };
+            let mut w2 = share * if second_hidden { 0.0 } else { 1.0 };
+            if cb1.is_none() {
+                w1 = 0.0;
+            }
+            if cb2.is_none() {
+                w2 = 0.0;
+            }
+            let total = w1 + w2;
+            let cb_v = if total > 0.0 {
+                mix_depth(
+                    cb1.unwrap_or(neutral_chroma),
+                    cb2.unwrap_or(neutral_chroma),
+                    w2 / total,
+                    max_val,
+                )
+            } else if let Some(v) = cb1 {
+                v
+            } else if let Some(v) = cb2 {
+                v
+            } else {
+                neutral_chroma
+            };
+            let cr_v = if total > 0.0 {
+                mix_depth(
+                    cr1.unwrap_or(neutral_chroma),
+                    cr2.unwrap_or(neutral_chroma),
+                    w2 / total,
+                    max_val,
+                )
+            } else if let Some(v) = cr1 {
+                v
+            } else if let Some(v) = cr2 {
+                v
+            } else {
+                neutral_chroma
+            };
+            cb_out.push(cb_v);
+            cr_out.push(cr_v);
+        }
+    }
+
+    Ok(YuvPicture {
+        width: first.width,
+        height: first.height,
+        bit_depth: first.bit_depth,
+        chroma: first.chroma,
+        color: first.color,
+        y: y_out,
+        cb: cb_out,
+        cr: cr_out,
+        alpha: a_out,
+    })
+}
+
+/// Render an ordered section of high-precision YCbCr pictures along a retimed
+/// sample schedule, keeping full source bit depth, chroma subsampling, alpha,
+/// and HDR colourimetry intact.
+pub fn render_yuv_samples_with_smoother(
+    pictures: &[YuvPicture],
+    samples: &[FrameSample],
+    method: Interpolation,
+    settings: MotionSettings,
+    smoother: Option<PyramidSmoother<'_>>,
+) -> Result<Vec<YuvPicture>, TimeRemapError> {
+    let mut measured = None;
+    let mut rendered = Vec::new();
+    rendered
+        .try_reserve_exact(samples.len())
+        .map_err(|_| invalid("cannot allocate output pictures"))?;
+    for sample in samples {
+        let picture = |index: u64| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| pictures.get(i))
+                .ok_or_else(|| invalid("source frame is out of range"))
+        };
+        let first = picture(sample.source_frame)?;
+        let second = picture(sample.next_source_frame)?;
+        if sample.source_frame == sample.next_source_frame || sample.fraction == 0.0 {
+            rendered.push(first.clone());
+            continue;
+        }
+        match method {
+            Interpolation::Blend => rendered.push(blend_yuv(first, second, sample.fraction)?),
+            Interpolation::Motion => {
+                let pair = (sample.source_frame, sample.next_source_frame);
+                if measured.as_ref().is_none_or(|(key, _)| *key != pair) {
+                    measured = Some((
+                        pair,
+                        estimate_motion_pair_yuv_with_smoother(first, second, settings, smoother)?,
+                    ));
+                }
+                let (_, motion) = measured.as_ref().expect("the motion was measured");
+                rendered.push(synthesize_yuv(first, second, sample.fraction, motion)?);
             }
         }
     }
@@ -1727,15 +2959,22 @@ pub fn plan_stretch(
     if input.len() < frame {
         return Err(invalid("the source is shorter than one frame"));
     }
-    let output_samples = (input.len() as f64 * ratio).round() as usize;
+    let exact_output = (input.len() as f64 * ratio).round();
+    if !exact_output.is_finite() || exact_output < 0.0 || exact_output >= usize::MAX as f64 {
+        return Err(invalid("the stretched audio length overflows addressable samples"));
+    }
+    let output_samples = exact_output as usize;
     let hop = frame / 2;
     let count = if output_samples == 0 {
         0
     } else {
-        (output_samples + hop - 1) / hop
+        output_samples.div_ceil(hop)
     };
     let last_source = input.len() - frame;
-    let mut frames = Vec::with_capacity(count);
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(count)
+        .map_err(|_| invalid("cannot allocate the audio stretch plan"))?;
     let mut previous: Option<usize> = None;
     for index in 0..count {
         let output_offset = index * hop;
@@ -1800,8 +3039,20 @@ fn match_score(input: &[f64], continuation: usize, candidate: usize, hop: usize)
 
 /// The stretched audio, laid out from the plan.
 pub fn synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Vec<f64> {
-    let mut output = vec![0.0; plan.output_samples];
-    let mut weight = vec![0.0; plan.output_samples];
+    try_synthesize_stretch(input, plan).expect("stretch output allocation")
+}
+
+fn try_alloc_f64(len: usize, value: f64, what: &str) -> Result<Vec<f64>, TimeRemapError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| invalid(&format!("cannot allocate {what}")))?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+fn try_synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Result<Vec<f64>, TimeRemapError> {
+    let mut output = try_alloc_f64(plan.output_samples, 0.0, "the WSOLA output buffer")?;
+    let mut weight = try_alloc_f64(plan.output_samples, 0.0, "the WSOLA weight buffer")?;
     for frame in plan.frames() {
         let window = hann(frame.length);
         for index in 0..frame.length {
@@ -1821,7 +3072,7 @@ pub fn synthesize_stretch(input: &[f64], plan: &StretchPlan) -> Vec<f64> {
             *value /= weight[index];
         }
     }
-    output
+    Ok(output)
 }
 
 /// The window that lays one frame over the next, matched at the ends.
@@ -2086,5 +3337,604 @@ fn transform(real: &mut [f64], imaginary: &mut [f64], inverse: bool) {
             real[index] *= scale;
             imaginary[index] *= scale;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Curve-aware pitch-preserving audio remapping
+// ---------------------------------------------------------------------------
+
+/// How retimed audio handles pitch and duration changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioStretchMode {
+    /// Phase vocoder (spectral phase propagation) — preserves original pitch
+    /// across constant ratios, Linear/Bezier speed ramps, and Reverse segments.
+    Phase,
+    /// WSOLA (Waveform Similarity Overlap-Add) — preserves pitch and transient
+    /// waveform coherence across constant speeds, ramps, and Reverse segments.
+    Wsola,
+    /// Varispeed linear resampling — pitch shifts proportionally with speed.
+    Resample,
+}
+
+impl AudioStretchMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "phase" | "vocoder" | "pitch_preserve" => Some(Self::Phase),
+            "wsola" | "overlap_add" => Some(Self::Wsola),
+            "resample" | "varispeed" | "linear" => Some(Self::Resample),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Phase => "phase",
+            Self::Wsola => "wsola",
+            Self::Resample => "resample",
+        }
+    }
+}
+
+fn sample_linear(samples: &[f64], position: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let last = (samples.len() - 1) as f64;
+    let clamped = position.clamp(0.0, last);
+    let lo = clamped.floor() as usize;
+    let hi = (lo + 1).min(samples.len() - 1);
+    let frac = clamped - lo as f64;
+    samples[lo] * (1.0 - frac) + samples[hi] * frac
+}
+
+fn choose_fft_frame(src_len: usize, out_len: usize) -> usize {
+    let cap = src_len.min(out_len).min(1024);
+    let mut size = 1024usize;
+    while size > cap && size > 16 {
+        size >>= 1;
+    }
+    size
+}
+
+/// A spectral window and its output advance share the same size constraints.
+/// Short input and output are zero-padded to the minimum transform length.
+struct WindowPlan {
+    length: usize,
+    synthesis_hop: usize,
+}
+
+impl WindowPlan {
+    fn for_segment(src_len: usize, out_len: usize, slowest: f64) -> Self {
+        let length = choose_fft_frame(src_len, out_len);
+        let base_hop = length / 4;
+        let desired = if slowest < 1.0 {
+            (base_hop as f64 * slowest.max(1e-6)).floor() as usize
+        } else {
+            base_hop
+        };
+        Self {
+            length,
+            synthesis_hop: desired.max(1).min(base_hop),
+        }
+    }
+}
+
+fn resample_segment(
+    seg_src: &[f64],
+    seg_out_len: usize,
+    profile: SpeedProfile,
+) -> Result<Vec<f64>, TimeRemapError> {
+    if seg_out_len == 0 || seg_src.is_empty() {
+        return try_alloc_f64(seg_out_len, 0.0, "the resampled audio segment");
+    }
+    let mean = profile.mean();
+    let last_src = (seg_src.len() - 1) as f64;
+    let denom = seg_out_len.max(1) as f64;
+    let mut out = Vec::new();
+    out.try_reserve_exact(seg_out_len)
+        .map_err(|_| invalid("cannot allocate the resampled audio segment"))?;
+    for idx in 0..seg_out_len {
+        let share = (idx as f64 / denom).clamp(0.0, 1.0);
+        let place = profile.place_at_share(share, mean);
+        out.push(sample_linear(seg_src, place * last_src));
+    }
+    Ok(out)
+}
+
+/// Pitch-preserving phase vocoder operating along any `SpeedProfile`
+/// (constant, linear ramp, or cubic Bezier ramp) with exact output length.
+///
+/// Caps the per-hop analysis advance to `<= frame / 2` during fast-forward
+/// sections so phase unwrapping never aliases even at 4x-8x speed-up.
+fn synthesize_phase_profile(
+    seg_src: &[f64],
+    seg_out_len: usize,
+    profile: SpeedProfile,
+) -> Result<Vec<f64>, TimeRemapError> {
+    if seg_out_len == 0 {
+        return Ok(Vec::new());
+    }
+    if seg_src.is_empty() {
+        return try_alloc_f64(seg_out_len, 0.0, "the phase vocoder output buffer");
+    }
+    if let [sample] = seg_src {
+        return try_alloc_f64(seg_out_len, *sample, "the phase vocoder output buffer");
+    }
+    let mean = profile.mean();
+    if matches!(profile, SpeedProfile::Constant(speed) if (speed - 1.0).abs() < 1e-9)
+        && seg_out_len == seg_src.len()
+        && seg_src.len() >= 16
+    {
+        let mut out = Vec::new();
+        out.try_reserve_exact(seg_src.len())
+            .map_err(|_| invalid("cannot allocate the phase vocoder output buffer"))?;
+        out.extend_from_slice(seg_src);
+        return Ok(out);
+    }
+
+    let plan = WindowPlan::for_segment(seg_src.len(), seg_out_len, profile.slowest());
+    let length = plan.length;
+    // For fast-forward (duration ratio < 1.0), shrink the synthesis hop so the
+    // analysis advance stays <= length / 4 and instantaneous-frequency phase
+    // differences stay strictly inside (-pi, pi).
+    let synthesis_hop = plan.synthesis_hop;
+    let half = length / 2;
+    let window = hann(length);
+    let mut output = try_alloc_f64(seg_out_len, 0.0, "the phase vocoder output buffer")?;
+    let mut weight = try_alloc_f64(seg_out_len, 0.0, "the phase vocoder weight buffer")?;
+    let mut real = vec![0.0f64; length];
+    let mut imaginary = vec![0.0f64; length];
+    let mut rebuilt_real = vec![0.0f64; length];
+    let mut rebuilt_imaginary = vec![0.0f64; length];
+    let mut phase = vec![0.0f64; half + 1];
+    let mut analysis = vec![0.0f64; half + 1];
+    let mut previous_analysis = vec![0.0f64; half + 1];
+    let mut previous_center = 0.0f64;
+    let mut first = true;
+
+    let src_span = (seg_src.len() - 1) as f64;
+    let out_span = seg_out_len.max(1) as f64;
+    let start_k = -((half as isize) / (synthesis_hop as isize) + 1);
+    let end_k = ((seg_out_len + half) / synthesis_hop) as isize + 1;
+
+    for k in start_k..=end_k {
+        let out_center = k * synthesis_hop as isize;
+        let out_start = out_center - half as isize;
+        if out_start + length as isize <= 0 || out_start >= seg_out_len as isize {
+            continue;
+        }
+        let share = (out_center as f64 / out_span).clamp(0.0, 1.0);
+        let place = profile.place_at_share(share, mean);
+        let src_center = place * src_span;
+
+        for i in 0..length {
+            let src_pos = src_center + (i as f64 - half as f64);
+            let sample = if src_pos < 0.0 || src_pos > src_span {
+                0.0
+            } else {
+                sample_linear(seg_src, src_pos)
+            };
+            real[i] = sample * window[i];
+            imaginary[i] = 0.0;
+        }
+        transform(&mut real, &mut imaginary, false);
+
+        let ha = src_center - previous_center;
+        for bin in 0..=half {
+            let magnitude = real[bin].hypot(imaginary[bin]);
+            analysis[bin] = imaginary[bin].atan2(real[bin]);
+            let omega = 2.0 * std::f64::consts::PI * bin as f64 / length as f64;
+            if first {
+                phase[bin] = analysis[bin];
+            } else {
+                let inst_freq = if ha.abs() > 1e-6 {
+                    let expected = omega * ha;
+                    let deviation = wrap(analysis[bin] - previous_analysis[bin] - expected);
+                    omega + deviation / ha
+                } else {
+                    omega
+                };
+                phase[bin] += inst_freq * synthesis_hop as f64;
+            }
+            let (sine, cosine) = phase[bin].sin_cos();
+            rebuilt_real[bin] = magnitude * cosine;
+            rebuilt_imaginary[bin] = magnitude * sine;
+            if bin != 0 && bin != half {
+                rebuilt_real[length - bin] = rebuilt_real[bin];
+                rebuilt_imaginary[length - bin] = -rebuilt_imaginary[bin];
+            }
+        }
+        transform(&mut rebuilt_real, &mut rebuilt_imaginary, true);
+
+        for i in 0..length {
+            let dst = out_start + i as isize;
+            if dst < 0 || dst >= seg_out_len as isize {
+                continue;
+            }
+            let u = dst as usize;
+            output[u] += rebuilt_real[i] * window[i];
+            weight[u] += window[i] * window[i];
+        }
+        previous_analysis.copy_from_slice(&analysis);
+        previous_center = src_center;
+        first = false;
+    }
+
+    for i in 0..seg_out_len {
+        if weight[i] > 1e-12 {
+            output[i] /= weight[i];
+        }
+    }
+    Ok(output)
+}
+
+/// Pitch-preserving WSOLA time-stretch along any `SpeedProfile`.
+fn synthesize_wsola_profile(
+    seg_src: &[f64],
+    seg_out_len: usize,
+    profile: SpeedProfile,
+) -> Result<Vec<f64>, TimeRemapError> {
+    if seg_out_len == 0 {
+        return Ok(Vec::new());
+    }
+    let frame = choose_fft_frame(seg_src.len(), seg_out_len);
+    if seg_src.len() < frame || frame < 16 || seg_out_len < frame {
+        return resample_segment(seg_src, seg_out_len, profile);
+    }
+    let mean = profile.mean();
+    if matches!(profile, SpeedProfile::Constant(speed) if (speed - 1.0).abs() < 1e-9)
+        && seg_out_len == seg_src.len()
+    {
+        let mut out = Vec::new();
+        out.try_reserve_exact(seg_src.len())
+            .map_err(|_| invalid("cannot allocate the WSOLA output buffer"))?;
+        out.extend_from_slice(seg_src);
+        return Ok(out);
+    }
+    if let SpeedProfile::Constant(_) = profile {
+        let ratio = seg_out_len as f64 / seg_src.len() as f64;
+        let search = (frame / 4).max(16);
+        if let Ok(plan) = plan_stretch(seg_src, ratio, frame, search) {
+            let mut stretched = try_synthesize_stretch(seg_src, &plan)?;
+            if seg_out_len > stretched.len() {
+                stretched
+                    .try_reserve_exact(seg_out_len - stretched.len())
+                    .map_err(|_| invalid("cannot resize the WSOLA output buffer"))?;
+            }
+            stretched.resize(seg_out_len, 0.0);
+            return Ok(stretched);
+        }
+    }
+    // Curve-guided WSOLA for Linear / Bezier ramps.
+    let hop = frame / 2;
+    let search = (frame / 4).max(16);
+    let last_source = seg_src.len() - frame;
+    let count = seg_out_len.div_ceil(hop);
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(count)
+        .map_err(|_| invalid("cannot allocate the curve WSOLA frame plan"))?;
+    let mut previous: Option<usize> = None;
+    for index in 0..count {
+        let output_offset = index * hop;
+        let share = (output_offset as f64 / seg_out_len.max(1) as f64).clamp(0.0, 1.0);
+        let place = profile.place_at_share(share, mean);
+        let nominal = (place * last_source as f64).round().clamp(0.0, last_source as f64) as usize;
+        let chosen = match previous {
+            None => nominal,
+            Some(prev_offset) => {
+                let continuation = prev_offset + hop;
+                let mut best = nominal;
+                let mut best_score = f64::NEG_INFINITY;
+                let low = nominal.saturating_sub(search);
+                let high = nominal.saturating_add(search).min(last_source);
+                for candidate in low..=high {
+                    let score = match_score(seg_src, continuation, candidate, hop);
+                    if score > best_score {
+                        best_score = score;
+                        best = candidate;
+                    }
+                }
+                best
+            }
+        };
+        frames.push(StretchFrame {
+            source_offset: chosen,
+            output_offset,
+            length: frame,
+        });
+        previous = Some(chosen);
+    }
+    let plan = StretchPlan {
+        frames,
+        input_samples: seg_src.len(),
+        output_samples: seg_out_len,
+        ratio: seg_out_len as f64 / seg_src.len() as f64,
+    };
+    try_synthesize_stretch(seg_src, &plan)
+}
+
+/// The phase renderer keeps the special timeline cases explicit. Short play
+/// uses the same padded spectral path as a full window.
+enum PhaseSegment<'a> {
+    Empty,
+    Frozen,
+    Short(&'a [f64], Direction, SpeedProfile),
+    Forward(&'a [f64], SpeedProfile),
+    Reverse(&'a [f64], SpeedProfile),
+}
+
+impl PhaseSegment<'_> {
+    fn render(self, output_len: usize) -> Result<Vec<f64>, TimeRemapError> {
+        match self {
+            Self::Empty => Ok(Vec::new()),
+            Self::Frozen => try_alloc_f64(output_len, 0.0, "the frozen audio segment"),
+            Self::Short(samples, direction, profile) => {
+                let mut ordered = Vec::new();
+                ordered
+                    .try_reserve_exact(samples.len())
+                    .map_err(|_| invalid("cannot allocate the short phase segment buffer"))?;
+                ordered.extend_from_slice(samples);
+                if direction == Direction::Reverse {
+                    ordered.reverse();
+                }
+                synthesize_phase_profile(&ordered, output_len, profile)
+            }
+            Self::Forward(samples, profile) => {
+                synthesize_phase_profile(samples, output_len, profile)
+            }
+            Self::Reverse(samples, profile) => {
+                let mut ordered = Vec::new();
+                ordered
+                    .try_reserve_exact(samples.len())
+                    .map_err(|_| invalid("cannot allocate the reversed phase segment buffer"))?;
+                ordered.extend(samples.iter().rev().copied());
+                synthesize_phase_profile(&ordered, output_len, profile)
+            }
+        }
+    }
+}
+
+impl<'a> PhaseSegment<'a> {
+    fn play(
+        samples: &'a [f64],
+        output_len: usize,
+        direction: Direction,
+        profile: SpeedProfile,
+    ) -> Self {
+        if output_len == 0 || samples.is_empty() {
+            Self::Empty
+        } else if samples.len() < 16 || output_len < 16 {
+            Self::Short(samples, direction, profile)
+        } else if direction == Direction::Reverse {
+            Self::Reverse(samples, profile)
+        } else {
+            Self::Forward(samples, profile)
+        }
+    }
+}
+
+/// Remap one mono audio channel along a complete `RampLayout` (including
+/// forward/reverse segments, linear/Bezier speed ramps, and freeze-frame
+/// holds) to an exact `output_frames` sample count.
+pub fn stretch_audio_layout(
+    input: &[f64],
+    sample_rate: f64,
+    layout: &RampLayout,
+    output_frames: usize,
+    mode: AudioStretchMode,
+) -> Result<Vec<f64>, TimeRemapError> {
+    if output_frames == 0 {
+        return Ok(Vec::new());
+    }
+    if input.is_empty() {
+        return Err(invalid("the audio source holds no samples"));
+    }
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(invalid("the audio sample rate must be positive"));
+    }
+    let last = (input.len() - 1) as f64;
+    if mode == AudioStretchMode::Resample {
+        let mut out = Vec::new();
+        out.try_reserve_exact(output_frames)
+            .map_err(|_| invalid("cannot allocate the resampled audio track"))?;
+        for idx in 0..output_frames {
+            let moment = layout
+                .source_at(idx as f64 / sample_rate)
+                .ok_or_else(|| invalid("no audio source moment"))?;
+            if moment.held {
+                out.push(0.0);
+            } else {
+                let pos = (moment.source_time * sample_rate).clamp(0.0, last);
+                out.push(sample_linear(input, pos));
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut out = try_alloc_f64(output_frames, 0.0, "the stretched audio track")?;
+    let pieces = layout.layout_segments();
+    let piece_count = pieces.len();
+    for (piece_idx, (base, length, segment)) in pieces.into_iter().enumerate() {
+        let out_start = (base * sample_rate).round().clamp(0.0, output_frames as f64) as usize;
+        let out_end = if piece_idx + 1 == piece_count {
+            output_frames
+        } else {
+            ((base + length) * sample_rate)
+                .round()
+                .clamp(out_start as f64, output_frames as f64) as usize
+        };
+        let seg_out_len = out_end.saturating_sub(out_start);
+        if seg_out_len == 0 {
+            continue;
+        }
+        match segment {
+            RampSegment::Hold { .. } => {
+                // Freeze-frame hold: clean silence across the held duration.
+                if mode == AudioStretchMode::Phase {
+                    let frozen = PhaseSegment::Frozen.render(seg_out_len)?;
+                    out[out_start..out_end].copy_from_slice(&frozen);
+                } else {
+                    out[out_start..out_end].fill(0.0);
+                }
+            }
+            RampSegment::Play {
+                start,
+                end,
+                direction,
+                profile,
+            } => {
+                let src_lo = (start * sample_rate).floor().clamp(0.0, last) as usize;
+                let src_hi = ((end * sample_rate).ceil() as usize)
+                    .clamp(src_lo + 1, input.len());
+                let seg_src = &input[src_lo..src_hi];
+                let mut rendered = match mode {
+                    AudioStretchMode::Phase => {
+                        let segment = PhaseSegment::play(seg_src, seg_out_len, direction, profile);
+                        segment.render(seg_out_len)?
+                    }
+                    AudioStretchMode::Wsola => {
+                        let mut seg_buf = Vec::new();
+                        seg_buf
+                            .try_reserve_exact(seg_src.len())
+                            .map_err(|_| invalid("cannot allocate the WSOLA source slice"))?;
+                        seg_buf.extend_from_slice(seg_src);
+                        if direction == Direction::Reverse {
+                            seg_buf.reverse();
+                        }
+                        synthesize_wsola_profile(&seg_buf, seg_out_len, profile)?
+                    }
+                    AudioStretchMode::Resample => unreachable!(),
+                };
+                // Smooth short de-click taper at segment transitions when
+                // multiple curve pieces meet (e.g., Play -> Hold -> Reverse).
+                if piece_count > 1 {
+                    let fade = 64usize.min(rendered.len() / 4);
+                    if fade > 0 {
+                        if piece_idx > 0 {
+                            for i in 0..fade {
+                                rendered[i] *= i as f64 / fade as f64;
+                            }
+                        }
+                        if piece_idx + 1 < piece_count {
+                            let len = rendered.len();
+                            for i in 0..fade {
+                                rendered[len - 1 - i] *= i as f64 / fade as f64;
+                            }
+                        }
+                    }
+                }
+                out[out_start..out_end].copy_from_slice(&rendered[..seg_out_len]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod phase_profile_tests {
+    use super::*;
+
+    #[test]
+    fn window_plan_orders_hop_bounds_at_minimum_fft_size() {
+        for (source, output, speed) in [
+            (16, 16, 0.25),
+            (16, 16, 2.0),
+            (3, 5, 0.01),
+            (4096, 2048, 0.5),
+        ] {
+            let plan = WindowPlan::for_segment(source, output, speed);
+            assert!(plan.length.is_power_of_two());
+            assert!(plan.length >= 16);
+            assert!((1..=plan.length / 4).contains(&plan.synthesis_hop));
+        }
+        assert_eq!(WindowPlan::for_segment(16, 16, 0.25).synthesis_hop, 1);
+    }
+
+    #[test]
+    fn phase_profile_handles_empty_short_and_long_segments() {
+        assert!(synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            synthesize_phase_profile(&[], 7, SpeedProfile::Constant(0.5)).unwrap(),
+            vec![0.0; 7]
+        );
+        for (source_len, output_len, speed) in [
+            (1, 3, 0.5),
+            (7, 11, 2.0),
+            (16, 16, 0.5),
+            (16, 16, 2.0),
+            (2048, 1024, 0.5),
+        ] {
+            let source: Vec<f64> = (0..source_len)
+                .map(|i| ((i + 1) as f64 * 0.17).sin())
+                .collect();
+            let result =
+                synthesize_phase_profile(&source, output_len, SpeedProfile::Constant(speed))
+                    .unwrap();
+            assert_eq!(result.len(), output_len);
+            assert!(result.iter().all(|value| value.is_finite()));
+            assert!(result.iter().any(|value| value.abs() > 1e-8));
+        }
+    }
+
+    #[test]
+    fn phase_segment_distinguishes_reverse_freeze_and_short_play() {
+        let source: Vec<f64> = (0..64).map(|i| (i as f64 * 0.2).sin()).collect();
+        let profile = SpeedProfile::Constant(1.0);
+        assert!(PhaseSegment::play(&source, 0, Direction::Forward, profile)
+            .render(0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(PhaseSegment::Frozen.render(12).unwrap(), vec![0.0; 12]);
+        let reverse = PhaseSegment::play(&source, 64, Direction::Reverse, profile)
+            .render(64)
+            .unwrap();
+        assert_eq!(reverse, source.iter().rev().copied().collect::<Vec<_>>());
+        let short = PhaseSegment::play(
+            &source[..8],
+            12,
+            Direction::Reverse,
+            SpeedProfile::Constant(0.5),
+        )
+        .render(12)
+        .unwrap();
+        assert_eq!(short.len(), 12);
+        assert!(short.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn phase_layout_renders_reverse_hold_and_short_forward_piece() {
+        let source: Vec<f64> = (0..32).map(|i| ((i + 1) as f64 * 0.3).sin()).collect();
+        let mut ramp = SpeedRamp::new();
+        ramp.push(RampSegment::Play {
+            start: 0.0,
+            end: 16.0,
+            direction: Direction::Reverse,
+            profile: SpeedProfile::Constant(1.0),
+        })
+        .unwrap();
+        ramp.push(RampSegment::Hold { at: 16.0, seconds: 8.0 })
+            .unwrap();
+        ramp.push(RampSegment::Play {
+            start: 16.0,
+            end: 24.0,
+            direction: Direction::Forward,
+            profile: SpeedProfile::Constant(0.5),
+        })
+        .unwrap();
+        let rendered = stretch_audio_layout(
+            &source,
+            1.0,
+            &ramp.layout(),
+            28,
+            AudioStretchMode::Phase,
+        )
+        .unwrap();
+        assert_eq!(rendered.len(), 28);
+        assert!(rendered.iter().all(|sample| sample.is_finite()));
+        assert!(rendered[16..24].iter().all(|sample| *sample == 0.0));
     }
 }

@@ -197,7 +197,13 @@ pub fn automatic(scene: &Scene, selected: &str) -> R<Prepared> {
 /// picture decoders keep their normal codec, container and timing support.
 fn video(path: &Path, layout: &str) -> R<StingerClip> {
     if layout == "embedded" {
-        return crate::legacy_footage::alpha_video(path);
+        let clip = crate::legacy_footage::alpha_video(path)?;
+        let frames = clip
+            .frames
+            .into_iter()
+            .map(|rgba| Picture::from_packed(clip.width, clip.height, rgba))
+            .collect::<R<Vec<_>>>()?;
+        return StingerClip::video(frames, clip.fps);
     }
     let clip = crate::footage::read_picture_only(path)?;
     let size = clip

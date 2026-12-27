@@ -306,7 +306,7 @@ fn receive(
                         let wait = linger
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(20));
-                        for followup in link.receive(wait)? {
+                        for followup in link.receive_after_file_ack(wait)? {
                             let payload = followup.payload;
                             if payload.len() == 9 && payload[1..] == sequence.to_be_bytes() {
                                 if payload[0] == b'F' {
