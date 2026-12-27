@@ -2142,19 +2142,19 @@ impl App {
                     result["actions_run"].as_u64().unwrap_or(0)
                 );
             }
-            "capmode:basic" => {
+            "capmode:standard" | "capmode:basic" => {
                 self.capture_details = false;
-                self.edit.extra.capture_mode = "basic".into();
-                self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
+                self.edit.extra.capture_mode = "standard".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Standard);
                 self.capture_studio
-                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Standard);
                 self.stream_deck
-                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Standard);
                 let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
-                let _ = self.mcp.studio_set_mode("basic");
+                let _ = self.mcp.studio_set_mode("standard");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Basic Mode active — streamlined disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated professional disc intake and standard MP4 capture.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();
@@ -2666,14 +2666,14 @@ impl App {
                                 });
                             let video = crate::screen_capture::settings::video_settings(
                                 &settings,
-                                crate::screen_capture::engine::EngineMode::Basic,
+                                crate::screen_capture::engine::EngineMode::Standard,
                                 0,
                                 0,
                                 disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
                             );
                             let audio = crate::screen_capture::settings::audio_tracks(
                                 &settings,
-                                crate::screen_capture::engine::EngineMode::Basic,
+                                crate::screen_capture::engine::EngineMode::Standard,
                             );
                             let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                             let handle = crate::capture::start_capture_with_container(
@@ -2750,11 +2750,11 @@ impl App {
             // and persisted state.
             "cs_mode" | "pad_mode" => {
                 let next = match self.capture_studio.mode() {
-                    crate::capture_studio_widgets::ProductMode::Basic => {
+                    crate::capture_studio_widgets::ProductMode::Standard => {
                         crate::capture_studio_widgets::ProductMode::Professional
                     }
                     crate::capture_studio_widgets::ProductMode::Professional => {
-                        crate::capture_studio_widgets::ProductMode::Basic
+                        crate::capture_studio_widgets::ProductMode::Standard
                     }
                 };
                 self.capture_studio.set_mode(next);

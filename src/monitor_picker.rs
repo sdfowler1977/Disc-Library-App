@@ -933,6 +933,17 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
     read_source(source, true)
 }
 
+/// Runtime uses the embedded control tree. The file digest belongs to the
+/// declaration audit and cannot prevent unrelated pages from opening.
+pub fn embedded_controls() -> Result<Declaration, BindingError> {
+    read_source(DECLARATION, false)
+}
+
+#[cfg(test)]
+fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
+    read_source(source, verify_digest)
+}
+
 fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
@@ -2702,6 +2713,16 @@ mod tests {
     /// Read the embedded declaration.
     fn parse_declaration() -> Value {
         parse_json(DECLARATION).expect("the declaration reads")
+    }
+
+    #[test]
+    fn picker_controls_bind_without_a_development_digest() {
+        let mut document = parse_declaration();
+        document.as_object_mut().unwrap().remove("content_digest");
+        let text = canonical(&document);
+        assert!(validate_source(&text).is_err());
+        let controls = validate_source_inner(&text, false).unwrap();
+        assert_eq!(controls.actions, embedded_controls().unwrap().actions);
     }
 
     /// Re-seal a mutated document so the intended check fires, not the

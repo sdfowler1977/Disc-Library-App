@@ -320,7 +320,7 @@ impl CaptureMode {
     pub fn engine_mode(self) -> Option<crate::screen_capture::engine::EngineMode> {
         match self {
             CaptureMode::Window => None,
-            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Basic),
+            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Standard),
             CaptureMode::Studio => Some(crate::screen_capture::engine::EngineMode::Studio),
         }
     }

@@ -139,6 +139,7 @@ pub fn declared_commands(declaration: &Declaration) -> Vec<(String, String)> {
 /// Every operation that reaches a drive widget runs this first, so a
 /// declaration that drifted away from its binding refuses the operation
 /// instead of silently answering from a stale contract.
+#[allow(dead_code)]
 pub fn validate_declarations() -> R<()> {
     validate_declaration(
         DRIVE_HEALTH_WIDGET_FILE,

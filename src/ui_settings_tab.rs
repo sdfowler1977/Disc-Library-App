@@ -258,7 +258,7 @@ impl App {
             let mode = parsed
                 .as_text()
                 .and_then(crate::settings_registry::Mode::parse)
-                .ok_or_else(|| "Mode must be basic or professional".to_owned())?;
+                .ok_or_else(|| "Mode must be standard or professional".to_owned())?;
             self.studio_settings.set_mode(mode);
             self.edit.extra.capture_mode = mode.key().to_owned();
         } else if crate::capture_select::is_capture_setting_key(key) {
@@ -1374,7 +1374,8 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
-                    | crate::settings_registry::Rule::AudioTrackLanguages => {
+                    | crate::settings_registry::Rule::AudioTrackLanguages
+                    | crate::settings_registry::Rule::RationalFrameRate => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing

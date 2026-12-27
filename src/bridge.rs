@@ -359,8 +359,8 @@ fn configured_replay_budget_bytes(
 }
 
 fn replay_mode_for(mode: &str) -> CaptureMode {
-    if mode.eq_ignore_ascii_case("basic") {
-        CaptureMode::Basic
+    if mode.eq_ignore_ascii_case("standard") || mode.eq_ignore_ascii_case("basic") {
+        CaptureMode::Standard
     } else {
         CaptureMode::Professional
     }
@@ -537,11 +537,7 @@ impl StudioState {
             // Keep `limits.mode()` (`capture.mode` in `studio.json`) authoritative
             // over any older cached widget snapshot.
             mode = limits.mode().key().to_owned();
-            let replay_mode = if mode == "basic" {
-                CaptureMode::Basic
-            } else {
-                CaptureMode::Professional
-            };
+            let replay_mode = replay_mode_for(&mode);
             if let Ok(cfg) = ReplayConfig::new(
                 replay_mode,
                 replay_config.retention_ms(),
@@ -882,7 +878,9 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
         "set_mode" => {
             check_allowed_keys(&["mode"])?;
             let mode = require_non_empty("mode")?;
-            if !has_template_placeholder(mode) && !matches!(mode, "basic" | "professional") {
+            if !has_template_placeholder(mode)
+                && !matches!(mode, "standard" | "basic" | "professional")
+            {
                 return Err(format!("line {}: unknown studio mode '{mode}'", action.line));
             }
             Ok(())
@@ -1277,7 +1275,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     let mut encoder = RealH264Encoder::new(width, height, safe_fps, safe_br);
     let encoder_avcc = encoder.avcc_record();
     let stream_copy_tail = encoder_avcc == gov_config.bytes;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     if !stream_copy_tail {
         for packet in &clip.packets[boundary..] {
@@ -2802,7 +2800,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, media, image, text, browser, srt, network_stream, whep_stream, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2816,6 +2814,26 @@ impl Studio {
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image, Some(spec)) => {
+                    let clean = spec.trim();
+                    if clean.is_empty() {
+                        return Err("Image source needs a file path or directory".into());
+                    }
+                    clean.to_string()
+                }
+                (SourceKind::Image, None) => return Err("Image source needs a file path or directory".into()),
+                (SourceKind::Text, Some(spec)) => spec.trim().to_string(),
+                (SourceKind::Text, None) => "text:Live".to_string(),
+                (SourceKind::Browser, Some(spec)) => {
+                    let clean = spec.trim();
+                    if clean.is_empty() {
+                        return Err("Browser source needs an http(s):// URL, HTML file, or html:<markup>".into());
+                    }
+                    clean.to_string()
+                }
+                (SourceKind::Browser, None) => return Err("Browser source needs a URL, HTML file, or markup".into()),
+                (SourceKind::GameCapture, Some(spec)) => spec.trim().to_string(),
+                (SourceKind::GameCapture, None) => "game_capture:any_fullscreen".to_string(),
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());
@@ -4141,15 +4159,19 @@ impl Studio {
     }
 
     fn set_mode(&self, mode: &str) -> R<V> {
-        let normalized = mode.trim().to_ascii_lowercase();
-        let (replay_mode, product_mode) = match normalized.as_str() {
-            "basic" => (CaptureMode::Basic, crate::settings_registry::Mode::Basic),
-            "professional" => (
+        let trimmed = mode.trim().to_ascii_lowercase();
+        let (replay_mode, product_mode) = match trimmed.as_str() {
+            "standard" | "basic" => (
+                CaptureMode::Standard,
+                crate::settings_registry::Mode::Standard,
+            ),
+            "professional" | "advanced" => (
                 CaptureMode::Professional,
                 crate::settings_registry::Mode::Professional,
             ),
             other => return Err(format!("The studio holds no mode named '{other}'")),
         };
+        let normalized = product_mode.key().to_owned();
         let (container, event) = {
             let mut st = self.lock();
             st.mode = normalized.clone();
@@ -4855,6 +4877,8 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Unattended background radio/podcast recording scheduler running with the server.
+    radio_scheduler: Option<crate::radio_podcast::SchedulerGuard>,
 }
 #[derive(Default)]
 struct Desktop {
@@ -5199,8 +5223,9 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
-        // Individual widget operations own their input validation. Server
-        // readiness depends on the configured endpoints and their listeners.
+        // Individual widget operations own their input validation. Local
+        // protocol listeners depend on configured endpoints, never on optional
+        // design files on disk.
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -5214,6 +5239,10 @@ impl State {
         if !address.starts_with("http") {
             return Err(address);
         }
+        s.radio_scheduler = Some(crate::radio_podcast::SchedulerGuard::start(
+            crate::queue::home(),
+            crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+        ));
         let poll_ms = configured_broadcast_schedule_poll_ms();
         let mode = crate::engine_cli::effective_memory_budget_policy()
             .map(|p| p.mode)
@@ -5673,8 +5702,8 @@ impl Desktop {
  tool("dvd_recovery_info","Read gap locations, approximate times and official clip search queries for an incomplete DVD. A web-enabled agent can use the queries to look for matching scenes.","job_id"),
  tool("disc_reliability","Read per-disc automation totals and recurring failure categories without paths, titles or tokens.",""),
  tool("get_configuration","Inspect applied settings without reading secrets or directory paths.",""),
- tool("set_configuration","Change encoding preferences and product mode while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device? capture_mode?:basic|professional"),
- tool("studio_set_mode","Set the global product mode (capture.mode = basic or professional), updating studio.json, workspace container defaults, and live studio configuration.","mode:basic|professional"),
+ tool("set_configuration","Change encoding preferences and product mode while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device? capture_mode?:standard|professional"),
+ tool("studio_set_mode","Set the global product mode (capture.mode = standard or professional), updating studio.json, workspace container defaults, and live studio configuration.","mode:standard|professional"),
  tool("settings_describe","Describe all registered studio.json settings with their values, origins, defaults, types, ranges and categories.",""),
  tool("settings_get","Read one registered studio.json setting with its value, origin, default, category and active product mode.","key"),
  tool("settings_set","Validate and persist one registered studio.json setting (including capture.mode, daemon.*, memory_budget.*, output.container, video.*, audio.*, nle.*, vhs.*, disc.*).","key value"),
@@ -5696,7 +5725,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -5866,6 +5895,123 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "legacy_intake" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["probe", "inspect", "demux", "convert", "remux"]},
+                    "source": {"type": "string"},
+                    "sources": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                    "source_path": {"type": "string"},
+                    "path": {"type": "string"},
+                    "file": {"type": "string"},
+                    "output": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "destination": {"type": "string"},
+                    "out": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "dir": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "output_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "format": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "codec_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "tv_system": {"type": "string", "enum": ["auto", "ntsc", "pal"]},
+                    "default_output_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "default_tv_system": {"type": "string", "enum": ["auto", "ntsc", "pal"]},
+                    "preserve_timecode": {"type": "boolean"},
+                    "strict_header_validation": {"type": "boolean"},
+                    "demux_extract_audio": {"type": "boolean"},
+                    "video_codec": {"type": "string", "enum": ["copy", "h264", "h264_intra", "vp8", "prores_proxy", "prores_lt", "prores_422", "prores_hq", "dnxhr_lb", "dnxhr_sq", "dnxhr_hq"]},
+                    "audio_codec": {"type": "string", "enum": ["copy", "pcm", "aac", "vorbis"]},
+                    "rate_control": {"type": "string", "enum": ["cbr", "vbr", "vbr_1pass", "vbr_2pass", "crf", "cqp", "lossless"]},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "max_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "vbr_passes": {"type": "integer", "enum": [1, 2]},
+                    "qp": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "cfr": {"type": "boolean"},
+                    "target_fps": {"type": "string"},
+                    "fps": {"type": "string"},
+                    "fallback_fps": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "audio_resync_ms": {"type": "integer"}
+                });
+            } else if name == "radio_podcast" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "status",
+                        "catalog_search",
+                        "catalog_genres",
+                        "catalog_add",
+                        "catalog_remove",
+                        "catalog_import",
+                        "catalog_probe",
+                        "capture_station",
+                        "capture_parallel",
+                        "wishlist_add",
+                        "wishlist_list",
+                        "wishlist_remove",
+                        "podcast_probe",
+                        "podcast_download",
+                        "schedule_add",
+                        "schedule_list",
+                        "schedule_remove",
+                        "schedule_run",
+                        "scheduler_start",
+                        "scheduler_stop",
+                        "scheduler_status"
+                    ]},
+                    "url": {"type": "string"},
+                    "path": {"type": "string"},
+                    "playlist_text": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "station": {"type": "string"},
+                    "station_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "query": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "min_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "tags": {"type": ["array", "string"]},
+                    "homepage": {"type": "string"},
+                    "favorite": {"type": "boolean"},
+                    "favorites_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "offset": {"type": "integer", "minimum": 0}
+                });
+                let extra_props = json!({
+                    "stations": {"type": "array", "items": {"type": "object"}},
+                    "split_on_metadata": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "max_bytes": {"type": "integer", "minimum": 1},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "max_episodes": {"type": "integer", "minimum": 1},
+                    "timeout_ms": {"type": "integer", "minimum": 100},
+                    "poll_interval_ms": {"type": "integer", "minimum": 100, "maximum": 60000},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "id": {"type": "string"},
+                    "label": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["radio", "podcast"]},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "interval_minutes": {"type": "integer", "minimum": 0},
+                    "enabled": {"type": "boolean"},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0}
+                });
+                if let (Some(dst), Some(src)) = (props.as_object_mut(), extra_props.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                entry["inputSchema"]["properties"] = props;
             } else if name == "per_app_audio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6266,7 +6412,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
             } else if matches!(
                 name,
-                "vhs_calibration" | "vhs_restore" | "legacy_intake"
+                "vhs_calibration" | "vhs_restore"
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -8724,7 +8870,7 @@ mod tests {
         let avcc = enc.avcc_record();
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let mut ring = ReplayBuffer::new(
-            ReplayConfig::new(CaptureMode::Basic, 20_000, 16 << 20).unwrap(),
+            ReplayConfig::new(CaptureMode::Standard, 20_000, 16 << 20).unwrap(),
         );
         ring.push(ReplayPacket {
             kind: PacketKind::Config,
