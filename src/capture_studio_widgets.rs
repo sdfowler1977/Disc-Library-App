@@ -1498,6 +1498,9 @@ pub struct CaptureReceipt {
 pub struct ClipReceipt {
     /// The window the clip was asked for, in seconds.
     pub requested_seconds: u32,
+    /// The actual saved clip span in milliseconds, when measured by the live
+    /// studio writer.
+    pub duration_ms: Option<u64>,
     /// Whether the retention window grew to hold the request.
     pub retention_grown: bool,
     /// The packets the ring held at the save.
@@ -1508,6 +1511,62 @@ pub struct ClipReceipt {
     pub empty: bool,
     /// The media file path written on disk, when produced by the live studio.
     pub saved_path: Option<String>,
+}
+
+/// Format a measured clip span in milliseconds for human display.
+///
+/// Sub-second spans stay in milliseconds so short clips never appear as zero
+/// seconds; exact whole seconds omit the decimal, and longer fractional spans
+/// use deterministic integer rounding to tenths of a second with no upper cap.
+pub fn format_clip_duration_ms(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        "0.0 s".to_owned()
+    } else if duration_ms < 1_000 {
+        format!("{duration_ms} ms")
+    } else if duration_ms % 1_000 == 0 {
+        format!("{} s", duration_ms / 1_000)
+    } else {
+        let tenths = duration_ms.saturating_add(50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    }
+}
+
+impl ClipReceipt {
+    /// Short Macro Pad summary distinguishing actual saved duration from the
+    /// requested window.
+    pub fn pad_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "Saved {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "Requested {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
+
+    /// Short Capture Studio summary distinguishing actual saved duration from
+    /// the requested window.
+    pub fn studio_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "last clip {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "last clip req {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
 }
 
 /// What a playbook run executed.
@@ -1980,6 +2039,7 @@ impl CaptureStudioState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window_seconds,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2469,6 +2529,7 @@ impl StreamDeckPadState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2534,6 +2595,7 @@ impl StreamDeckPadState {
                     }
                     ClipReceipt {
                         requested_seconds: window,
+                        duration_ms: None,
                         retention_grown,
                         packet_count: self.retained_packets,
                         byte_count: self.retained_bytes,
@@ -2692,6 +2754,9 @@ fn clip_receipt_json(receipt: &ClipReceipt) -> Value {
         "byte_count": receipt.byte_count,
         "empty": receipt.empty,
     });
+    if let Some(duration_ms) = receipt.duration_ms {
+        value["duration_ms"] = json!(duration_ms);
+    }
     if let Some(path) = &receipt.saved_path {
         value["saved_path"] = json!(path);
     }

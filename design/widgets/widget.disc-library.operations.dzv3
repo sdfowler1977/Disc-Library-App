@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f03b967cdb5ecb869794d20e092de1972db64364b74fc946f834c9bd2a0c477d",
+  "content_digest": "sha256:57f1fda282d7137895d66ac1357e1b076804d828f2aa22acaeaac3b13ad74c09",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -741,7 +741,10 @@
         "width:uint",
         "height:uint",
         "name:text",
-        "source_wav:path"
+        "source_wav:path",
+        "container:choice:mp4|mkv|mov",
+        "output_dir:path",
+        "name_pattern:text"
       ]
     },
     "crash_safe_recover": {
@@ -1598,6 +1601,41 @@
         "resource_mode:choice:standard|performance|yolo",
         "workers:uint",
         "mkv_metadata_limit_bytes:uint"
+      ]
+    },
+    "cd_rip": {
+      "label": "Audio CD Rip",
+      "actions": [
+        "status",
+        "drives",
+        "inspect",
+        "cdtext",
+        "rip"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "tracks:list:number.uint",
+        "output_format:choice:wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff",
+        "name_template:text",
+        "write_tags:bool",
+        "write_track_sheet:bool",
+        "include_pregap:bool",
+        "overwrite:bool",
+        "bitrate_kbps:uint",
+        "extraction_mode:choice:burst|secure",
+        "verify_reads:uint",
+        "max_rereads:uint",
+        "jitter_correction:bool",
+        "overlap_frames:uint",
+        "read_offset_samples:int",
+        "abort_on_unrecoverable:bool",
+        "block_frames:uint",
+        "transfer_frames:uint",
+        "album:text",
+        "artist:text",
+        "genre:text",
+        "year:text"
       ]
     }
   }
