@@ -131,11 +131,12 @@ struct MidiOutCaps {
 
 /// The header that describes one buffered MIDI message (`MIDIHDR` in `mmeapi.h`).
 ///
-/// On 64-bit Windows (`_WIN64`), `mmeapi.h` uses natural pointer alignment
-/// (`size = 120`, `align = 8`). On 32-bit Windows, every field is 4 bytes so
-/// natural C alignment and 1-byte packing produce the identical 64-byte layout.
+/// Windows `mmeapi.h` wraps `MIDIHDR` in `#ifdef _WIN32` / `#include <pshpack1.h>`
+/// (and `_WIN32` is defined on both 32-bit and 64-bit Windows), so `winmm.dll`
+/// uses 1-byte packing on 64-bit Windows as well (`size = 112`, `lpNext` at 28,
+/// `reserved` at 36, `dwOffset` at 44, `dwReserved` at 48; 64 bytes on 32-bit).
 #[allow(dead_code)]
-#[repr(C)]
+#[repr(C, packed(1))]
 struct MidiHeader {
     data: *mut u8,
     buffer_length: u32,
@@ -148,34 +149,43 @@ struct MidiHeader {
     dw_reserved: [PointerSized; 8],
 }
 
-impl MidiHeader {
+/// Keeps `MidiHeader` on an 8-byte boundary so volatile reads of `flags`
+/// (which sits at a 4-byte-aligned offset on both 32-bit and 64-bit Windows)
+/// are always naturally aligned while `MidiHeader` itself keeps its exact
+/// 1-byte-packed `mmeapi.h` ABI layout with no uninitialized padding bytes.
+#[repr(C, align(8))]
+struct AlignedMidiHeader(MidiHeader);
+
+impl AlignedMidiHeader {
     fn flags_volatile(&self) -> u32 {
-        // SAFETY: `MidiHeader` uses natural C alignment so `flags` is always
-        // 4-byte aligned on both 32-bit and 64-bit Windows, and the allocation
-        // stays live until unprepared.
-        unsafe { ptr::read_volatile(ptr::addr_of!(self.flags)) }
+        // SAFETY: `self` is 8-byte aligned and `flags` is at offset 24 (64-bit)
+        // or 16 (32-bit), both 4-byte aligned, and the allocation stays live
+        // until unprepared.
+        unsafe { ptr::read_volatile(ptr::addr_of!(self.0.flags)) }
     }
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<MidiHeader>() == 120);
-    assert!(std::mem::align_of::<MidiHeader>() == 8);
+    assert!(std::mem::size_of::<MidiHeader>() == 112);
+    assert!(std::mem::align_of::<MidiHeader>() == 1);
+    assert!(std::mem::align_of::<AlignedMidiHeader>() == 8);
     assert!(std::mem::offset_of!(MidiHeader, data) == 0);
     assert!(std::mem::offset_of!(MidiHeader, buffer_length) == 8);
     assert!(std::mem::offset_of!(MidiHeader, bytes_recorded) == 12);
     assert!(std::mem::offset_of!(MidiHeader, user) == 16);
     assert!(std::mem::offset_of!(MidiHeader, flags) == 24);
-    assert!(std::mem::offset_of!(MidiHeader, next) == 32);
-    assert!(std::mem::offset_of!(MidiHeader, reserved) == 40);
-    assert!(std::mem::offset_of!(MidiHeader, offset) == 48);
-    assert!(std::mem::offset_of!(MidiHeader, dw_reserved) == 56);
+    assert!(std::mem::offset_of!(MidiHeader, next) == 28);
+    assert!(std::mem::offset_of!(MidiHeader, reserved) == 36);
+    assert!(std::mem::offset_of!(MidiHeader, offset) == 44);
+    assert!(std::mem::offset_of!(MidiHeader, dw_reserved) == 48);
 };
 
 #[cfg(target_pointer_width = "32")]
 const _: () = {
     assert!(std::mem::size_of::<MidiHeader>() == 64);
-    assert!(std::mem::align_of::<MidiHeader>() == 4);
+    assert!(std::mem::align_of::<MidiHeader>() == 1);
+    assert!(std::mem::align_of::<AlignedMidiHeader>() == 8);
     assert!(std::mem::offset_of!(MidiHeader, data) == 0);
     assert!(std::mem::offset_of!(MidiHeader, buffer_length) == 4);
     assert!(std::mem::offset_of!(MidiHeader, bytes_recorded) == 8);
@@ -474,7 +484,7 @@ impl Output {
             )
         })?;
         let mut buffer: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-        let mut header = Box::new(MidiHeader {
+        let mut header = Box::new(AlignedMidiHeader(MidiHeader {
             data: buffer.as_mut_ptr(),
             buffer_length: length,
             bytes_recorded: 0,
@@ -484,19 +494,19 @@ impl Output {
             reserved: 0,
             offset: 0,
             dw_reserved: [0; 8],
-        });
+        }));
         let size = std::mem::size_of::<MidiHeader>() as SystemUint;
         // SAFETY: `header` and `buffer` are heap-allocated and remain live and
         // unmoved until `midiOutUnprepareHeader` succeeds (or leaked on fatal
         // driver stall so the driver never observes freed memory).
-        let prepare = unsafe { midiOutPrepareHeader(self.handle, &mut *header, size) };
+        let prepare = unsafe { midiOutPrepareHeader(self.handle, &mut header.0, size) };
         if prepare != 0 {
             return Err(io::Error::other(format!(
                 "The MIDI output could not prepare a buffer ({prepare})"
             )));
         }
 
-        let written = unsafe { midiOutLongMsg(self.handle, &mut *header, size) };
+        let written = unsafe { midiOutLongMsg(self.handle, &mut header.0, size) };
         let mut timed_out = false;
         if written == 0 {
             let deadline = Instant::now() + BUFFER_COMPLETION_TIMEOUT;
@@ -515,7 +525,7 @@ impl Output {
         // Unprepare only after the driver is done (or reset), retrying if the
         // driver momentarily reports `MIDIERR_STILLPLAYING`.
         let unprepare_deadline = Instant::now() + BUFFER_COMPLETION_TIMEOUT;
-        let mut unprepare = unsafe { midiOutUnprepareHeader(self.handle, &mut *header, size) };
+        let mut unprepare = unsafe { midiOutUnprepareHeader(self.handle, &mut header.0, size) };
         let mut reset_sent = timed_out;
         while unprepare == MIDIERR_STILLPLAYING && Instant::now() < unprepare_deadline {
             if !reset_sent && (header.flags_volatile() & MHDR_DONE) == 0 {
@@ -529,7 +539,7 @@ impl Output {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            unprepare = unsafe { midiOutUnprepareHeader(self.handle, &mut *header, size) };
+            unprepare = unsafe { midiOutUnprepareHeader(self.handle, &mut header.0, size) };
         }
         if unprepare == MIDIERR_STILLPLAYING {
             // The driver still claims ownership of the header/data pointers;
@@ -600,21 +610,21 @@ mod tests {
     #[test]
     fn win32_midi_header_layout_matches_mmeapi_abi() {
         let ptr_size = size_of::<PointerSized>();
+        assert_eq!(std::mem::align_of::<MidiHeader>(), 1);
+        assert_eq!(std::mem::align_of::<AlignedMidiHeader>(), 8);
         if ptr_size == 8 {
-            assert_eq!(size_of::<MidiHeader>(), 120);
-            assert_eq!(std::mem::align_of::<MidiHeader>(), 8);
+            assert_eq!(size_of::<MidiHeader>(), 112);
             assert_eq!(offset_of!(MidiHeader, data), 0);
             assert_eq!(offset_of!(MidiHeader, buffer_length), 8);
             assert_eq!(offset_of!(MidiHeader, bytes_recorded), 12);
             assert_eq!(offset_of!(MidiHeader, user), 16);
             assert_eq!(offset_of!(MidiHeader, flags), 24);
-            assert_eq!(offset_of!(MidiHeader, next), 32);
-            assert_eq!(offset_of!(MidiHeader, reserved), 40);
-            assert_eq!(offset_of!(MidiHeader, offset), 48);
-            assert_eq!(offset_of!(MidiHeader, dw_reserved), 56);
+            assert_eq!(offset_of!(MidiHeader, next), 28);
+            assert_eq!(offset_of!(MidiHeader, reserved), 36);
+            assert_eq!(offset_of!(MidiHeader, offset), 44);
+            assert_eq!(offset_of!(MidiHeader, dw_reserved), 48);
         } else {
             assert_eq!(size_of::<MidiHeader>(), 64);
-            assert_eq!(std::mem::align_of::<MidiHeader>(), 4);
             assert_eq!(offset_of!(MidiHeader, data), 0);
             assert_eq!(offset_of!(MidiHeader, buffer_length), 4);
             assert_eq!(offset_of!(MidiHeader, bytes_recorded), 8);
@@ -657,6 +667,31 @@ mod tests {
         }
         if let Some(first) = outputs.first() {
             let mut out = Output::open(&first.id).expect("open real Windows MIDI output");
+            // Verify live winmm.dll enforces the 1-byte-packed MIDIHDR ABI:
+            // `midiOutPrepareHeader` rejects sizes below `offset_of!(MidiHeader, offset)`
+            // (44 on 64-bit, 28 on 32-bit) with MMSYSERR_INVALPARAM (11) and accepts
+            // the packed Win3.1 minimum and full 112/64-byte packed header.
+            let mut probe_buf = [0xF0u8, 0x7E, 0x7F, 0x06, 0x01, 0xF7];
+            let mut probe_hdr = Box::new(AlignedMidiHeader(MidiHeader {
+                data: probe_buf.as_mut_ptr(),
+                buffer_length: probe_buf.len() as u32,
+                bytes_recorded: 0,
+                user: 0,
+                flags: 0,
+                next: ptr::null_mut(),
+                reserved: 0,
+                offset: 0,
+                dw_reserved: [0; 8],
+            }));
+            let min_packed = offset_of!(MidiHeader, offset) as SystemUint;
+            let reject = unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed - 1) };
+            assert_eq!(reject, 11, "expected MMSYSERR_INVALPARAM below packed offsetof(dwOffset)");
+            let accept_min = unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed) };
+            assert_eq!(accept_min, 0, "expected packed offsetof(dwOffset) to prepare cleanly");
+            assert_eq!(
+                unsafe { midiOutUnprepareHeader(out.handle, &mut probe_hdr.0, min_packed) },
+                0
+            );
             // Concatenated short messages (All Notes Off + Note Off) and a harmless
             // Universal Non-Realtime Identity Request SysEx frame.
             assert_eq!(out.write(&[0xB0, 123, 0, 0x80, 60, 0]).expect("short write"), 6);
