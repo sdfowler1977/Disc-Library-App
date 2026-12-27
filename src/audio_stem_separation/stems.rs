@@ -420,6 +420,68 @@ impl Separation {
         out
     }
 
+    /// Stream one stem of every channel, interleaved, trimmed to `limit_frames`
+    /// samples per channel into `sink` in bounded waves so neither a full-length
+    /// interleaved PCM buffer nor a full-length container buffer is ever
+    /// allocated in memory.
+    pub fn render_trimmed_chunked<F>(
+        &self,
+        stem: Stem,
+        limit_frames: usize,
+        workers: usize,
+        mut sink: F,
+    ) -> R<()>
+    where
+        F: FnMut(&[f32]) -> R<()>,
+    {
+        if limit_frames == 0 || self.channels == 0 || self.spectra.is_empty() {
+            return Ok(());
+        }
+        let hop = self.spectra[0].hop_size;
+        let total = self.synthesis_length();
+        let chunk_frames = workers.max(1).saturating_mul(32);
+        let mut wave_interleaved: Vec<f32> = Vec::new();
+        let mut wave_start = 0usize;
+        while wave_start < self.frames {
+            let wave_out_start = wave_start * hop;
+            if wave_out_start >= limit_frames {
+                break;
+            }
+            let wave_end = (wave_start + chunk_frames).min(self.frames);
+            let wave_out_end = if wave_end == self.frames {
+                total
+            } else {
+                wave_end * hop
+            };
+            let clamped_end = wave_out_end.min(limit_frames);
+            let wave_len = clamped_end - wave_out_start;
+            wave_interleaved.clear();
+            wave_interleaved.resize(wave_len.saturating_mul(self.channels), 0.0f32);
+            for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
+                spectrum.resynth_wave(
+                    |frame, bin| self.gain(stem, frame, bin),
+                    wave_start,
+                    wave_end,
+                    workers,
+                    |out_start, local| {
+                        if out_start >= clamped_end {
+                            return;
+                        }
+                        let count = local.len().min(clamped_end - out_start);
+                        let rel_base = out_start.saturating_sub(wave_out_start);
+                        for i in 0..count {
+                            wave_interleaved[(rel_base + i) * self.channels + channel_idx] =
+                                local[i] as f32;
+                        }
+                    },
+                );
+            }
+            sink(&wave_interleaved)?;
+            wave_start = wave_end;
+        }
+        Ok(())
+    }
+
     /// Render one stem of every channel, interleaved.
     pub fn render(&self, stem: Stem, workers: usize) -> Vec<f32> {
         self.render_trimmed(stem, self.synthesis_length(), workers)

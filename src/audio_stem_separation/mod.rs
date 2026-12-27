@@ -448,33 +448,90 @@ pub fn estimate_separation_retained_bytes(
 }
 
 /// Peak transient bytes held during [`Separation::analyse`] above the retained
-/// [`Separation`] footprint: `mid` plus three f64 evidence planes (net +16
-/// bytes/cell above the four retained f32 maps), the harmonic median strip
-/// buffer, local flatness scratch, and per-worker FFT buffers.
+/// [`Separation`] footprint, accounting for every live configurable allocation:
+/// radix-2 or Bluestein per-worker FFT scratch (`fft_size`, `workers`),
+/// `mid` + `harmonic` + `percussive` + `flatness` f64 evidence planes,
+/// harmonic median strip + `sliding_median` buffers (`hpss_time_width`,
+/// `workers`), percussive per-worker `sliding_median` buffers
+/// (`hpss_freq_width`, `workers`), and `local_flatness` prefix buffers.
+pub fn estimate_separation_scratch_bytes_for_policy(
+    stft_frames: usize,
+    bins: usize,
+    policy: &SeparationPolicy,
+    workers: usize,
+) -> u64 {
+    let frames = stft_frames.max(1) as u64;
+    let bins_u64 = bins as u64;
+    let plane = frames.saturating_mul(bins_u64);
+    let retained_evidence = plane.saturating_mul(16);
+
+    // Stage 1: STFT analysis across `workers.clamp(1, frames)` threads.
+    let workers_stft = workers.clamp(1, stft_frames.max(1)) as u64;
+    let fft_scratch = stft::fft_worker_scratch_bytes(policy.fft_size);
+    let stage_stft = workers_stft.saturating_mul(fft_scratch);
+
+    // Stage 2: `median_harmonic` holds `mid` + `harmonic_f64` (16 B/cell) plus
+    // the active strip buffer and per-worker `column` + `sliding_median`
+    // (`result` + sorted `window`) buffers.
+    let workers_h = workers.clamp(1, bins.max(1)) as u64;
+    let strip_bins = workers_h.saturating_mul(16).min(bins_u64).max(1);
+    let time_win = (policy.hpss_time_width.min(stft_frames.max(1)) + 1) as u64;
+    let harmonic_scratch = strip_bins
+        .saturating_mul(frames)
+        .saturating_mul(8)
+        .saturating_add(
+            workers_h
+                .saturating_mul(frames.saturating_mul(2).saturating_add(time_win))
+                .saturating_mul(8),
+        );
+    let stage_harmonic = plane.saturating_mul(16).saturating_add(harmonic_scratch);
+
+    // Stage 3: `median_percussive` holds `mid` + `harmonic_f64` +
+    // `percussive_f64` (24 B/cell) plus per-worker `sliding_median` buffers
+    // (`result` + sorted `window` bounded by `hpss_freq_width`).
+    let workers_p = workers.clamp(1, stft_frames.max(1)) as u64;
+    let freq_win = (policy.hpss_freq_width.min(bins.max(1)) + 1) as u64;
+    let percussive_scratch = workers_p
+        .saturating_mul(bins_u64.saturating_add(freq_win))
+        .saturating_mul(8);
+    let stage_percussive = plane.saturating_mul(24).saturating_add(percussive_scratch);
+
+    // Stage 4: `local_flatness` holds 4 f64 evidence planes (`mid`, `harmonic`,
+    // `percussive`, `flatness` = 32 B/cell) plus 4 prefix/power arrays of
+    // length `bins` / `bins + 1`.
+    let flatness_scratch = bins_u64.saturating_mul(4).saturating_add(2).saturating_mul(8);
+    let stage_flatness = plane.saturating_mul(32).saturating_add(flatness_scratch);
+
+    stage_stft
+        .max(stage_harmonic)
+        .max(stage_percussive)
+        .max(stage_flatness)
+        .saturating_sub(retained_evidence)
+}
+
+/// Peak transient bytes held during [`Separation::analyse`] above the retained
+/// [`Separation`] footprint for default HPSS median widths.
 pub fn estimate_separation_scratch_bytes(
     stft_frames: usize,
     bins: usize,
     fft_size: usize,
     workers: usize,
 ) -> u64 {
-    let frames = stft_frames.max(1) as u64;
-    let bins_u64 = bins as u64;
-    let plane = frames.saturating_mul(bins_u64);
-    let workers_u64 = workers.max(1) as u64;
-    // Peak evidence planes hold 4 * f64 (32 B/cell) vs 4 * f32 retained (16 B/cell).
-    let f64_evidence_overhead = plane.saturating_mul(16);
-    // `median_harmonic` processes strips of at most `workers * 16` bins at once.
-    let strip_bins = workers_u64.saturating_mul(16).min(bins_u64).max(1);
-    let median_scratch = strip_bins
-        .saturating_mul(frames)
-        .saturating_mul(8)
-        .saturating_add(workers_u64.saturating_mul(frames).saturating_mul(16));
-    let flatness_scratch = bins_u64.saturating_mul(4 * 8);
-    let fft_scratch = workers_u64.saturating_mul(fft_size as u64).saturating_mul(16);
-    f64_evidence_overhead
-        .saturating_add(median_scratch)
-        .saturating_add(flatness_scratch)
-        .saturating_add(fft_scratch)
+    let policy = SeparationPolicy {
+        fft_size,
+        hop_size: (fft_size / 4).max(1),
+        window: WindowKind::Hann,
+        kaiser_beta: DEFAULT_KAISER_BETA,
+        mask_strength: DEFAULT_MASK_STRENGTH,
+        hpss_time_width: DEFAULT_HPSS_TIME_WIDTH,
+        hpss_freq_width: DEFAULT_HPSS_FREQ_WIDTH,
+        voice_band_low_hz: DEFAULT_VOICE_BAND_LOW_HZ,
+        voice_band_high_hz: DEFAULT_VOICE_BAND_HIGH_HZ,
+        voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
+        voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
+        residual_share: DEFAULT_RESIDUAL_SHARE,
+    };
+    estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers)
 }
 
 /// True peak working-set bytes held while [`Separation::analyse`] runs:
@@ -491,6 +548,28 @@ pub fn estimate_separation_bytes(
     )
 }
 
+/// Peak scratch bytes held by one chunked overlap-add synthesis wave for a
+/// track of `stft_frames` frames, including radix-2 or Bluestein FFT scratch.
+pub fn estimate_resynth_chunk_bytes_for_frames(
+    fft_size: usize,
+    hop_size: usize,
+    stft_frames: usize,
+    workers: usize,
+) -> u64 {
+    let chunk_frames = (workers.max(1) as u64).saturating_mul(32);
+    let wave_frames = chunk_frames.min(stft_frames.max(1) as u64).max(1);
+    let wave_workers = (workers as u64).clamp(1, wave_frames);
+    let wave_samples = wave_frames
+        .saturating_mul(hop_size.max(1) as u64)
+        .saturating_add(fft_size as u64);
+    let fft_scratch = stft::fft_worker_scratch_bytes(fft_size);
+    // Workers hold disjoint `local` + `energy` f64 buffers covering the wave
+    // plus one FFT/Bluestein scratch set per active worker.
+    wave_samples
+        .saturating_mul(16)
+        .saturating_add(wave_workers.saturating_mul(fft_scratch))
+}
+
 /// Peak scratch bytes held by one chunked overlap-add synthesis wave.
 pub fn estimate_resynth_chunk_bytes(fft_size: usize, hop_size: usize, workers: usize) -> u64 {
     let workers_u64 = workers.max(1) as u64;
@@ -498,11 +577,80 @@ pub fn estimate_resynth_chunk_bytes(fft_size: usize, hop_size: usize, workers: u
     let wave_samples = chunk_frames
         .saturating_mul(hop_size.max(1) as u64)
         .saturating_add(fft_size as u64);
-    // Each worker allocates `local` + `energy` f64 buffers covering the wave
-    // plus two f64 FFT scratch arrays.
+    let fft_scratch = stft::fft_worker_scratch_bytes(fft_size);
     wave_samples
         .saturating_mul(16)
-        .saturating_add(workers_u64.saturating_mul(fft_size as u64).saturating_mul(16))
+        .saturating_add(workers_u64.saturating_mul(fft_scratch))
+}
+
+/// Estimated encoded byte count for one compressed stream at `bitrate_kbps`.
+fn estimated_bitrate_payload_bytes(frames: usize, sample_rate: u32, bitrate_kbps: u32) -> u64 {
+    if bitrate_kbps == 0 {
+        return 0;
+    }
+    // `bitrate_kbps * 1000 / 8 = bitrate_kbps * 125` bytes per second.
+    (frames as u64)
+        .saturating_mul(u64::from(bitrate_kbps))
+        .saturating_mul(125)
+        .div_ceil(u64::from(sample_rate.max(1)))
+}
+
+/// Peak working-set bytes held while rendering, encoding, and verifying one
+/// output stem for an actual separation run.
+///
+/// WAV outputs stream wave-by-wave directly into a staged sibling file so
+/// neither a full-length PCM buffer nor an in-memory RIFF container is
+/// allocated. Non-WAV codecs materialize one stem `PcmTrack` and reserve the
+/// larger of chunked synthesis scratch and encode + structural verification.
+fn estimate_stem_working_bytes_for_run(
+    frames: usize,
+    channels: usize,
+    sample_rate: u32,
+    bytes_per_sample: u64,
+    bitrate_kbps: u32,
+    out_format: OutputFormat,
+    policy: &SeparationPolicy,
+    workers: usize,
+    peak_normalize: bool,
+) -> u64 {
+    let stft_frames = stft::ceil_div(frames.max(1), policy.hop_size).max(1);
+    let synth_scratch = estimate_resynth_chunk_bytes_for_frames(
+        policy.fft_size,
+        policy.hop_size,
+        stft_frames,
+        workers,
+    );
+    if out_format == OutputFormat::Wav {
+        let wave_frames = (workers.max(1) as u64)
+            .saturating_mul(32)
+            .min(stft_frames as u64)
+            .max(1);
+        let wave_samples = wave_frames
+            .saturating_mul(policy.hop_size.max(1) as u64)
+            .saturating_add(policy.fft_size as u64)
+            .min(frames.max(1) as u64);
+        let wave_interleaved = wave_samples
+            .saturating_mul(channels.max(1) as u64)
+            .saturating_mul(4);
+        let pass1 = wave_interleaved
+            .saturating_add(synth_scratch)
+            .saturating_add(STREAM_WRITE_BUFFER_BYTES as u64);
+        let pass2 = if peak_normalize {
+            (STREAM_WRITE_BUFFER_BYTES as u64).saturating_mul(3)
+        } else {
+            0
+        };
+        return pass1.max(pass2);
+    }
+    let pcm_samples = (frames as u64).saturating_mul(channels.max(1) as u64);
+    let rendered_pcm = pcm_samples.saturating_mul(4);
+    let raw_payload = pcm_samples.saturating_mul(bytes_per_sample.max(1));
+    let bitrate_payload = estimated_bitrate_payload_bytes(frames, sample_rate, bitrate_kbps);
+    let encode_verify_peak = raw_payload
+        .max(bitrate_payload)
+        .saturating_add(rendered_pcm)
+        .saturating_add(65_536);
+    rendered_pcm.saturating_add(synth_scratch.max(encode_verify_peak))
 }
 
 /// Peak working-set bytes held while rendering, encoding, and verifying one
@@ -516,42 +664,92 @@ pub fn estimate_stem_working_bytes(
     hop_size: usize,
     workers: usize,
 ) -> u64 {
-    let pcm_samples = (frames as u64).saturating_mul(channels.max(1) as u64);
-    // Rendered interleaved f32 samples held across normalization and encode.
-    let rendered_pcm = pcm_samples.saturating_mul(4);
-    let synth_scratch = estimate_resynth_chunk_bytes(fft_size, hop_size, workers);
-    // Container encode + structural verify peak (`write_wav` holds `data` +
-    // container; compressed/lossless codecs hold encoded bytes plus the
-    // verification decode PCM buffer).
-    let raw_payload = pcm_samples.saturating_mul(bytes_per_sample.max(1));
-    let encode_verify_peak = match out_format {
-        OutputFormat::Wav => raw_payload.saturating_mul(2).saturating_add(4096),
-        _ => raw_payload.saturating_add(rendered_pcm).saturating_add(65_536),
+    let policy = SeparationPolicy {
+        fft_size,
+        hop_size: hop_size.max(1),
+        window: WindowKind::Hann,
+        kaiser_beta: DEFAULT_KAISER_BETA,
+        mask_strength: DEFAULT_MASK_STRENGTH,
+        hpss_time_width: DEFAULT_HPSS_TIME_WIDTH,
+        hpss_freq_width: DEFAULT_HPSS_FREQ_WIDTH,
+        voice_band_low_hz: DEFAULT_VOICE_BAND_LOW_HZ,
+        voice_band_high_hz: DEFAULT_VOICE_BAND_HIGH_HZ,
+        voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
+        voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
+        residual_share: DEFAULT_RESIDUAL_SHARE,
     };
-    rendered_pcm.saturating_add(synth_scratch.max(encode_verify_peak))
+    estimate_stem_working_bytes_for_run(
+        frames,
+        channels,
+        44_100,
+        bytes_per_sample,
+        0,
+        out_format,
+        &policy,
+        workers,
+        false,
+    )
 }
 
 /// Peak working-set bytes held while running the live voice isolate filter and
-/// encoding its output stem.
+/// publishing its output stem, accounting for all live configurable
+/// allocations (`stream_block_samples`, `fft_size` including Bluestein,
+/// `hop_size`, `hpss_time_width`, `hpss_freq_width`, WAV input I/O buffers,
+/// and output encoding/streaming buffers).
 fn estimate_live_working_bytes(
     frames: usize,
     channels: usize,
+    sample_rate: u32,
     policy: &SeparationPolicy,
     bytes_per_sample: u64,
+    bitrate_kbps: u32,
     out_format: OutputFormat,
+    block_samples: usize,
+    wav_input_frame_bytes: Option<usize>,
+    peak_normalize: bool,
 ) -> u64 {
+    let channels_eff = channels.max(1);
     let stft_frames = stft::ceil_div(frames.max(1), policy.hop_size).max(1);
-    let pcm_samples = (frames as u64).saturating_mul(channels.max(1) as u64);
-    let output_pcm = pcm_samples.saturating_mul(4);
-    let filter_peak = VoiceIsolateFilter::estimated_peak_bytes(policy, channels, stft_frames);
-    let raw_payload = pcm_samples.saturating_mul(bytes_per_sample.max(1));
-    let encode_verify_peak = match out_format {
-        OutputFormat::Wav => raw_payload.saturating_mul(2).saturating_add(4096),
-        _ => raw_payload.saturating_add(output_pcm).saturating_add(65_536),
+    let read_block_frames = (block_samples / channels_eff).max(1).min(frames.max(1));
+    let effective_block_samples = read_block_frames.saturating_mul(channels_eff);
+    let filter_peak = VoiceIsolateFilter::estimated_peak_bytes_streaming(
+        policy,
+        channels_eff,
+        stft_frames,
+        effective_block_samples,
+    );
+    let wav_input_io = match wav_input_frame_bytes {
+        Some(frame_bytes) => (read_block_frames as u64)
+            .saturating_mul(frame_bytes as u64)
+            .saturating_add((effective_block_samples as u64).saturating_mul(4)),
+        None => 0,
     };
-    // The filter is dropped before encoding starts, so the peak is the output
-    // buffer plus the larger of the live filter state and the encode/verify peak.
-    output_pcm.saturating_add(filter_peak.max(encode_verify_peak))
+    if out_format == OutputFormat::Wav {
+        // WAV outputs stream directly from `filter.push_into` / `flush_into`
+        // to disk through a bounded write buffer; pass 2 (when normalizing)
+        // runs only after the filter and input buffers have been dropped.
+        let pass1 = filter_peak
+            .saturating_add(wav_input_io)
+            .saturating_add(STREAM_WRITE_BUFFER_BYTES as u64);
+        let pass2 = if peak_normalize {
+            (STREAM_WRITE_BUFFER_BYTES as u64).saturating_mul(3)
+        } else {
+            0
+        };
+        return pass1.max(pass2);
+    }
+    let pcm_samples = (frames as u64).saturating_mul(channels_eff as u64);
+    let output_pcm = pcm_samples.saturating_mul(4);
+    let raw_payload = pcm_samples.saturating_mul(bytes_per_sample.max(1));
+    let bitrate_payload = estimated_bitrate_payload_bytes(frames, sample_rate, bitrate_kbps);
+    let encode_verify_peak = raw_payload
+        .max(bitrate_payload)
+        .saturating_add(output_pcm)
+        .saturating_add(65_536);
+    // The filter and input buffers are dropped before encoding starts, so the
+    // peak is the output buffer plus the larger of the live filter/I/O state
+    // and the encode/verify peak.
+    output_pcm.saturating_add(filter_peak.saturating_add(wav_input_io).max(encode_verify_peak))
 }
 
 /// A pinned memory lease held for one active phase and released when dropped.
@@ -998,6 +1196,541 @@ struct StreamingWav {
 }
 
 const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
+const STREAM_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// RAII cleanup guard for one staged temporary file; disarmed once ownership
+/// transfers to the caller or commit succeeds.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Open a unique sibling temporary file beside `target` for read/write
+/// streaming, returning the open handle and its cleanup guard.
+fn create_sibling_temp(target: &Path, kind: &str) -> R<(std::fs::File, TempFileGuard)> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let leaf = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "stem".to_owned());
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{leaf}.{kind}.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Cannot stage temp file for {}: {err}",
+                    target.display()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "Cannot allocate unique temporary file for {}",
+        target.display()
+    ))
+}
+
+/// The standard RIFF speaker position mask matching `audio_track_splitter::stream`.
+fn standard_wav_channel_mask(channels: usize) -> u32 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        4 => 0x33,
+        6 => 0x3F,
+        8 => 0x63F,
+        _ => 0x3,
+    }
+}
+
+/// Validate WAV output parameters and construct the exact RIFF/WAVE header,
+/// matching `audio_track_splitter::stream::write_wav` byte-for-byte without
+/// allocating the sample payload in memory.
+fn build_wav_header(
+    sample_rate: u32,
+    channels: usize,
+    total_frames: usize,
+    bit_depth: u8,
+    float: bool,
+) -> R<(Vec<u8>, u8, u64)> {
+    if total_frames == 0 || channels == 0 {
+        return Err("WAV track has no audio frames".into());
+    }
+    let bits = if float {
+        32
+    } else {
+        match bit_depth {
+            8 | 16 | 24 | 32 => bit_depth,
+            other => return Err(format!("Unsupported WAV bit depth {other}")),
+        }
+    };
+    let extensible = !float && channels > 2;
+    let format_code: u16 = if float {
+        3
+    } else if extensible {
+        0xFFFE
+    } else {
+        1
+    };
+    let block_align = (channels * usize::from(bits) / 8) as u16;
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let fmt_body_len: usize = if extensible { 40 } else { 16 };
+    let mut fmt = Vec::with_capacity(fmt_body_len);
+    fmt.extend_from_slice(&format_code.to_le_bytes());
+    fmt.extend_from_slice(&(channels as u16).to_le_bytes());
+    fmt.extend_from_slice(&sample_rate.to_le_bytes());
+    fmt.extend_from_slice(&byte_rate.to_le_bytes());
+    fmt.extend_from_slice(&block_align.to_le_bytes());
+    fmt.extend_from_slice(&u16::from(bits).to_le_bytes());
+    if extensible {
+        fmt.extend_from_slice(&22u16.to_le_bytes());
+        fmt.extend_from_slice(&u16::from(bits).to_le_bytes());
+        fmt.extend_from_slice(&standard_wav_channel_mask(channels).to_le_bytes());
+        let mut sub: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        sub[0] = if float { 0x03 } else { 0x01 };
+        fmt.extend_from_slice(&sub);
+    }
+    let total_samples = total_frames
+        .checked_mul(channels)
+        .ok_or("WAV payload size overflow")?;
+    let pcm_len = total_samples
+        .checked_mul(usize::from(bits) / 8)
+        .ok_or("WAV payload size overflow")?;
+    let data_size = u32::try_from(pcm_len).map_err(|_| "WAV output exceeds 4 GiB RIFF limit")?;
+    let riff_total = 4usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(fmt.len()))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(pcm_len))
+        .ok_or("WAV RIFF size overflow")?;
+    let riff_size =
+        u32::try_from(riff_total).map_err(|_| "WAV output exceeds 4 GiB RIFF limit")?;
+    let mut header = Vec::with_capacity(28 + fmt.len());
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_size.to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    header.extend_from_slice(&fmt);
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    let expected_bytes = 8u64.saturating_add(riff_total as u64);
+    Ok((header, bits, expected_bytes))
+}
+
+/// Encode one normalized sample into a WAV byte buffer, bit-identical to
+/// `audio_track_splitter::stream::write_wav`.
+fn encode_wav_sample_into(out: &mut Vec<u8>, sample: f32, float: bool, bits: u8) {
+    let clamped = sample.clamp(-1.0, 1.0);
+    if float {
+        out.extend_from_slice(&clamped.to_le_bytes());
+        return;
+    }
+    match bits {
+        8 => {
+            let v = ((clamped + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+            out.push(v);
+        }
+        16 => {
+            let v = (clamped * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        24 => {
+            let v = (clamped * 8388608.0).round().clamp(-8388608.0, 8388607.0) as i32;
+            out.push((v & 0xFF) as u8);
+            out.push(((v >> 8) & 0xFF) as u8);
+            out.push(((v >> 16) & 0xFF) as u8);
+        }
+        _ => {
+            let v = (clamped * 2147483648.0)
+                .round()
+                .clamp(-2147483648.0, 2147483647.0) as i32;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Structurally verify a streamed WAV file on disk without reading its audio
+/// payload into memory.
+fn verify_streamed_wav(
+    path: &Path,
+    expected_bytes: u64,
+    expected_rate: u32,
+    expected_channels: usize,
+    expected_frames: usize,
+    expected_bits: u8,
+    expected_float: bool,
+) -> R<()> {
+    let actual_len = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot verify streamed WAV {}: {e}", path.display()))?
+        .len();
+    if actual_len != expected_bytes {
+        return Err(format!(
+            "Streamed WAV {} has length {actual_len}, expected {expected_bytes}",
+            path.display()
+        ));
+    }
+    let path_str = path.to_string_lossy();
+    let verified = open_streaming_wav(&path_str)?;
+    if verified.sample_rate != expected_rate
+        || verified.channels != expected_channels
+        || verified.complete_frames != expected_frames
+        || verified.bit_depth != expected_bits
+        || verified.float != expected_float
+    {
+        return Err(format!(
+            "Streamed WAV {} header verification mismatch",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Result of publishing one streamed WAV stem to a staged sibling temp file.
+struct StreamedWavResult {
+    tmp_path: PathBuf,
+    bytes: u64,
+    peak: f64,
+    rms: f64,
+}
+
+/// Single-pass streaming RIFF WAVE writer into a staged sibling temp file.
+struct StreamingWavWriter {
+    file: std::fs::File,
+    guard: TempFileGuard,
+    target_display: String,
+    sample_rate: u32,
+    channels: usize,
+    total_frames: usize,
+    total_samples: usize,
+    written_samples: usize,
+    bits: u8,
+    float: bool,
+    expected_bytes: u64,
+    write_buf: Vec<u8>,
+    peak: f64,
+    sum_sq: f64,
+}
+
+impl StreamingWavWriter {
+    fn create(
+        target: &Path,
+        sample_rate: u32,
+        channels: usize,
+        total_frames: usize,
+        bit_depth: u8,
+        float: bool,
+    ) -> R<Self> {
+        let (header, bits, expected_bytes) =
+            build_wav_header(sample_rate, channels, total_frames, bit_depth, float)?;
+        let total_samples = total_frames
+            .checked_mul(channels)
+            .ok_or("WAV payload size overflow")?;
+        let (file, guard) = create_sibling_temp(target, "tmp")?;
+        let mut write_buf = Vec::with_capacity(STREAM_WRITE_BUFFER_BYTES + 64);
+        write_buf.extend_from_slice(&header);
+        Ok(Self {
+            file,
+            guard,
+            target_display: target.display().to_string(),
+            sample_rate,
+            channels,
+            total_frames,
+            total_samples,
+            written_samples: 0,
+            bits,
+            float,
+            expected_bytes,
+            write_buf,
+            peak: 0.0,
+            sum_sq: 0.0,
+        })
+    }
+
+    fn flush_buf(&mut self) -> R<()> {
+        if !self.write_buf.is_empty() {
+            self.file
+                .write_all(&self.write_buf)
+                .map_err(|e| format!("Cannot write {}: {e}", self.target_display))?;
+            self.write_buf.clear();
+        }
+        Ok(())
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+        let remaining = self.total_samples.saturating_sub(self.written_samples);
+        let take = samples.len().min(remaining);
+        for &sample in &samples[..take] {
+            let value = f64::from(sample);
+            let mag = value.abs();
+            if mag.is_finite() && mag > self.peak {
+                self.peak = mag;
+            }
+            self.sum_sq += value * value;
+            encode_wav_sample_into(&mut self.write_buf, sample, self.float, self.bits);
+            if self.write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                self.flush_buf()?;
+            }
+        }
+        self.written_samples += take;
+        Ok(())
+    }
+
+    fn finish(mut self) -> R<StreamedWavResult> {
+        let missing = self.total_samples.saturating_sub(self.written_samples);
+        if missing > 0 {
+            let zeros = [0.0f32; 1024];
+            let mut left = missing;
+            while left > 0 {
+                let n = left.min(zeros.len());
+                self.write_samples(&zeros[..n])?;
+                left -= n;
+            }
+        }
+        self.flush_buf()?;
+        self.file
+            .sync_all()
+            .map_err(|e| format!("Cannot sync {}: {e}", self.target_display))?;
+        drop(self.file);
+        verify_streamed_wav(
+            self.guard.path(),
+            self.expected_bytes,
+            self.sample_rate,
+            self.channels,
+            self.total_frames,
+            self.bits,
+            self.float,
+        )?;
+        let rms = if self.total_samples == 0 {
+            0.0
+        } else {
+            (self.sum_sq / (self.total_samples as f64)).sqrt()
+        };
+        let tmp_path = self.guard.disarm();
+        Ok(StreamedWavResult {
+            tmp_path,
+            bytes: self.expected_bytes,
+            peak: self.peak,
+            rms,
+        })
+    }
+}
+
+/// Streaming WAV output publisher supporting both direct single-pass streaming
+/// and constant-memory two-pass peak-normalized streaming.
+enum StreamingWavPublisher {
+    Direct(StreamingWavWriter),
+    Normalized {
+        target: PathBuf,
+        raw_file: std::fs::File,
+        raw_guard: TempFileGuard,
+        write_buf: Vec<u8>,
+        sample_rate: u32,
+        channels: usize,
+        total_frames: usize,
+        total_samples: usize,
+        written_samples: usize,
+        bit_depth: u8,
+        float: bool,
+        peak_target: f64,
+        peak: f64,
+    },
+}
+
+impl StreamingWavPublisher {
+    fn create(
+        target: &Path,
+        sample_rate: u32,
+        channels: usize,
+        total_frames: usize,
+        bit_depth: u8,
+        float: bool,
+        peak_normalize: bool,
+        peak_target: f64,
+    ) -> R<Self> {
+        if !peak_normalize {
+            return Ok(Self::Direct(StreamingWavWriter::create(
+                target,
+                sample_rate,
+                channels,
+                total_frames,
+                bit_depth,
+                float,
+            )?));
+        }
+        // Validate WAV geometry and RIFF size limits upfront before Pass 1.
+        build_wav_header(sample_rate, channels, total_frames, bit_depth, float)?;
+        let total_samples = total_frames
+            .checked_mul(channels)
+            .ok_or("WAV payload size overflow")?;
+        let (raw_file, raw_guard) = create_sibling_temp(target, "pcm")?;
+        Ok(Self::Normalized {
+            target: target.to_path_buf(),
+            raw_file,
+            raw_guard,
+            write_buf: Vec::with_capacity(STREAM_WRITE_BUFFER_BYTES + 16),
+            sample_rate,
+            channels,
+            total_frames,
+            total_samples,
+            written_samples: 0,
+            bit_depth,
+            float,
+            peak_target,
+            peak: 0.0,
+        })
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> R<()> {
+        match self {
+            Self::Direct(writer) => writer.write_samples(samples),
+            Self::Normalized {
+                target,
+                raw_file,
+                write_buf,
+                total_samples,
+                written_samples,
+                peak,
+                ..
+            } => {
+                let remaining = total_samples.saturating_sub(*written_samples);
+                let take = samples.len().min(remaining);
+                for &sample in &samples[..take] {
+                    let mag = f64::from(sample.abs());
+                    if mag.is_finite() && mag > *peak {
+                        *peak = mag;
+                    }
+                    write_buf.extend_from_slice(&sample.to_le_bytes());
+                    if write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                        raw_file
+                            .write_all(write_buf)
+                            .map_err(|e| format!("Cannot stage {}: {e}", target.display()))?;
+                        write_buf.clear();
+                    }
+                }
+                *written_samples += take;
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> R<StreamedWavResult> {
+        match self {
+            Self::Direct(writer) => writer.finish(),
+            Self::Normalized {
+                target,
+                mut raw_file,
+                raw_guard,
+                mut write_buf,
+                sample_rate,
+                channels,
+                total_frames,
+                total_samples,
+                mut written_samples,
+                bit_depth,
+                float,
+                peak_target,
+                peak,
+            } => {
+                while written_samples < total_samples {
+                    write_buf.extend_from_slice(&0.0f32.to_le_bytes());
+                    written_samples += 1;
+                    if write_buf.len() >= STREAM_WRITE_BUFFER_BYTES {
+                        raw_file
+                            .write_all(&write_buf)
+                            .map_err(|e| format!("Cannot stage {}: {e}", target.display()))?;
+                        write_buf.clear();
+                    }
+                }
+                if !write_buf.is_empty() {
+                    raw_file
+                        .write_all(&write_buf)
+                        .map_err(|e| format!("Cannot stage {}: {e}", target.display()))?;
+                    write_buf.clear();
+                }
+                drop(write_buf);
+
+                raw_file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("Cannot rewind staged PCM for {}: {e}", target.display()))?;
+                let mut writer = StreamingWavWriter::create(
+                    &target,
+                    sample_rate,
+                    channels,
+                    total_frames,
+                    bit_depth,
+                    float,
+                )?;
+                let gain = if peak > 0.0 {
+                    (peak_target / peak) as f32
+                } else {
+                    1.0f32
+                };
+                let chunk_samples = STREAM_WRITE_BUFFER_BYTES / 4;
+                let mut raw_buf = vec![0u8; chunk_samples * 4];
+                let mut f32_buf = Vec::with_capacity(chunk_samples);
+                let mut remaining = total_samples;
+                while remaining > 0 {
+                    let take = remaining.min(chunk_samples);
+                    let byte_len = take * 4;
+                    raw_file
+                        .read_exact(&mut raw_buf[..byte_len])
+                        .map_err(|e| format!("Cannot read staged PCM for {}: {e}", target.display()))?;
+                    f32_buf.clear();
+                    for chunk in raw_buf[..byte_len].chunks_exact(4) {
+                        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        f32_buf.push(if peak > 0.0 { sample * gain } else { sample });
+                    }
+                    writer.write_samples(&f32_buf)?;
+                    remaining -= take;
+                }
+                drop(raw_file);
+                drop(raw_guard);
+                let mut result = writer.finish()?;
+                // Match `normalize_peak`: report the pre-normalization peak
+                // alongside the post-normalization RMS.
+                result.peak = peak;
+                Ok(result)
+            }
+        }
+    }
+}
 
 /// Parse the RIFF WAVE header and locate the `data` chunk by seeking through
 /// chunk headers, never reading the audio payload into memory.
@@ -1149,14 +1882,15 @@ fn load_wav_streaming(path: &str, policy: &BudgetPolicy) -> R<Loaded> {
         .checked_mul(wav.channels)
         .ok_or("WAVE sample count overflow")?;
     let pcm_bytes = (total_samples as u64).saturating_mul(4);
-    let _read_buf_lease = acquire_budget(policy, "input", STREAM_READ_BUFFER_BYTES as u64)?;
+    let frames_per_chunk = (STREAM_READ_BUFFER_BYTES / wav.frame_bytes).max(1);
+    let read_buf_bytes = (frames_per_chunk * wav.frame_bytes) as u64;
+    let _read_buf_lease = acquire_budget(policy, "input", read_buf_bytes)?;
     let pcm_lease = acquire_budget(policy, "pcm", pcm_bytes)?;
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(total_samples)
         .map_err(|_| format!("Cannot allocate {total_samples} PCM samples for WAVE decode"))?;
 
-    let frames_per_chunk = (STREAM_READ_BUFFER_BYTES / wav.frame_bytes).max(1);
     let mut buf = vec![0u8; frames_per_chunk * wav.frame_bytes];
     let mut remaining = wav.complete_frames;
     while remaining > 0 {
@@ -1289,43 +2023,64 @@ fn load(path: &str, policy: &BudgetPolicy) -> R<Loaded> {
             format!("{path}: the file carries no audio signature this operation reads")
         })?;
     let tags = read_input_tags(format, &bytes);
-    let (codec, track) = match format {
+    let (codec, track, input_lease_held) = match format {
         InputFormat::Mp4 => {
             let audio = mp4_audio::read_mp4_audio(&bytes)?;
             let codec = audio.codec.clone();
+            let extracted_bytes: u64 = audio
+                .samples
+                .iter()
+                .map(|sample| (sample.len() as u64).saturating_add(24))
+                .sum::<u64>()
+                .saturating_add(audio.audio_specific_config.len() as u64)
+                .saturating_add(audio.alac_cookie.len() as u64);
+            // Account for the extracted compressed MP4 samples while raw
+            // container bytes are still live, then drop the raw container
+            // before decoding PCM so peak memory stays minimal and truthful.
+            let extracted_lease = acquire_budget(policy, "mp4_extract", extracted_bytes)?;
+            drop(bytes);
+            drop(input_lease);
             let track = mp4_audio::decode_mp4_audio(&audio)?;
-            (Some(codec), track)
+            (Some(codec), track, Some(extracted_lease))
         }
         InputFormat::Mkv => {
             let audio = mkv_audio::read_mkv_audio(&bytes)?;
             let codec = audio.codec.clone();
-            (Some(codec), audio.track)
+            drop(bytes);
+            (Some(codec), audio.track, Some(input_lease))
         }
-        InputFormat::Ogg => (
-            stream::detect_ogg_codec(&bytes).map(str::to_owned),
-            decode_input(InputFormat::Ogg, &bytes, Path::new(path))?,
-        ),
+        InputFormat::Ogg => {
+            let codec = stream::detect_ogg_codec(&bytes).map(str::to_owned);
+            let track = decode_input(InputFormat::Ogg, &bytes, Path::new(path))?;
+            drop(bytes);
+            (codec, track, Some(input_lease))
+        }
         InputFormat::Mp3 => {
             let codec = match audio_codecs::mpeg_audio::detect_mpeg_layer(&bytes) {
                 Some(2) => Some("mp2".to_owned()),
                 Some(3) => Some("mp3".to_owned()),
                 _ => None,
             };
-            (codec, decode_input(InputFormat::Mp3, &bytes, Path::new(path))?)
+            let track = decode_input(InputFormat::Mp3, &bytes, Path::new(path))?;
+            drop(bytes);
+            (codec, track, Some(input_lease))
         }
-        other => (None, decode_input(other, &bytes, Path::new(path))?),
+        other => {
+            let track = decode_input(other, &bytes, Path::new(path))?;
+            drop(bytes);
+            (None, track, Some(input_lease))
+        }
     };
     if track.frames() == 0 {
         return Err(format!("{path}: the file decoded to zero audio frames"));
     }
     let pcm_bytes = (track.samples.len() as u64).saturating_mul(4);
-    // Reconcile the decode estimate to the exact decoded PCM lease while
-    // `input_lease` and `bytes` are still alive so the simultaneous peak of
-    // raw container + decoded PCM is strictly accounted for under the budget.
+    // Reconcile the decode estimate to the exact decoded PCM lease while the
+    // container/extract lease is still held so the simultaneous peak of
+    // container + decoded PCM is strictly accounted for under the budget.
     drop(provisional_decode_lease);
     let pcm_lease = acquire_budget(policy, "pcm", pcm_bytes)?;
-    drop(bytes);
-    drop(input_lease);
+    drop(input_lease_held);
     Ok(Loaded {
         path: path.to_owned(),
         format,
@@ -1411,7 +2166,7 @@ fn analyze(request: &StemRequest) -> R<Value> {
     let analysis_scratch = acquire_budget(
         &budget,
         "analysis_scratch",
-        estimate_separation_scratch_bytes(stft_frames, bins, policy.fft_size, workers),
+        estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers),
     )?;
     let separation =
         Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
@@ -1421,7 +2176,7 @@ fn analyze(request: &StemRequest) -> R<Value> {
     let _levels_lease = acquire_budget(
         &budget,
         "stem",
-        estimate_resynth_chunk_bytes(policy.fft_size, policy.hop_size, workers),
+        estimate_resynth_chunk_bytes_for_frames(policy.fft_size, policy.hop_size, stft_frames, workers),
     )?;
     let levels = separation.stem_levels(workers);
     Ok(json!({
@@ -1559,10 +2314,13 @@ fn separate(request: &StemRequest) -> R<Value> {
         });
     }
 
-    let out_dir_existed = out_dir.exists();
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+    if out_format == OutputFormat::Wav {
+        // Validate WAV bit-depth and RIFF size limits before spending CPU or
+        // creating the output directory.
+        build_wav_header(rate, channels, frames, bit_depth, float)?;
+    }
 
+    let out_dir_existed = out_dir.exists();
     let input_path = loaded.path.clone();
     let input_format = loaded.format;
     let track_language = loaded.track.language;
@@ -1577,7 +2335,7 @@ fn separate(request: &StemRequest) -> R<Value> {
     let analysis_scratch = acquire_budget(
         &budget,
         "analysis_scratch",
-        estimate_separation_scratch_bytes(stft_frames, bins, policy.fft_size, workers),
+        estimate_separation_scratch_bytes_for_policy(stft_frames, bins, &policy, workers),
     )?;
     let separation =
         Separation::analyse(&loaded.track.samples, channels, rate, &policy, workers)?;
@@ -1586,6 +2344,9 @@ fn separate(request: &StemRequest) -> R<Value> {
     drop(analysis_scratch);
     drop(loaded);
 
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+
     let mut staged = StagedSet::new(plans.len());
     let mut receipts = Vec::with_capacity(plans.len());
     let mut total_bytes = 0u64;
@@ -1593,35 +2354,60 @@ fn separate(request: &StemRequest) -> R<Value> {
         let _stem_lease = acquire_budget(
             &budget,
             "stem",
-            estimate_stem_working_bytes(
+            estimate_stem_working_bytes_for_run(
                 frames,
                 channels,
+                rate,
                 bytes_per_sample,
+                bitrate_kbps,
                 out_format,
-                policy.fft_size,
-                policy.hop_size,
+                &policy,
                 workers,
+                peak_normalize,
             ),
         )?;
-        let mut samples = separation.render_trimmed(plan.stem, frames, workers);
-        let peak = if peak_normalize {
-            normalize_peak(&mut samples, peak_target)
+        if out_format == OutputFormat::Wav {
+            let mut publisher = StreamingWavPublisher::create(
+                &plan.file_path,
+                rate,
+                channels,
+                frames,
+                bit_depth,
+                float,
+                peak_normalize,
+                peak_target,
+            )?;
+            separation.render_trimmed_chunked(plan.stem, frames, workers, |chunk| {
+                publisher.write_samples(chunk)
+            })?;
+            let streamed = publisher.finish()?;
+            total_bytes = total_bytes.saturating_add(streamed.bytes);
+            plan.receipt["bytes"] = json!(streamed.bytes);
+            plan.receipt["peak"] = json!(streamed.peak);
+            plan.receipt["rms"] = json!(streamed.rms);
+            receipts.push(plan.receipt.clone());
+            staged.push(streamed.tmp_path, plan.file_path.clone());
         } else {
-            levels_peak(&samples)
-        };
-        let rms = root_mean_square(&samples);
-        let mut track = PcmTrack::new(rate, channels, samples);
-        track.bit_depth = bit_depth;
-        track.float = float;
-        track.language = track_language;
-        let bytes = render_output(out_format, &track, &plan.tags, bitrate_kbps)?;
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
-        plan.receipt["bytes"] = json!(bytes.len() as u64);
-        plan.receipt["peak"] = json!(peak);
-        plan.receipt["rms"] = json!(rms);
-        receipts.push(plan.receipt.clone());
-        staged.push(tmp, plan.file_path.clone());
+            let mut samples = separation.render_trimmed(plan.stem, frames, workers);
+            let peak = if peak_normalize {
+                normalize_peak(&mut samples, peak_target)
+            } else {
+                levels_peak(&samples)
+            };
+            let rms = root_mean_square(&samples);
+            let mut track = PcmTrack::new(rate, channels, samples);
+            track.bit_depth = bit_depth;
+            track.float = float;
+            track.language = track_language;
+            let bytes = render_output(out_format, &track, &plan.tags, bitrate_kbps)?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
+            plan.receipt["bytes"] = json!(bytes.len() as u64);
+            plan.receipt["peak"] = json!(peak);
+            plan.receipt["rms"] = json!(rms);
+            receipts.push(plan.receipt.clone());
+            staged.push(tmp, plan.file_path.clone());
+        }
     }
     staged.commit()?;
 
@@ -1792,67 +2578,158 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         tags.track_total = Some(1);
     }
 
+    if out_format == OutputFormat::Wav {
+        // Validate WAV bit depth and RIFF limits before acquiring budget or
+        // creating the output directory.
+        build_wav_header(rate, channels, frames, bit_depth, float)?;
+    }
+
+    let wav_input_frame_bytes = streaming_wav.as_ref().map(|wav| wav.frame_bytes);
     let _live = acquire_budget(
         &budget,
         "live",
-        estimate_live_working_bytes(frames, channels, &policy, bytes_per_sample, out_format),
+        estimate_live_working_bytes(
+            frames,
+            channels,
+            rate,
+            &policy,
+            bytes_per_sample,
+            bitrate_kbps,
+            out_format,
+            block_samples,
+            wav_input_frame_bytes,
+            peak_normalize,
+        ),
     )?;
     let mut filter = VoiceIsolateFilter::new(&policy, channels, rate)?;
-    let mut out: Vec<f32> = Vec::with_capacity(frames.saturating_mul(channels));
-    if let Some(wav) = streaming_wav.as_mut() {
-        let block_frames = (block_samples / channels).max(1);
-        let mut raw_buf = vec![0u8; block_frames * wav.frame_bytes];
-        let mut block_pcm = Vec::with_capacity(block_frames * channels);
-        let mut remaining = wav.complete_frames;
-        while remaining > 0 {
-            let take_frames = remaining.min(block_frames);
-            let byte_count = take_frames * wav.frame_bytes;
-            wav.file
-                .read_exact(&mut raw_buf[..byte_count])
-                .map_err(|e| format!("Cannot read {path}: {e}"))?;
-            block_pcm.clear();
-            for frame in raw_buf[..byte_count].chunks_exact(wav.frame_bytes) {
-                for ch in frame.chunks_exact(wav.sample_bytes) {
-                    block_pcm.push(decode_wav_sample(wav.format_code, wav.bit_depth, ch)?);
-                }
-            }
-            out.extend_from_slice(&filter.push(&block_pcm)?);
-            remaining -= take_frames;
-        }
-    } else if let Some(loaded) = loaded {
-        let mut cursor = 0usize;
-        while cursor < loaded.track.samples.len() {
-            let end = (cursor + block_samples).min(loaded.track.samples.len());
-            let block = &loaded.track.samples[cursor..end];
-            out.extend_from_slice(&filter.push(block)?);
-            cursor = end;
-        }
-        // Release decoded input PCM and its lease before flushing/encoding.
-        drop(loaded);
-    }
-    out.extend_from_slice(&filter.flush()?);
     let latency_samples = filter.latency_samples();
     let latency_seconds = filter.latency_seconds();
-    drop(filter);
 
-    let want = frames.saturating_mul(channels);
-    out.resize(want, 0.0);
-    let mut samples = out;
-    let peak = if peak_normalize {
-        normalize_peak(&mut samples, peak_target)
+    let (written_bytes, peak, rms) = if out_format == OutputFormat::Wav {
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+        let mut publisher = StreamingWavPublisher::create(
+            &file_path,
+            rate,
+            channels,
+            frames,
+            bit_depth,
+            float,
+            peak_normalize,
+            peak_target,
+        )?;
+        if let Some(mut wav) = streaming_wav.take() {
+            let block_frames = (block_samples / channels).max(1).min(wav.complete_frames.max(1));
+            let mut raw_buf = vec![0u8; block_frames * wav.frame_bytes];
+            let mut block_pcm = Vec::with_capacity(block_frames * channels);
+            let mut remaining = wav.complete_frames;
+            while remaining > 0 {
+                let take_frames = remaining.min(block_frames);
+                let byte_count = take_frames * wav.frame_bytes;
+                wav.file
+                    .read_exact(&mut raw_buf[..byte_count])
+                    .map_err(|e| format!("Cannot read {path}: {e}"))?;
+                block_pcm.clear();
+                for frame in raw_buf[..byte_count].chunks_exact(wav.frame_bytes) {
+                    for ch in frame.chunks_exact(wav.sample_bytes) {
+                        block_pcm.push(decode_wav_sample(wav.format_code, wav.bit_depth, ch)?);
+                    }
+                }
+                filter.push_into(&block_pcm, &mut |chunk| publisher.write_samples(chunk))?;
+                remaining -= take_frames;
+            }
+            drop(raw_buf);
+            drop(block_pcm);
+            drop(wav);
+        } else if let Some(loaded) = loaded {
+            let block_stride = (block_samples / channels).max(1).saturating_mul(channels);
+            let mut cursor = 0usize;
+            while cursor < loaded.track.samples.len() {
+                let end = (cursor + block_stride).min(loaded.track.samples.len());
+                let block = &loaded.track.samples[cursor..end];
+                filter.push_into(block, &mut |chunk| publisher.write_samples(chunk))?;
+                cursor = end;
+            }
+            // Release decoded input PCM and its lease before flushing/publishing.
+            drop(loaded);
+        }
+        filter.flush_into(&mut |chunk| publisher.write_samples(chunk))?;
+        drop(filter);
+        let streamed = publisher.finish()?;
+        if let Err(err) = std::fs::rename(&streamed.tmp_path, &file_path) {
+            let _ = std::fs::remove_file(&streamed.tmp_path);
+            return Err(format!("Cannot commit {}: {err}", file_path.display()));
+        }
+        (streamed.bytes, streamed.peak, streamed.rms)
     } else {
-        levels_peak(&samples)
-    };
-    let rms = root_mean_square(&samples);
-    let mut track = PcmTrack::new(rate, channels, samples);
-    track.bit_depth = bit_depth;
-    track.float = float;
-    track.language = track_language;
-    let bytes = render_output(out_format, &track, &tags, bitrate_kbps)?;
+        let mut out: Vec<f32> = Vec::with_capacity(frames.saturating_mul(channels));
+        if let Some(mut wav) = streaming_wav.take() {
+            let block_frames = (block_samples / channels).max(1).min(wav.complete_frames.max(1));
+            let mut raw_buf = vec![0u8; block_frames * wav.frame_bytes];
+            let mut block_pcm = Vec::with_capacity(block_frames * channels);
+            let mut remaining = wav.complete_frames;
+            while remaining > 0 {
+                let take_frames = remaining.min(block_frames);
+                let byte_count = take_frames * wav.frame_bytes;
+                wav.file
+                    .read_exact(&mut raw_buf[..byte_count])
+                    .map_err(|e| format!("Cannot read {path}: {e}"))?;
+                block_pcm.clear();
+                for frame in raw_buf[..byte_count].chunks_exact(wav.frame_bytes) {
+                    for ch in frame.chunks_exact(wav.sample_bytes) {
+                        block_pcm.push(decode_wav_sample(wav.format_code, wav.bit_depth, ch)?);
+                    }
+                }
+                filter.push_into(&block_pcm, &mut |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                remaining -= take_frames;
+            }
+            drop(raw_buf);
+            drop(block_pcm);
+            drop(wav);
+        } else if let Some(loaded) = loaded {
+            let block_stride = (block_samples / channels).max(1).saturating_mul(channels);
+            let mut cursor = 0usize;
+            while cursor < loaded.track.samples.len() {
+                let end = (cursor + block_stride).min(loaded.track.samples.len());
+                let block = &loaded.track.samples[cursor..end];
+                filter.push_into(block, &mut |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                cursor = end;
+            }
+            // Release decoded input PCM and its lease before flushing/encoding.
+            drop(loaded);
+        }
+        filter.flush_into(&mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        drop(filter);
 
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
-    write_atomic(&file_path, &bytes)?;
+        let want = frames.saturating_mul(channels);
+        out.resize(want, 0.0);
+        let mut samples = out;
+        let peak = if peak_normalize {
+            normalize_peak(&mut samples, peak_target)
+        } else {
+            levels_peak(&samples)
+        };
+        let rms = root_mean_square(&samples);
+        let mut track = PcmTrack::new(rate, channels, samples);
+        track.bit_depth = bit_depth;
+        track.float = float;
+        track.language = track_language;
+        let bytes = render_output(out_format, &track, &tags, bitrate_kbps)?;
+
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+        write_atomic(&file_path, &bytes)?;
+        (bytes.len() as u64, peak, rms)
+    };
 
     Ok(json!({
         "action": "voice_isolate",
@@ -1880,7 +2757,7 @@ fn voice_isolate(request: &StemRequest) -> R<Value> {
         "latency_seconds": latency_seconds,
         "stem": Stem::Vocals.name(),
         "path": file_path.display().to_string(),
-        "bytes": bytes.len() as u64,
+        "bytes": written_bytes,
         "peak": peak,
         "rms": rms,
         "resource_budget": resource_budget_summary(&budget, 1),
@@ -2013,5 +2890,203 @@ mod tests {
     fn default_write_tags_is_false() {
         assert!(!DEFAULT_WRITE_TAGS);
         assert_eq!(builtin_defaults()["write_tags"], json!(false));
+    }
+
+    #[test]
+    fn configurable_live_allocations_are_accounted_in_leases() {
+        let mut base = SeparationPolicy {
+            fft_size: 4096,
+            hop_size: 1024,
+            window: WindowKind::Hann,
+            kaiser_beta: DEFAULT_KAISER_BETA,
+            mask_strength: DEFAULT_MASK_STRENGTH,
+            hpss_time_width: DEFAULT_HPSS_TIME_WIDTH,
+            hpss_freq_width: DEFAULT_HPSS_FREQ_WIDTH,
+            voice_band_low_hz: DEFAULT_VOICE_BAND_LOW_HZ,
+            voice_band_high_hz: DEFAULT_VOICE_BAND_HIGH_HZ,
+            voice_center_weight: DEFAULT_VOICE_CENTER_WEIGHT,
+            voice_tonality_weight: DEFAULT_VOICE_TONALITY_WEIGHT,
+            residual_share: DEFAULT_RESIDUAL_SHARE,
+        };
+
+        // 1. Streaming WAV -> WAV live working set stays constant with duration
+        //    (does not grow with full-track PCM or full-track RIFF buffers).
+        let short_live = estimate_live_working_bytes(
+            88_200,
+            2,
+            44_100,
+            &base,
+            3,
+            0,
+            OutputFormat::Wav,
+            4096,
+            Some(4),
+            false,
+        );
+        let long_live = estimate_live_working_bytes(
+            882_000,
+            2,
+            44_100,
+            &base,
+            3,
+            0,
+            OutputFormat::Wav,
+            4096,
+            Some(4),
+            false,
+        );
+        assert_eq!(
+            short_live, long_live,
+            "WAV->WAV streaming lease must stay independent of duration once stream exceeds median window"
+        );
+        assert!(
+            long_live < 4_500_000,
+            "WAV->WAV streaming lease for 20s track should stay bounded (~3 MiB), got {long_live}"
+        );
+
+        // 2. Increasing configurable `stream_block_samples` strictly accounts
+        //    for `raw_buf`, `block_pcm`, and `filter.pending`.
+        let huge_block_live = estimate_live_working_bytes(
+            882_000,
+            2,
+            44_100,
+            &base,
+            3,
+            0,
+            OutputFormat::Wav,
+            1_000_000,
+            Some(4),
+            false,
+        );
+        // 500,000 stereo frames: raw_buf (2 MB) + block_pcm (4 MB) + pending (4 MB) = 10 MB
+        assert!(
+            huge_block_live >= long_live + 9_500_000,
+            "large stream_block_samples must be accounted in live lease: base={long_live}, huge={huge_block_live}"
+        );
+
+        // 3. Non-power-of-two `fft_size` accounts for Bluestein chirp/padding
+        //    buffers in analysis, synthesis, and live filter leases.
+        let pow2_resynth = estimate_resynth_chunk_bytes_for_frames(16_384, 4096, 8, 2);
+        let non_pow2_resynth = estimate_resynth_chunk_bytes_for_frames(16_385, 4096, 8, 2);
+        assert!(
+            non_pow2_resynth > pow2_resynth + 4_000_000,
+            "Bluestein scratch must be accounted in resynth lease: pow2={pow2_resynth}, non_pow2={non_pow2_resynth}"
+        );
+
+        base.fft_size = 16_384;
+        base.hop_size = 4096;
+        let pow2_analysis = estimate_separation_scratch_bytes_for_policy(8, 8193, &base, 8);
+        base.fft_size = 16_385;
+        let non_pow2_analysis = estimate_separation_scratch_bytes_for_policy(8, 8193, &base, 8);
+        assert!(
+            non_pow2_analysis > pow2_analysis + 16_000_000,
+            "Bluestein scratch across workers must be accounted in analysis lease: pow2={pow2_analysis}, non_pow2={non_pow2_analysis}"
+        );
+
+        // 4. Larger `hpss_freq_width` increases live filter lease truthfully.
+        base.fft_size = 4096;
+        base.hop_size = 1024;
+        let narrow_freq = estimate_live_working_bytes(
+            88_200,
+            2,
+            44_100,
+            &base,
+            3,
+            0,
+            OutputFormat::Wav,
+            4096,
+            Some(4),
+            false,
+        );
+        base.hpss_freq_width = 2049;
+        let wide_freq = estimate_live_working_bytes(
+            88_200,
+            2,
+            44_100,
+            &base,
+            3,
+            0,
+            OutputFormat::Wav,
+            4096,
+            Some(4),
+            false,
+        );
+        assert!(
+            wide_freq > narrow_freq,
+            "hpss_freq_width sliding median buffer must be accounted: narrow={narrow_freq}, wide={wide_freq}"
+        );
+    }
+
+    #[test]
+    fn streaming_wav_publisher_matches_write_wav_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-streaming-wav-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir created");
+
+        let cases: &[(usize, u8, bool, bool)] = &[
+            (2, 8, false, false),
+            (2, 16, false, false),
+            (2, 24, false, false),
+            (2, 32, false, false),
+            (2, 32, true, false),
+            (4, 24, false, false),
+            (2, 24, false, true),
+        ];
+
+        let frames = 20_000usize;
+        let rate = 44_100u32;
+        for (idx, &(channels, bit_depth, is_float, normalize)) in cases.iter().enumerate() {
+            let mut samples = Vec::with_capacity(frames * channels);
+            for f in 0..frames {
+                let t = f as f64 / rate as f64;
+                for ch in 0..channels {
+                    let freq = 220.0 * (ch + 1) as f64;
+                    samples.push((0.35 * (std::f64::consts::TAU * freq * t).sin()) as f32);
+                }
+            }
+            let target = dir.join(format!("case-{idx}.wav"));
+            let mut publisher = StreamingWavPublisher::create(
+                &target,
+                rate,
+                channels,
+                frames,
+                bit_depth,
+                is_float,
+                normalize,
+                0.75,
+            )
+            .expect("publisher creates");
+            for chunk in samples.chunks(1337) {
+                publisher.write_samples(chunk).expect("chunk writes");
+            }
+            let streamed = publisher.finish().expect("publisher finishes");
+            let streamed_bytes = std::fs::read(&streamed.tmp_path).expect("streamed wav reads");
+            let _ = std::fs::remove_file(&streamed.tmp_path);
+
+            let mut ref_samples = samples.clone();
+            let expected_peak = if normalize {
+                normalize_peak(&mut ref_samples, 0.75)
+            } else {
+                levels_peak(&ref_samples)
+            };
+            let expected_rms = root_mean_square(&ref_samples);
+            let mut track = PcmTrack::new(rate, channels, ref_samples);
+            track.bit_depth = bit_depth;
+            track.float = is_float;
+            let ref_bytes = stream::write_wav(&track).expect("reference write_wav succeeds");
+
+            assert_eq!(
+                streamed_bytes, ref_bytes,
+                "case {idx} (ch={channels} bits={bit_depth} float={is_float} norm={normalize}) must match write_wav byte-for-byte"
+            );
+            assert_eq!(streamed.bytes, ref_bytes.len() as u64);
+            assert!((streamed.peak - expected_peak).abs() < 1e-6);
+            assert!((streamed.rms - expected_rms).abs() < 1e-6);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

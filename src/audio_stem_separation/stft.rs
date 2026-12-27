@@ -177,6 +177,24 @@ pub fn next_power_of_two(value: usize) -> usize {
     usize::next_power_of_two(value)
 }
 
+/// Peak scratch bytes held by one worker executing a forward or inverse
+/// transform of length `fft_size`, including the worker's `buf_re`/`buf_im`
+/// arrays and Bluestein's chirp and zero-padded convolution buffers whenever
+/// `fft_size` is not a power of two.
+pub fn fft_worker_scratch_bytes(fft_size: usize) -> u64 {
+    let n = fft_size as u64;
+    let worker_bufs = n.saturating_mul(16);
+    if fft_size > 1 && !fft_size.is_power_of_two() {
+        let m = next_power_of_two(fft_size.saturating_mul(2)) as u64;
+        // `bluestein` holds `chirp_re`, `chirp_im`, `out_re`, `out_im` (4*n f64)
+        // alongside `a_re`, `a_im`, `c_re`, `c_im` (4*m f64).
+        let bluestein_bufs = n.saturating_mul(4 * 8).saturating_add(m.saturating_mul(4 * 8));
+        worker_bufs.saturating_add(bluestein_bufs)
+    } else {
+        worker_bufs
+    }
+}
+
 /// `a` divided by `b`, rounded up.
 pub fn ceil_div(a: usize, b: usize) -> usize {
     if b == 0 {
@@ -304,6 +322,36 @@ pub fn inverse_transform(re: &[f64], im: &[f64]) -> (Vec<f64>, Vec<f64>) {
         br.into_iter().map(|v| v * scale).collect(),
         bi.into_iter().map(|v| -v * scale).collect(),
     )
+}
+
+/// Inverse transform of any length, in place.
+///
+/// A power-of-two length takes the radix-2 path directly; every other length
+/// uses Bluestein's chirp path and writes the scaled result back into `re`
+/// and `im`.
+pub fn inverse_transform_in_place(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert_eq!(n, im.len());
+    if n <= 1 {
+        return;
+    }
+    if n.is_power_of_two() {
+        ifft_in_place(re, im);
+        return;
+    }
+    for value in im.iter_mut() {
+        *value = -*value;
+    }
+    let (br, bi) = bluestein(re, im);
+    let scale = 1.0 / (n as f64);
+    for ((dst_r, dst_i), (src_r, src_i)) in re
+        .iter_mut()
+        .zip(im.iter_mut())
+        .zip(br.into_iter().zip(bi.into_iter()))
+    {
+        *dst_r = src_r * scale;
+        *dst_i = -src_i * scale;
+    }
 }
 
 /// Bluestein's chirp transform for a length that is not a power of two.
@@ -531,6 +579,91 @@ impl Spectrogram {
         (self.frames.saturating_sub(1)) * self.hop_size + self.fft_size
     }
 
+    /// Re-synthesise one bounded wave `[wave_start..wave_end)` of STFT frames
+    /// under `gain`, streaming each worker's completed sample slice to `sink`
+    /// in ascending sample order.
+    pub fn resynth_wave<G, F>(
+        &self,
+        gain: G,
+        wave_start: usize,
+        wave_end: usize,
+        workers: usize,
+        mut sink: F,
+    ) where
+        G: Fn(usize, usize) -> f64 + Send + Sync,
+        F: FnMut(usize, &[f64]),
+    {
+        let n = self.fft_size;
+        let hop = self.hop_size;
+        let frames = self.frames;
+        let bins = self.bins;
+        let total = self.synthesis_length();
+        let wave_end = wave_end.min(frames);
+        if wave_start >= wave_end {
+            return;
+        }
+        // A frame can reach `fft_size - hop_size` samples past its own start,
+        // so the frames before a block that still touch it are counted here.
+        let halo = ceil_div(n, hop).max(1);
+        let wave_frames = wave_end - wave_start;
+        let wave_workers = workers.clamp(1, wave_frames.max(1));
+        let block = ceil_div(wave_frames, wave_workers).max(1);
+        let gain = &gain;
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(wave_workers);
+            let mut start = wave_start;
+            while start < wave_end {
+                let end = (start + block).min(wave_end);
+                let out_start = start * hop;
+                let out_end = if end == frames { total } else { end * hop };
+                handles.push(scope.spawn(move || {
+                    let len = out_end - out_start;
+                    let mut local = vec![0.0f64; len];
+                    let mut energy = vec![0.0f64; len];
+                    let first = start.saturating_sub(halo - 1);
+                    let mut buf_re = vec![0.0f64; n];
+                    let mut buf_im = vec![0.0f64; n];
+                    let half = n / 2;
+                    for f in first..end {
+                        let row = f * bins;
+                        for b in 0..bins {
+                            let g = gain(f, b);
+                            buf_re[b] = self.re[row + b] * g;
+                            buf_im[b] = self.im[row + b] * g;
+                        }
+                        for b in 1..=half {
+                            buf_re[n - b] = buf_re[b];
+                            buf_im[n - b] = -buf_im[b];
+                        }
+                        inverse_transform_in_place(&mut buf_re, &mut buf_im);
+                        let base = f * hop;
+                        let lo = out_start.saturating_sub(base);
+                        if lo >= n {
+                            continue;
+                        }
+                        let hi = (out_end - base).min(n);
+                        for j in lo..hi {
+                            let index = base + j - out_start;
+                            local[index] += self.window[j] * buf_re[j];
+                            energy[index] += self.window[j] * self.window[j];
+                        }
+                    }
+                    for index in 0..len {
+                        local[index] /= energy[index].max(f64::MIN_POSITIVE);
+                    }
+                    (out_start, local)
+                }));
+                start = end;
+            }
+            for handle in handles {
+                if let Ok((out_start, local)) = handle.join() {
+                    sink(out_start, &local);
+                }
+            }
+        });
+    }
+
     /// Re-synthesise the signal under one per-bin gain in bounded waves of
     /// `chunk_frames` STFT frames, streaming each completed sample slice to
     /// `sink` in ascending sample order so peak synthesis scratch stays
@@ -545,77 +678,12 @@ impl Spectrogram {
         G: Fn(usize, usize) -> f64 + Send + Sync,
         F: FnMut(usize, &[f64]),
     {
-        let n = self.fft_size;
-        let hop = self.hop_size;
         let frames = self.frames;
-        let bins = self.bins;
-        let total = self.synthesis_length();
-        // A frame can reach `fft_size - hop_size` samples past its own start,
-        // so the frames before a block that still touch it are counted here.
-        let halo = ceil_div(n, hop).max(1);
         let wave_size = chunk_frames.max(1);
-        let gain = &gain;
-
         let mut wave_start = 0usize;
         while wave_start < frames {
             let wave_end = (wave_start + wave_size).min(frames);
-            let wave_frames = wave_end - wave_start;
-            let wave_workers = workers.clamp(1, wave_frames.max(1));
-            let block = ceil_div(wave_frames, wave_workers).max(1);
-
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(wave_workers);
-                let mut start = wave_start;
-                while start < wave_end {
-                    let end = (start + block).min(wave_end);
-                    let out_start = start * hop;
-                    let out_end = if end == frames { total } else { end * hop };
-                    handles.push(scope.spawn(move || {
-                        let len = out_end - out_start;
-                        let mut local = vec![0.0f64; len];
-                        let mut energy = vec![0.0f64; len];
-                        let first = start.saturating_sub(halo - 1);
-                        let mut buf_re = vec![0.0f64; n];
-                        let mut buf_im = vec![0.0f64; n];
-                        let half = n / 2;
-                        for f in first..end {
-                            let row = f * bins;
-                            for b in 0..bins {
-                                let g = gain(f, b);
-                                buf_re[b] = self.re[row + b] * g;
-                                buf_im[b] = self.im[row + b] * g;
-                            }
-                            for b in 1..=half {
-                                buf_re[n - b] = buf_re[b];
-                                buf_im[n - b] = -buf_im[b];
-                            }
-                            ifft_in_place(&mut buf_re, &mut buf_im);
-                            let base = f * hop;
-                            let lo = out_start.saturating_sub(base);
-                            if lo >= n {
-                                continue;
-                            }
-                            let hi = (out_end - base).min(n);
-                            for j in lo..hi {
-                                let index = base + j - out_start;
-                                local[index] += self.window[j] * buf_re[j];
-                                energy[index] += self.window[j] * self.window[j];
-                            }
-                        }
-                        for index in 0..len {
-                            local[index] /= energy[index].max(f64::MIN_POSITIVE);
-                        }
-                        (out_start, local)
-                    }));
-                    start = end;
-                }
-                for handle in handles {
-                    if let Ok((out_start, local)) = handle.join() {
-                        sink(out_start, &local);
-                    }
-                }
-            });
-
+            self.resynth_wave(&gain, wave_start, wave_end, workers, &mut sink);
             wave_start = wave_end;
         }
     }

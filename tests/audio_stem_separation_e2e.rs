@@ -1755,3 +1755,256 @@ fn uncapped_kaiser_mask_strength_and_hpss_widths_work_end_to_end() {
         "uncapped parameters must preserve stem additivity: r {correlation}"
     );
 }
+
+/// Synthesize a multi-second stereo steady fixture of `seconds` duration so
+/// streaming WAV output publication and live memory leases can be verified on
+/// material whose full-track uncompressed PCM + RIFF buffers exceed a tight
+/// memory ceiling.
+fn long_steady_wav(root: &Path, seconds: usize) -> (PathBuf, usize) {
+    let total_frames = RATE as usize * seconds;
+    let mut samples = Vec::with_capacity(total_frames * 2);
+    for index in 0..total_frames {
+        let time = index as f64 / RATE as f64;
+        let centre = 0.35 * (std::f64::consts::TAU * 220.0 * time).sin()
+            + 0.25 * (std::f64::consts::TAU * 440.0 * time).sin();
+        samples.push((centre * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16);
+        samples.push((centre * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16);
+    }
+    let path = root.join(format!("steady_{seconds}s.wav"));
+    write_wav_stereo(&path, &samples);
+    (path, total_frames)
+}
+
+#[test]
+fn wav_streaming_voice_isolate_publishes_long_wav_under_tight_budget_and_normalizes() {
+    let scratch = Scratch::new("wav-streaming-output");
+    let root = scratch.path();
+    let data = scratch.data();
+    // 12s stereo WAV: 529,200 frames -> 4.23 MiB f32 PCM and 3.18 MiB 24-bit
+    // WAV payload (over 10.5 MiB if materialized via output Vec + write_wav).
+    let (long_wav, total_frames) = long_steady_wav(root, 12);
+    let input = long_wav.display().to_string();
+
+    // 5 MiB ceiling is strictly below unstreamed output PCM + write_wav, so
+    // succeeding proves WAV processing streams end-to-end through output.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=5242880");
+
+    let direct_dir = root.join("streamed-direct");
+    let direct_req = json!({
+        "action": "voice_isolate",
+        "input": input.clone(),
+        "output_dir": direct_dir.display().to_string(),
+        "output_format": "wav",
+        "output_bit_depth": 24,
+        "stream_block_samples": 4096,
+    })
+    .to_string();
+    let direct = cli_ok(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &direct_req,
+        ],
+    );
+    assert_eq!(direct["frames"], json!(total_frames));
+    assert_eq!(direct["output_format"], json!("wav"));
+    let direct_path = PathBuf::from(direct["path"].as_str().expect("direct output path"));
+    assert!(direct_path.exists());
+    assert_eq!(
+        direct["bytes"].as_u64().unwrap(),
+        fs::metadata(&direct_path).unwrap().len()
+    );
+    let direct_decoded = read_wav(&direct_path);
+    assert_eq!(direct_decoded.sample_rate, RATE);
+    assert_eq!(direct_decoded.channels, 2);
+    assert_eq!(direct_decoded.bits, 24);
+    assert_eq!(direct_decoded.samples.len(), total_frames * 2);
+    // Verify no leftover staged temp files remain in the output folder.
+    let direct_entries: Vec<String> = fs::read_dir(&direct_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(direct_entries, vec!["steady_12s - vocals.wav"]);
+
+    // Two-pass peak-normalized WAV streaming must also stay within the 5 MiB
+    // ceiling, hit the requested peak target, and clean up its staged PCM temp.
+    let norm_dir = root.join("streamed-norm");
+    let norm_req = json!({
+        "action": "voice_isolate",
+        "input": input.clone(),
+        "output_dir": norm_dir.display().to_string(),
+        "output_format": "wav",
+        "output_bit_depth": 24,
+        "stream_block_samples": 4096,
+        "stem_peak_normalize": true,
+        "stem_peak_target": 0.8,
+    })
+    .to_string();
+    let norm = cli_ok(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &norm_req,
+        ],
+    );
+    let norm_path = PathBuf::from(norm["path"].as_str().expect("normalized output path"));
+    let norm_decoded = read_wav(&norm_path);
+    assert_eq!(norm_decoded.samples.len(), total_frames * 2);
+    let measured_peak = norm_decoded
+        .samples
+        .iter()
+        .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    assert!(
+        (measured_peak - 0.8).abs() < 0.01,
+        "streamed normalized WAV peak must hit 0.8, got {measured_peak}"
+    );
+    let norm_entries: Vec<String> = fs::read_dir(&norm_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(norm_entries, vec!["steady_12s - vocals.wav"]);
+
+    // Separate with peak normalization also streams WAV output cleanly and hits
+    // the requested peak target.
+    let mix = mix_wav(root);
+    let sep_norm_dir = root.join("separate-norm");
+    let sep_norm = stem_call(
+        root,
+        &json!({
+            "action": "separate",
+            "input": mix.display().to_string(),
+            "output_dir": sep_norm_dir.display().to_string(),
+            "stems": ["vocals"],
+            "stem_peak_normalize": true,
+            "stem_peak_target": 0.75,
+        }),
+    );
+    let sep_path = PathBuf::from(sep_norm["stems"][0]["path"].as_str().unwrap());
+    let sep_decoded = read_wav(&sep_path);
+    let sep_peak = sep_decoded
+        .samples
+        .iter()
+        .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    assert!(
+        (sep_peak - 0.75).abs() < 0.01,
+        "streamed normalized separate WAV peak must hit 0.75, got {sep_peak}"
+    );
+}
+
+#[test]
+fn peak_memory_leases_account_for_configurable_stream_block_and_non_pow2_fft() {
+    let scratch = Scratch::new("configurable-leases");
+    let root = scratch.path();
+    let data = scratch.data();
+    let (long_wav, total_frames) = long_steady_wav(root, 12);
+    let input = long_wav.display().to_string();
+
+    // Under a 5 MiB ceiling, configuring a huge `stream_block_samples` (1M
+    // samples = 500k stereo frames -> ~10 MiB of raw_buf + block_pcm + pending)
+    // must be honestly refused instead of omitted from the memory lease.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=5242880");
+
+    let huge_block_dir = root.join("huge-block-refused");
+    let huge_block_req = json!({
+        "action": "voice_isolate",
+        "input": input.clone(),
+        "output_dir": huge_block_dir.display().to_string(),
+        "output_format": "wav",
+        "stream_block_samples": 1_000_000,
+    })
+    .to_string();
+    let refused = cli_fails(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &huge_block_req,
+        ],
+    );
+    assert!(
+        refused.contains("ceiling"),
+        "5 MiB ceiling must refuse live run whose stream_block_samples allocates ~10 MiB: {refused}"
+    );
+    assert!(
+        !huge_block_dir.exists(),
+        "refused live run must not create the output directory"
+    );
+
+    // YOLO mode lifts all caps and completes the exact same large-block run.
+    let yolo_dir = root.join("huge-block-yolo");
+    let yolo_req = json!({
+        "action": "voice_isolate",
+        "input": input.clone(),
+        "output_dir": yolo_dir.display().to_string(),
+        "output_format": "wav",
+        "stream_block_samples": 1_000_000,
+    })
+    .to_string();
+    let yolo = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--audio-stem-separation",
+            &yolo_req,
+        ],
+    );
+    assert_eq!(yolo["frames"], json!(total_frames));
+    assert_eq!(yolo["stream_block_samples"], json!(1_000_000));
+    assert!(PathBuf::from(yolo["path"].as_str().unwrap()).exists());
+
+    // Non-power-of-two `fft_size` (Bluestein path) works end-to-end in both
+    // `separate` and `voice_isolate` on real stereo audio, and its Bluestein
+    // scratch is accounted for in memory leases.
+    let mix = mix_wav(root);
+    let mix_input = mix.display().to_string();
+    let bluestein_sep_dir = root.join("bluestein-sep");
+    let bluestein_sep = stem_call(
+        root,
+        &json!({
+            "action": "separate",
+            "input": mix_input.clone(),
+            "output_dir": bluestein_sep_dir.display().to_string(),
+            "fft_size": 3000,
+            "hop_size": 750,
+        }),
+    );
+    assert_eq!(bluestein_sep["fft_size"], json!(3000));
+    assert_eq!(bluestein_sep["stems_written"], json!(4));
+    let source = read_wav(&mix);
+    let mut sum = vec![0.0f64; source.samples.len()];
+    for receipt in bluestein_sep["stems"].as_array().unwrap() {
+        let stem = read_wav(&PathBuf::from(receipt["path"].as_str().unwrap()));
+        assert!(stem.samples.iter().all(|s| s.is_finite()));
+        for (slot, val) in sum.iter_mut().zip(stem.samples.iter()) {
+            *slot += val;
+        }
+    }
+    let bluestein_err = relative_rms_error(&sum, &source.samples, 6000);
+    assert!(
+        bluestein_err < 0.002,
+        "non-power-of-two Bluestein stems must sum back to source: relative RMS {bluestein_err}"
+    );
+
+    let bluestein_live_dir = root.join("bluestein-live");
+    let bluestein_live = stem_call(
+        root,
+        &json!({
+            "action": "voice_isolate",
+            "input": mix_input.clone(),
+            "output_dir": bluestein_live_dir.display().to_string(),
+            "fft_size": 3000,
+            "hop_size": 750,
+        }),
+    );
+    assert_eq!(bluestein_live["fft_size"], json!(3000));
+    let bluestein_live_wav = read_wav(&PathBuf::from(bluestein_live["path"].as_str().unwrap()));
+    assert_eq!(bluestein_live_wav.samples.len(), FRAMES * 2);
+    assert!(bluestein_live_wav.samples.iter().all(|s| s.is_finite()));
+}

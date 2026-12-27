@@ -20,7 +20,10 @@
 use super::stems::{
     band_weight, local_flatness, sharpen, stem_gain, voice_evidence, SeparationPolicy, Stem,
 };
-use super::stft::{ceil_div, ifft_in_place, sliding_median, transform_in_place};
+use super::stft::{
+    ceil_div, fft_worker_scratch_bytes, inverse_transform_in_place, sliding_median,
+    transform_in_place,
+};
 
 /// The magnitude floor the filter divides by.
 const MAGNITUDE_FLOOR: f64 = 1e-30;
@@ -100,41 +103,116 @@ impl VoiceIsolateFilter {
             .saturating_add(half.saturating_mul(self.policy.hop_size))
     }
 
+    /// Estimate the peak resident bytes the live filter holds while streaming
+    /// blocks of up to `block_samples` interleaved samples via
+    /// [`VoiceIsolateFilter::push_into`] and [`VoiceIsolateFilter::flush_into`]
+    /// over a stream of up to `total_stft_frames` STFT frames.
+    ///
+    /// Accounts for every live allocation driven by configurable parameters:
+    /// held channel spectra, `pending` input carry plus the incoming block,
+    /// overlap-add `carry`/`energy`/`window`, `analyse_frame` and `emit_frame`
+    /// scratch (including `mid`, harmonic and percussive `sliding_median`
+    /// buffers, `local_flatness` prefix buffers, and radix-2 or Bluestein FFT
+    /// scratch for non-power-of-two `fft_size`).
+    pub fn estimated_peak_bytes_streaming(
+        policy: &SeparationPolicy,
+        channels: usize,
+        total_stft_frames: usize,
+        block_samples: usize,
+    ) -> u64 {
+        let channels_u64 = channels.max(1) as u64;
+        let fft = policy.fft_size as u64;
+        let hop = policy.hop_size.max(1) as u64;
+        let bins = (policy.fft_size / 2 + 1) as u64;
+        let half = (policy.hpss_time_width / 2) as u64;
+        let halo = ceil_div(policy.fft_size, policy.hop_size).max(1) as u64;
+        let max_frames = total_stft_frames.max(1) as u64;
+        let block_frames = (block_samples / channels.max(1)).max(1) as u64;
+        // `run_into` interleaves analyse and emit frame-by-frame so held
+        // spectra never exceed `keep + half + 1` frames, bounded by total frames.
+        let keep = half.max(halo.saturating_sub(1));
+        let held_frames = keep.saturating_add(half).saturating_add(1).min(max_frames);
+        let span_frames = (policy.hpss_time_width as u64).min(max_frames).max(1);
+        // Each held frame stores f64 real + imaginary planes plus two Vec headers.
+        let spectra_bytes = channels_u64
+            .saturating_mul(held_frames)
+            .saturating_mul(bins.saturating_mul(16).saturating_add(48));
+        // `pending` holds up to `fft_size` unframed carry samples per channel
+        // plus the full incoming block pushed into it.
+        let pending_bytes = fft
+            .saturating_add(block_frames)
+            .saturating_mul(channels_u64)
+            .saturating_mul(4);
+        // Persistent overlap-add `carry` + `energy` per channel plus `window`.
+        let persistent_buffers = channels_u64
+            .saturating_mul(fft)
+            .saturating_mul(16)
+            .saturating_add(fft.saturating_mul(8));
+        let fft_scratch = fft_worker_scratch_bytes(policy.fft_size);
+        // `analyse_frame` allocates `analysed` (one FrameSpectrum per channel)
+        // plus one forward transform buffer set.
+        let analyse_scratch = channels_u64
+            .saturating_mul(bins.saturating_mul(16).saturating_add(48))
+            .saturating_add(fft_scratch);
+        // `emit_frame` builds `mid[span][bins]`, `harmonic`, `column` + time
+        // sliding median, `percussive` freq sliding median, `local_flatness`
+        // (out + 4 prefix/power vectors), `gains`, one emitted frame `out`,
+        // and one inverse transform buffer set.
+        let mid_bytes = span_frames.saturating_mul(bins.saturating_mul(8).saturating_add(24));
+        let time_median_bytes = bins
+            .saturating_mul(8)
+            .saturating_add(
+                span_frames
+                    .saturating_mul(2)
+                    .saturating_add((policy.hpss_time_width as u64).min(span_frames))
+                    .saturating_add(1)
+                    .saturating_mul(8),
+            );
+        let freq_median_bytes = bins
+            .saturating_add((policy.hpss_freq_width as u64).min(bins))
+            .saturating_add(1)
+            .saturating_mul(8);
+        let flatness_bytes = bins.saturating_mul(5).saturating_add(2).saturating_mul(8);
+        let gains_and_out = bins
+            .saturating_mul(8)
+            .saturating_add(hop.saturating_mul(channels_u64).saturating_mul(4));
+        let emit_scratch = mid_bytes
+            .saturating_add(time_median_bytes)
+            .saturating_add(freq_median_bytes)
+            .saturating_add(flatness_bytes)
+            .saturating_add(gains_and_out)
+            .saturating_add(fft_scratch);
+        spectra_bytes
+            .saturating_add(pending_bytes)
+            .saturating_add(persistent_buffers)
+            .saturating_add(analyse_scratch.max(emit_scratch))
+    }
+
     /// Estimate the peak resident bytes the live filter holds while processing
-    /// a stream of up to `total_stft_frames` STFT frames.
+    /// a stream of up to `total_stft_frames` STFT frames via the collecting
+    /// [`VoiceIsolateFilter::push`] / [`VoiceIsolateFilter::flush`] API.
     pub fn estimated_peak_bytes(
         policy: &SeparationPolicy,
         channels: usize,
         total_stft_frames: usize,
+        block_samples: usize,
     ) -> u64 {
-        let channels = channels.max(1) as u64;
-        let fft = policy.fft_size as u64;
-        let bins = (policy.fft_size / 2 + 1) as u64;
+        let channels_u64 = channels.max(1) as u64;
+        let hop = policy.hop_size.max(1) as u64;
         let half = (policy.hpss_time_width / 2) as u64;
-        let halo = ceil_div(policy.fft_size, policy.hop_size).max(1) as u64;
-        let max_frames = (total_stft_frames.max(1)) as u64;
-        // Held spectra cover at most `keep + half + 1` frames, bounded by the
-        // actual total frames of the stream.
-        let keep = half.max(halo.saturating_sub(1));
-        let held_frames = keep.saturating_add(half).saturating_add(1).min(max_frames);
-        let span_frames = (policy.hpss_time_width as u64).min(max_frames);
-        // Each held frame stores f64 real + imaginary planes for every channel.
-        let spectra_bytes = channels
-            .saturating_mul(held_frames)
-            .saturating_mul(bins)
-            .saturating_mul(16);
-        // `emit_frame` builds `mid[span][bins]` + harmonic/percussive/flatness/gains.
-        let emit_scratch = span_frames
-            .saturating_mul(bins)
-            .saturating_mul(8)
-            .saturating_add(bins.saturating_mul(6 * 8));
-        // `carry`, `energy`, `window`, FFT buffers, and pending input block.
-        let frame_buffers = channels
-            .saturating_mul(fft.saturating_mul(2 * 8 + 4))
-            .saturating_add(fft.saturating_mul(3 * 8));
-        spectra_bytes
-            .saturating_add(emit_scratch)
-            .saturating_add(frame_buffers)
+        let max_frames = total_stft_frames.max(1) as u64;
+        let block_frames = (block_samples / channels.max(1)).max(1);
+        let block_stft_frames = ceil_div(block_frames, policy.hop_size).max(1) as u64;
+        let emitted_frames = block_stft_frames
+            .saturating_add(1)
+            .max(half.saturating_add(1))
+            .min(max_frames);
+        let run_out_bytes = emitted_frames
+            .saturating_mul(hop)
+            .saturating_mul(channels_u64)
+            .saturating_mul(4);
+        Self::estimated_peak_bytes_streaming(policy, channels, total_stft_frames, block_samples)
+            .saturating_add(run_out_bytes)
     }
 
     /// The latency in seconds at the sample rate the filter runs at.
@@ -142,8 +220,13 @@ impl VoiceIsolateFilter {
         self.latency_samples() as f64 / self.sample_rate.max(1) as f64
     }
 
-    /// Feed one block of the stream and return the samples it completed.
-    pub fn push(&mut self, block: &[f32]) -> Result<Vec<f32>, String> {
+    /// Feed one block of the stream and forward each completed frame to `sink`
+    /// as soon as its harmonic median window closes, without accumulating an
+    /// unbounded per-call output vector.
+    pub fn push_into<F>(&mut self, block: &[f32], sink: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
         if self.ended {
             return Err(
                 "audio_stem_separation: the voice isolate filter has already been flushed"
@@ -158,22 +241,53 @@ impl VoiceIsolateFilter {
             ));
         }
         self.pending.extend_from_slice(block);
-        self.run(false)
+        self.run_into(false, sink)
+    }
+
+    /// End the stream: analyse the frames the tail still forms and forward
+    /// every remaining frame to `sink`.
+    pub fn flush_into<F>(&mut self, sink: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
+        if self.ended {
+            return Ok(());
+        }
+        self.ended = true;
+        self.run_into(true, sink)
+    }
+
+    /// Feed one block of the stream and return the samples it completed.
+    pub fn push(&mut self, block: &[f32]) -> Result<Vec<f32>, String> {
+        let mut out = Vec::new();
+        self.push_into(block, &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// End the stream: analyse the frames the tail still forms and emit
     /// everything the filter is holding.
     pub fn flush(&mut self) -> Result<Vec<f32>, String> {
-        if self.ended {
-            return Ok(Vec::new());
-        }
-        self.ended = true;
-        self.run(true)
+        let mut out = Vec::new();
+        self.flush_into(&mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
-    /// Analyse the frames that are now complete and emit the frames whose
-    /// median window has closed.
-    fn run(&mut self, ended: bool) -> Result<Vec<f32>, String> {
+    /// Analyse the frames that are now complete and forward each frame whose
+    /// median window has closed directly to `sink`.
+    ///
+    /// Interleaving analysis and emission one frame at a time keeps held
+    /// spectra bounded to the active median/overlap window regardless of how
+    /// large `block` is, while producing bit-identical samples.
+    fn run_into<F>(&mut self, ended: bool, sink: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
         let n = self.policy.fft_size;
         let hop = self.policy.hop_size;
         let half = self.policy.hpss_time_width / 2;
@@ -198,19 +312,20 @@ impl VoiceIsolateFilter {
         while self.next_frame < target {
             self.analyse_frame(self.next_frame);
             self.next_frame += 1;
+            while self.next_emit < self.next_frame
+                && self.next_emit.saturating_add(half) < self.next_frame
+            {
+                let emitted = self.emit_frame(self.next_emit)?;
+                sink(&emitted)?;
+                self.next_emit += 1;
+            }
         }
-
-        let mut out: Vec<f32> = Vec::new();
-        loop {
-            let frame = self.next_emit;
-            if frame >= self.next_frame {
-                break;
+        if ended {
+            while self.next_emit < self.next_frame {
+                let emitted = self.emit_frame(self.next_emit)?;
+                sink(&emitted)?;
+                self.next_emit += 1;
             }
-            if !ended && frame.saturating_add(half) >= self.next_frame {
-                break;
-            }
-            out.extend_from_slice(&self.emit_frame(frame)?);
-            self.next_emit += 1;
         }
 
         // Every sample below the next frame to analyse has been consumed by
@@ -225,7 +340,7 @@ impl VoiceIsolateFilter {
             self.pending.drain(..skip);
         }
         self.pending_base = drop_to;
-        Ok(out)
+        Ok(())
     }
 
     /// Analyse one frame of every channel.
@@ -376,7 +491,7 @@ impl VoiceIsolateFilter {
                 re[n - b] = re[b];
                 im[n - b] = -im[b];
             }
-            ifft_in_place(&mut re, &mut im);
+            inverse_transform_in_place(&mut re, &mut im);
             for j in 0..n {
                 self.carry[channel][j] += self.window[j] * re[j];
                 self.energy[channel][j] += self.window[j] * self.window[j];
