@@ -3,7 +3,7 @@
 //! One shared engine powers **every** video path in the application:
 //! - DVD / Blu-ray optical intake & damaged-disc recovery,
 //! - Universal File Library & batch video converter, and
-//! - Live Capture & Streaming (both automated Basic Mode and OBS-grade Professional Studio Mode).
+//! - Live Capture & Streaming (both automated Basic Mode and Professional Studio Mode).
 //!
 //! Supports four pure-Rust white-room VSR architectures (zero Python, zero PyTorch,
 //! zero ONNX Runtime, zero FFmpeg) loading open `.safetensors` weights directly onto
@@ -150,7 +150,7 @@ impl QualityIntent {
     }
 }
 
-/// Unified VSR tuning parameters shared across Disc/File and Live Capture/OBS.
+/// Unified VSR tuning parameters shared across Disc/File and Live Capture/Studio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VsrConfig {
     pub architecture: VsrArchitecture,
@@ -167,7 +167,7 @@ pub struct VsrConfig {
     pub cas_strength: f32,
     /// Enable zero-loss active letterbox bar cropping during VSR.
     pub letterbox_crop: bool,
-    /// True when executing in live real-time OBS / Basic Capture streaming mode.
+    /// True when executing in live real-time Studio / Basic Capture streaming mode.
     pub live_capture: bool,
     /// Target per-frame latency budget in ms when `live_capture == true` (e.g. `16` ms @ 60 fps).
     pub capture_latency_budget_ms: u32,
@@ -866,11 +866,11 @@ pub struct VsrFrameResult {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Stateful Pure-Rust VsrSession (Disc/File + Live Capture/OBS)
+// Unified Stateful Pure-Rust VsrSession (Disc/File + Live Capture/Studio)
 // ---------------------------------------------------------------------------
 
 /// Unified causal frame-by-frame VSR session shared across Disc/File encoding
-/// and Live Capture / OBS Studio streaming.
+/// and Live Capture / Professional Studio streaming.
 pub struct VsrSession {
     config: VsrConfig,
     profile: HardwareProfile,
@@ -886,7 +886,7 @@ pub struct VsrSession {
     prev_dims: (usize, usize),
     /// Bounded causal KV-cache for FlashVSR / InfVSR streaming diffusion.
     kv_cache: RollingKvCache,
-    /// Rolling EMA frame time (ms) for real-time OBS capture budget protection.
+    /// Rolling EMA frame time (ms) for real-time capture budget protection.
     ema_frame_ms: f32,
     frames_processed: u64,
 }
@@ -1116,7 +1116,7 @@ impl VsrSession {
     }
 
     /// Process one causal RGB24 frame (`sw x sh` -> `ow x oh`). Zero lookahead
-    /// frames required, so live OBS/capture streams and disc/file encoders run
+    /// frames required, so live capture/studio streams and disc/file encoders run
     /// through the exact same implementation.
     pub fn process_frame(
         &mut self,
@@ -1183,7 +1183,7 @@ impl VsrSession {
             self.ema_frame_ms = self.ema_frame_ms * 0.8 + elapsed_ms * 0.2;
         }
 
-        // Live capture latency-budget protection: never stall a 60 fps OBS stream.
+        // Live capture latency-budget protection: never stall a 60 fps live stream.
         let mut budget_adapted = false;
         if self.config.live_capture
             && self.frames_processed >= 4

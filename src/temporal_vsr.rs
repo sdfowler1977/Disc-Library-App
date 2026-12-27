@@ -21,14 +21,14 @@ use crate::sr_engine::ModelBackend;
 /// `quality_intent` + `capture_live_vsr`, while keeping fine-grained per-engine
 /// controls at their optimal hardware-automatic defaults. Professional Mode
 /// unlocks explicit VSR architecture selection and full per-knob tuning across
-/// BOTH Disc/File restoration and Live Capture / OBS Studio.
+/// BOTH Disc/File restoration and Live Capture.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProTuning {
     /// Selected VSR engine architecture (`Auto` in Standard Mode; selectable in Pro).
     pub vsr_architecture: crate::vsr_engine::VsrArchitecture,
     /// High-level quality intent (`Auto`, `ArchivalFidelity`, `CinemaGenerative`).
     pub quality_intent: crate::vsr_engine::QualityIntent,
-    /// Whether the unified VSR engine runs inside Basic & Studio/OBS live capture.
+    /// Whether the unified VSR engine runs inside Standard & Professional live capture.
     pub capture_live_vsr: bool,
     /// Recurrent multi-frame temporal blend (`0.05..=1.0`).
     pub recurrent_weight: f32,
@@ -188,6 +188,7 @@ impl ProTuning {
             tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
                 "cbr" => RateControlMode::Cbr,
                 "cqp" => RateControlMode::Cqp { qp },
+                "crf" => RateControlMode::Crf { crf: qp },
                 _ => RateControlMode::Vbr,
             };
         }
