@@ -27,8 +27,8 @@ use crate::dvd_reader::{self, ExtractOptions};
 use crate::memory_budget::ResourceMode;
 use crate::unified_pipeline::{Progress, Request};
 use crate::watch_folder_convert::{
-    now_ms, ConvertJob, ConvertKind, ConvertQueue, ConvertState, WatchScanReport, WatchScanner,
-    WatchSettings, DEFAULT_MAX_ATTEMPTS,
+    count_setting, now_ms, ConvertJob, ConvertKind, ConvertQueue, ConvertState, WatchScanReport,
+    WatchScanner, WatchSettings, DEFAULT_MAX_ATTEMPTS,
 };
 
 /// The durable checkpoint file under the data home.
@@ -37,24 +37,52 @@ pub const CHECKPOINT_FILE: &str = "watch-folder-convert-queue.json";
 /// One sector of an ISO 9660 image, in bytes.
 const ISO_SECTOR_BYTES: u64 = 2048;
 
-/// How many jobs run at once under each resource mode. The mode changes
-/// throughput only — every job delivers at the quality its delivery profile
-/// fixes, whichever mode carries it.
-fn workers_for_mode(mode: ResourceMode) -> usize {
-    match mode {
-        ResourceMode::Standard => 1,
-        ResourceMode::Performance => 2,
-        ResourceMode::Yolo => 4,
+/// Each request opens a distinct handle to the same stable sidecar, never
+/// the checkpoint inode that atomic replacement changes. The OS releases
+/// these locks on exit, including after an interrupted conversion.
+struct QueueStore {
+    path: PathBuf,
+    attempts: u32,
+}
+
+impl QueueStore {
+    fn handle(&self, suffix: &str) -> R<fs::File> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let path = self.path.with_added_extension(suffix);
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))
     }
-}
 
-/// The resource mode in force, read from the live budget configuration.
-fn resource_mode() -> ResourceMode {
-    crate::memory_budget::shared_config().mode
-}
+    fn lock(&self, suffix: &str) -> R<fs::File> {
+        let handle = self.handle(suffix)?;
+        handle
+            .lock()
+            .map_err(|e| format!("lock {}: {e}", self.path.display()))?;
+        Ok(handle)
+    }
 
-fn lock_queue(queue: &Mutex<ConvertQueue>) -> std::sync::MutexGuard<'_, ConvertQueue> {
-    queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Snapshot and mutation are serialized across threads AND processes.
+    /// Only reclaim interrupted work if no pool is holding the runner lock.
+    /// Never wait on that lock while owning the checkpoint lock.
+    fn transaction(&self) -> R<(fs::File, ConvertQueue)> {
+        let lock = self.lock("lock")?;
+        let runner = self.handle("runner")?;
+        let queue = match runner.try_lock() {
+            Ok(()) => ConvertQueue::open(self.path.clone(), self.attempts)?,
+            Err(fs::TryLockError::WouldBlock) => {
+                ConvertQueue::load(self.path.clone(), self.attempts)?
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(format!("check queue runner: {e}")),
+        };
+        Ok((lock, queue))
+    }
 }
 
 /// The queue checkpoint path: the `queue` field when one is given, else the
@@ -67,14 +95,6 @@ fn queue_path(input: &Value) -> PathBuf {
         .filter(|text| !text.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::queue::home().join(CHECKPOINT_FILE))
-}
-
-fn max_attempts(input: &Value) -> u32 {
-    input
-        .get("max_attempts")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_ATTEMPTS)
 }
 
 /// The request with the saved `disc.watch_folder` folded in when the request
@@ -106,7 +126,9 @@ fn merged_input(input: &Value) -> R<Value> {
 /// durable queue and the resource mode in force.
 struct Live {
     scanner: WatchScanner,
-    queue: Mutex<ConvertQueue>,
+    queue: QueueStore,
+    workers: usize,
+    poll_ms: u64,
     mode: ResourceMode,
 }
 
@@ -128,11 +150,36 @@ fn live(input: &Value) -> R<Live> {
     // first conversion.
     PlaybackProfile::from_id(settings.delivery_profile.trim())
         .ok_or_else(|| format!("Unknown delivery profile \"{}\"", settings.delivery_profile))?;
-    let queue = ConvertQueue::open(queue_path(input), max_attempts(input))?;
+    let attempts = count_setting(&merged, "max_attempts", DEFAULT_MAX_ATTEMPTS)?;
+    if attempts == 0 {
+        return Err("max_attempts must be positive".into());
+    }
+    let limits = crate::memory_budget::shared_system_policy().runtime_limits();
+    let requested = count_setting(&merged, "workers", 0)? as usize;
+    let workers = if requested == 0 {
+        limits.parallel_encodes
+    } else {
+        requested
+    };
+    let poll_ms = u64::from(count_setting(&merged, "poll_ms", 0)?);
+    let poll_ms = if poll_ms == 0 {
+        if settings.settle_ms == 0 {
+            250
+        } else {
+            settings.settle_ms
+        }
+    } else {
+        poll_ms
+    };
     Ok(Live {
         scanner: WatchScanner::new(settings),
-        queue: Mutex::new(queue),
-        mode: resource_mode(),
+        queue: QueueStore {
+            path: queue_path(input),
+            attempts,
+        },
+        workers: workers.clamp(1, limits.cpu_cores),
+        poll_ms,
+        mode: limits.mode,
     })
 }
 
@@ -185,8 +232,9 @@ fn scan_report_json(report: &WatchScanReport) -> Value {
 }
 
 fn scan_into(live: &Live) -> R<WatchScanReport> {
-    let mut guard = lock_queue(&live.queue);
-    let report = live.scanner.scan(&mut guard)?;
+    let scan = live.scanner.prepare_scan()?;
+    let (_lock, mut guard) = live.queue.transaction()?;
+    let report = live.scanner.enqueue(&mut guard, scan);
     guard.checkpoint()?;
     Ok(report)
 }
@@ -195,7 +243,7 @@ fn scan_into(live: &Live) -> R<WatchScanReport> {
 fn scan(input: &Value) -> R<Value> {
     let live = live(input)?;
     let report = scan_into(&live)?;
-    let guard = lock_queue(&live.queue);
+    let (_lock, guard) = live.queue.transaction()?;
     Ok(json!({
         "scan": scan_report_json(&report),
         "counts": guard.counts(),
@@ -205,13 +253,15 @@ fn scan(input: &Value) -> R<Value> {
 /// Report the durable queue's state.
 fn status(input: &Value) -> R<Value> {
     let live = live(input)?;
-    let guard = lock_queue(&live.queue);
+    let (_lock, guard) = live.queue.transaction()?;
     Ok(json!({
         "queue": guard.path().display().to_string(),
         "counts": guard.counts(),
         "max_attempts": guard.max_attempts(),
         "resource_mode": live.mode.label(),
-        "workers": workers_for_mode(live.mode),
+        "workers": live.workers,
+        "scan_depth": live.scanner.settings().scan_depth,
+        "poll_ms": live.poll_ms,
         "delivery_profile": live.scanner.settings().delivery_profile,
         "folders": live.scanner.settings().folders.iter()
             .map(|folder| json!(folder.display().to_string()))
@@ -223,7 +273,7 @@ fn status(input: &Value) -> R<Value> {
 /// List every job the queue holds.
 fn list(input: &Value) -> R<Value> {
     let live = live(input)?;
-    let guard = lock_queue(&live.queue);
+    let (_lock, guard) = live.queue.transaction()?;
     let jobs: Vec<Value> = guard
         .jobs()
         .map(|job| {
@@ -245,7 +295,7 @@ fn run(input: &Value) -> R<Value> {
     let live = live(input)?;
     let report = scan_into(&live)?;
     let jobs = drain(&live)?;
-    let guard = lock_queue(&live.queue);
+    let (_lock, guard) = live.queue.transaction()?;
     Ok(json!({
         "scan": scan_report_json(&report),
         "jobs": jobs,
@@ -259,7 +309,7 @@ fn run(input: &Value) -> R<Value> {
 fn watch(input: &Value) -> R<Value> {
     let live = live(input)?;
     let duration_ms = input.get("duration_ms").and_then(Value::as_u64);
-    let poll_ms = live.scanner.settings().settle_ms.clamp(250, 30_000);
+    let poll_ms = live.poll_ms;
     let started = Instant::now();
     let mut scans: Vec<Value> = Vec::new();
     let mut jobs: Vec<Value> = Vec::new();
@@ -277,7 +327,7 @@ fn watch(input: &Value) -> R<Value> {
         }
         thread::sleep(Duration::from_millis(poll_ms));
     }
-    let guard = lock_queue(&live.queue);
+    let (_lock, guard) = live.queue.transaction()?;
     Ok(json!({
         "scans": scans,
         "jobs": jobs,
@@ -292,7 +342,7 @@ fn cancel(input: &Value) -> R<Value> {
     let id = input.get("id").and_then(Value::as_u64);
     let mut cancelled: Vec<u64> = Vec::new();
     {
-        let mut guard = lock_queue(&live.queue);
+        let (_lock, mut guard) = live.queue.transaction()?;
         let targets: Vec<u64> = match id {
             Some(id) => vec![id],
             None => guard
@@ -320,9 +370,11 @@ fn cancel(input: &Value) -> R<Value> {
 fn retry(input: &Value) -> R<Value> {
     let live = live(input)?;
     let id = input.get("id").and_then(Value::as_u64);
+    // Do not let a retry of a cancelled job race its previous worker.
+    let _runner = live.queue.lock("runner")?;
     let mut retried: Vec<u64> = Vec::new();
     {
-        let mut guard = lock_queue(&live.queue);
+        let (_lock, mut guard) = live.queue.transaction()?;
         let targets: Vec<u64> = match id {
             Some(id) => vec![id],
             None => guard
@@ -348,7 +400,16 @@ fn retry(input: &Value) -> R<Value> {
 /// Convert every job the queue can run, with one worker per slot the
 /// resource mode allows. Returns one row per job handled.
 fn drain(live: &Live) -> R<Vec<Value>> {
-    let workers = workers_for_mode(live.mode).max(1);
+    // One pool owns dispatch for this queue. Other requests can still
+    // inspect, enqueue and cancel while encoding is in progress.
+    let _runner = live.queue.lock("runner")?;
+    let workers = {
+        let _lock = live.queue.lock("lock")?;
+        let queue = ConvertQueue::open(live.queue.path.clone(), live.queue.attempts)?;
+        let workers = live.workers.min(queue.counts()["queued"]);
+        queue.checkpoint()?;
+        workers
+    };
     let results = Mutex::new(Vec::new());
     thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -356,7 +417,7 @@ fn drain(live: &Live) -> R<Vec<Value>> {
             handles.push(scope.spawn(|| -> R<()> {
                 loop {
                     let job = {
-                        let mut guard = lock_queue(&live.queue);
+                        let (_lock, mut guard) = live.queue.transaction()?;
                         let Some(job) = guard.dispatch(1, now_ms()).into_iter().next() else {
                             return Ok(());
                         };
@@ -364,54 +425,45 @@ fn drain(live: &Live) -> R<Vec<Value>> {
                         job
                     };
                     let outcome = convert_one(live, &job);
-                    let mut guard = lock_queue(&live.queue);
+                    let (_lock, mut guard) = live.queue.transaction()?;
                     // A cancel that landed while the engine worked wins over
                     // the completion or failure the engine reported.
                     let still_running = guard
                         .get(job.id)
                         .map(|job| job.state == ConvertState::Running)
                         == Some(true);
-                    let mut row = serde_json::Map::new();
-                    row.insert("id".into(), json!(job.id));
-                    row.insert("source".into(), json!(job.source.display().to_string()));
-                    row.insert("kind".into(), json!(job.kind.label()));
-                    match outcome {
-                        Ok(detail) => {
-                            if still_running {
-                                let moved = detail
-                                    .get("moved_original")
-                                    .and_then(Value::as_str)
-                                    .map(PathBuf::from);
+                    let mut row = json!({
+                        "id": job.id, "source": job.source, "kind": job.kind.label()
+                    });
+                    if !still_running {
+                        row["state"] = json!("cancelled");
+                    } else {
+                        // Publication and original relocation share the same
+                        // critical section as the final cancellation check.
+                        match outcome.and_then(|stage| stage.publish(live, &job)) {
+                            Ok(detail) => {
+                                let moved = detail["moved_original"].as_str().map(PathBuf::from);
                                 guard.complete(job.id, job.output.clone(), moved, now_ms());
-                                guard.checkpoint()?;
-                                row.insert("state".into(), json!("completed"));
+                                row["state"] = json!("completed");
                                 if let Value::Object(fields) = detail {
                                     for (key, value) in fields {
-                                        row.insert(key, value);
+                                        row[key] = value;
                                     }
                                 }
-                            } else {
-                                row.insert("state".into(), json!("cancelled"));
                             }
-                        }
-                        Err(error) => {
-                            if still_running {
+                            Err(error) => {
                                 let will_retry = guard.fail(job.id, error.clone(), now_ms());
-                                guard.checkpoint()?;
-                                row.insert(
-                                    "state".into(),
-                                    json!(if will_retry { "queued" } else { "failed" }),
-                                );
-                            } else {
-                                row.insert("state".into(), json!("cancelled"));
+                                row["state"] = json!(if will_retry { "queued" } else { "failed" });
+                                row["error"] = json!(error);
                             }
-                            row.insert("error".into(), json!(error));
                         }
+                        guard.checkpoint()?;
                     }
+                    drop(_lock);
                     let mut results = results
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    results.push(Value::Object(row));
+                    results.push(row);
                 }
             }));
         }
@@ -434,47 +486,124 @@ fn drain(live: &Live) -> R<Vec<Value>> {
         if let Some(error) = first_error {
             return Err(error);
         }
-        let rows = results
+        let mut rows = results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(rows.iter().cloned().collect())
+        rows.sort_by_key(|row| row["id"].as_u64());
+        Ok(std::mem::take(&mut *rows))
     })
 }
 
-/// Convert one job through the engine its kind names, then move the
-/// original aside when the settings ask for it.
-fn convert_one(live: &Live, job: &ConvertJob) -> R<Value> {
-    let output = job.output.clone();
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+/// A conversion never writes into a user's existing directory tree as
+/// scratch. Even two processes with the same job number get distinct roots.
+struct WorkDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: fs::File,
+}
+
+impl WorkDirectory {
+    fn create(parent: &Path) -> R<Self> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| format!("watch scratch name: {e}"))?;
+        let nonce = u128::from_ne_bytes(random);
+        let path = parent.join(format!(".watch-scratch-{nonce:032x}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|e| format!("create {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        let directory = fs::File::open(&path).map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            directory,
+        })
     }
-    let mut detail = match job.kind {
+}
+
+impl Drop for WorkDirectory {
+    fn drop(&mut self) {
+        let Ok(current) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if !current.is_dir() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(owned) = self.directory.metadata() else {
+                return;
+            };
+            if (owned.dev(), owned.ino()) != (current.dev(), current.ino()) {
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct StagedDelivery {
+    work: WorkDirectory,
+    detail: Value,
+}
+
+fn convert_one(live: &Live, job: &ConvertJob) -> R<StagedDelivery> {
+    if crate::watch_folder_convert::fingerprint_path(&job.source)? != job.content_key {
+        return Err("Source changed since scan".into());
+    }
+    let parent = job.output.parent().ok_or("output has no parent")?;
+    let work = WorkDirectory::create(parent)?;
+    let output = work
+        .path
+        .join(job.output.file_name().ok_or("missing output filename")?);
+    let detail = match job.kind {
         ConvertKind::Video => convert_video(job, &output, live.mode)?,
         ConvertKind::Audio => convert_audio(job, &output)?,
-        ConvertKind::DiscImage => convert_disc_image(live, job, &output, live.mode)?,
+        ConvertKind::DiscImage => convert_disc_image(job, &output, live.mode)?,
     };
-    let (moved_original, move_error) = if live.scanner.settings().move_originals {
-        match live.scanner.move_original(job) {
-            Ok(path) => (Some(path), None),
-            Err(error) => (None, Some(error)),
+    Ok(StagedDelivery { work, detail })
+}
+
+impl StagedDelivery {
+    fn publish(self, live: &Live, job: &ConvertJob) -> R<Value> {
+        let mut detail = self.detail;
+        let staged = self
+            .work
+            .path
+            .join(job.output.file_name().ok_or("missing output filename")?);
+        crate::queue::publish(&staged, &job.output)?;
+        detail["output"] = json!(job.output);
+        let (moved_original, move_error) = if live.scanner.settings().move_originals {
+            match live.scanner.move_original(job) {
+                Ok(path) => (Some(path), None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, None)
+        };
+        let fields = detail
+            .as_object_mut()
+            .ok_or("the conversion engine returned no receipt")?;
+        fields.insert(
+            "moved_original".into(),
+            moved_original
+                .as_ref()
+                .map(|path| json!(path.display().to_string()))
+                .unwrap_or(Value::Null),
+        );
+        if let Some(error) = move_error {
+            fields.insert("move_error".into(), json!(error));
         }
-    } else {
-        (None, None)
-    };
-    let fields = detail
-        .as_object_mut()
-        .ok_or("the conversion engine returned no receipt")?;
-    fields.insert(
-        "moved_original".into(),
-        moved_original
-            .as_ref()
-            .map(|path| json!(path.display().to_string()))
-            .unwrap_or(Value::Null),
-    );
-    if let Some(error) = move_error {
-        fields.insert("move_error".into(), json!(error));
+        Ok(detail)
     }
-    Ok(detail)
 }
 
 fn delivery_profile(job: &ConvertJob) -> R<PlaybackProfile> {
@@ -503,14 +632,15 @@ fn convert_video(job: &ConvertJob, output: &Path, mode: ResourceMode) -> R<Value
 /// file converter.
 fn convert_audio(job: &ConvertJob, output: &Path) -> R<Value> {
     let profile = delivery_profile(job)?;
-    let layout = select_audio(profile, 2);
+    let source_channels = crate::file_convert::source_audio_channels(&job.source, None)?;
+    let layout = select_audio(profile, u32::from(source_channels));
     let mut request =
         crate::file_convert::ConvertRequest::new(job.source.clone(), output.to_path_buf());
     request.audio_bitrate_kbps = layout.bitrate_kbps;
-    let delivered = crate::file_convert::convert_file(
-        &request,
-        |_fraction: f32| -> R<()> { Ok(()) },
-    )?;
+    request.audio_channels = Some(layout.channels as u16);
+    request.audio_sample_rate_hz = Some(layout.sample_rate_hz);
+    let delivered =
+        crate::file_convert::convert_file(&request, |_fraction: f32| -> R<()> { Ok(()) })?;
     // The converter's own return is a one-line receipt, not the path; the
     // job's output path is the delivery the row must carry.
     Ok(json!({
@@ -523,21 +653,13 @@ fn convert_audio(job: &ConvertJob, output: &Path) -> R<Value> {
 /// extracted to a program stream and delivered through the unified pipeline.
 /// An ISO image is staged into a VIDEO_TS tree first; a VIDEO_TS folder is
 /// played in place.
-fn convert_disc_image(
-    live: &Live,
-    job: &ConvertJob,
-    output: &Path,
-    mode: ResourceMode,
-) -> R<Value> {
+fn convert_disc_image(job: &ConvertJob, output: &Path, mode: ResourceMode) -> R<Value> {
     let profile = delivery_profile(job)?;
-    let scratch = live
-        .scanner
-        .settings()
-        .output_dir
-        .join(format!(".watch-scratch-{}", job.id));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)
-        .map_err(|e| format!("create {}: {e}", scratch.display()))?;
+    let scratch = output
+        .parent()
+        .ok_or_else(|| format!("output {} has no private work directory", output.display()))?
+        .join("scratch");
+    fs::create_dir(&scratch).map_err(|e| format!("create {}: {e}", scratch.display()))?;
     let result = (|| -> R<Value> {
         let root = if job.source.is_file() {
             stage_iso(&job.source, &scratch.join("disc"))?
@@ -551,8 +673,7 @@ fn convert_disc_image(
             root.clone()
         };
         let ifo_path = video_ts.join(format!("VTS_{title_set:02}_0.IFO"));
-        let ifo =
-            fs::read(&ifo_path).map_err(|e| format!("read {}: {e}", ifo_path.display()))?;
+        let ifo = fs::read(&ifo_path).map_err(|e| format!("read {}: {e}", ifo_path.display()))?;
         let pgc = dvd_reader::parse_vts_pgc(&ifo, title_set, pgc_number)?;
         let feature = scratch.join("feature.mpg");
         let stats = dvd_reader::extract_vts_title(
@@ -578,7 +699,6 @@ fn convert_disc_image(
             "encoder": report.encoder,
         }))
     })();
-    let _ = fs::remove_dir_all(&scratch);
     result
 }
 
@@ -625,21 +745,93 @@ fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
     } else {
         &report.joliet_files
     };
-    let mut image =
-        fs::File::open(iso).map_err(|e| format!("open {}: {e}", iso.display()))?;
-    let mut staged = 0usize;
-    for (name, (lba, len, _digest)) in files {
-        let upper = name.to_ascii_uppercase();
-        let Some(relative) = upper.strip_prefix("VIDEO_TS/") else {
+    stage_iso_files(iso, stage, files)
+}
+
+fn stage_iso_files(
+    iso: &Path,
+    stage: &Path,
+    files: &std::collections::BTreeMap<String, (u32, u64, String)>,
+) -> R<PathBuf> {
+    // Validate the entire map before creating anything. DVD names are ASCII,
+    // and the uppercase spelling is the lookup spelling used by the reader.
+    let mut selected = Vec::new();
+    let mut targets = std::collections::BTreeSet::new();
+    for (name, extent) in files {
+        let mut parts = name.split('/');
+        let Some(first) = parts.next() else { continue };
+        if !first.eq_ignore_ascii_case("VIDEO_TS") {
             continue;
-        };
-        let target = stage.join("VIDEO_TS").join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        let mut out =
-            fs::File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
+        let segments: Vec<_> = parts.collect();
+        if segments.is_empty() {
+            continue;
+        }
+        for segment in &segments {
+            if segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || segment.ends_with('.')
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                || matches!(
+                    segment
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                )
+            {
+                return Err(format!("Unsafe VIDEO_TS path {name:?}"));
+            }
+        }
+        let relative = segments.join("/").to_ascii_uppercase();
+        if !targets.insert(relative.clone()) {
+            return Err(format!("Colliding VIDEO_TS path {name:?}"));
+        }
+        selected.push((relative, extent));
+    }
+    if selected.is_empty() {
+        return Err(format!("{} carries no VIDEO_TS folder", iso.display()));
+    }
+    fs::create_dir(stage).map_err(|e| format!("create {}: {e}", stage.display()))?;
+    let video_ts = stage.join("VIDEO_TS");
+    fs::create_dir(&video_ts).map_err(|e| format!("create {}: {e}", video_ts.display()))?;
+    let mut image = fs::File::open(iso).map_err(|e| format!("open {}: {e}", iso.display()))?;
+    for (relative, (lba, len, _digest)) in selected {
+        let target = video_ts.join(&relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| format!("create {}: {e}", target.display()))?;
         let mut remaining = *len;
         let mut offset = u64::from(*lba) * ISO_SECTOR_BYTES;
         let mut buffer = vec![0u8; 1 << 20];
@@ -653,7 +845,7 @@ fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
                 .map_err(|e| format!("read {}: {e}", iso.display()))?;
             if read == 0 {
                 return Err(format!(
-                    "{} ends inside {name}: {} of {len} bytes were expected",
+                    "{} ends inside {relative}: {} of {len} bytes were expected",
                     iso.display(),
                     offset / ISO_SECTOR_BYTES
                 ));
@@ -663,10 +855,57 @@ fn stage_iso(iso: &Path, stage: &Path) -> R<PathBuf> {
             offset += read as u64;
             remaining -= read as u64;
         }
-        staged += 1;
-    }
-    if staged == 0 {
-        return Err(format!("{} carries no VIDEO_TS folder", iso.display()));
     }
     Ok(stage.to_path_buf())
+}
+
+#[cfg(test)]
+mod iso_staging_tests {
+    use super::*;
+
+    #[test]
+    fn stage_rejects_unsafe_and_colliding_names_without_touching_existing_files() {
+        let dir = std::env::temp_dir().join(format!("watch-iso-stage-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("image.bin");
+        fs::write(&image, b"disc-content").unwrap();
+        let sentinel = dir.join("sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        let stage = dir.join("stage");
+        for name in [
+            "VIDEO_TS/../sentinel",
+            "VIDEO_TS/A\\B",
+            "VIDEO_TS/C:FILE",
+            "VIDEO_TS//FILE",
+            "VIDEO_TS/CON",
+            "VIDEO_TS/FILE.",
+        ] {
+            let files =
+                std::collections::BTreeMap::from([(name.to_owned(), (0, 4, String::new()))]);
+            assert!(stage_iso_files(&image, &stage, &files).is_err(), "{name}");
+            assert!(!stage.exists(), "unsafe name created staging tree: {name}");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        }
+        let files = std::collections::BTreeMap::from([
+            ("VIDEO_TS/VTS_01_0.IFO".to_owned(), (0, 4, String::new())),
+            ("video_ts/vts_01_0.ifo".to_owned(), (0, 4, String::new())),
+        ]);
+        assert!(stage_iso_files(&image, &stage, &files).is_err());
+        assert!(!stage.exists());
+        let files = std::collections::BTreeMap::from([(
+            "VIDEO_TS/VTS_01_0.IFO".to_owned(),
+            (0, 4, String::new()),
+        )]);
+        stage_iso_files(&image, &stage, &files).unwrap();
+        assert_eq!(
+            fs::read(stage.join("VIDEO_TS/VTS_01_0.IFO")).unwrap(),
+            b"disc"
+        );
+        assert!(stage_iso_files(&image, &stage, &files).is_err());
+        assert_eq!(
+            fs::read(stage.join("VIDEO_TS/VTS_01_0.IFO")).unwrap(),
+            b"disc"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

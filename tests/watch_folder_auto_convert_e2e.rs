@@ -512,6 +512,56 @@ impl Drop for LiveServer {
 // The tests
 // ---------------------------------------------------------------------------
 
+fn write_surround_wav(path: &Path) {
+    let frames = 4096u32;
+    let channels = 6u16;
+    let data_bytes = frames * u32::from(channels) * 2;
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+    file.write_all(b"WAVEfmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&channels.to_le_bytes()).unwrap();
+    file.write_all(&44_100u32.to_le_bytes()).unwrap();
+    file.write_all(&(44_100 * u32::from(channels) * 2).to_le_bytes()).unwrap();
+    file.write_all(&(channels * 2).to_le_bytes()).unwrap();
+    file.write_all(&16u16.to_le_bytes()).unwrap();
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_bytes.to_le_bytes()).unwrap();
+    for frame in 0..frames {
+        for channel in 0..channels {
+            let sample = (((frame as usize * (usize::from(channel) + 1) * 37) % 1024) as i32 - 512) * 32;
+            file.write_all(&(sample as i16).to_le_bytes()).unwrap();
+        }
+    }
+}
+
+fn delivered_aac_layout(path: &Path) -> (u16, u32) {
+    let bytes = fs::read(path).unwrap();
+    let entry = bytes.windows(4).position(|w| w == b"mp4a").expect("AAC sample entry");
+    (
+        u16::from_be_bytes([bytes[entry + 20], bytes[entry + 21]]),
+        u32::from_be_bytes([bytes[entry + 28], bytes[entry + 29], bytes[entry + 30], bytes[entry + 31]]) >> 16,
+    )
+}
+
+#[test]
+fn audio_profiles_deliver_source_surround_and_portable_stereo() {
+    for (profile, channels) in [("archival-master", 6), ("portable", 2)] {
+        let scratch = Scratch::new(profile);
+        write_surround_wav(&scratch.inbox().join("surround.wav"));
+        let mut body = scratch.body();
+        body["delivery_profile"] = json!(profile);
+        assert_eq!(scratch.action("scan", &body)["counts"]["queued"], json!(1));
+        let result = scratch.action("run", &body);
+        assert_eq!(result["counts"]["completed"], json!(1), "{result}");
+        let output = scratch.out().join("surround.m4a");
+        assert!(output.is_file());
+        assert_eq!(delivered_aac_layout(&output), (channels, 48_000));
+    }
+}
+
 /// A watched folder holds a finished video and a finished sound file: one
 /// scan queues both, one run delivers both, and the originals stay where
 /// they stand while the delivery profile fixes the quality.
@@ -780,11 +830,12 @@ fn move_originals_relocates_files_after_conversion() {
 /// mode carries it.
 #[test]
 fn resource_mode_changes_workers_but_not_output_quality() {
+    let cores = std::thread::available_parallelism().unwrap().get();
     let mut statuses = Vec::new();
     for (mode, label, workers) in [
-        ("standard", "Standard", 1usize),
-        ("performance", "Performance", 2),
-        ("yolo", "YOLO", 4),
+        ("standard", "Standard", cores.min(2)),
+        ("performance", "Performance", cores.min(2)),
+        ("yolo", "YOLO", cores),
     ] {
         let scratch = Scratch::new(&format!("resource-{mode}"));
         write_video_clip(&scratch.inbox().join("clip.m2v"));
@@ -839,6 +890,9 @@ fn resource_mode_changes_workers_but_not_output_quality() {
 #[test]
 fn disc_image_folder_and_iso_converge_through_the_playback_chain() {
     let scratch = Scratch::new("disc-image");
+    let keep = scratch.out().join(".watch-scratch-1");
+    fs::create_dir(&keep).unwrap();
+    fs::write(keep.join("keep"), b"user data").unwrap();
     let dvd = scratch.inbox().join("dvd");
     write_video_ts(&dvd);
     write_iso_with_video_ts(&scratch.inbox().join("movie.iso"), &dvd.join("VIDEO_TS"));
@@ -867,6 +921,7 @@ fn disc_image_folder_and_iso_converge_through_the_playback_chain() {
     }
     assert_eq!(run["counts"]["completed"], json!(2));
 
+    assert_eq!(fs::read(keep.join("keep")).unwrap(), b"user data");
     let folder = scratch.out().join("dvd.mp4");
     let image = scratch.out().join("movie.mp4");
     assert_mp4_delivers(&scratch, &folder, "video-ts");
@@ -1170,6 +1225,7 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
     assert!(fields.contains(&"move_originals:bool"));
     assert!(fields.contains(&"include_subfolders:bool"));
     assert!(fields.contains(&"settle_ms:uint"));
+    for key in ["workers:uint", "max_attempts:uint", "scan_depth:uint", "poll_ms:uint"] { assert!(fields.contains(&key)); }
     assert!(fields.contains(&"duration_ms:uint"));
     assert!(fields.contains(&"id:uint"));
     let profile = fields
@@ -1208,4 +1264,94 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
             .collect::<String>()
     );
     assert_eq!(recomputed, digest, "the operations widget digest drifted");
+}
+
+#[test]
+fn nested_delivery_and_parallel_requests_have_one_owner() {
+    let s = Scratch::new("parallel");
+    write_tone_wav(&s.inbox.join("music.wav"));
+    let mut body = s.body();
+    body["folders"] = json!(s.inbox);
+    body["output_dir"] = json!(s.inbox.join("converted"));
+    body["include_subfolders"] = json!(true);
+    body["action"] = json!("run");
+    let server = LiveServer::start(s.data.clone());
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| server.ok("watch_folder_auto_convert", body.clone()));
+        let first = server.ok("watch_folder_auto_convert", body.clone());
+        let second = other.join().unwrap();
+        assert_eq!(first["jobs"].as_array().unwrap().len()+second["jobs"].as_array().unwrap().len(), 1);
+    });
+    assert_audio_delivers(&s.inbox.join("converted/music.m4a"));
+    assert_eq!(s.action("run", &body)["jobs"], json!([]));
+    assert_eq!(s.action("list", &body)["counts"]["completed"], 1);
+}
+
+#[test]
+fn full_identity_and_configurable_traversal() {
+    let s = Scratch::new("identity");
+    let deep = (0..68).fold(s.inbox.clone(), |p,_| p.join("d"));
+    fs::create_dir_all(&deep).unwrap();
+    write_tone_wav(&deep.join("first.wav"));
+    let mut bytes = fs::read(deep.join("first.wav")).unwrap();
+    let pcm = bytes[44..].to_vec();
+    for _ in 0..15 { bytes.extend_from_slice(&pcm); }
+    let len = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&(len-8).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(len-44).to_le_bytes());
+    fs::write(deep.join("first.wav"), &bytes).unwrap();
+    bytes[len as usize/2] ^= 1;
+    fs::write(deep.join("second.wav"), bytes).unwrap();
+    let mut request = s.body();
+    request["include_subfolders"] = json!(true);
+    request["scan_depth"] = json!(2);
+    request["workers"] = json!(1);
+    request["max_attempts"] = json!(1);
+    assert_eq!(s.action("status", &request)["workers"], 1);
+    assert_eq!(s.action("scan", &request)["scan"]["unreadable"].as_array().unwrap().len(),1);
+    request["scan_depth"] = json!(0);
+    assert_eq!(s.action("scan", &request)["counts"]["queued"],2);
+    assert_eq!(s.action("status", &request)["max_attempts"],1);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_disc_entries_are_refused() {
+    let s = Scratch::new("links");
+    let dvd = s.inbox.join("disc");
+    write_video_ts(&dvd);
+    std::os::unix::fs::symlink(&s.out, dvd.join("VIDEO_TS/link")).unwrap();
+    let scan = s.action("scan", &s.body());
+    assert_eq!(scan["counts"]["queued"],0);
+    assert!(scan["scan"]["unreadable"][0]["error"].as_str().unwrap().contains("symbolic link"));
+}
+
+#[test]
+fn running_cancel_prevents_publication_and_move() {
+    let s = Scratch::new("running-cancel");
+    let input = s.inbox.join("music.wav");
+    write_tone_wav(&input);
+    let server = LiveServer::start(s.data.clone());
+    let mut request = s.body();
+    request["folders"] = json!(s.inbox);
+    request["move_originals"] = json!(true);
+    let checkpoint = s.data.join("watch-folder-convert-queue.json");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| s.action("run", &request));
+        loop {
+            if let Ok(bytes) = fs::read(&checkpoint) {
+                let queue: Value = serde_json::from_slice(&bytes).unwrap();
+                if queue["jobs"][0]["state"] == "running" { break; }
+            }
+            assert!(!running.is_finished(), "worker never observed running");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut cancel = request.clone();
+        cancel["action"] = json!("cancel");
+        assert_eq!(server.ok("watch_folder_auto_convert",cancel)["cancelled"],json!([1]));
+        assert_eq!(running.join().unwrap()["jobs"][0]["state"],"cancelled");
+    });
+    assert!(input.exists());
+    assert!(!s.out.join("music.m4a").exists());
+    assert_eq!(s.action("scan", &request)["counts"]["queued"],0);
 }

@@ -84,6 +84,11 @@ pub struct ConvertRequest {
     pub upscale_mode: Option<String>,
     /// Output AAC-LC audio bitrate in kbps for `.m4a` output (default 256).
     pub audio_bitrate_kbps: u32,
+    /// Requested AAC output layout (1, 2, or 6 channels); None preserves a
+    /// supported source layout, with stereo fallback for other layouts.
+    pub audio_channels: Option<u16>,
+    /// Requested AAC sample rate; None preserves a supported source rate.
+    pub audio_sample_rate_hz: Option<u32>,
     /// PCM bit depth for `.wav` and `.flac` output (`16` or `24`, default `16`).
     pub bit_depth: u16,
     /// Optional 0-based audio track index for multi-track sources (`None` = first track).
@@ -112,6 +117,8 @@ impl ConvertRequest {
             lossless: false,
             upscale_mode: None,
             audio_bitrate_kbps: 256,
+            audio_channels: None,
+            audio_sample_rate_hz: None,
             bit_depth: 16,
             audio_track: None,
             loudness_lufs: None,
@@ -463,6 +470,16 @@ enum ExtractedAudio {
         bit_depth: u16,
         samples: Vec<i32>,
     },
+}
+
+/// Inspect the selected source soundtrack using the same extraction path as
+/// conversion, so delivery selection reflects the track actually encoded.
+pub fn source_audio_channels(path: &Path, track_index: Option<usize>) -> R<u16> {
+    let extracted = extract_audio_track(path, track_index)?;
+    Ok(match &extracted {
+        ExtractedAudio::Aac { channels, .. } | ExtractedAudio::Pcm { channels, .. } => *channels,
+        other => decode_audio(other)?.channels,
+    })
 }
 
 fn is_wav_header(head: &[u8]) -> bool {
@@ -2390,14 +2407,21 @@ fn write_m4a_from_pcm(
     src_ch: u16,
     pcm32: &[i32],
     bitrate_kbps: u32,
+    target_channels: Option<u16>,
+    target_sample_rate: Option<u32>,
     tags: &AudioTags,
 ) -> R<usize> {
-    let mut pcm: Vec<i16> = pcm32
-        .iter()
-        .map(|&s| s.clamp(-32_768, 32_767) as i16)
-        .collect();
-    let out_ch = if src_ch == 1 { 1u16 } else { 2u16 };
-    let out_sr = if matches!(src_sr, 32_000 | 44_100 | 48_000) {
+    let out_ch = target_channels.unwrap_or_else(|| if matches!(src_ch, 1 | 2 | 6) { src_ch } else { 2 });
+    if !matches!(out_ch, 1 | 2 | 6) || (out_ch == 6 && src_ch < 6) {
+        return Err(format!("Unsupported AAC output layout: {src_ch} source channels to {out_ch} channels"));
+    }
+    let mut pcm: Vec<i16> = pcm32.iter().map(|&s| s.clamp(-32_768, 32_767) as i16).collect();
+    let out_sr = if let Some(rate) = target_sample_rate {
+        if !matches!(rate, 32_000 | 44_100 | 48_000) {
+            return Err(format!("Unsupported AAC sample rate: {rate}"));
+        }
+        rate
+    } else if matches!(src_sr, 32_000 | 44_100 | 48_000) {
         src_sr
     } else {
         48_000
@@ -2406,11 +2430,24 @@ fn write_m4a_from_pcm(
         let sc = usize::from(src_ch).max(1);
         let mut down = Vec::with_capacity((pcm.len() / sc) * usize::from(out_ch));
         for fr in pcm.chunks_exact(sc) {
-            if out_ch == 2 {
-                down.push(fr[0]);
-                down.push(*fr.get(1).unwrap_or(&fr[0]));
+            let (left, right) = if sc >= 6 {
+                // FL, FR, C, LFE, SL, SR: fold the center and surrounds into
+                // stereo without dropping their content. LFE is attenuated.
+                let mix = |front: i16, center: i16, lfe: i16, surround: i16| -> i16 {
+                    ((f32::from(front) + 0.707 * f32::from(center)
+                        + 0.5 * f32::from(lfe) + 0.707 * f32::from(surround)) / 2.914)
+                        .round().clamp(-32768.0, 32767.0) as i16
+                };
+                (mix(fr[0], fr[2], fr[3], fr[4]), mix(fr[1], fr[2], fr[3], fr[5]))
             } else {
-                down.push(fr[0]);
+                (fr[0], *fr.get(1).unwrap_or(&fr[0]))
+            };
+            if out_ch == 6 {
+                down.extend_from_slice(&fr[..6]);
+            } else if out_ch == 2 {
+                down.extend_from_slice(&[left, right]);
+            } else {
+                down.push(((i32::from(left) + i32::from(right)) / 2) as i16);
             }
         }
         pcm = down;
@@ -2422,7 +2459,7 @@ fn write_m4a_from_pcm(
     if pcm.len() % frame_len != 0 {
         pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
     }
-    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps.max(128));
+    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps);
     let asc = enc.audio_specific_config();
     let encoded: Vec<Vec<u8>> = enc
         .encode_pcm(&pcm, 0)
@@ -2538,7 +2575,7 @@ fn convert_audio_only(
                         write_wav_with_tags(&track_path, sr, ch, bits, slice, Some(&ctags))?;
                     }
                     TargetFormat::M4a => {
-                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, &ctags)?;
+                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, req.audio_channels, req.audio_sample_rate_hz, &ctags)?;
                     }
                     _ => unreachable!(),
                 }
@@ -2603,35 +2640,23 @@ fn convert_audio_only(
         }
         TargetFormat::M4a => {
             let (frames_count, sr, ch, master_note) = match extracted {
-                ExtractedAudio::Aac {
-                    samples,
-                    sample_rate,
-                    channels,
-                    asc,
-                } if req.loudness_lufs.is_none()
-                    && req.audio_restore == AudioRestorePreset::Off =>
-                {
+                ExtractedAudio::Aac { samples, sample_rate, channels, asc }
+                    if req.audio_channels.is_none()
+                        && req.audio_sample_rate_hz.is_none()
+                        && req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => {
                     progress(0.8)?;
                     let mtags = media_pipeline::MediaTags {
                         title: base_tags.title.clone(),
-                        show: (!base_tags.album.trim().is_empty())
-                            .then(|| base_tags.album.clone()),
+                        show: (!base_tags.album.trim().is_empty()).then(|| base_tags.album.clone()),
                         ..Default::default()
                     };
                     let mut writer = mp4::Mp4Writer::create(
-                        &req.output,
-                        16,
-                        16,
-                        1,
-                        &media_pipeline::metadata::playback_tags(&mtags),
-                        &[],
+                        &req.output, 16, 16, 1,
+                        &media_pipeline::metadata::playback_tags(&mtags), &[],
                     )?;
                     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
-                        "Audio",
-                        *b"eng",
-                        sample_rate,
-                        channels,
-                        asc,
+                        "Audio", *b"eng", sample_rate, channels, asc,
                     ));
                     for s in &samples {
                         writer.set_audio_frame_samples(aidx, 1024);
@@ -2651,9 +2676,11 @@ fn convert_audio_only(
                         src_ch,
                         &pcm32,
                         req.audio_bitrate_kbps,
+                        req.audio_channels,
+                        req.audio_sample_rate_hz,
                         &base_tags,
                     )?;
-                    (n, src_sr, if src_ch == 1 { 1 } else { 2 }, mnote)
+                    (n, req.audio_sample_rate_hz.unwrap_or(src_sr), req.audio_channels.unwrap_or_else(|| if src_ch == 1 { 1 } else { 2 }), mnote)
                 }
             };
             progress(1.0)?;
@@ -2670,6 +2697,50 @@ fn convert_audio_only(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aac_delivery_applies_layout_and_bitrate_to_pcm_and_aac_sources() {
+        use super::*;
+        let dir = media_pipeline::scratch_dir("file-convert", "aac-delivery-layout");
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("surround.wav");
+        let mut pcm = Vec::new();
+        for frame in 0..4096 {
+            for channel in 0..6 {
+                let phase = (frame * (channel + 1) * 37 % 1024) as i32;
+                pcm.push((phase - 512) * 32);
+            }
+        }
+        write_wav(&input, 48_000, 6, 16, &pcm).unwrap();
+        assert_eq!(source_audio_channels(&input, None).unwrap(), 6);
+        let surround = dir.join("surround.m4a");
+        let mut req = ConvertRequest::new(input.clone(), surround.clone());
+        req.audio_channels = Some(6);
+        req.audio_bitrate_kbps = 512;
+        convert_file(&req, |_| Ok(())).unwrap();
+        let tracks = mp4::read_tracks(&surround).unwrap();
+        assert_eq!(tracks.iter().find(|t| t.is_audio()).unwrap().channels, 6);
+        assert_eq!(source_audio_channels(&surround, None).unwrap(), 6);
+
+        let low_rate = dir.join("surround-low-rate.m4a");
+        req.output = low_rate.clone();
+        req.audio_bitrate_kbps = 128;
+        convert_file(&req, |_| Ok(())).unwrap();
+        let high_bytes: usize = mp4::read_tracks(&surround).unwrap().iter()
+            .find(|t| t.is_audio()).unwrap().sizes.iter().map(|&n| n as usize).sum();
+        let low_bytes: usize = mp4::read_tracks(&low_rate).unwrap().iter()
+            .find(|t| t.is_audio()).unwrap().sizes.iter().map(|&n| n as usize).sum();
+        assert!(high_bytes > low_bytes, "AAC bitrate request had no output effect: {high_bytes} vs {low_bytes}");
+
+        let stereo = dir.join("stereo.m4a");
+        let mut portable = ConvertRequest::new(surround.clone(), stereo.clone());
+        portable.audio_channels = Some(2);
+        portable.audio_bitrate_kbps = 128;
+        convert_file(&portable, |_| Ok(())).unwrap();
+        let tracks = mp4::read_tracks(&stereo).unwrap();
+        assert_eq!(tracks.iter().find(|t| t.is_audio()).unwrap().channels, 2);
+        assert_ne!(fs::read(&surround).unwrap(), fs::read(&stereo).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
     use super::*;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 

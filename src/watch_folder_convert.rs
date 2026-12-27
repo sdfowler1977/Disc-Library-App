@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,12 +43,6 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// Backoff floor and ceiling for a retried job, in milliseconds.
 const BACKOFF_FLOOR_MS: u64 = 250;
 const BACKOFF_CEILING_MS: u64 = 30_000;
-/// Size of the head and tail window folded into a content fingerprint.
-const FINGERPRINT_WINDOW: u64 = 1 << 20;
-/// How deep a scan descends before it stops, so a symlink loop or a
-/// pathological tree cannot spin forever.
-const MAX_SCAN_DEPTH: u32 = 64;
-
 // ---------------------------------------------------------------------------
 // Classification
 // ---------------------------------------------------------------------------
@@ -157,7 +151,7 @@ pub fn is_partial(path: &Path) -> bool {
 /// True when `path` is a VIDEO_TS folder, or a folder that carries one as a
 /// direct child — either way it is a disc image to play out.
 pub fn is_video_ts_dir(path: &Path) -> bool {
-    if !path.is_dir() {
+    if !local_metadata(path).is_ok_and(|m| m.is_dir()) {
         return false;
     }
     let named_video_ts = path
@@ -167,7 +161,8 @@ pub fn is_video_ts_dir(path: &Path) -> bool {
     if named_video_ts {
         return true;
     }
-    path.join("VIDEO_TS").is_dir() || path.join("video_ts").is_dir()
+    ["VIDEO_TS", "video_ts"].iter()
+        .any(|name| local_metadata(&path.join(name)).is_ok_and(|m| m.is_dir()))
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +184,8 @@ pub struct WatchSettings {
     pub settle_ms: u64,
     /// Whether sub-folders are walked as well as the folder roots.
     pub include_subfolders: bool,
+    /// Maximum directory depth for loose media, or zero for the entire tree.
+    pub scan_depth: u32,
 }
 
 impl WatchSettings {
@@ -249,6 +246,7 @@ impl WatchSettings {
             .get("include_subfolders")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let scan_depth = count_setting(input, "scan_depth", 0)?;
         Ok(WatchSettings {
             folders,
             output_dir,
@@ -256,12 +254,22 @@ impl WatchSettings {
             move_originals,
             settle_ms,
             include_subfolders,
+            scan_depth,
         })
     }
 
     /// The folder a finished original is moved into.
     pub fn originals_dir(&self) -> PathBuf {
         self.output_dir.join("_originals")
+    }
+}
+
+/// Validate numeric limits even when a caller bypasses the settings UI.
+pub fn count_setting(input: &Value, key: &str, default: u32) -> R<u32> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("{key} must be an unsigned 32-bit integer")),
     }
 }
 
@@ -312,47 +320,54 @@ fn read_folders(input: &Value) -> R<Vec<PathBuf>> {
 // Content fingerprint
 // ---------------------------------------------------------------------------
 
-/// A stable content identity for a finished file: its length folded with a
-/// SHA-256 of its head and tail windows (the whole file when it is small).
-///
-/// Two copies of the same bytes — however they were named or where they were
-/// placed — carry the same fingerprint, which is what lets the queue convert
-/// a duplicate once and re-point a job when a file is renamed.
+/// Reject links, including directory junctions, before examining any media.
+fn local_metadata(path: &Path) -> R<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    let link = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let link = metadata.is_symlink();
+    if link {
+        return Err(format!("symbolic link in watched media: {}", path.display()));
+    }
+    Ok(metadata)
+}
+
+/// Hash every byte with bounded memory. A partial read or a changed file
+/// cannot become the durable identity of a finished input.
 pub fn content_fingerprint(path: &Path) -> R<String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?
-        .len();
+    if !local_metadata(path)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    let mut file = options.open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    let len = before.len();
     let mut hash = Sha256::new();
     hash.update(len.to_be_bytes());
-    if len <= 2 * FINGERPRINT_WINDOW {
-        let mut buf = vec![0u8; len as usize];
-        file.read_to_end(&mut buf)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&buf);
-    } else {
-        let mut head = vec![0u8; FINGERPRINT_WINDOW as usize];
-        file.read_exact(&mut head)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&head);
-        file.seek(SeekFrom::End(-(FINGERPRINT_WINDOW as i64)))
-            .map_err(|e| format!("seek {}: {e}", path.display()))?;
-        let mut tail = vec![0u8; FINGERPRINT_WINDOW as usize];
-        file.read_exact(&mut tail)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        hash.update(&tail);
+    let mut buffer = vec![0; 256 * 1024];
+    let mut remaining = len;
+    while remaining != 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n]).map_err(|e| format!("read {}: {e}", path.display()))?;
+        hash.update(&buffer[..n]);
+        remaining -= n as u64;
     }
-    let digest = hash.finalize();
-    let mut text = String::with_capacity(len.to_string().len() + 64);
-    text.push_str(&len.to_string());
-    text.push(':');
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(text, "{byte:02x}");
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if after.len() != len || after.modified().ok() != before.modified().ok() {
+        return Err(format!("{} changed while being read", path.display()));
     }
-    Ok(text)
+    Ok(format!("{len}:{:x}", hash.finalize()))
 }
 
 /// A stable content identity for a directory candidate — a VIDEO_TS disc
@@ -365,7 +380,26 @@ pub fn content_fingerprint(path: &Path) -> R<String> {
 /// bytes are told apart, because every file's content is folded in.
 pub fn directory_fingerprint(dir: &Path) -> R<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
-    collect_tree_entries(dir, dir, &mut entries, 0)?;
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        if !local_metadata(&folder)?.is_dir() {
+            return Err(format!("{} is not a disc directory", folder.display()));
+        }
+        let children = fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
+        for child in children {
+            let path = child.map_err(|e| e.to_string())?.path();
+            let metadata = local_metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?
+                    .to_str().ok_or_else(|| format!("invalid disc filename: {}", path.display()))?;
+                entries.push((rel.to_owned(), content_fingerprint(&path)?));
+            } else {
+                return Err(format!("non-regular disc entry: {}", path.display()));
+            }
+        }
+    }
     entries.sort();
     let mut hash = Sha256::new();
     hash.update(b"watch-folder-tree-v1");
@@ -388,40 +422,11 @@ pub fn directory_fingerprint(dir: &Path) -> R<String> {
 /// The content identity of one watch candidate: a file is fingerprinted by
 /// its bytes, a directory (a VIDEO_TS disc image) by the fold of its tree.
 pub fn fingerprint_path(path: &Path) -> R<String> {
-    if path.is_dir() {
+    if local_metadata(path)?.is_dir() {
         directory_fingerprint(path)
     } else {
         content_fingerprint(path)
     }
-}
-
-/// Walk `dir`, pushing each regular file's path relative to `root` together
-/// with its content fingerprint. Stops descending at `MAX_SCAN_DEPTH`.
-fn collect_tree_entries(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, String)>,
-    depth: u32,
-) -> R<()> {
-    if depth > MAX_SCAN_DEPTH {
-        return Ok(());
-    }
-    let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let metadata = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if metadata.is_dir() {
-            collect_tree_entries(root, &path, out, depth + 1)?;
-        } else if metadata.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-            out.push((rel, content_fingerprint(&path)?));
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +449,7 @@ fn ms_of(time: SystemTime) -> u64 {
 
 /// Modification time in milliseconds, or `None` when it cannot be read.
 fn mtime_ms(path: &Path) -> Option<u64> {
-    fs::metadata(path)
+    local_metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .map(ms_of)
@@ -549,24 +554,24 @@ impl ConvertQueue {
     /// than guessed at. Jobs left `Running` by a process that did not exit
     /// cleanly are returned to `Queued` so the work is redone.
     pub fn open(path: PathBuf, max_attempts: u32) -> Result<ConvertQueue, String> {
-        let max_attempts = if max_attempts == 0 {
-            DEFAULT_MAX_ATTEMPTS
-        } else {
-            max_attempts
-        };
+        let mut queue = Self::load(path, max_attempts)?;
+        queue.recover_interrupted();
+        Ok(queue)
+    }
+
+    /// Read a checkpoint without reclaiming jobs from an active runner.
+    pub fn load(path: PathBuf, max_attempts: u32) -> R<Self> {
         match fs::read_to_string(&path) {
             Ok(text) => {
                 let document: Value = serde_json::from_str(&text)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
-                let mut queue = ConvertQueue::from_value(&document, path, max_attempts)?;
-                queue.recover_interrupted();
-                Ok(queue)
+                ConvertQueue::from_value(&document, path, max_attempts)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ConvertQueue {
                 path,
                 jobs: BTreeMap::new(),
                 next_id: 1,
-                max_attempts,
+                max_attempts: if max_attempts == 0 { DEFAULT_MAX_ATTEMPTS } else { max_attempts },
             }),
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
@@ -595,8 +600,8 @@ impl ConvertQueue {
         let stored_attempts = document
             .get("max_attempts")
             .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .unwrap_or(max_attempts);
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS);
         let mut jobs = BTreeMap::new();
         let rows = document
             .get("jobs")
@@ -611,7 +616,7 @@ impl ConvertQueue {
             path,
             jobs,
             next_id,
-            max_attempts: stored_attempts.max(1),
+            max_attempts: if max_attempts == 0 { stored_attempts.max(1) } else { max_attempts },
         })
     }
 
@@ -671,7 +676,7 @@ impl ConvertQueue {
 
     /// The job carrying this content fingerprint, if any.
     pub fn find_by_content(&self, content_key: &str) -> Option<&ConvertJob> {
-        self.jobs.values().find(|job| job.content_key == content_key)
+        self.jobs.values().rev().find(|job| job.content_key == content_key)
     }
 
     /// The job whose source is this path, if any.
@@ -852,11 +857,11 @@ impl ConvertQueue {
             .unwrap_or_else(|| "output".to_owned());
         let ext = kind.output_extension();
         let taken = |path: &Path| {
-            path.exists()
+            fs::symlink_metadata(path).is_ok()
                 || self
                     .jobs
                     .values()
-                    .any(|job| job.state != ConvertState::Cancelled && job.output == path)
+                    .any(|job| job.output == path)
         };
         let first = output_dir.join(format!("{stem}.{ext}"));
         if !taken(&first) {
@@ -925,6 +930,13 @@ pub struct WatchScanner {
     settings: WatchSettings,
 }
 
+/// Scanning and hashing may take minutes on disc images. Keep this work
+/// outside the checkpoint lock so cancellation and status stay responsive.
+pub struct PreparedScan {
+    report: WatchScanReport,
+    ready: Vec<(PathBuf, ConvertKind, String)>,
+}
+
 impl WatchScanner {
     /// A scanner for one resolved settings set.
     pub fn new(settings: WatchSettings) -> Self {
@@ -943,15 +955,36 @@ impl WatchScanner {
     /// queued job whose file moved is re-pointed at the new path (a rename),
     /// and a duplicate of finished work is reported and skipped.
     pub fn scan(&self, queue: &mut ConvertQueue) -> R<WatchScanReport> {
+        Ok(self.enqueue(queue, self.prepare_scan()?))
+    }
+
+    pub fn prepare_scan(&self) -> R<PreparedScan> {
         let now = now_ms();
         let mut report = WatchScanReport::default();
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut ready = Vec::new();
+        let mut candidates = Vec::new();
+        // Resolve aliases on each pass: the delivery folder may have been
+        // created (or redirected through a link) since the previous scan.
+        let output = match fs::canonicalize(&self.settings.output_dir) {
+            Ok(path) => Some(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("resolve output directory: {err}")),
+        };
         for folder in &self.settings.folders {
-            match self.collect(folder, &mut candidates) {
-                Ok(()) => {}
-                Err(error) => report.unreadable.push((folder.clone(), error)),
+            let root = match fs::canonicalize(folder) {
+                Ok(root) => root,
+                Err(error) => {
+                    report.unreadable.push((folder.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            if output.as_ref().is_some_and(|dir| root.starts_with(dir)) {
+                return Err(format!("watch folder {} must be outside the output directory", folder.display()));
             }
+            self.collect(root, output.as_deref(), &mut candidates, &mut report);
         }
+        candidates.sort();
+        candidates.dedup();
         report.seen = candidates.len();
 
         for path in candidates {
@@ -1002,6 +1035,19 @@ impl WatchScanner {
                     continue;
                 }
             };
+            ready.push((path, kind, content_key));
+        }
+        Ok(PreparedScan { report, ready })
+    }
+
+    /// Reconcile observations with the *current* queue under its write lock.
+    pub fn enqueue(&self, queue: &mut ConvertQueue, scan: PreparedScan) -> WatchScanReport {
+        let PreparedScan { mut report, ready } = scan;
+        let now = now_ms();
+        for (path, kind, content_key) in ready {
+            if queue.jobs().any(|job| job.output == path || job.moved_original.as_ref() == Some(&path)) {
+                continue;
+            }
             if let Some(existing) = queue.find_by_content(&content_key).cloned() {
                 match existing.state {
                     ConvertState::Queued
@@ -1013,26 +1059,10 @@ impl WatchScanner {
                         queue.repoint_source(existing.id, path.clone());
                         report.renamed.push((existing.id, path));
                     }
-                    ConvertState::Queued | ConvertState::Running | ConvertState::Completed => {
-                        // A second file carries content already in the queue:
-                        // either the original (unchanged) or a copy of it.
-                        // Either way the bytes are already scheduled once.
+                    _ => {
+                        // Terminal failures and cancellations stay terminal
+                        // until retry. A polling watch must not undo them.
                         report.duplicates.push(path);
-                    }
-                    ConvertState::Failed | ConvertState::Cancelled => {
-                        // A previous attempt did not produce output; a fresh
-                        // duplicate of it is queued again.
-                        let output =
-                            queue.claim_output_path(&self.settings.output_dir, &path, kind);
-                        let id = queue.add_job(
-                            path.clone(),
-                            output,
-                            kind,
-                            self.settings.delivery_profile.clone(),
-                            content_key,
-                            now,
-                        );
-                        report.enqueued.push(id);
                     }
                 }
                 continue;
@@ -1048,46 +1078,66 @@ impl WatchScanner {
             );
             report.enqueued.push(id);
         }
-        Ok(report)
+        report
     }
 
-    /// Walk one folder, pushing every regular file it holds into `out`.
-    ///
-    /// A VIDEO_TS folder — or a folder carrying one — is a disc image, so it
-    /// is recorded as a single candidate and not walked for loose media. When
-    /// sub-folders are enabled the rest are walked recursively.
-    fn collect(&self, folder: &Path, out: &mut Vec<PathBuf>) -> R<()> {
-        self.collect_at_depth(folder, out, 0)
-    }
-
-    /// Walk one folder from a given depth, pushing every regular file it
-    /// holds into `out`. Stops descending at `MAX_SCAN_DEPTH`.
-    fn collect_at_depth(&self, folder: &Path, out: &mut Vec<PathBuf>, depth: u32) -> R<()> {
-        if is_video_ts_dir(folder) {
-            out.push(folder.to_path_buf());
-            return Ok(());
-        }
-        let entries =
-            fs::read_dir(folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("read {}: {e}", folder.display()))?;
-            let path = entry.path();
-            let Ok(metadata) = entry.metadata() else {
+    /// Walk without recursion. A configured depth limit is reported for
+    /// every pruned folder. Disc trees are always fingerprinted in full.
+    fn collect(
+        &self,
+        root: PathBuf,
+        output: Option<&Path>,
+        out: &mut Vec<PathBuf>,
+        report: &mut WatchScanReport,
+    ) {
+        let mut pending = vec![(root, 0u32)];
+        while let Some((folder, depth)) = pending.pop() {
+            if let Err(error) = local_metadata(&folder) {
+                report.unreadable.push((folder, error));
                 continue;
-            };
-            if metadata.is_dir() {
-                if is_video_ts_dir(&path) {
-                    // A disc image is a single candidate wherever it stands;
-                    // the sub-folder switch governs loose media, not discs.
-                    out.push(path);
-                } else if self.settings.include_subfolders && depth < MAX_SCAN_DEPTH {
-                    self.collect_at_depth(&path, out, depth + 1)?;
+            }
+            if is_video_ts_dir(&folder) {
+                if output.is_some_and(|dir| dir.starts_with(&folder)) {
+                    report.unreadable.push((folder, "output directory inside disc source".into()));
+                } else {
+                    out.push(folder);
                 }
-            } else if metadata.is_file() {
-                out.push(path);
+                continue;
+            }
+            let entries = match fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    report.unreadable.push((folder, e.to_string()));
+                    continue;
+                }
+            };
+            for child in entries {
+                let path = match child {
+                    Ok(child) => child.path(),
+                    Err(e) => {
+                        report.unreadable.push((folder.clone(), e.to_string()));
+                        continue;
+                    }
+                };
+                if Some(path.as_path()) == output {
+                    continue;
+                }
+                match local_metadata(&path) {
+                    Err(error) => report.unreadable.push((path, error)),
+                    Ok(meta) if meta.is_file() => out.push(path),
+                    Ok(meta) if meta.is_dir() => {
+                        if is_video_ts_dir(&path) || self.settings.include_subfolders {
+                            if self.settings.scan_depth != 0 && depth >= self.settings.scan_depth {
+                                report.unreadable.push((path, format!("scan_depth limit at {depth}")));
+                            } else {
+                                pending.push((path, depth + 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        Ok(())
     }
 
     /// Move a finished original aside after a successful conversion, when the
@@ -1210,6 +1260,7 @@ mod tests {
             move_originals: false,
             settle_ms: 0,
             include_subfolders: true,
+            scan_depth: 0,
         }
     }
 

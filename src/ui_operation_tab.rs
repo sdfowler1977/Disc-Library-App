@@ -4885,26 +4885,9 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
                     "cancel" | "retry" => key == "id",
-                    "scan" => matches!(key, "folders" | "include_subfolders"),
-                    "watch" => matches!(
-                        key,
-                        "folders"
-                            | "output_dir"
-                            | "delivery_profile"
-                            | "move_originals"
-                            | "settle_ms"
-                            | "include_subfolders"
-                            | "duration_ms"
-                    ),
-                    _ => matches!(
-                        key,
-                        "folders"
-                            | "output_dir"
-                            | "delivery_profile"
-                            | "move_originals"
-                            | "settle_ms"
-                            | "include_subfolders"
-                    ),
+                    "watch" => key != "id",
+                    "scan" => !matches!(key, "id" | "duration_ms" | "poll_ms" | "workers"),
+                    _ => !matches!(key, "duration_ms" | "id"),
                 }
             });
         }

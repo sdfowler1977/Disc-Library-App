@@ -4283,7 +4283,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "watch_folder_auto_convert",
-        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders)",
+        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms)",
         r#"{}"#,
     ),
     (
@@ -5832,6 +5832,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label, unit, default, rule) in [
+        ("watch_folder_auto_convert.workers", "Workers (zero uses available CPU and resource policy)", Unit::Count, 0, Rule::NonNegativeU32),
+        ("watch_folder_auto_convert.max_attempts", "Maximum conversion attempts", Unit::Count, 3, Rule::PositiveU32),
+        ("watch_folder_auto_convert.scan_depth", "Subfolder depth (zero includes all levels)", Unit::Count, 0, Rule::NonNegativeU32),
+        ("watch_folder_auto_convert.poll_ms", "Polling interval in milliseconds (zero follows settling)", Unit::Milliseconds, 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default), rule, BOTH_MODES, 1));
+    }
     // Watch-folder auto-convert: the folders the queue watches, where the
     // converted files land, the delivery profile every conversion carries,
     // the settle window a file must stand still for, and whether the
