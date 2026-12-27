@@ -1985,6 +1985,10 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         controls.contains_key("stream_health"),
         "merged widget preserves master stream_health"
     );
+    assert!(
+        controls.contains_key("premiere_ingest"),
+        "merged widget preserves master premiere_ingest"
+    );
     let cd_fields = controls["cd_rip"]["fields"]
         .as_array()
         .expect("cd_rip fields array");

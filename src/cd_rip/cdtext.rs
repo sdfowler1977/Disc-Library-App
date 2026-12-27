@@ -619,15 +619,26 @@ mod tests {
         bytes.extend_from_slice(&pack_bytes_at(0x81, 0, 1, 12, &title_bytes[12..]));
         // Track 1 title in ISO-8859-1 (invalid UTF-8 0xE9 -> 'é' via fallback).
         bytes.extend_from_slice(&pack_bytes_at(0x81, 1, 2, 0, b"Caf\xe9 Noir"));
-        // Album performer (track 0) spanning two packs with UTF-8 'ö', plus Track 1 performer.
+        // Album performer (track 0) spanning two packs with UTF-8 'ö', plus Track 1 performer
+        // whose trailing byte continues into pack 5.
         bytes.extend_from_slice(&pack_bytes_at(0x82, 0, 3, 0, &album_perf[..12]));
         let mut perf_tail = Vec::new();
         perf_tail.extend_from_slice(&album_perf[12..]);
         perf_tail.push(0);
         perf_tail.extend_from_slice(track1_perf);
-        bytes.extend_from_slice(&pack_bytes_at(0x82, 0, 4, 12, &perf_tail));
+        assert_eq!(perf_tail.len(), PACK_TEXT_BYTES + 1);
+        bytes.extend_from_slice(&pack_bytes_at(0x82, 0, 4, 12, &perf_tail[..PACK_TEXT_BYTES]));
+        let track1_continued_pos = (track1_perf.len() - (perf_tail.len() - PACK_TEXT_BYTES)) as u8;
+        bytes.extend_from_slice(&pack_bytes_at(
+            0x82,
+            1,
+            5,
+            track1_continued_pos,
+            &perf_tail[PACK_TEXT_BYTES..],
+        ));
 
         let text = parse(&bytes).expect("UTF-8 and Latin-1 CD-TEXT parses");
+        assert!(text.packs.iter().all(|pack| pack.checkword_valid));
         assert_eq!(text.convention, Convention::Mmc);
         assert_eq!(text.album_title.as_deref(), Some("01234567890é 東京"));
         assert_eq!(text.track_title(1), Some("Café Noir"));
