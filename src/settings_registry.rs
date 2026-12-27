@@ -3842,6 +3842,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "library_export",
+        "Offline media library NFO, cover art and Jellyfin, Plex and Kodi export (scan, read, export, extract_art or embed_art; root, source, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

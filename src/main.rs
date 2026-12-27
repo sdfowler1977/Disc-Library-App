@@ -47,6 +47,7 @@ mod dvd_reader;
 pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
+mod library_export;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;

@@ -4882,6 +4882,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "library_export" {
+            if let Ok(allowed) = crate::library_export::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -4960,6 +4968,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "library_export"
                 | "captions"
                 | "streaming_outputs"
                 | "live_chapter_markers"
@@ -5710,6 +5719,8 @@ impl App {
                 || value == "live_chapter_markers"
             {
                 "status"
+            } else if value == "library_export" {
+                "scan"
             } else if value == "color_scopes" {
                 "measure"
             } else if value == "captions" {
@@ -5882,6 +5893,26 @@ impl App {
                     .or_else(|| settings.get_bool("restore_presets.ai_refine").ok())
                     .unwrap_or(false);
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
+            }
+            if value == "library_export" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                // dry_run and embed default to false and xml_indent to true;
+                // an untouched switch is never sent, so the engine default
+                // stands unless the operator sets it.
+                for (key, default_on) in [("dry_run", false), ("embed", false), ("xml_indent", true)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "output_projector" {
@@ -6199,6 +6230,7 @@ impl App {
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
+                || (self.operation.kind == "library_export" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
                 "Choose the movie folder".into()
@@ -6854,6 +6886,11 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("library_export", "scan") => "Scan",
+                ("library_export", "read") => "Read",
+                ("library_export", "export") => "Export",
+                ("library_export", "extract_art") => "Extract art",
+                ("library_export", "embed_art") => "Embed art",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",

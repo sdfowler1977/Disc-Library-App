@@ -1582,6 +1582,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "library_export" => {
+            crate::library_export::validate_request_fields(fields)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -4959,7 +4962,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(
+    let json_object_ops = matches!(
         name,
         "transport_srt"
             | "render_queue"
@@ -4973,14 +4976,24 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "library_export"
             | "captions"
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
-    ) {
+    );
+    if !json_object_ops {
         return Err("Expected a JSON object".into());
+    }
+    // A single argument that is valid JSON but not an object (e.g. an array)
+    // is passed through so the operation can reject it with its own error.
+    if args.len() == 1 {
+        let trimmed = args[0].trim_start();
+        if trimmed.starts_with('[') || trimmed.starts_with('"') || trimmed.starts_with('t') || trimmed.starts_with('f') || trimmed.parse::<f64>().is_ok() {
+            return Ok(args[0].clone());
+        }
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5666,7 +5679,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         .find(|op| op.0 == name)
         .ok_or("Unknown operation")?;
     let object = |text: &str| {
-        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())
+        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| {
+            if serde_json::from_str::<Value>(text).is_ok() {
+                "The request must be an object".to_string()
+            } else {
+                e.to_string()
+            }
+        })
     };
     if matches!(
         name,
@@ -5689,6 +5708,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "library_export"
             | "captions"
             | "streaming_outputs"
             | "live_chapter_markers"
@@ -5711,6 +5731,17 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    let library_export_allowed = if name == "library_export" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("scan");
+        let allowed = crate::library_export::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -5762,7 +5793,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "disc_mastering" | "photo_slideshow") {
+    if gui
+        && !matches!(
+            name,
+            "dvd_nav"
+                | "color_scopes"
+                | "disc_mastering"
+                | "photo_slideshow"
+                | "library_export"
+        )
+    {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5833,7 +5873,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = color_scopes_allowed {
+        if let Some(allowed) = color_scopes_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
@@ -6384,6 +6424,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             register_scope_codecs();
             color_scopes::operation(&x)
         }
+        "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
