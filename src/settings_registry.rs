@@ -102,14 +102,6 @@ impl Mode {
 
 /// The modes that show every setting.
 const BOTH_MODES: &[Mode] = &[Mode::Standard, Mode::Professional];
-/// Retained for mode-scoped metadata compatibility; both Standard and
-/// Professional modes expose full capture and studio controls.
-#[allow(dead_code)]
-const STANDARD_ONLY: &[Mode] = &[Mode::Standard, Mode::Professional];
-/// Retained for mode-scoped metadata compatibility; both Standard and
-/// Professional modes expose full capture and studio controls.
-#[allow(dead_code)]
-const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Standard, Mode::Professional];
 
 // ---------------------------------------------------------------------------
 // The values
@@ -1736,7 +1728,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1746,7 +1738,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1756,7 +1748,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1766,7 +1758,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1776,7 +1768,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1786,7 +1778,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("auto".to_owned()),
             Rule::Choice(&["auto", "primary"]),
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1796,7 +1788,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::FramesPerSecond,
             SettingValue::Int(30),
             Rule::Positive,
-            STANDARD_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1806,7 +1798,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(12),
             Rule::Positive,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1816,7 +1808,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(25),
             Rule::NonNegative,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1826,7 +1818,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.1),
             Rule::Fraction,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1836,7 +1828,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Seconds,
             SettingValue::Int(10),
             Rule::NonNegative,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1846,7 +1838,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Minutes,
             SettingValue::Int(0),
             Rule::NonNegative,
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1856,7 +1848,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("none".to_owned()),
             Rule::Choice(&["none", "1080", "1440", "2160"]),
-            STANDARD_ONLY,
+            BOTH_MODES,
             2,
         ),
         // The professional capture: a composed scene, encoded to a file.
@@ -1867,7 +1859,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::FramesPerSecond,
             SettingValue::Int(30),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1877,7 +1869,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1887,7 +1879,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1897,7 +1889,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("auto".to_owned()),
             Rule::Choice(&["auto", "software", "hardware"]),
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1907,7 +1899,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::KilobitsPerSecond,
             SettingValue::Int(8000),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1917,7 +1909,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::KilobitsPerSecond,
             SettingValue::Int(192),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1927,7 +1919,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Pixels,
             SettingValue::Int(1080),
             Rule::PictureSize,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -1937,7 +1929,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Pixels,
             SettingValue::Int(0),
             Rule::PictureSizeOrKeep,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1947,7 +1939,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1957,7 +1949,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1967,7 +1959,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1977,7 +1969,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1987,7 +1979,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -1997,7 +1989,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2007,7 +1999,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2017,7 +2009,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2027,7 +2019,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2037,7 +2029,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2047,7 +2039,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(false),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         // The encode: how the finished file is written.
@@ -2357,7 +2349,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.35),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2367,7 +2359,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.08),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2377,7 +2369,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Count,
             SettingValue::Int(6),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2387,7 +2379,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.65),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2397,7 +2389,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Int(16),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2407,7 +2399,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Count,
             SettingValue::Int(6),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2417,7 +2409,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Float(5.5),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2457,7 +2449,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Folder,
             SettingValue::Text(String::new()),
             Rule::Text,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(

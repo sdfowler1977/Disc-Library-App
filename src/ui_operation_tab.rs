@@ -7068,19 +7068,12 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or_default();
                 match self.action {
-                    "propose" => matches!(key, "source" | "peer_access" | "output_format"),
-                    "plan" => matches!(key, "source" | "peer_access" | "output_format" | "execute"),
-                    "accept" => matches!(
-                        key,
-                        "proposal_id"
-                            | "tier"
-                            | "target"
-                            | "output_format"
-                            | "encoder"
-                            | "chaptering"
-                            | "execute"
-                    ),
-                    "execute" => matches!(key, "subject" | "source" | "output_format" | "output"),
+                    "propose" => !matches!(key, "proposal_id" | "subject" | "execute" | "output" | "audio_sync_reference"),
+                    "plan" => !matches!(key, "proposal_id" | "subject")
+                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
+                    "accept" => !matches!(key, "source" | "peer_access")
+                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
+                    "execute" => !matches!(key, "proposal_id" | "peer_access" | "execute"),
                     _ => false,
                 }
             });
@@ -8687,6 +8680,25 @@ impl App {
                 self.operation.picture_open = false;
             }
             if self.operation.kind == "autopilot" {
+                // A new action must not inherit execution consent or override a
+                // reviewed proposal with fields from a previous request.
+                if self.operation.action != value {
+                    let last = self.operation.last_response.as_ref();
+                    let id = last.and_then(|r| r["proposal_id"].as_str()).map(str::to_owned);
+                    let subject = last.and_then(|r| r["subject"].as_str()).map(str::to_owned);
+                    self.operation.fields.clear();
+                    self.operation.output.clear();
+                    if value == "accept" {
+                        if let Some(id) = id {
+                            self.operation.fields.insert("proposal_id".into(), id);
+                        }
+                    } else if value == "execute" {
+                        if let Some(subject) = subject {
+                            self.operation.source.clear();
+                            self.operation.fields.insert("subject".into(), subject);
+                        }
+                    }
+                }
                 self.operation.last_response = None;
                 self.operation.result.clear();
             } else if self.operation.kind == "per_app_audio" && self.operation.action != value {
@@ -12123,6 +12135,10 @@ mod operation_tests {
         assert_eq!(app.operation.last_response.as_ref().unwrap()["filed"], 0);
         app.action("op:action:plan").unwrap();
         app.draw(&mut canvas);
+        if let Some(root) = std::env::var_os("DISC_AUTOPILOT_SNAPSHOTS") {
+            let path = PathBuf::from(root).join("autopilot.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Autopilot");
+        }
         for field in ["op:pick:source", "op:field:source", "op:toggle:peer_access"] {
             assert!(app.hits.iter().any(|hit| hit.action == field), "{field}");
         }

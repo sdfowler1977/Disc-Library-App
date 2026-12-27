@@ -76,6 +76,7 @@ impl AudioRestorePreset {
 /// resync execute those exact settings end-to-end.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VideoExportSettings {
+    pub chapters: Option<(crate::autopilot::Chaptering, u16)>,
     /// Video codec: `"h264"`, `"h264_intra"` (all-intra mezzanine), `"hevc"`, or `"av1"`.
     pub video_codec: Option<String>,
     /// Rate control mode: `"vbr"` / `"vbr_1pass"`, `"vbr_2pass"`, `"cbr"`, `"cqp"`, `"crf"`.
@@ -150,6 +151,7 @@ pub struct ConvertExecutionReceipt {
     pub fallback_to_cpu: bool,
     pub fallback_reason: Option<String>,
     pub frames_encoded: u64,
+    pub workers_used: Option<usize>,
     pub audio_resync_applied: bool,
     pub audio_resync_offset_ms: i64,
     pub audio_speed_ratio: f64,
@@ -661,13 +663,59 @@ fn parse_export_rate_control(
             if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
                 return Err(format!("CRF value {crf} must be between 0.0 and 51.0"));
             }
-            let crf_u8 = crf.round().clamp(0.0, 51.0) as u8;
-            Ok(("crf".into(), RateControlMode::Crf { crf: crf_u8 }, 1))
+            let crf_tenths = (crf * 10.0).round() as u16;
+            Ok(("crf".into(), RateControlMode::CrfTenths { crf_tenths }, 1))
         }
         other => Err(format!(
             "Unsupported rate_control {other:?}. Use vbr_1pass, vbr_2pass, cbr, cqp, or crf"
         )),
     }
+}
+
+/// Chapter times use the output cadence. Borrow the decoded planes by
+/// transferring their buffers to the scene detector and back without copies.
+fn export_chapters(
+    policy: Option<(crate::autopilot::Chaptering, u16)>,
+    frames: &mut [(Vec<u8>, Vec<u8>, Vec<u8>)],
+    width: u32,
+    height: u32,
+    timestamp: impl Fn(usize) -> u64,
+) -> R<Vec<media_pipeline::types::MarkerSpan>> {
+    use crate::autopilot::Chaptering;
+    use crate::scene_chapters::{shot_boundaries, ChapterSettings};
+    use media_pipeline::types::{MarkerKind, MarkerSpan};
+    let duration = timestamp(frames.len());
+    let starts = match policy {
+        None | Some((Chaptering::None, _)) => return Ok(Vec::new()),
+        Some((Chaptering::Fixed, 0)) => return Err("Chapter interval must be positive".into()),
+        Some((Chaptering::Fixed, minutes)) => {
+            (0..duration).step_by(usize::from(minutes) * 60_000).collect::<Vec<_>>()
+        }
+        Some((Chaptering::Scene, _)) => {
+            let pictures: Vec<_> = frames.iter_mut().map(|frame| {
+                let (luma, cb, cr) = std::mem::take(frame);
+                crate::scene_qc::Picture { width, height, luma, cb, cr }
+            }).collect();
+            let cuts = shot_boundaries(&pictures, &ChapterSettings::default());
+            for (frame, picture) in frames.iter_mut().zip(pictures) {
+                *frame = (picture.luma, picture.cb, picture.cr);
+            }
+            let mut starts = vec![0];
+            starts.extend(cuts.iter().map(|cut| timestamp(cut.frame as usize)).filter(|&t| t < duration));
+            starts.dedup();
+            starts
+        }
+    };
+    // The chapter count in the container's chpl atom is a single byte.
+    if starts.len() > usize::from(u8::MAX) {
+        return Err("The chapter list exceeds the container's one-byte chapter count".into());
+    }
+    Ok(starts.iter().enumerate().map(|(i, &start_ms)| MarkerSpan {
+        start_ms,
+        end_ms: starts.get(i + 1).copied().unwrap_or(duration),
+        kind: MarkerKind::Chapter,
+        label: format!("Chapter {}", i + 1),
+    }).collect())
 }
 
 /// Execute the full Premiere-compatible video export pipeline:
@@ -683,7 +731,7 @@ fn encode_video_with_export_settings(
 ) -> R<ConvertExecutionReceipt> {
     use crate::screen_capture::studio::recorder::LiveVideoEncoder;
     use disc_os_ffi::h264_annexb::LiveVideoCodec;
-    use media_pipeline::h264::{frame_complexity_luma, H264EncoderConfig, RateController, RealH264Encoder};
+    use media_pipeline::h264::{analyze_frame_pass1, frame_complexity_luma, solve_two_pass_plan, H264EncoderConfig, RealH264Encoder};
 
     let (codec_name, live_codec, all_intra) =
         parse_export_video_codec(req.export.video_codec.as_deref())?;
@@ -725,7 +773,7 @@ fn encode_video_with_export_settings(
     };
     let fps_rounded = ((u64::from(out_fps_num) + u64::from(out_fps_den) / 2)
         / u64::from(out_fps_den.max(1)))
-    .clamp(1, 240) as u32;
+    .max(1) as u32;
 
     let default_target_kbps = if all_intra {
         req.quality.kbps(target_h, false).saturating_mul(2).max(20_000)
@@ -825,49 +873,33 @@ fn encode_video_with_export_settings(
         progress(0.25 * (idx + 1) as f32 / out_frame_indices.len().max(1) as f32)?;
     }
 
-    // Real 2-pass VBR analysis: compute spatial + temporal complexity per frame
-    // across CPU cores, then derive exact Pass-2 per-frame target bit budgets.
-    let two_pass_targets: Option<Vec<i64>> = if passes == 2 {
-        let count = yuv_frames.len();
-        let mut complexities = vec![1.0f64; count];
-        let w = target_w as usize;
-        let h = target_h as usize;
-        for i in 0..count {
-            let spatial = frame_complexity_luma(&yuv_frames[i].0, w, h);
-            let temporal = if i > 0 {
-                let prev = &yuv_frames[i - 1].0;
-                let cur = &yuv_frames[i].0;
-                let step = (cur.len() / 2048).max(1);
-                let mut diff_sum = 0u64;
-                let mut samples = 0u64;
-                let mut p = 0usize;
-                while p < cur.len() {
-                    diff_sum += u64::from(cur[p].abs_diff(prev[p]));
-                    samples += 1;
-                    p += step;
-                }
-                let mad = if samples > 0 {
-                    diff_sum as f64 / samples as f64
-                } else {
-                    0.0
-                };
-                1.0 + (mad / 24.0).clamp(0.0, 2.0)
-            } else {
-                1.35 // IDR opening keyframe boost
-            };
-            complexities[i] = (spatial * temporal).clamp(0.25, 4.0);
-        }
+    let timestamp = |i: usize, scale: u64| -> u64 {
+        (i as u128 * u128::from(scale) * u128::from(out_fps_den) / u128::from(out_fps_num))
+            .min(u128::from(u64::MAX)) as u64
+    };
+    let mut workers_used = None;
+    let pass_stats = if passes == 2 {
+        let indices: Vec<_> = (0..yuv_frames.len()).collect();
+        let (stats, receipt) = media_pipeline::compute::parallel_map(
+            &scale_topo, "export picture analysis", &indices, |&i| {
+                let y = &yuv_frames[i].0;
+                let prev = i.checked_sub(1).map(|p| yuv_frames[p].0.as_slice());
+                let mut stat = analyze_frame_pass1(
+                    y, prev, target_w as usize, target_h as usize, i as u64,
+                    timestamp(i, 1_000_000), i % gop_frames as usize == 0,
+                    (i % gop_frames as usize) as u32, gop_frames, false,
+                );
+                // Include the block-local texture estimate alongside motion and scene cuts.
+                stat.combined_complexity *= frame_complexity_luma(y, target_w as usize, target_h as usize);
+                stat
+            },
+        );
+        workers_used = Some(receipt.threads);
         progress(0.35)?;
-        Some(RateController::compute_two_pass_targets(
-            &complexities,
-            target_kbps,
-            max_kbps,
-            fps_rounded,
-        ))
+        Some(stats)
     } else {
         None
     };
-
     let out_is_mkv = fmt == TargetFormat::Mkv;
     let stage_mp4 = if out_is_mkv {
         req.output.with_extension("convert-stage.mp4")
@@ -888,14 +920,17 @@ fn encode_video_with_export_settings(
         title: title.clone(),
         ..Default::default()
     });
+    let chapters = export_chapters(req.export.chapters, &mut yuv_frames, target_w, target_h,
+        |i| timestamp(i, 1_000))?;
     let mut writer = mp4::Mp4Writer::create(
         &stage_mp4,
         target_w,
         target_h,
         fps_rounded,
         &tags,
-        &[],
+        &chapters,
     )?;
+    writer.set_yolo(crate::memory_budget::shared_config().mode.is_yolo())?;
     if fmt == TargetFormat::Mov {
         writer.set_brand(mp4::Mp4Brand::QuickTime);
     }
@@ -913,9 +948,13 @@ fn encode_video_with_export_settings(
             || matches!(
                 rc_mode,
                 media_pipeline::h264::RateControlMode::Crf { .. }
+                    | media_pipeline::h264::RateControlMode::CrfTenths { .. }
                     | media_pipeline::h264::RateControlMode::Cqp { .. }
             ));
 
+    if live_codec != LiveVideoCodec::H264 && (passes != 1 || !matches!(rc_mode, media_pipeline::h264::RateControlMode::Vbr | media_pipeline::h264::RateControlMode::Cbr)) {
+        return Err(format!("{} hardware export does not implement {rc_name}", live_codec.label()));
+    }
     let topology = media_pipeline::active_topology(hw_requested && !sw_required_for_mode);
     let mut encoder_backend = String::new();
     let mut hardware_used = false;
@@ -949,8 +988,7 @@ fn encode_video_with_export_settings(
                 let mut hw_packets = Vec::new();
                 let mut hw_err: Option<String> = None;
                 for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
-                    let pts_ms = (i as u64 * 1_000 * u64::from(out_fps_den))
-                        / u64::from(out_fps_num.max(1));
+                    let pts_ms = timestamp(i, 1_000);
                     let force_key = all_intra || i == 0 || (i as u32 % gop_frames == 0);
                     match live_enc.encode_i420(
                         &topology,
@@ -1040,7 +1078,7 @@ fn encode_video_with_export_settings(
 
     if !used_hw_path {
         let mut enc_cfg =
-            H264EncoderConfig::new(target_w as usize, target_h as usize, fps_rounded, target_kbps);
+            H264EncoderConfig::new_rational(target_w as usize, target_h as usize, out_fps_num, out_fps_den, target_kbps);
         enc_cfg.rate_control = rc_mode;
         enc_cfg.max_bitrate_kbps = max_kbps;
         enc_cfg.keyframe_interval = gop_frames;
@@ -1049,7 +1087,14 @@ fn encode_video_with_export_settings(
             enc_cfg.b_frames = 0;
             enc_cfg.qp_min = 4;
         }
+        let plan = pass_stats.as_ref().map(|stats| solve_two_pass_plan(
+            stats, f64::from(out_fps_num) / f64::from(out_fps_den), target_kbps,
+            max_kbps, None, enc_cfg.qp_min, enc_cfg.qp_max,
+        ));
         let mut encoder = RealH264Encoder::with_config(enc_cfg);
+        if let Some(plan) = plan {
+            encoder.set_two_pass_plan(plan);
+        }
         encoder.mv_track_threads = topology.default_workers.max(1);
         writer.set_video_config(encoder.avcc_record());
         encoder_backend = if all_intra {
@@ -1060,13 +1105,11 @@ fn encode_video_with_export_settings(
             format!("Pure-Rust Multicore CABAC H.264 ({})", rc_name.to_ascii_uppercase())
         };
         for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
-            if let Some(ref targets) = two_pass_targets {
-                encoder.rate_ctrl.set_next_frame_target_bits(targets.get(i).copied());
-            }
-            let pts_us = (i as u64 * 1_000_000 * u64::from(out_fps_den))
-                / u64::from(out_fps_num.max(1));
-            let force_key = all_intra || i == 0 || (i as u32 % gop_frames == 0);
-            let (sample, _) = encoder.encode_yuv420p(&topology, y, u, v, pts_us, force_key);
+            let force_key = all_intra || i % gop_frames as usize == 0;
+            let (sample, receipt) = encoder.encode_yuv420p_checked(
+                &topology, y, u, v, timestamp(i, 1_000_000), force_key,
+            )?;
+            workers_used = Some(receipt.threads.max(workers_used.unwrap_or(0)));
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
             frames_encoded += 1;
             progress(0.35 + 0.45 * (i + 1) as f32 / yuv_frames.len().max(1) as f32)?;
@@ -1219,6 +1262,7 @@ fn encode_video_with_export_settings(
         fallback_to_cpu,
         fallback_reason,
         frames_encoded,
+        workers_used,
         audio_resync_applied,
         audio_resync_offset_ms,
         audio_speed_ratio,

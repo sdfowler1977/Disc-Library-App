@@ -708,20 +708,16 @@ pub fn parse_frame_rate(raw: &str) -> Option<(u32, u32)> {
         if num == 0 || den == 0 {
             return None;
         }
-        let fps = f64::from(num) / f64::from(den);
-        if !(1.0..=240.0).contains(&fps) {
-            return None;
-        }
         return Some((num, den));
     }
     if let Ok(whole) = trimmed.parse::<u32>() {
-        if (1..=240).contains(&whole) {
+        if whole > 0 {
             return Some((whole, 1));
         }
         return None;
     }
     let val: f64 = trimmed.parse().ok()?;
-    if !val.is_finite() || !(1.0..=240.0).contains(&val) {
+    if !val.is_finite() || val <= 0.0 || val * 1_000.0 > u32::MAX as f64 {
         return None;
     }
     let scaled = (val * 1_000.0).round() as u32;
@@ -933,7 +929,7 @@ impl Plan {
             tier,
             target,
             chaptering,
-            chapter_interval_minutes: minutes.clamp(1, 60) as u16,
+            chapter_interval_minutes: u16::try_from(minutes).ok()?,
             encoder,
             output_format,
             label,
@@ -1068,8 +1064,8 @@ pub fn validate_plan_semantics(
     if plan.label.trim().is_empty() || plan.label.contains('/') || plan.label.contains("..") {
         return Err("The plan label is not a valid library folder name".to_owned());
     }
-    if !(1..=60).contains(&plan.chapter_interval_minutes) {
-        return Err("Chapter interval must be between 1 and 60 minutes".to_owned());
+    if plan.chapter_interval_minutes == 0 {
+        return Err("Chapter interval must be positive".to_owned());
     }
 
     // 1. Audio-only source invariants.
@@ -1141,16 +1137,16 @@ pub fn validate_plan_semantics(
             ));
         }
         if let Some(t) = plan.target_bitrate_kbps {
-            if !(64..=500_000).contains(&t) {
+            if t == 0 {
                 return Err(format!(
-                    "target_bitrate_kbps {t} is out of valid range (64..=500000)"
+                    "target_bitrate_kbps {t} must be positive"
                 ));
             }
         }
         if let Some(m) = plan.max_bitrate_kbps {
-            if !(64..=500_000).contains(&m) {
+            if m == 0 {
                 return Err(format!(
-                    "max_bitrate_kbps {m} is out of valid range (64..=500000)"
+                    "max_bitrate_kbps {m} must be positive"
                 ));
             }
             if let Some(t) = plan.target_bitrate_kbps {
@@ -1174,10 +1170,6 @@ pub fn validate_plan_semantics(
         if let Some((n, d)) = plan.frame_rate {
             if n == 0 || d == 0 {
                 return Err("frame_rate must have non-zero numerator and denominator".to_owned());
-            }
-            let fps = f64::from(n) / f64::from(d);
-            if !(1.0..=240.0).contains(&fps) {
-                return Err(format!("frame_rate {n}/{d} ({fps:.3} fps) is out of range"));
             }
         }
         if let Some(ppm) = plan.audio_speed_ratio_ppm {
@@ -1823,13 +1815,13 @@ fn refine(
                 let n = item
                     .as_u64()
                     .ok_or("The answer put a non-number in target_bitrate_kbps")?;
-                plan.target_bitrate_kbps = Some(n.clamp(64, 500_000) as u32);
+                plan.target_bitrate_kbps = Some(u32::try_from(n).map_err(|_| "Bitrate exceeds the supported range")?);
             }
             "max_bitrate_kbps" => {
                 let n = item
                     .as_u64()
                     .ok_or("The answer put a non-number in max_bitrate_kbps")?;
-                plan.max_bitrate_kbps = Some(n.clamp(64, 500_000) as u32);
+                plan.max_bitrate_kbps = Some(u32::try_from(n).map_err(|_| "Bitrate exceeds the supported range")?);
             }
             "crf" => {
                 let f = item
@@ -2019,7 +2011,7 @@ fn relocate_to_review(path: &Path, review_base: &Path, category: &str) -> R<Opti
     let dest_dir = review_base.join("review").join("autopilot").join(category);
     fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Cannot create review folder {}: {e}", dest_dir.display()))?;
-    let prefix = format!("{millis}-{seq}-");
+    let prefix = format!("{millis}-{}-{seq}-", std::process::id());
     let safe_leaf = safe_path_component(&leaf, prefix.len());
     let dest = dest_dir.join(format!("{prefix}{safe_leaf}"));
     match fs::rename(path, &dest) {
@@ -2174,9 +2166,10 @@ impl Engine {
     /// empty folder created by Autopilot, and removes the receipt from the journal.
     pub fn undo(&mut self) -> R<Undo> {
         self.lock_history()?;
-        let mut previous_document = None;
+        let previous_document;
         let (subject, previous, relative, created) = match self.decisions.last() {
             Some(decision) => {
+                previous_document = self.filed()?.pop().and_then(|f| f.previous_document);
                 let relative = decision
                     .destination
                     .strip_prefix(&self.library_root)
@@ -2760,7 +2753,7 @@ fn new_proposal_id(subject: &str) -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("proposal-{bounded_slug}-{millis}-{seq}")
+    format!("proposal-{bounded_slug}-{millis}-{}-{seq}", std::process::id())
 }
 
 fn write_filed(path: &Path, filed: &Filed) -> R<()> {
@@ -2956,16 +2949,16 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
                 let n = value
                     .as_u64()
                     .ok_or("Autopilot chapter_interval_minutes must be a whole number")?;
-                if !(1..=60).contains(&n) {
-                    return Err("Autopilot chapter_interval_minutes must be between 1 and 60".into());
+                if n == 0 || n > u64::from(u16::MAX) {
+                    return Err("Autopilot chapter_interval_minutes must be a positive 16-bit value".into());
                 }
             }
             "target_bitrate_kbps" | "max_bitrate_kbps" if !defaults => {
                 let n = value
                     .as_u64()
                     .ok_or_else(|| format!("Autopilot {key} must be a whole number"))?;
-                if !(64..=500_000).contains(&n) {
-                    return Err(format!("Autopilot {key} must be between 64 and 500000 kbps"));
+                if n == 0 || n > u64::from(u32::MAX) {
+                    return Err(format!("Autopilot {key} must be a positive 32-bit bitrate in kbps"));
                 }
             }
             "passes" if !defaults => {
@@ -2996,8 +2989,8 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
                 let n = value
                     .as_i64()
                     .ok_or("Autopilot audio_resync_ms must be a whole number")?;
-                if !(-600_000..=600_000).contains(&n) {
-                    return Err("Autopilot audio_resync_ms must be between -600000 and 600000 ms".into());
+                if n.unsigned_abs() > 3_600_000 {
+                    return Err("Autopilot audio_resync_ms must be within one hour".into());
                 }
             }
             "audio_speed_ratio" if !defaults => {
@@ -3143,7 +3136,7 @@ fn apply_plan_overrides(
         edits.push("chaptering");
     }
     if let Some(n) = input["chapter_interval_minutes"].as_u64() {
-        plan.chapter_interval_minutes = n.clamp(1, 60) as u16;
+        plan.chapter_interval_minutes = u16::try_from(n).map_err(|_| "Chapter interval exceeds the supported range")?;
         edits.push("chapter_interval_minutes");
     }
     if let Some(v) = input["encoder"].as_str().filter(|s| !s.is_empty()) {
@@ -3189,11 +3182,11 @@ fn apply_plan_overrides(
         }
     }
     if let Some(kbps) = input["target_bitrate_kbps"].as_u64() {
-        plan.target_bitrate_kbps = Some(kbps.clamp(64, 500_000) as u32);
+        plan.target_bitrate_kbps = Some(u32::try_from(kbps).map_err(|_| "Bitrate exceeds the supported range")?);
         edits.push("target_bitrate_kbps");
     }
     if let Some(kbps) = input["max_bitrate_kbps"].as_u64() {
-        plan.max_bitrate_kbps = Some(kbps.clamp(64, 500_000) as u32);
+        plan.max_bitrate_kbps = Some(u32::try_from(kbps).map_err(|_| "Bitrate exceeds the supported range")?);
         edits.push("max_bitrate_kbps");
     }
     if let Some(crf) = input["crf"].as_f64() {
@@ -3249,6 +3242,27 @@ pub fn operation(input: &Value) -> R<Value> {
         .map(|s| OutputFormat::parse(s).ok_or_else(|| format!("Unknown output_format {s:?}")))
         .transpose()?;
     let run_now = input["execute"].as_bool().unwrap_or(false);
+    let requested_format = if let Some(out) = input["output"].as_str().filter(|s| !s.trim().is_empty()) {
+        if !run_now && input["action"] != "execute" {
+            return Err("An output path requires execution".into());
+        }
+        if let Some(source) = input["source"].as_str() {
+            if paths_refer_to_same_file(Path::new(source), Path::new(out)) {
+                return Err("Output path must not overwrite the source file".into());
+            }
+        }
+        if Path::new(out).symlink_metadata().is_ok() {
+            return Err(format!("Output already exists: {out}"));
+        }
+        let format = Path::new(out).extension().and_then(|e| e.to_str())
+            .and_then(OutputFormat::parse).ok_or("Unsupported output file extension")?;
+        if requested_format.is_some_and(|f| f != format) {
+            return Err("The output extension does not match output_format".into());
+        }
+        Some(format)
+    } else {
+        requested_format
+    };
     match input["action"].as_str().unwrap_or("status") {
         "status" => status(consult),
         "propose" => {
@@ -3298,12 +3312,12 @@ fn load_history() -> recipe_history::RecipeHistory {
     }
 }
 
-fn save_history(history: &recipe_history::RecipeHistory) {
+fn save_history(history: &recipe_history::RecipeHistory) -> R<()> {
     let path = history_path();
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let _ = history.save(&path);
+    history.save(&path)
 }
 
 fn propose_source(
@@ -3534,7 +3548,7 @@ fn file_plan(
             &obs,
             &decision.plan,
             &decision.destination,
-            None,
+            input["output"].as_str().filter(|p| !p.trim().is_empty()).map(Path::new),
             sync_ref.as_deref(),
             &compute,
         )?;
@@ -3547,7 +3561,7 @@ fn file_plan(
             &quality,
         );
         document["execution"] = exec;
-        let _ = write_json(&kept, &document);
+        write_json(&kept, &document).map_err(|e| format!("Cannot save execution details: {e}"))?;
     }
     Ok(document)
 }
@@ -3565,11 +3579,17 @@ fn find_staged_proposal(
             .map_err(|_| format!("Pending autopilot proposal {id:?} was not found"))?;
         let doc: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("Pending autopilot proposal {id:?} is unreadable: {e}"))?;
+        if doc["proposal_id"] != id || subject.is_some_and(|v| !v.is_empty() && doc["subject"] != v) {
+            return Err("The supplied subject and proposal do not match".into());
+        }
         return Ok((path, doc));
     }
     let mut candidates = list_pending_proposal_files();
     if let Some(subj) = subject.filter(|s| !s.trim().is_empty()) {
         candidates.retain(|(_, doc)| doc["subject"].as_str() == Some(subj));
+    }
+    if candidates.len() > 1 {
+        return Err("Several proposals match. Supply the proposal_id to accept".into());
     }
     candidates
         .pop()
@@ -3581,6 +3601,8 @@ fn accept_staged(
     requested_format: Option<OutputFormat>,
     run_now: bool,
 ) -> R<Value> {
+    let mut engine = engine();
+    engine.lock_history()?;
     let (staged_path, staged) = find_staged_proposal(
         input["proposal_id"].as_str(),
         input["subject"].as_str(),
@@ -3594,12 +3616,18 @@ fn accept_staged(
     let user_edits = apply_plan_overrides(&mut plan, input, requested_format)?;
 
     let source_file = staged["file"].as_str().map(str::to_owned);
+    if let Some(src) = input["source"].as_str() {
+        if !source_file.as_deref().is_some_and(|p| same_source_path(Path::new(p), Path::new(src))) {
+            return Err("Source does not match the pending proposal".into());
+        }
+    }
     let origin = staged["origin"]
         .as_str()
         .and_then(Origin::parse)
         .unwrap_or(Origin::File);
     let mut obs = match source_file.as_deref() {
-        Some(p) if Path::new(p).is_file() => Observation::probe_file(Path::new(p))?,
+        Some(p) => Observation::probe_file(Path::new(p))?,
+        None if origin == Origin::File => return Err("The pending file proposal has no source".into()),
         _ => Observation::unmeasured(
             staged["subject"].as_str().unwrap_or(&plan.label),
             origin,
@@ -3628,7 +3656,6 @@ fn accept_staged(
         .unwrap_or_default()
         .to_owned();
 
-    let mut engine = engine();
     let decision = engine.accept_proposal(&obs, plan.clone(), decision_source, fallback, &compute)?;
 
     let mut document = report(&engine, &decision, peer_ready, decision.fallback.clone(), &compute);
@@ -3656,7 +3683,15 @@ fn accept_staged(
         let _ = engine.undo();
         return Err(format!("Cannot save the accepted decision document: {error}"));
     }
-    let _ = relocate_to_review(&staged_path, &queue::home(), "accepted-proposals");
+    if let Err(error) = relocate_to_review(&staged_path, &queue::home(), "accepted-proposals") {
+        let undone = engine.undo()?;
+        if let Some(previous) = undone.previous_document {
+            write_json(&kept, &previous)?;
+        } else {
+            relocate_to_review(&kept, &queue::home(), "decisions")?;
+        }
+        return Err(format!("Cannot archive the accepted proposal: {error}"));
+    }
     document["decision_document"] = json!(kept);
 
     if run_now {
@@ -3672,7 +3707,7 @@ fn accept_staged(
             &obs,
             &decision.plan,
             &decision.destination,
-            None,
+            input["output"].as_str().filter(|p| !p.trim().is_empty()).map(Path::new),
             sync_ref.as_deref(),
             &compute,
         )?;
@@ -3684,7 +3719,7 @@ fn accept_staged(
             &quality,
         );
         document["execution"] = exec;
-        let _ = write_json(&kept, &document);
+        write_json(&kept, &document).map_err(|e| format!("Cannot save execution details: {e}"))?;
     }
     Ok(document)
 }
@@ -3707,6 +3742,8 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
+    let mut eng = engine();
+    eng.lock_history()?;
     let inferred_subject = explicit_subject.clone().or_else(|| {
         explicit_source.as_deref().map(|s| {
             let p = Path::new(s);
@@ -3781,7 +3818,6 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                     .ok_or("Autopilot execute requires either a filed subject or a source file")?;
                 let mut obs = Observation::probe_file(Path::new(&src))?;
                 obs.label = resolve_unique_label_for_source(subj, Path::new(&src));
-                let mut eng = engine();
                 let mut det_plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
                 let det_base = det_plan.clone();
                 let _ = apply_plan_overrides(&mut det_plan, input, requested_format)?;
@@ -3798,7 +3834,10 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                 doc["action"] = json!("execute");
                 doc["file"] = json!(src);
                 doc["subject"] = json!(decision.subject);
-                let _ = write_json(&decision_path(&decision.subject), &doc);
+                if let Err(error) = write_json(&decision_path(&decision.subject), &doc) {
+                    eng.undo()?;
+                    return Err(format!("Cannot save the decision document: {error}"));
+                }
                 (
                     decision.subject,
                     PathBuf::from(src),
@@ -3931,7 +3970,10 @@ fn record_measured_quality_in_history(
             delta,
         ) {
             Ok(o) => {
-                save_history(&history);
+                if let Err(reason) = save_history(&history) {
+                    document["recipe_history"] = json!({"recorded":false, "reason":reason});
+                    return;
+                }
                 document["recipe_history"] = json!({
                     "recorded": true,
                     "measured_quality_delta": delta,
@@ -4042,40 +4084,40 @@ fn verify_output_artifact(
     let mut mp4_dims: Option<(u32, u32)> = None;
 
     if matches!(plan.output_format, OutputFormat::Mp4 | OutputFormat::Mov) {
-        if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(output) {
-            if let Some(vt) = tracks.iter().find(|t| t.is_video()) {
-                let fc = vt.codec.trim().to_owned();
-                mp4_video_codec = Some(fc);
-                mp4_dims = Some((vt.width, vt.height));
-                let frames = vt.sizes.len();
-                let kfs = if vt.sync_samples.is_empty() && frames > 0 {
-                    frames
-                } else {
-                    vt.sync_samples.len()
-                };
-                video_frames = Some(frames);
-                video_keyframes = Some(kfs);
-                all_intra_verified = Some(frames > 0 && kfs == frames);
-                let total_video_bytes: u64 = vt.sizes.iter().map(|&s| u64::from(s)).sum();
-                if let Ok(sync) = crate::media_pipeline::audio_sync::analyze_mp4_sync(output) {
-                    measured_fps = Some(sync.video_fps);
-                    constant_frame_rate_verified = Some(!sync.video_vfr);
-                    if sync.video_duration_ms > 0 {
-                        let kbps = ((total_video_bytes as f64 * 8.0)
-                            / (sync.video_duration_ms as f64 / 1000.0)
-                            / 1000.0)
-                            .round() as u32;
-                        measured_video_bitrate_kbps = Some(kbps);
-                    }
-                    if !sync.audio_tracks.is_empty() {
-                        max_av_drift_ms = sync
-                            .audio_tracks
-                            .iter()
-                            .map(|t| t.delta_vs_video_ms)
-                            .max_by_key(|d| d.abs());
-                    }
-                }
-            }
+        let tracks = crate::media_pipeline::mp4::read_tracks(output)?;
+        let vt = tracks.iter().find(|t| t.is_video()).ok_or("No output video track")?;
+        if vt.sizes.is_empty() || vt.sizes.contains(&0) {
+            return Err("Encoded output has missing or empty video samples".into());
+        }
+        let fc = vt.codec.trim().to_owned();
+        mp4_video_codec = Some(fc);
+        mp4_dims = Some((vt.width, vt.height));
+        let frames = vt.sizes.len();
+        let kfs = if vt.sync_samples.is_empty() && frames > 0 {
+            frames
+        } else {
+            vt.sync_samples.len()
+        };
+        video_frames = Some(frames);
+        video_keyframes = Some(kfs);
+        all_intra_verified = Some(frames > 0 && kfs == frames);
+        let total_video_bytes: u64 = vt.sizes.iter().map(|&s| u64::from(s)).sum();
+    let sync = crate::media_pipeline::audio_sync::analyze_mp4_sync(output)?;
+        measured_fps = Some(sync.video_fps);
+        constant_frame_rate_verified = Some(!sync.video_vfr);
+        if sync.video_duration_ms > 0 {
+            let kbps = ((total_video_bytes as f64 * 8.0)
+                / (sync.video_duration_ms as f64 / 1000.0)
+                / 1000.0)
+                .round() as u32;
+            measured_video_bitrate_kbps = Some(kbps);
+        }
+        if !sync.audio_tracks.is_empty() {
+            max_av_drift_ms = sync
+                .audio_tracks
+                .iter()
+                .map(|t| t.delta_vs_video_ms)
+                .max_by_key(|d| d.abs());
         }
     }
 
@@ -4092,6 +4134,9 @@ fn verify_output_artifact(
             "Verified video output has invalid dimensions {}x{}",
             video_width, video_height
         ));
+    }
+    if plan.target.height() > 0 && video_height != plan.target.height() {
+        return Err(format!("Output height {video_height} does not match {}", plan.target.height()));
     }
     if let Some(src_h) = obs.height() {
         if video_height < (src_h & !1).max(16) {
@@ -5275,7 +5320,7 @@ fn build_convert_request(
     safe_repair: bool,
 ) -> file_convert::ConvertRequest {
     let mut req = file_convert::ConvertRequest::new(source.to_path_buf(), output.to_path_buf());
-    req.height = if safe_repair { 0 } else { plan.target.height() };
+    req.height = plan.target.height();
     req.allow_downscale = false;
     req.lossless = false;
     req.detail = !safe_repair && plan.tier == Tier::Archival && !plan.output_format.is_audio_only();
@@ -5316,14 +5361,13 @@ fn build_convert_request(
     }
 
     if !plan.output_format.is_audio_only() {
-        let effective_codec = if force_software && matches!(plan.video_codec.as_str(), "hevc" | "av1") {
-            "h264".to_owned()
-        } else {
-            plan.video_codec.clone()
-        };
-        let target_kbps = plan.target_bitrate_kbps.unwrap_or(default_bitrate_kbps.max(250));
+        let effective_codec = plan.video_codec.clone();
+        let target_kbps = plan.target_bitrate_kbps.unwrap_or_else(|| {
+            default_bitrate_kbps.min(plan.max_bitrate_kbps.unwrap_or(u32::MAX)).max(1)
+        });
         let passes = if plan.rate_control == "vbr_2pass" { 2 } else { 1 };
         req.export = file_convert::VideoExportSettings {
+            chapters: Some((plan.chaptering, plan.chapter_interval_minutes)),
             video_codec: Some(effective_codec.clone()),
             rate_control: Some(plan.rate_control.clone()),
             target_bitrate_kbps: Some(target_kbps),
@@ -5370,6 +5414,37 @@ impl RepairRecord {
     }
 }
 
+struct OutputStage(PathBuf);
+
+impl OutputStage {
+    fn new(parent: &Path) -> R<Self> {
+        let nonce = getrandom::u64().map_err(|e| format!("Cannot reserve an output name: {e}"))?;
+        let path = parent.join(format!(".media-{nonce:016x}"));
+        fs::create_dir(&path).map_err(|e| format!("Cannot stage media output: {e}"))?;
+        Ok(Self(path))
+    }
+
+    fn publish(&self, path: &Path, destination: &Path) -> R<()> {
+        match disc_os_ffi::fs::atomic_move_no_replace(path, destination) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                fs::hard_link(path, destination).map_err(|e| format!("Cannot publish media: {e}"))?;
+                let _ = fs::remove_file(path);
+                Ok(())
+            }
+            Err(e) => Err(format!("Cannot publish {}: {e}", destination.display())),
+        }
+    }
+}
+
+impl Drop for OutputStage {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.0).is_err() {
+            let _ = relocate_to_review(&self.0, &queue::home(), "failed-outputs");
+        }
+    }
+}
+
 /// Execute the deterministic conversion/mastering pipeline with live multicore
 /// topology, measured source FPS, Premiere-compatible export settings,
 /// independent output verification, real measured quality metrics, and a
@@ -5390,12 +5465,21 @@ fn run_execution_pipeline(
     }
     fs::create_dir_all(destination)
         .map_err(|e| format!("Cannot create destination folder {}: {e}", destination.display()))?;
-    let output_path = explicit_output
+    let final_path = explicit_output
         .map(PathBuf::from)
         .unwrap_or_else(|| destination.join(plan.output_filename()));
-    if paths_refer_to_same_file(source, &output_path) {
+    if paths_refer_to_same_file(source, &final_path) {
         return Err("Output path must not overwrite the source file".into());
     }
+    if final_path.symlink_metadata().is_ok() {
+        return Err(format!("Output already exists: {}", final_path.display()));
+    }
+    // Every retry owns its scratch files. Only a fully verified result may
+    // acquire the requested name, even if another writer races publication.
+    let parent = final_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create output directory: {e}"))?;
+    let stage = OutputStage::new(parent)?;
+    let output_path = stage.0.join(format!("media.{}", plan.output_format.name()));
 
     let started = Instant::now();
     let topology = crate::media_pipeline::active_topology(plan.encoder == EncoderProfile::Hardware);
@@ -5451,7 +5535,6 @@ fn run_execution_pipeline(
                 // Respect explicit unavailable HEVC/AV1 hardware refusal: never silently
                 // claim HEVC/AV1 succeeded by encoding H.264 behind the user's back (R5).
                 if matches!(active_plan.video_codec.as_str(), "hevc" | "av1")
-                    && (err.contains("Hardware ") || err.contains("unavailable"))
                 {
                     let _ = relocate_to_review(&output_path, &queue::home(), "failed-outputs");
                     return Err(err);
@@ -5494,7 +5577,6 @@ fn run_execution_pipeline(
                 } else {
                     force_software = true;
                     safe_repair = true;
-                    active_plan.target = Target::Keep;
                     active_plan.encoder = EncoderProfile::Software;
                     (
                         "geometry_or_encode_repair",
@@ -5527,27 +5609,25 @@ fn run_execution_pipeline(
                     video_speed_ratio: 1.0,
                     audio_track: None,
                 };
-                if let Ok(rep) = crate::media_pipeline::audio_sync::resync_mp4_audio(
+                let rep = crate::media_pipeline::audio_sync::resync_mp4_audio(
                     &output_path,
                     &output_path,
                     &resync_opts,
                     |_| Ok(()),
-                ) {
-                    if let Ok(reverified) =
-                        verify_output_artifact(&output_path, obs, &active_plan)
-                    {
-                        verified = reverified;
-                        exec_receipt.audio_resync_applied = true;
-                        exec_receipt.audio_resync_offset_ms = rep.offset_ms;
-                        repair_history.push(RepairRecord {
-                            pass: (repair_history.len() as u32) + 1,
-                            defect: "av_sync_drift",
-                            diagnosis: format!("Measured A/V drift of {drift_ms} ms exceeded 80 ms tolerance"),
-                            action: format!("Applied lossless audio resync ({} ms)", rep.offset_ms),
-                            relocated_artifact: None,
-                        });
-                    }
+                )?;
+                verified = verify_output_artifact(&output_path, obs, &active_plan)?;
+                if verified.max_av_drift_ms.is_none_or(|d| d.unsigned_abs() > 80) {
+                    return Err("A/V sync repair did not restore the requested timing".into());
                 }
+                exec_receipt.audio_resync_applied = true;
+                exec_receipt.audio_resync_offset_ms = rep.offset_ms;
+                repair_history.push(RepairRecord {
+                    pass: (repair_history.len() as u32) + 1,
+                    defect: "av_sync_drift",
+                    diagnosis: format!("Measured A/V drift of {drift_ms} ms exceeded 80 ms tolerance"),
+                    action: format!("Applied lossless audio resync ({} ms)", rep.offset_ms),
+                    relocated_artifact: None,
+                });
             }
         }
     }
@@ -5561,7 +5641,7 @@ fn run_execution_pipeline(
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let report_json = json!({
-        "output_path": output_path.display().to_string(),
+        "output_path": final_path.display().to_string(),
         "output_format": active_plan.output_format.name(),
         "bytes": verified.bytes,
         "sha256": verified.sha256,
@@ -5615,7 +5695,8 @@ fn run_execution_pipeline(
         "elapsed_ms": elapsed_ms,
         "compute": {
             "cpu_cores": topology.cpu_cores,
-            "workers_used": topology.default_workers,
+            "workers_used": exec_receipt.workers_used,
+            "worker_budget": topology.default_workers,
             "memory_policy": compute.memory_policy,
             "resident_ceiling_bytes": topology.memory.resident_ceiling_bytes,
             "unified_memory": topology.memory.unified_memory,
@@ -5628,10 +5709,11 @@ fn run_execution_pipeline(
             "planned_fps": format_frame_rate((fps_num, fps_den)),
             "planned_target_bitrate_kbps": enc_plan.reservation_bitrate_kbps(),
             "target_bitrate_kbps": exec_receipt.target_bitrate_kbps,
-            "fallback_to_cpu": exec_receipt.fallback_to_cpu || repair_passes > 0,
+            "fallback_to_cpu": exec_receipt.fallback_to_cpu || (plan.encoder == EncoderProfile::Hardware && !exec_receipt.hardware_encoder_used),
             "fallback_reason": exec_receipt.fallback_reason.or_else(|| compute.fallback_reason.clone()),
         },
     });
+    stage.publish(&output_path, &final_path)?;
     Ok((report_json, quality))
 }
 
