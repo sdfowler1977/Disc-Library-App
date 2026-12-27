@@ -284,6 +284,8 @@ pub enum Unit {
     Pixels,
     /// Kilobits per second.
     KilobitsPerSecond,
+    /// Megabits per second.
+    MegabitsPerSecond,
     /// Milliseconds.
     Milliseconds,
     /// Seconds.
@@ -324,6 +326,7 @@ impl Unit {
             Unit::FramesPerSecond => "frames per second",
             Unit::Pixels => "pixels",
             Unit::KilobitsPerSecond => "kilobits per second",
+            Unit::MegabitsPerSecond => "megabits per second",
             Unit::Milliseconds => "milliseconds",
             Unit::Seconds => "seconds",
             Unit::Minutes => "minutes",
@@ -4197,6 +4200,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "dnx_codec",
+        "Native SMPTE VC-3 DNxHD and DNxHR encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, rate_control, max_slice_bytes, source, output, container, frames, reference)",
+        r#"{"family":"dnxhr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"slice_count":4,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":1048576}"#,
+    ),
+    (
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
@@ -4297,6 +4305,9 @@ pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    // An empty profile names no published point, so the encoder derives a
+    // quantisation step from the bit rate and the picture instead.
+    entries.push(descriptor("dnx.profile", "Published VC-3 profile point, empty to derive one", ValueType::Text, Unit::None, SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor(
         "burn.write_speed",
         "Optical write speed (zero for maximum)",
@@ -5147,9 +5158,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_422_hq",
                 "prores_hq",
                 "ffv1",
+                "dnxhd",
+                "dnxhr",
                 "mjpeg",
             ],
         ),
+        ("dnx.family", "VC-3 family", "dnxhr", &["dnxhd", "dnxhr"]),
+        ("dnx.chroma", "VC-3 chroma sampling", "422", &["422", "444"]),
         (
             "output.rate_control",
             "Video rate control",
@@ -5568,6 +5583,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("dnx.alpha", "Carry a VC-3 alpha channel", false),
+        ("dnx.interlaced", "Code the VC-3 picture as interlaced", false),
+        ("dnx.rate_control", "Run the VC-3 closed-loop bit rate search", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
     ];
     for &(key, label, default_val) in studio_bools {
@@ -5624,6 +5642,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
         ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
+        ("dnx.bit_depth", "VC-3 sample depth in bits", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 12 }),
+        ("dnx.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
+        ("dnx.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("dnx.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("dnx.frame_rate", "VC-3 frame rate numerator", 25, Unit::FramesPerSecond, Rule::Positive),
+        ("dnx.frame_rate_denominator", "VC-3 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("dnx.quantisation_scale", "VC-3 quantisation scale, zero to derive one", 0, Unit::Count, Rule::NonNegative),
+        ("dnx.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
+        ("dnx.slice_count", "VC-3 parallel row-band slices", 4, Unit::Count, Rule::Positive),
+        ("dnx.max_slice_bytes", "VC-3 largest slice payload", 1048576, Unit::Bytes, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(

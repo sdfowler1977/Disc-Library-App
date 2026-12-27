@@ -33,6 +33,7 @@ use crate::media_pipeline::{
     ac3,
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
+    dnx::{DnxFamily, DnxChroma, DnxMezzanineEncoder, DnxSettings},
     ffv1::Ffv1Encoder,
     h264::{
         EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig, RateControlMode,
@@ -184,6 +185,11 @@ pub enum RecordingVideoCodec {
     ProRes422Hq,
     /// RFC 9043 FFV1 Version 3 lossless intraframe codec (`V_FFV1` in `.mkv`, `FFV1` in `.mov`).
     Ffv1,
+    /// SMPTE VC-3 DNxHD 8- or 10-bit 4:2:2 intraframe mezzanine (`AVdj`, `AVhr`).
+    Dnxhd,
+    /// SMPTE VC-3 DNxHR LB, SQ, HQ, HQX, 444 or 444 XQ intraframe mezzanine
+    /// (`AVdn`, `AVds`, `AVdh`, `AVdq`, `AVhw`, `AVnw`, `AVnl`).
+    Dnxhr,
     /// Edit-ready ISO/IEC 10918-1 Baseline DCT Motion JPEG intraframe mezzanine (`jpeg`).
     Mjpeg,
 }
@@ -207,9 +213,13 @@ impl RecordingVideoCodec {
                 Ok(Self::ProRes422Hq)
             }
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
+            "dnxhd" | "dnx_hd" | "avdj" | "avhr" => Ok(Self::Dnxhd),
+            "dnxhr" | "dnx_hr" | "avdn" | "avds" | "avdh" | "avdq" | "avhw" | "avnw" | "avnl" => {
+                Ok(Self::Dnxhr)
+            }
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, dnxhd, dnxhr, or mjpeg)"
             )),
         }
     }
@@ -227,6 +237,8 @@ impl RecordingVideoCodec {
                 | Self::ProRes422
                 | Self::ProRes422Hq
                 | Self::Ffv1
+                | Self::Dnxhd
+                | Self::Dnxhr
                 | Self::Mjpeg
         )
     }
@@ -235,6 +247,122 @@ impl RecordingVideoCodec {
     pub fn is_mezzanine_intra(self) -> bool {
         self.is_all_intra()
     }
+}
+
+/// Read the `dnx.*` settings into one VC-3 description for a recording.
+///
+/// Every field is runtime-configurable and a key that is absent, unreadable, or
+/// out of range falls back to the codec's own value, so a partial configuration
+/// records rather than refuses.
+fn dnx_settings_from_registry(
+    options: &ContainerEncodeOptions,
+    reg: &disc_library::settings_registry::SettingsRegistry,
+) -> DnxSettings {
+    let mut settings = options.dnx.clone().unwrap_or_default();
+    if let Ok(family) = reg.get_text("dnx.family") {
+        if let Some(parsed) = DnxFamily::from_label(&family) {
+            settings.family = parsed;
+        }
+    }
+    if let Ok(profile) = reg.get_text("dnx.profile") {
+        if !profile.trim().is_empty() {
+            if let Some(spec) = crate::media_pipeline::dnx::dnx_profile_by_name(&profile) {
+                settings.family = spec.family;
+                settings.width = u32::from(spec.width);
+                settings.height = u32::from(spec.height);
+                settings.bitrate_mbps = spec.bitrate_mbps;
+                settings.bit_depth = spec.bit_depth;
+                settings.chroma = spec.chroma;
+                settings.alpha = spec.alpha;
+                settings.interlaced = spec.interlaced;
+            }
+        }
+    }
+    if let Ok(depth) = reg.get_int("dnx.bit_depth") {
+        if (8..=12).contains(&depth) {
+            settings.bit_depth = depth as u8;
+        }
+    }
+    if let Ok(chroma) = reg.get_text("dnx.chroma") {
+        if let Some(parsed) = DnxChroma::from_label(&chroma) {
+            settings.chroma = parsed;
+        }
+    }
+    if let Ok(alpha) = reg.get_bool("dnx.alpha") {
+        settings.alpha = alpha;
+    }
+    if let Ok(interlaced) = reg.get_bool("dnx.interlaced") {
+        settings.interlaced = interlaced;
+    }
+    if let Ok(width) = reg.get_int("dnx.width") {
+        if width > 0 {
+            settings.width = (width as u32) & !1;
+        }
+    }
+    if let Ok(height) = reg.get_int("dnx.height") {
+        if height > 0 {
+            settings.height = (height as u32) & !1;
+        }
+    }
+    if let Ok(rate) = reg.get_int("dnx.bitrate_mbps") {
+        if rate > 0 {
+            settings.bitrate_mbps = rate as u32;
+        }
+    }
+    if let Ok(rate) = reg.get_int("dnx.frame_rate") {
+        if rate > 0 {
+            settings.frame_rate.0 = rate as u32;
+        }
+    }
+    if let Ok(rate) = reg.get_int("dnx.frame_rate_denominator") {
+        if rate > 0 {
+            settings.frame_rate.1 = rate as u32;
+        }
+    }
+    if let Ok(scale) = reg.get_int("dnx.quantisation_scale") {
+        settings.quantisation_scale =
+            (scale > 0).then_some(scale.clamp(1, u16::MAX as i64) as u16);
+    }
+    if let Ok(bias) = reg.get_int("dnx.intra_quantisation_bias") {
+        settings.intra_quantisation_bias = bias.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+            as i32;
+    }
+    if let Ok(slices) = reg.get_int("dnx.slice_count") {
+        if slices > 0 {
+            settings.slice_count = slices as usize;
+        }
+    }
+    if let Ok(control) = reg.get_bool("dnx.rate_control") {
+        settings.rate_control = control;
+    }
+    if let Ok(limit) = reg.get_int("dnx.max_slice_bytes") {
+        if limit > 0 {
+            settings.max_slice_bytes = limit.clamp(1, u32::MAX as i64) as u32;
+        }
+    }
+    let _ = options;
+    settings
+}
+
+/// The VC-3 description a DNx recording is coded with, settled against the
+/// picture and rate the sink actually carries.
+///
+/// A stale `dnx.width`, `dnx.height` or `dnx.frame_rate` must not shrink the
+/// recording, so the recorded geometry and rate win. The bit rate follows
+/// `output.video_bitrate_kbps` only where no explicit VC-3 description exists.
+fn dnx_settings_for(options: &ContainerEncodeOptions) -> DnxSettings {
+    let mut settings = options.dnx.clone().unwrap_or_default();
+    settings.family = match options.video_codec {
+        RecordingVideoCodec::Dnxhd => DnxFamily::Dnxhd,
+        _ => DnxFamily::Dnxhr,
+    };
+    settings.width = options.width.max(2) as u32 & !1;
+    settings.height = options.height.max(2) as u32 & !1;
+    settings.frame_rate = options.fps;
+    if options.dnx.is_none() && options.video_bitrate_kbps > 0 {
+        settings.bitrate_mbps = (u64::from(options.video_bitrate_kbps) / 1000).max(1) as u32;
+    }
+    settings
 }
 
 /// Secondary audio track specification carried alongside the primary audio track.
@@ -272,6 +400,10 @@ pub struct PassthroughSubtitleConfig {
 pub struct ContainerEncodeOptions {
     pub container: RecordingContainer,
     pub video_codec: RecordingVideoCodec,
+    /// The VC-3 description a DNxHD or DNxHR recording is coded with. Every
+    /// field is runtime-configurable; absent means the codec's own defaults
+    /// scaled to the recorded picture.
+    pub dnx: Option<DnxSettings>,
     pub width: usize,
     pub height: usize,
     pub fps: (u32, u32),
@@ -335,6 +467,7 @@ impl ContainerEncodeOptions {
         Self {
             container,
             video_codec: RecordingVideoCodec::H264,
+            dnx: None,
             width,
             height,
             fps: (fps.0.max(1), fps.1.max(1)),
@@ -531,6 +664,12 @@ impl ContainerEncodeOptions {
             if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
                 self.video_codec = RecordingVideoCodec::parse(&vc)?;
             }
+        }
+        if matches!(
+            self.video_codec,
+            RecordingVideoCodec::Dnxhd | RecordingVideoCodec::Dnxhr
+        ) {
+            self.dnx = Some(dnx_settings_from_registry(self, reg));
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
             self.rate_control = rc;
@@ -3379,6 +3518,7 @@ enum VideoCoder {
     Av1(Av1IntraEncoder),
     ProRes(ProResEncoder),
     Ffv1(Ffv1Encoder),
+    Dnx(DnxMezzanineEncoder),
     Mjpeg(MjpegIntraEncoder),
     Vp8(Vp8Encoder),
 }
@@ -3750,6 +3890,13 @@ impl ContainerMediaSink {
                 }
                 RecordingVideoCodec::Ffv1 => {
                     VideoCoder::Ffv1(Ffv1Encoder::new(options.width, options.height))
+                }
+                RecordingVideoCodec::Dnxhd | RecordingVideoCodec::Dnxhr => {
+                    VideoCoder::Dnx(DnxMezzanineEncoder::new(
+                        options.width,
+                        options.height,
+                        &dnx_settings_for(&options),
+                    )?)
                 }
                 RecordingVideoCodec::Mjpeg => VideoCoder::Mjpeg(MjpegIntraEncoder::new(
                     options.width,
@@ -4236,6 +4383,7 @@ impl ContainerMediaSink {
             VideoCoder::Av1(enc) => (*b"av01", enc.av1c.clone()),
             VideoCoder::ProRes(enc) => (enc.fourcc(), Vec::new()),
             VideoCoder::Ffv1(enc) => (*b"FFV1", enc.codec_private.clone()),
+            VideoCoder::Dnx(enc) => (enc.fourcc(), Vec::new()),
             VideoCoder::Mjpeg(_) => (*b"jpeg", Vec::new()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
         };
@@ -4516,6 +4664,7 @@ impl ContainerMediaSink {
             VideoCoder::Av1(enc) => (enc.encode_keyframe(y, u, v, force_idr), true),
             VideoCoder::ProRes(enc) => (enc.encode_yuv420p(y, u, v), true),
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(y, u, v), true),
+            VideoCoder::Dnx(enc) => (enc.encode_yuv420p(y, u, v), true),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(y, u, v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(y, u, v), true),
         };
@@ -4695,6 +4844,13 @@ impl ContainerMediaSink {
                     .ok_or("No encoded FFV1 picture available to hold")?;
                 (sample, true)
             }
+            VideoCoder::Dnx(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded VC-3 picture available to hold")?;
+                (sample, true)
+            }
             VideoCoder::Mjpeg(enc) => {
                 let sample = enc
                     .last_sample
@@ -4796,6 +4952,7 @@ impl ContainerMediaSink {
             VideoCoder::Av1(enc) => (enc.encode_keyframe(&y, &u, &v, force_idr), true),
             VideoCoder::ProRes(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
+            VideoCoder::Dnx(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
@@ -7078,6 +7235,13 @@ impl MatroskaWriter {
             (b"V_FFV1", v_config.to_vec())
         } else if v_fourcc == *b"jpeg" {
             (b"V_MJPEG", Vec::new())
+        } else if matches!(
+            &v_fourcc,
+            b"AVdj" | b"AVhr" | b"AVdn" | b"AVds" | b"AVdh" | b"AVdq" | b"AVhw" | b"AVnw" | b"AVnl"
+        ) {
+            // Matroska carries a FourCC-coded video as `V_MS/VFW/FOURCC` with
+            // the fourcc itself as the codec private data.
+            (b"V_MS/VFW/FOURCC", v_fourcc.to_vec())
         } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch") {
             // Standard 86-byte QuickTime ImageDescription for Matroska `V_QUICKTIME` ProRes.
             let mut img_desc = Vec::with_capacity(86);
@@ -7516,6 +7680,9 @@ impl MpegTsWriter {
             VideoCoder::Av1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
             VideoCoder::ProRes(_) => return Err("MPEG-TS does not carry ProRes video; use MOV or MKV".into()),
             VideoCoder::Ffv1(_) => return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into()),
+            VideoCoder::Dnx(_) => {
+                return Err("MPEG-TS does not carry VC-3 video; use MOV or MKV".into())
+            }
             VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
                 return Err("MPEG-TS carries H.264, HEVC, or AV1; use MOV, MP4, or MKV for mezzanine codecs".into());
             }
@@ -7676,6 +7843,9 @@ impl MpegTsWriter {
             }
             VideoCoder::Ffv1(_) => {
                 return Err("MPEG-TS does not carry FFV1 video; use MKV or MOV".into());
+            }
+            VideoCoder::Dnx(_) => {
+                return Err("MPEG-TS does not carry VC-3 video; use MOV or MKV".into());
             }
             VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
                 return Err("MPEG-TS does not carry this video codec".into());

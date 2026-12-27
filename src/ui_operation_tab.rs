@@ -5082,6 +5082,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "dnx_codec"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5901,6 +5902,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "dnx_codec" {
+                "encode"
             } else {
                 "render"
             };
@@ -6002,6 +6005,29 @@ impl App {
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "dnx_codec" {
+                // The three VC-3 flags the settings store owns. Seeding them
+                // from the saved settings keeps the panel from showing false
+                // for an operation whose own default is true.
+                let settings = crate::engine_cli::runtime_settings()?;
+                for key in ["alpha", "interlaced", "rate_control"] {
+                    let dotted = format!("dnx.{key}");
+                    let mut effective = key == "rate_control";
+                    let mut configured_any = false;
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
                                 effective = flag;

@@ -66,6 +66,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dnx.rs"]
+    pub mod dnx;
     #[path = "ffv1.rs"]
     pub mod ffv1;
     #[path = "h264.rs"]

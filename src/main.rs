@@ -33,6 +33,7 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
+mod dnx_codec;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;

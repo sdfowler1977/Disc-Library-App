@@ -4986,6 +4986,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "dnx_codec"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5710,6 +5711,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "dnx_codec"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5883,6 +5885,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
+        "dnx_codec" => Some("dnx."),
         "scene_collections" => Some("scene_collections."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
@@ -6423,6 +6426,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "dnx_codec" => crate::dnx_codec::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
