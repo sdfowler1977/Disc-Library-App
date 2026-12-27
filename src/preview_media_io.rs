@@ -29,7 +29,7 @@ const PREVIEW_CHECKERBOARD_CELL: u32 = 8;
 const PREVIEW_CHECKERBOARD_DARK16: u16 = 64 * 257;
 const PREVIEW_CHECKERBOARD_LIGHT16: u16 = 128 * 257;
 const PREVIEW_BACKDROP_XRGB: u32 = 0x03070c;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Color space, transfer curve, range, and HDR peak metadata preserved across preview stages.
@@ -291,6 +291,24 @@ pub struct FrameSelector {
     pub timecode: Option<String>,
 }
 
+/// Measured execution telemetry recorded while decoding or constructing a [`FrameData`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeTelemetry {
+    /// Actual distinct CPU worker threads that executed decode or pixel conversion work.
+    pub workers: usize,
+    /// Peak simultaneously live heap buffer bytes observed during decode or construction.
+    pub peak_bytes: usize,
+}
+
+impl Default for DecodeTelemetry {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            peak_bytes: 0,
+        }
+    }
+}
+
 /// One picture held at full 16-bit RGBA precision alongside an 8-bit RGB view
 /// and its native format, colour, and timing metadata.
 #[derive(Clone, Debug)]
@@ -311,11 +329,33 @@ pub struct FrameData {
     pub color: ColorMetadata,
     /// Preserved container, codec, frame index, duration, and SMPTE timecode metadata.
     pub media: MediaMetadata,
+    /// Measured CPU workers and peak memory recorded while decoding or building this frame.
+    pub decode: DecodeTelemetry,
 }
 
 impl FrameData {
+    /// Total pixel buffer bytes currently retained by this frame (`rgba16` + `rgb`).
+    pub fn retained_bytes(&self) -> usize {
+        self.rgba16
+            .len()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(self.rgb.len())
+    }
+
+    /// Peak simultaneously live bytes recorded while decoding or building this frame
+    /// (always at least [`Self::retained_bytes`]).
+    pub fn peak_resident_bytes(&self) -> usize {
+        self.decode.peak_bytes.max(self.retained_bytes())
+    }
+
+    /// Actual distinct CPU worker count recorded while decoding or building this frame.
+    pub fn decode_workers(&self) -> usize {
+        self.decode.workers.max(1)
+    }
+
     /// Construct a [`FrameData`] from authoritative 16-bit RGBA samples, deriving
-    /// the 8-bit display RGB buffer with exact rounding.
+    /// the 8-bit display RGB buffer in parallel across CPU workers while enforcing
+    /// the active R16 memory budget (uncapped in YOLO).
     pub fn from_rgba16(
         width: u32,
         height: u32,
@@ -325,13 +365,47 @@ impl FrameData {
         color: ColorMetadata,
         media: MediaMetadata,
     ) -> Result<Self, String> {
+        Self::from_rgba16_within_budget(
+            width,
+            height,
+            rgba16,
+            bit_depth,
+            has_alpha,
+            color,
+            media,
+            0,
+        )
+    }
+
+    /// Construct a [`FrameData`] from authoritative 16-bit RGBA samples while
+    /// accounting for `resident_bytes` already live in memory alongside `rgba16`
+    /// and the newly allocated 8-bit `rgb` display buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_rgba16_within_budget(
+        width: u32,
+        height: u32,
+        rgba16: Vec<u16>,
+        bit_depth: u8,
+        has_alpha: bool,
+        color: ColorMetadata,
+        media: MediaMetadata,
+        resident_bytes: usize,
+    ) -> Result<Self, String> {
         let pixels = (width as usize)
             .checked_mul(height as usize)
             .ok_or("Picture dimensions overflow")?;
         if rgba16.len() != pixels.checked_mul(4).ok_or("Picture buffer overflow")? {
             return Err("RGBA16 sample count does not match picture dimensions".into());
         }
-        let rgb = rgba16_to_rgb8(&rgba16);
+        let rgba16_bytes = rgba16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or("Picture buffer overflow")?;
+        let live_before_rgb = resident_bytes
+            .checked_add(rgba16_bytes)
+            .ok_or("Picture buffer overflow")?;
+        let (rgb, workers) = rgba16_to_rgb8_within_budget(&rgba16, live_before_rgb)?;
+        let peak_bytes = rgba16_bytes.saturating_add(rgb.len());
         Ok(Self {
             width,
             height,
@@ -341,6 +415,53 @@ impl FrameData {
             has_alpha,
             color,
             media,
+            decode: DecodeTelemetry {
+                workers,
+                peak_bytes,
+            },
+        })
+    }
+
+    /// Construct a [`FrameData`] directly from already-validated `rgba16` and `rgb`
+    /// buffers produced together without allocating a second RGB copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_rgba16_and_rgb(
+        width: u32,
+        height: u32,
+        rgba16: Vec<u16>,
+        rgb: Vec<u8>,
+        bit_depth: u8,
+        has_alpha: bool,
+        color: ColorMetadata,
+        media: MediaMetadata,
+        decode: DecodeTelemetry,
+    ) -> Result<Self, String> {
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels.checked_mul(4).ok_or("Picture buffer overflow")? {
+            return Err("RGBA16 sample count does not match picture dimensions".into());
+        }
+        if rgb.len() != pixels.checked_mul(3).ok_or("Picture buffer overflow")? {
+            return Err("RGB8 sample count does not match picture dimensions".into());
+        }
+        let retained = rgba16
+            .len()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(rgb.len());
+        Ok(Self {
+            width,
+            height,
+            rgb,
+            rgba16,
+            bit_depth,
+            has_alpha,
+            color,
+            media,
+            decode: DecodeTelemetry {
+                workers: decode.workers.max(1),
+                peak_bytes: decode.peak_bytes.max(retained),
+            },
         })
     }
 
@@ -354,6 +475,98 @@ impl FrameData {
     /// the 8x8 preview checkerboard (when `checkerboard` is true) or the viewport backdrop.
     pub fn to_xrgb_with_checkerboard(&self, checkerboard: bool) -> Vec<u32> {
         self.to_xrgb_composited(checkerboard, PREVIEW_BACKDROP_XRGB)
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels while enforcing the active R16 memory
+    /// budget across `resident_bytes`, this frame's retained buffers, and the output
+    /// XRGB allocation (uncapped in YOLO).
+    pub fn to_xrgb_with_checkerboard_within_budget(
+        &self,
+        checkerboard: bool,
+        resident_bytes: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.to_xrgb_composited_within_budget(checkerboard, PREVIEW_BACKDROP_XRGB, resident_bytes)
+    }
+
+    /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
+    /// alpha compositing while checking the active R16 memory budget before allocating.
+    pub fn to_xrgb_composited_within_budget(
+        &self,
+        checkerboard: bool,
+        backdrop: u32,
+        resident_bytes: usize,
+    ) -> Result<Vec<u32>, String> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let pixels = w.checked_mul(h).ok_or("Picture dimensions overflow")?;
+        let out_bytes = pixels
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("Picture buffer overflow")?;
+        let scratch_bytes = if self.has_alpha {
+            w.checked_mul(7)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                .ok_or("Picture buffer overflow")?
+        } else {
+            0
+        };
+        let live = resident_bytes
+            .checked_add(self.retained_bytes())
+            .ok_or("Picture buffer overflow")?;
+        check_preview_allocation(
+            out_bytes
+                .checked_add(scratch_bytes)
+                .ok_or("Picture buffer overflow")?,
+            live,
+        )?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(pixels)
+            .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+        if !self.has_alpha {
+            for px in self.rgb.chunks_exact(3) {
+                out.push(
+                    (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
+                );
+            }
+            return Ok(out);
+        }
+        let bg_r = (((backdrop >> 16) & 0xff) as u16) * 257;
+        let bg_g = (((backdrop >> 8) & 0xff) as u16) * 257;
+        let bg_b = ((backdrop & 0xff) as u16) * 257;
+        let mut bg_row = vec![0u16; w * 3];
+        let mut dst_row = vec![0u16; w * 4];
+        for y in 0..h {
+            if checkerboard {
+                let cy = (y as u32) / PREVIEW_CHECKERBOARD_CELL;
+                for x in 0..w {
+                    let parity = ((x as u32) / PREVIEW_CHECKERBOARD_CELL + cy) & 1;
+                    let c = if parity == 0 {
+                        PREVIEW_CHECKERBOARD_DARK16
+                    } else {
+                        PREVIEW_CHECKERBOARD_LIGHT16
+                    };
+                    let b = x * 3;
+                    bg_row[b] = c;
+                    bg_row[b + 1] = c;
+                    bg_row[b + 2] = c;
+                }
+            } else {
+                for x in 0..w {
+                    let b = x * 3;
+                    bg_row[b] = bg_r;
+                    bg_row[b + 1] = bg_g;
+                    bg_row[b + 2] = bg_b;
+                }
+            }
+            let src_row = &self.rgba16[y * w * 4..(y + 1) * w * 4];
+            composite_over_opaque_bg_rgba16(src_row, &bg_row, &mut dst_row, true);
+            for px in dst_row.chunks_exact(4) {
+                let r = u32::from(narrow_u16_to_u8(px[0]));
+                let g = u32::from(narrow_u16_to_u8(px[1]));
+                let b = u32::from(narrow_u16_to_u8(px[2]));
+                out.push((r << 16) | (g << 8) | b);
+            }
+        }
+        Ok(out)
     }
 
     /// Pack into `0x00RRGGBB` display pixels with 16-bit Porter-Duff Source-Over
@@ -419,24 +632,44 @@ impl FrameData {
         out
     }
 
-    /// Lift into a 16-bit planar [`crate::color_scopes::Frame`] without narrowing.
+    /// Lift into a 16-bit planar [`crate::color_scopes::Frame`] without narrowing,
+    /// enforcing the active R16 memory budget across this frame and the planar copy.
     pub fn to_scopes_frame(&self) -> Result<crate::color_scopes::Frame, String> {
-        let count = (self.width as usize) * (self.height as usize);
-        let mut red = Vec::with_capacity(count);
-        let mut green = Vec::with_capacity(count);
-        let mut blue = Vec::with_capacity(count);
+        let count = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let planes = if self.has_alpha { 4usize } else { 3usize };
+        let scope_bytes = count
+            .checked_mul(planes)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or("Scopes buffer overflow")?;
+        check_preview_allocation(scope_bytes, self.retained_bytes())?;
+        let mut red = Vec::new();
+        let mut green = Vec::new();
+        let mut blue = Vec::new();
+        red.try_reserve_exact(count)
+            .map_err(|e| format!("Cannot allocate preview scopes: {e}"))?;
+        green
+            .try_reserve_exact(count)
+            .map_err(|e| format!("Cannot allocate preview scopes: {e}"))?;
+        blue.try_reserve_exact(count)
+            .map_err(|e| format!("Cannot allocate preview scopes: {e}"))?;
         for px in self.rgba16.chunks_exact(4) {
             red.push(px[0]);
             green.push(px[1]);
             blue.push(px[2]);
         }
-        let alpha = self.has_alpha.then(|| {
-            let mut a = Vec::with_capacity(count);
+        let alpha = if self.has_alpha {
+            let mut a = Vec::new();
+            a.try_reserve_exact(count)
+                .map_err(|e| format!("Cannot allocate preview scopes: {e}"))?;
             for px in self.rgba16.chunks_exact(4) {
                 a.push(px[3]);
             }
-            a
-        });
+            Some(a)
+        } else {
+            None
+        };
         let primaries = match self.color.primaries.as_str() {
             "bt2020" => Some(9),
             "display_p3" => Some(12),
@@ -475,13 +708,140 @@ impl FrameData {
     }
 }
 
-pub fn rgba16_to_rgb8(rgba16: &[u16]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba16.len() / 4) * 3);
-    for px in rgba16.chunks_exact(4) {
-        rgb.push(narrow_u16_to_u8(px[0]));
-        rgb.push(narrow_u16_to_u8(px[1]));
-        rgb.push(narrow_u16_to_u8(px[2]));
+/// Split one mutable slice of `pixels * stride` elements across the shared bounded
+/// multicore CPU pool, returning the measured count of distinct worker threads.
+fn parallel_chunks_1<E: Send>(
+    out: &mut [E],
+    stride: usize,
+    work: impl Fn(usize, &mut [E]) + Sync,
+) -> usize {
+    if stride == 0 || out.is_empty() {
+        return 1;
     }
+    let pixels = out.len() / stride;
+    if pixels == 0 {
+        return 1;
+    }
+    let pool_threads = crate::media_pipeline::compute::pool_workers();
+    let tasks = pool_threads.min(pixels).max(1);
+    if tasks <= 1 {
+        work(0, out);
+        return 1;
+    }
+    let chunk_px = pixels.div_ceil(tasks);
+    let bands: Vec<_> = out
+        .chunks_mut(chunk_px * stride)
+        .map(std::sync::Mutex::new)
+        .collect();
+    let actual_tasks = bands.len();
+    let threads =
+        std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
+    crate::media_pipeline::compute::parallel_for(actual_tasks, |i| {
+        let tid = std::thread::current().id();
+        {
+            let mut seen = threads.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&tid) {
+                seen.push(tid);
+            }
+        }
+        let mut band = bands[i].lock().unwrap_or_else(|e| e.into_inner());
+        work(i * chunk_px, *band);
+    });
+    threads
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        .max(1)
+}
+
+/// Split two aligned mutable slices of `pixels * stride_a` and `pixels * stride_b`
+/// elements across the shared bounded multicore CPU pool, returning the measured
+/// count of distinct worker threads.
+fn parallel_chunks_2<A: Send, B: Send>(
+    out_a: &mut [A],
+    stride_a: usize,
+    out_b: &mut [B],
+    stride_b: usize,
+    work: impl Fn(usize, &mut [A], &mut [B]) + Sync,
+) -> usize {
+    if stride_a == 0 || stride_b == 0 || out_a.is_empty() || out_b.is_empty() {
+        return 1;
+    }
+    let pixels = (out_a.len() / stride_a).min(out_b.len() / stride_b);
+    if pixels == 0 {
+        return 1;
+    }
+    let pool_threads = crate::media_pipeline::compute::pool_workers();
+    let tasks = pool_threads.min(pixels).max(1);
+    if tasks <= 1 {
+        work(0, out_a, out_b);
+        return 1;
+    }
+    let chunk_px = pixels.div_ceil(tasks);
+    let bands: Vec<_> = out_a
+        .chunks_mut(chunk_px * stride_a)
+        .zip(out_b.chunks_mut(chunk_px * stride_b))
+        .map(std::sync::Mutex::new)
+        .collect();
+    let actual_tasks = bands.len();
+    let threads =
+        std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
+    crate::media_pipeline::compute::parallel_for(actual_tasks, |i| {
+        let tid = std::thread::current().id();
+        {
+            let mut seen = threads.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&tid) {
+                seen.push(tid);
+            }
+        }
+        let mut pair = bands[i].lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = &mut *pair;
+        work(i * chunk_px, a, b);
+    });
+    threads
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        .max(1)
+}
+
+/// Narrow 16-bit RGBA samples into an existing 8-bit RGB buffer in parallel across
+/// the bounded multicore CPU pool, returning the actual distinct worker count.
+pub fn rgba16_to_rgb8_into(rgba16: &[u16], rgb: &mut [u8]) -> usize {
+    let pixels = (rgba16.len() / 4).min(rgb.len() / 3);
+    if pixels == 0 {
+        return 1;
+    }
+    parallel_chunks_1(&mut rgb[..pixels * 3], 3, |start_px, dst_band| {
+        let count = dst_band.len() / 3;
+        let src_band = &rgba16[start_px * 4..(start_px + count) * 4];
+        for (src, dst) in src_band.chunks_exact(4).zip(dst_band.chunks_exact_mut(3)) {
+            dst[0] = narrow_u16_to_u8(src[0]);
+            dst[1] = narrow_u16_to_u8(src[1]);
+            dst[2] = narrow_u16_to_u8(src[2]);
+        }
+    })
+}
+
+/// Narrow 16-bit RGBA samples into a newly allocated 8-bit RGB buffer while
+/// enforcing the active R16 memory budget (including `resident_bytes`). Returns
+/// `(rgb, actual_workers)`.
+pub fn rgba16_to_rgb8_within_budget(
+    rgba16: &[u16],
+    resident_bytes: usize,
+) -> Result<(Vec<u8>, usize), String> {
+    let pixels = rgba16.len() / 4;
+    let rgb_len = pixels.checked_mul(3).ok_or("Picture buffer overflow")?;
+    let mut rgb = checked_byte_buffer(rgb_len, resident_bytes)?;
+    let workers = rgba16_to_rgb8_into(rgba16, &mut rgb);
+    Ok((rgb, workers))
+}
+
+/// Narrow 16-bit RGBA samples into an 8-bit RGB buffer across the multicore CPU pool.
+pub fn rgba16_to_rgb8(rgba16: &[u16]) -> Vec<u8> {
+    let pixels = rgba16.len() / 4;
+    let mut rgb = vec![0u8; pixels * 3];
+    let _ = rgba16_to_rgb8_into(rgba16, &mut rgb);
     rgb
 }
 
@@ -726,44 +1086,93 @@ pub fn read_source_frame(
         )
     {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 2 && &magic[..2] == b"BM" {
         return read_bmp(path, resident_bytes);
     }
     if head_len >= 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_jpeg_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_jpeg_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 4
         && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
             || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
     {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_tiff_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_tiff_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 4 && &magic[0..4] == b"qoif" {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_qoi_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_qoi_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 6 && (&magic[0..6] == b"GIF87a" || &magic[0..6] == b"GIF89a") {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_gif_bytes(&bytes, selector, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_gif_bytes(&bytes, selector, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 4 && (&magic[0..4] == b"SDPX" || &magic[0..4] == b"XPDS") {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_dpx_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_dpx_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     if head_len >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_webp_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_webp_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
 
     // Specialized video / broadcast / VHS container magic signatures.
@@ -785,15 +1194,25 @@ pub fn read_source_frame(
     // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
     if head_len >= 8 && &magic[4..8] == b"icpf" {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
         let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, res)?;
-        return mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0);
+        let peak_with_file = dec.rgba16.len().saturating_mul(2).saturating_add(file_len);
+        drop(bytes);
+        let mut frame = mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0, resident_bytes)?;
+        frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+        return Ok(frame);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
         let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&bytes, res)?;
-        return mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0);
+        let peak_with_file = dec.rgba16.len().saturating_mul(2).saturating_add(file_len);
+        drop(bytes);
+        let mut frame = mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0, resident_bytes)?;
+        frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+        return Ok(frame);
     }
 
     if let Ok(kind) = source::detect(path) {
@@ -810,8 +1229,15 @@ pub fn read_source_frame(
         .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
     {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let res = resident_bytes.saturating_add(bytes.len());
-        return crate::preview_stills::decode_tga_bytes(&bytes, res);
+        let file_len = bytes.len();
+        let res = resident_bytes.saturating_add(file_len);
+        let mut frame = crate::preview_stills::decode_tga_bytes(&bytes, res)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
     }
     // Last-resort OS media reader fallback for other OS-supported video formats (WMV/ASF/etc.).
     if let Ok(frame) = crate::preview_av_codecs::decode_via_os_media_reader(
@@ -830,6 +1256,7 @@ pub fn read_source_frame(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mezzanine_to_frame(
     dec: crate::mezzanine_codecs::DecodedMezzanineFrame,
     container: &str,
@@ -838,6 +1265,7 @@ fn mezzanine_to_frame(
     fps: (u32, u32),
     time_ms: u64,
     duration_ms: u64,
+    resident_bytes: usize,
 ) -> Result<FrameData, String> {
     let primaries = match dec.primaries {
         9 => "bt2020",
@@ -893,7 +1321,7 @@ fn mezzanine_to_frame(
         timecode: format_smpte_timecode(frame_index, fps),
         interlaced: dec.interlaced,
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         dec.width,
         dec.height,
         dec.rgba16,
@@ -901,6 +1329,7 @@ fn mezzanine_to_frame(
         dec.has_alpha,
         color,
         media,
+        resident_bytes,
     )
 }
 
@@ -1264,6 +1693,7 @@ fn read_mp4_frame(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
             )?;
+            drop(sample);
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1272,6 +1702,7 @@ fn read_mp4_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "AVdn" => {
@@ -1280,6 +1711,7 @@ fn read_mp4_frame(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
             )?;
+            drop(sample);
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1288,6 +1720,7 @@ fn read_mp4_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "FFV1" => {
@@ -1351,6 +1784,7 @@ fn read_mp4_frame(
                 1,
                 resident_bytes.saturating_add(sample.len()),
             )?;
+            drop(sample);
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1359,6 +1793,7 @@ fn read_mp4_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "2vuy" | "yuvs" => {
@@ -1371,6 +1806,7 @@ fn read_mp4_frame(
                 1,
                 resident_bytes.saturating_add(sample.len()),
             )?;
+            drop(sample);
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1379,6 +1815,7 @@ fn read_mp4_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "r210" | "b64a" | "raw " => {
@@ -1390,6 +1827,7 @@ fn read_mp4_frame(
                 &video.codec,
                 resident_bytes.saturating_add(sample.len()),
             )?;
+            drop(sample);
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1398,6 +1836,7 @@ fn read_mp4_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "vp08" => {
@@ -1429,7 +1868,9 @@ fn read_mp4_frame(
                 gop_bytes = gop_bytes.saturating_add(s.len());
                 gop.push(s);
             }
-            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes) {
+            let vp9_res = crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes);
+            drop(gop);
+            match vp9_res {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1447,7 +1888,16 @@ fn read_mp4_frame(
                         timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
-                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                    return FrameData::from_rgba16_within_budget(
+                        w as u32,
+                        h as u32,
+                        rgba16,
+                        bd,
+                        false,
+                        c_out,
+                        media,
+                        resident_bytes,
+                    );
                 }
                 Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
@@ -1477,11 +1927,13 @@ fn read_mp4_frame(
                 gop_bytes = gop_bytes.saturating_add(s.len());
                 gop.push(s);
             }
-            match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
+            let av1_res = crate::preview_av_codecs::decode_av1_sequence_pure_rust(
                 &gop,
                 &video.avcc_record,
                 gop_bytes,
-            ) {
+            );
+            drop(gop);
+            match av1_res {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1499,7 +1951,16 @@ fn read_mp4_frame(
                         timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
-                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                    return FrameData::from_rgba16_within_budget(
+                        w as u32,
+                        h as u32,
+                        rgba16,
+                        bd,
+                        false,
+                        c_out,
+                        media,
+                        resident_bytes,
+                    );
                 }
                 Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
@@ -1542,7 +2003,16 @@ fn read_mp4_frame(
         timecode: format_smpte_timecode(display_idx as u64, fps),
         interlaced,
     };
-    FrameData::from_rgba16(width, height, rgba16, bit_depth, false, color, media)
+    FrameData::from_rgba16_within_budget(
+        width,
+        height,
+        rgba16,
+        bit_depth,
+        false,
+        color,
+        media,
+        resident_bytes,
+    )
 }
 
 fn read_mkv_frame(
@@ -1743,7 +2213,9 @@ fn read_mkv_frame(
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 gop.push(pkt);
             }
-            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes) {
+            let vp9_res = crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, gop_bytes);
+            drop(gop);
+            match vp9_res {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1761,7 +2233,16 @@ fn read_mkv_frame(
                         timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
-                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                    return FrameData::from_rgba16_within_budget(
+                        w as u32,
+                        h as u32,
+                        rgba16,
+                        bd,
+                        false,
+                        c_out,
+                        media,
+                        resident_bytes,
+                    );
                 }
                 Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
@@ -1788,11 +2269,13 @@ fn read_mkv_frame(
                 gop_bytes = gop_bytes.saturating_add(pkt.len());
                 gop.push(pkt);
             }
-            match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
+            let av1_res = crate::preview_av_codecs::decode_av1_sequence_pure_rust(
                 &gop,
                 &track.codec_private,
                 gop_bytes,
-            ) {
+            );
+            drop(gop);
+            match av1_res {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1810,7 +2293,16 @@ fn read_mkv_frame(
                         timecode: format_smpte_timecode(display_idx as u64, fps),
                         interlaced,
                     };
-                    return FrameData::from_rgba16(w as u32, h as u32, rgba16, bd, false, c_out, media);
+                    return FrameData::from_rgba16_within_budget(
+                        w as u32,
+                        h as u32,
+                        rgba16,
+                        bd,
+                        false,
+                        c_out,
+                        media,
+                        resident_bytes,
+                    );
                 }
                 Err(e) if e.contains("memory budget") => return Err(e),
                 Err(_) => {
@@ -1831,6 +2323,7 @@ fn read_mkv_frame(
                 &pkt,
                 resident_bytes.saturating_add(pkt.len()),
             )?;
+            drop(pkt);
             return mezzanine_to_frame(
                 dec,
                 "mkv",
@@ -1839,6 +2332,7 @@ fn read_mkv_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         "V_QUICKTIME" => {
@@ -1861,6 +2355,7 @@ fn read_mkv_frame(
             if is_prores_fourcc || is_prores_pkt {
                 let dec =
                     crate::mezzanine_codecs::decode_prores_frame_within_budget(&pkt, res_with_pkt)?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1869,6 +2364,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             if qt_fourcc.as_ref() == Some(b"AVdn")
@@ -1876,6 +2372,7 @@ fn read_mkv_frame(
             {
                 let dec =
                     crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1884,6 +2381,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             if matches!(qt_fourcc.as_ref(), Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")) {
@@ -1908,6 +2406,7 @@ fn read_mkv_frame(
                     1,
                     res_with_pkt,
                 )?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1916,6 +2415,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             if matches!(qt_fourcc.as_ref(), Some(b"2vuy" | b"yuvs")) {
@@ -1927,6 +2427,7 @@ fn read_mkv_frame(
                     1,
                     res_with_pkt,
                 )?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1935,6 +2436,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             if let Some(fourcc) = qt_fourcc.filter(|f| matches!(f, b"r210" | b"b64a" | b"raw ")) {
@@ -1946,6 +2448,7 @@ fn read_mkv_frame(
                     tag,
                     res_with_pkt,
                 )?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1954,6 +2457,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             return crate::preview_av_codecs::decode_via_os_media_reader(
@@ -2057,6 +2561,7 @@ fn read_mkv_frame(
             if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
                 let dec =
                     crate::mezzanine_codecs::decode_dnx_frame_within_budget(&pkt, res_with_pkt)?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -2065,11 +2570,13 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
                 let dec =
                     crate::mezzanine_codecs::decode_prores_frame_within_budget(&pkt, res_with_pkt)?;
+                drop(pkt);
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -2078,6 +2585,7 @@ fn read_mkv_frame(
                     fps,
                     time_ms,
                     duration_ms,
+                    resident_bytes,
                 );
             }
             return crate::preview_av_codecs::decode_via_os_media_reader(
@@ -2098,6 +2606,7 @@ fn read_mkv_frame(
                 "raw ",
                 resident_bytes.saturating_add(pkt.len()),
             )?;
+            drop(pkt);
             return mezzanine_to_frame(
                 dec,
                 "mkv",
@@ -2106,6 +2615,7 @@ fn read_mkv_frame(
                 fps,
                 time_ms,
                 duration_ms,
+                resident_bytes,
             );
         }
         other => {
@@ -2136,7 +2646,16 @@ fn read_mkv_frame(
         timecode: format_smpte_timecode(display_idx as u64, fps),
         interlaced,
     };
-    FrameData::from_rgba16(width, height, rgba16, bit_depth, false, color, media)
+    FrameData::from_rgba16_within_budget(
+        width,
+        height,
+        rgba16,
+        bit_depth,
+        false,
+        color,
+        media,
+        resident_bytes,
+    )
 }
 
 fn read_mpeg2_frame(
@@ -2176,6 +2695,7 @@ fn read_mpeg2_frame(
     let mut decoder = Mpeg2Reader::new();
     decoder.push(&video);
     decoder.finish();
+    drop(video);
     let mut frames = Vec::new();
     loop {
         let batch = decoder.next_pictures()?;
@@ -2185,7 +2705,10 @@ fn read_mpeg2_frame(
         frames.extend(batch);
     }
     let idx = resolve_frame_index(selector, fps, frames.len(), None)?;
+    let frame_count = frames.len() as u64;
     let pic = &frames[idx];
+    let pic_w = pic.width as u32;
+    let pic_h = pic.height as u32;
     let rgba16 = yuv420p_to_rgba16(
         &pic.y,
         &pic.cb,
@@ -2195,9 +2718,10 @@ fn read_mpeg2_frame(
         &color,
         resident_bytes,
     )?;
+    drop(frames);
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let time_ms = cadence.time_at(idx as u64);
-    let duration_ms = cadence.time_at(frames.len() as u64);
+    let duration_ms = cadence.time_at(frame_count);
     let media = MediaMetadata {
         kind: "video".to_owned(),
         container: if program_stream { "mpeg2_ps" } else { "mpeg2_es" }.to_owned(),
@@ -2206,7 +2730,7 @@ fn read_mpeg2_frame(
         channels: 3,
         has_alpha: false,
         frame_index: idx as u64,
-        frame_count: frames.len() as u64,
+        frame_count,
         duration_ms,
         fps,
         pixel_aspect: par,
@@ -2214,14 +2738,15 @@ fn read_mpeg2_frame(
         timecode: format_smpte_timecode(idx as u64, fps),
         interlaced,
     };
-    FrameData::from_rgba16(
-        pic.width as u32,
-        pic.height as u32,
+    FrameData::from_rgba16_within_budget(
+        pic_w,
+        pic_h,
         rgba16,
         bit_depth,
         false,
         color,
         media,
+        resident_bytes,
     )
 }
 
@@ -2236,6 +2761,7 @@ fn read_transport_frame(
 ) -> Result<FrameData, String> {
     let bytes = read_file_within_budget(path, resident_bytes)?;
     let tracks = transport::demux(&bytes)?;
+    drop(bytes);
     let video_track = tracks
         .into_iter()
         .find(|t| {
@@ -2253,6 +2779,7 @@ fn read_transport_frame(
             let mut decoder = Mpeg2Reader::new();
             decoder.push(&video_track.bytes);
             decoder.finish();
+            drop(video_track);
             let mut frames = Vec::new();
             loop {
                 let batch = decoder.next_pictures()?;
@@ -2262,7 +2789,10 @@ fn read_transport_frame(
                 frames.extend(batch);
             }
             let idx = resolve_frame_index(selector, fps, frames.len(), None)?;
+            let frame_count = frames.len() as u64;
             let pic = &frames[idx];
+            let pic_w = pic.width as u32;
+            let pic_h = pic.height as u32;
             let rgba16 = yuv420p_to_rgba16(
                 &pic.y,
                 &pic.cb,
@@ -2272,6 +2802,7 @@ fn read_transport_frame(
                 &color,
                 resident_bytes,
             )?;
+            drop(frames);
             let cadence = Cadence::from_parts(fps.0, fps.1);
             let media = MediaMetadata {
                 kind: "video".to_owned(),
@@ -2281,30 +2812,35 @@ fn read_transport_frame(
                 channels: 3,
                 has_alpha: false,
                 frame_index: idx as u64,
-                frame_count: frames.len() as u64,
-                duration_ms: cadence.time_at(frames.len() as u64),
+                frame_count,
+                duration_ms: cadence.time_at(frame_count),
                 fps,
                 pixel_aspect: par,
                 time_ms: cadence.time_at(idx as u64),
                 timecode: format_smpte_timecode(idx as u64, fps),
                 interlaced,
             };
-            FrameData::from_rgba16(
-                pic.width as u32,
-                pic.height as u32,
+            FrameData::from_rgba16_within_budget(
+                pic_w,
+                pic_h,
                 rgba16,
                 bit_depth,
                 false,
                 color,
                 media,
+                resident_bytes,
             )
         }
         transport::Codec::H264 => {
             let mut decoder = BaselineH264Decoder::from_annexb(&video_track.bytes)?;
             let frames = decoder.decode_annexb_stream(&video_track.bytes)?;
+            drop(video_track);
             let fps = (25, 1);
             let idx = resolve_frame_index(selector, fps, frames.len(), None)?;
+            let frame_count = frames.len() as u64;
             let pic = &frames[idx];
+            let pic_w = pic.width as u32;
+            let pic_h = pic.height as u32;
             let rgba16 = yuv420p_to_rgba16(
                 &pic.y,
                 &pic.u,
@@ -2314,6 +2850,7 @@ fn read_transport_frame(
                 &color,
                 resident_bytes,
             )?;
+            drop(frames);
             let cadence = Cadence::from_parts(fps.0, fps.1);
             let media = MediaMetadata {
                 kind: "video".to_owned(),
@@ -2323,22 +2860,23 @@ fn read_transport_frame(
                 channels: 3,
                 has_alpha: false,
                 frame_index: idx as u64,
-                frame_count: frames.len() as u64,
-                duration_ms: cadence.time_at(frames.len() as u64),
+                frame_count,
+                duration_ms: cadence.time_at(frame_count),
                 fps,
                 pixel_aspect: par,
                 time_ms: cadence.time_at(idx as u64),
                 timecode: format_smpte_timecode(idx as u64, fps),
                 interlaced,
             };
-            FrameData::from_rgba16(
-                pic.width as u32,
-                pic.height as u32,
+            FrameData::from_rgba16_within_budget(
+                pic_w,
+                pic_h,
                 rgba16,
                 bit_depth,
                 false,
                 color,
                 media,
+                resident_bytes,
             )
         }
         transport::Codec::Hevc => crate::preview_av_codecs::decode_hevc_annexb_frame(
@@ -2358,26 +2896,74 @@ fn read_transport_frame(
 // High-precision P6 PPM (8-bit and 16-bit), P7 PAM (8/16-bit RGBA), BMP, PNG
 // ---------------------------------------------------------------------------
 
-fn pnm_token<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, String> {
-    while *at < bytes.len() {
-        if bytes[*at] == b'#' {
-            while *at < bytes.len() && bytes[*at] != b'\n' {
-                *at += 1;
-            }
-        } else if bytes[*at].is_ascii_whitespace() {
-            *at += 1;
-        } else {
-            break;
+struct PpmHeaderReader<'a> {
+    reader: std::io::BufReader<&'a mut std::fs::File>,
+    pos: u64,
+    peeked: Option<u8>,
+}
+
+impl<'a> PpmHeaderReader<'a> {
+    fn new(file: &'a mut std::fs::File) -> Self {
+        Self {
+            reader: std::io::BufReader::with_capacity(4096, file),
+            pos: 0,
+            peeked: None,
         }
     }
-    let start = *at;
-    while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
-        *at += 1;
+
+    fn peek(&mut self) -> Result<Option<u8>, String> {
+        if self.peeked.is_none() {
+            let mut b = [0u8; 1];
+            match self.reader.read(&mut b) {
+                Ok(0) => return Ok(None),
+                Ok(_) => self.peeked = Some(b[0]),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(self.peeked)
     }
-    if start == *at {
-        return Err("Truncated PNM header".into());
+
+    fn next_byte(&mut self) -> Result<Option<u8>, String> {
+        let b = self.peek()?;
+        if b.is_some() {
+            self.peeked = None;
+            self.pos += 1;
+        }
+        Ok(b)
     }
-    std::str::from_utf8(&bytes[start..*at]).map_err(|e| e.to_string())
+
+    fn next_token(&mut self) -> Result<String, String> {
+        const MAX_TOKEN_BYTES: usize = 64;
+        while let Some(b) = self.peek()? {
+            if b == b'#' {
+                self.next_byte()?;
+                while let Some(cb) = self.next_byte()? {
+                    if cb == b'\n' {
+                        break;
+                    }
+                }
+            } else if b.is_ascii_whitespace() {
+                self.next_byte()?;
+            } else {
+                break;
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(b) = self.peek()? {
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            if buf.len() >= MAX_TOKEN_BYTES {
+                return Err("PPM header token is too long".into());
+            }
+            self.next_byte()?;
+            buf.push(b);
+        }
+        if buf.is_empty() {
+            return Err("Truncated PNM header".into());
+        }
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    }
 }
 
 fn scale_maxval_to_u16(value: u32, maxval: u32) -> u16 {
@@ -2391,75 +2977,192 @@ fn scale_maxval_to_u16(value: u32, maxval: u32) -> u16 {
 }
 
 fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
+    const PPM_STREAM_CHUNK_BYTES: usize = 256 * 1024;
     let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut file = std::fs::File::open(path).map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    let mut bytes = checked_byte_buffer(
-        usize::try_from(metadata.len()).map_err(|_| "Picture file is too large")?,
-        resident,
-    )?;
-    file.read_exact(&mut bytes).map_err(io_error)?;
-    let mut at = 0;
-    if pnm_token(&bytes, &mut at)? != "P6" {
-        return Err(format!("{}: only binary P6 PPM is supported", path.display()));
-    }
-    let width = pnm_token(&bytes, &mut at)?
-        .parse::<u32>()
-        .map_err(|_| format!("{}: invalid picture width", path.display()))?;
-    let height = pnm_token(&bytes, &mut at)?
-        .parse::<u32>()
-        .map_err(|_| format!("{}: invalid picture height", path.display()))?;
-    let maxval = pnm_token(&bytes, &mut at)?
-        .parse::<u32>()
-        .map_err(|_| format!("{}: invalid PPM maxval", path.display()))?;
-    if maxval == 0 || maxval > 65_535 {
-        return Err(format!("{}: unsupported PPM maxval {maxval}", path.display()));
-    }
-    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err(format!("{}: invalid picture dimensions", path.display()));
-    }
-    let bytes_per_sample = if maxval > 255 { 2usize } else { 1usize };
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
-    let len = pixels
-        .checked_mul(3)
-        .and_then(|n| n.checked_mul(bytes_per_sample))
-        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
-    if bytes.get(at).is_none_or(|b| !b.is_ascii_whitespace()) {
-        return Err(format!("{}: invalid PPM data separator", path.display()));
-    }
-    if bytes[at..].starts_with(b"\r\n") && bytes.len() - at - 2 == len {
-        at += 2;
-    } else {
-        at += 1;
-    }
-    if bytes.len() - at != len {
-        return Err(format!("{}: PPM pixel count mismatch", path.display()));
-    }
-    let payload = &bytes[at..];
+    let file_len = file.metadata().map_err(io_error)?.len();
+
+    let (width, height, maxval, bytes_per_sample, pixels, payload_len, data_offset) = {
+        let mut hdr = PpmHeaderReader::new(&mut file);
+        if hdr.next_token()? != "P6" {
+            return Err(format!("{}: only binary P6 PPM is supported", path.display()));
+        }
+        let width = hdr
+            .next_token()?
+            .parse::<u32>()
+            .map_err(|_| format!("{}: invalid picture width", path.display()))?;
+        let height = hdr
+            .next_token()?
+            .parse::<u32>()
+            .map_err(|_| format!("{}: invalid picture height", path.display()))?;
+        let maxval = hdr
+            .next_token()?
+            .parse::<u32>()
+            .map_err(|_| format!("{}: invalid PPM maxval", path.display()))?;
+        if maxval == 0 || maxval > 65_535 {
+            return Err(format!("{}: unsupported PPM maxval {maxval}", path.display()));
+        }
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(format!("{}: invalid picture dimensions", path.display()));
+        }
+        let bytes_per_sample = if maxval > 255 { 2usize } else { 1usize };
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+        let payload_len = pixels
+            .checked_mul(3)
+            .and_then(|n| n.checked_mul(bytes_per_sample))
+            .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+        let sep_pos = hdr.pos;
+        let Some(sep) = hdr.next_byte()? else {
+            return Err(format!("{}: invalid PPM data separator", path.display()));
+        };
+        if !sep.is_ascii_whitespace() {
+            return Err(format!("{}: invalid PPM data separator", path.display()));
+        }
+        let next_is_lf = sep == b'\r' && hdr.peek()? == Some(b'\n');
+        let data_offset = if next_is_lf
+            && file_len.checked_sub(sep_pos + 2) == Some(payload_len as u64)
+        {
+            sep_pos + 2
+        } else {
+            sep_pos + 1
+        };
+        if file_len.checked_sub(data_offset) != Some(payload_len as u64) {
+            return Err(format!("{}: PPM pixel count mismatch", path.display()));
+        }
+        (
+            width,
+            height,
+            maxval,
+            bytes_per_sample,
+            pixels,
+            payload_len,
+            data_offset,
+        )
+    };
+    file.seek(SeekFrom::Start(data_offset)).map_err(io_error)?;
+
     let bit_depth = if maxval > 255 { 16 } else { 8 };
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
-    if bytes_per_sample == 1 {
-        for (i, px) in payload.chunks_exact(3).enumerate() {
-            let base = i * 4;
-            rgba16[base] = scale_maxval_to_u16(u32::from(px[0]), maxval);
-            rgba16[base + 1] = scale_maxval_to_u16(u32::from(px[1]), maxval);
-            rgba16[base + 2] = scale_maxval_to_u16(u32::from(px[2]), maxval);
-            rgba16[base + 3] = 65_535;
-        }
+    let rgba16_samples = pixels
+        .checked_mul(4)
+        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+    let rgba16_bytes = rgba16_samples
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+    let rgb_bytes = pixels
+        .checked_mul(3)
+        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+    let frame_bytes = rgba16_bytes
+        .checked_add(rgb_bytes)
+        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
+
+    let (rgba16, rgb, workers, peak_bytes) = if bytes_per_sample == 1 {
+        // Stream 8-bit payload directly into the retained RGB display buffer so
+        // no separate full-file copy is ever live alongside `rgb` + `rgba16`.
+        check_preview_allocation(frame_bytes, resident)?;
+        let mut rgb = checked_byte_buffer(rgb_bytes, resident)?;
+        file.read_exact(&mut rgb).map_err(io_error)?;
+        let mut rgba16 = checked_u16_buffer(rgba16_samples, resident.saturating_add(rgb.len()))?;
+        let workers = if maxval == 255 {
+            let rgb_ref = &rgb;
+            parallel_chunks_1(&mut rgba16, 4, |start_px, dst_band| {
+                let count = dst_band.len() / 4;
+                let src_band = &rgb_ref[start_px * 3..(start_px + count) * 3];
+                for (src, dst) in src_band.chunks_exact(3).zip(dst_band.chunks_exact_mut(4)) {
+                    dst[0] = u16::from(src[0]) * 257;
+                    dst[1] = u16::from(src[1]) * 257;
+                    dst[2] = u16::from(src[2]) * 257;
+                    dst[3] = 65_535;
+                }
+            })
+        } else {
+            parallel_chunks_2(&mut rgba16, 4, &mut rgb, 3, |_start_px, dst16, rgb_band| {
+                for (dst, px) in dst16.chunks_exact_mut(4).zip(rgb_band.chunks_exact_mut(3)) {
+                    let r16 = scale_maxval_to_u16(u32::from(px[0]), maxval);
+                    let g16 = scale_maxval_to_u16(u32::from(px[1]), maxval);
+                    let b16 = scale_maxval_to_u16(u32::from(px[2]), maxval);
+                    dst[0] = r16;
+                    dst[1] = g16;
+                    dst[2] = b16;
+                    dst[3] = 65_535;
+                    px[0] = narrow_u16_to_u8(r16);
+                    px[1] = narrow_u16_to_u8(g16);
+                    px[2] = narrow_u16_to_u8(b16);
+                }
+            })
+        };
+        (rgba16, rgb, workers, frame_bytes)
     } else {
-        for (i, px) in payload.chunks_exact(6).enumerate() {
-            let base = i * 4;
-            let r = u32::from(u16::from_be_bytes([px[0], px[1]]));
-            let g = u32::from(u16::from_be_bytes([px[2], px[3]]));
-            let b = u32::from(u16::from_be_bytes([px[4], px[5]]));
-            rgba16[base] = scale_maxval_to_u16(r, maxval);
-            rgba16[base + 1] = scale_maxval_to_u16(g, maxval);
-            rgba16[base + 2] = scale_maxval_to_u16(b, maxval);
-            rgba16[base + 3] = 65_535;
+        // Stream 16-bit payload in bounded chunks accounted against R16 headroom
+        // alongside both retained buffers (`rgba16` + `rgb`).
+        let chunk_pixels = match active_preview_headroom(resident.saturating_add(frame_bytes))? {
+            None => pixels.min(PPM_STREAM_CHUNK_BYTES / 6).max(1),
+            Some(rem) => {
+                if rem < 6 {
+                    check_preview_allocation(frame_bytes.saturating_add(6), resident)?;
+                }
+                let max_bytes = usize::try_from(rem)
+                    .unwrap_or(usize::MAX)
+                    .min(payload_len)
+                    .min(PPM_STREAM_CHUNK_BYTES);
+                (max_bytes / 6).max(1)
+            }
+        };
+        let chunk_bytes = chunk_pixels.saturating_mul(6);
+        check_preview_allocation(frame_bytes.saturating_add(chunk_bytes), resident)?;
+        let mut rgba16 = checked_u16_buffer(rgba16_samples, resident)?;
+        let mut rgb = checked_byte_buffer(rgb_bytes, resident.saturating_add(rgba16_bytes))?;
+        let mut chunk_buf =
+            checked_byte_buffer(chunk_bytes, resident.saturating_add(frame_bytes))?;
+        let mut max_workers = 1usize;
+        let mut offset = 0usize;
+        while offset < pixels {
+            let take = (pixels - offset).min(chunk_pixels);
+            let slice = &mut chunk_buf[..take * 6];
+            file.read_exact(slice).map_err(io_error)?;
+            let src_ref: &[u8] = slice;
+            let dst16_slice = &mut rgba16[offset * 4..(offset + take) * 4];
+            let dst8_slice = &mut rgb[offset * 3..(offset + take) * 3];
+            let chunk_workers =
+                parallel_chunks_2(dst16_slice, 4, dst8_slice, 3, |start_px, dst16, dst8| {
+                    let count = dst16.len() / 4;
+                    let src_band = &src_ref[start_px * 6..(start_px + count) * 6];
+                    for ((src, d16), d8) in src_band
+                        .chunks_exact(6)
+                        .zip(dst16.chunks_exact_mut(4))
+                        .zip(dst8.chunks_exact_mut(3))
+                    {
+                        let r = scale_maxval_to_u16(
+                            u32::from(u16::from_be_bytes([src[0], src[1]])),
+                            maxval,
+                        );
+                        let g = scale_maxval_to_u16(
+                            u32::from(u16::from_be_bytes([src[2], src[3]])),
+                            maxval,
+                        );
+                        let b = scale_maxval_to_u16(
+                            u32::from(u16::from_be_bytes([src[4], src[5]])),
+                            maxval,
+                        );
+                        d16[0] = r;
+                        d16[1] = g;
+                        d16[2] = b;
+                        d16[3] = 65_535;
+                        d8[0] = narrow_u16_to_u8(r);
+                        d8[1] = narrow_u16_to_u8(g);
+                        d8[2] = narrow_u16_to_u8(b);
+                    }
+                });
+            max_workers = max_workers.max(chunk_workers);
+            offset += take;
         }
-    }
+        let peak_bytes = frame_bytes.saturating_add(chunk_buf.len());
+        drop(chunk_buf);
+        (rgba16, rgb, max_workers, peak_bytes)
+    };
+    drop(file);
+
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "ppm".to_owned(),
@@ -2469,14 +3172,19 @@ fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_and_rgb(
         width,
         height,
         rgba16,
+        rgb,
         bit_depth,
         false,
         ColorMetadata::default(),
         media,
+        DecodeTelemetry {
+            workers,
+            peak_bytes,
+        },
     )
 }
 
@@ -2557,7 +3265,8 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         .filter(|s| s.len() == expected)
         .ok_or_else(|| format!("{}: PAM pixel count mismatch", path.display()))?;
 
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let live_with_file = resident.saturating_add(bytes.len());
+    let mut rgba16 = checked_u16_buffer(pixels * 4, live_with_file)?;
     let has_alpha = matches!(depth, 2 | 4) || tupltype.contains("ALPHA");
     let read_sample = |slice: &[u8], idx: usize| -> u16 {
         let v = if bps == 1 {
@@ -2567,40 +3276,48 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         };
         scale_maxval_to_u16(v, maxval)
     };
-    for p in 0..pixels {
-        let base = p * usize::from(depth);
-        let dst = p * 4;
-        match depth {
-            1 => {
-                let g = read_sample(payload, base);
-                rgba16[dst] = g;
-                rgba16[dst + 1] = g;
-                rgba16[dst + 2] = g;
-                rgba16[dst + 3] = 65_535;
+    let conv_workers = parallel_chunks_1(&mut rgba16, 4, |start_px, dst_band| {
+        let count = dst_band.len() / 4;
+        for i in 0..count {
+            let p = start_px + i;
+            let base = p * usize::from(depth);
+            let dst = i * 4;
+            match depth {
+                1 => {
+                    let g = read_sample(payload, base);
+                    dst_band[dst] = g;
+                    dst_band[dst + 1] = g;
+                    dst_band[dst + 2] = g;
+                    dst_band[dst + 3] = 65_535;
+                }
+                2 => {
+                    let g = read_sample(payload, base);
+                    let a = read_sample(payload, base + 1);
+                    dst_band[dst] = g;
+                    dst_band[dst + 1] = g;
+                    dst_band[dst + 2] = g;
+                    dst_band[dst + 3] = a;
+                }
+                3 => {
+                    dst_band[dst] = read_sample(payload, base);
+                    dst_band[dst + 1] = read_sample(payload, base + 1);
+                    dst_band[dst + 2] = read_sample(payload, base + 2);
+                    dst_band[dst + 3] = 65_535;
+                }
+                4 => {
+                    dst_band[dst] = read_sample(payload, base);
+                    dst_band[dst + 1] = read_sample(payload, base + 1);
+                    dst_band[dst + 2] = read_sample(payload, base + 2);
+                    dst_band[dst + 3] = read_sample(payload, base + 3);
+                }
+                _ => unreachable!(),
             }
-            2 => {
-                let g = read_sample(payload, base);
-                let a = read_sample(payload, base + 1);
-                rgba16[dst] = g;
-                rgba16[dst + 1] = g;
-                rgba16[dst + 2] = g;
-                rgba16[dst + 3] = a;
-            }
-            3 => {
-                rgba16[dst] = read_sample(payload, base);
-                rgba16[dst + 1] = read_sample(payload, base + 1);
-                rgba16[dst + 2] = read_sample(payload, base + 2);
-                rgba16[dst + 3] = 65_535;
-            }
-            4 => {
-                rgba16[dst] = read_sample(payload, base);
-                rgba16[dst + 1] = read_sample(payload, base + 1);
-                rgba16[dst + 2] = read_sample(payload, base + 2);
-                rgba16[dst + 3] = read_sample(payload, base + 3);
-            }
-            _ => unreachable!(),
         }
-    }
+    });
+    let peak_with_file = bytes
+        .len()
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    drop(bytes);
     let bit_depth = if maxval > 255 { 16 } else { 8 };
     let media = MediaMetadata {
         kind: "image".to_owned(),
@@ -2617,7 +3334,7 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    let mut frame = FrameData::from_rgba16_within_budget(
         width,
         height,
         rgba16,
@@ -2625,7 +3342,11 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ColorMetadata::default(),
         media,
-    )
+        resident,
+    )?;
+    frame.decode.workers = frame.decode.workers.max(conv_workers);
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
 }
 
 /// Read uncompressed 24-bit BGR or 32-bit BGRA BMP into 16-bit RGBA.
@@ -2669,24 +3390,37 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("BMP dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
+    let mut rgba16 = checked_u16_buffer(pixels * 4, resident.saturating_add(data.len()))?;
     let has_alpha = bpp == 32;
-    for y in 0..height as usize {
-        let src_y = if top_down { y } else { (height as usize - 1) - y };
-        let row = &data[pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
-        for x in 0..width as usize {
-            let s = x * bpp_bytes;
-            let d = (y * width as usize + x) * 4;
-            rgba16[d] = u16::from(row[s + 2]) * 257;
-            rgba16[d + 1] = u16::from(row[s + 1]) * 257;
-            rgba16[d + 2] = u16::from(row[s]) * 257;
-            rgba16[d + 3] = if has_alpha {
-                u16::from(row[s + 3]) * 257
-            } else {
-                65_535
-            };
+    let w = width as usize;
+    let h = height as usize;
+    let data_ref = &data;
+    let conv_workers = parallel_chunks_1(&mut rgba16, w * 4, |start_row, band| {
+        let rows = band.len() / (w * 4);
+        for r in 0..rows {
+            let y = start_row + r;
+            let src_y = if top_down { y } else { (h - 1) - y };
+            let row =
+                &data_ref[pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
+            let dst_row = &mut band[r * w * 4..(r + 1) * w * 4];
+            for x in 0..w {
+                let s = x * bpp_bytes;
+                let d = x * 4;
+                dst_row[d] = u16::from(row[s + 2]) * 257;
+                dst_row[d + 1] = u16::from(row[s + 1]) * 257;
+                dst_row[d + 2] = u16::from(row[s]) * 257;
+                dst_row[d + 3] = if has_alpha {
+                    u16::from(row[s + 3]) * 257
+                } else {
+                    65_535
+                };
+            }
         }
-    }
+    });
+    let peak_with_file = data
+        .len()
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    drop(data);
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "bmp".to_owned(),
@@ -2696,7 +3430,7 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    let mut frame = FrameData::from_rgba16_within_budget(
         width,
         height,
         rgba16,
@@ -2704,7 +3438,11 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ColorMetadata::default(),
         media,
-    )
+        resident,
+    )?;
+    frame.decode.workers = frame.decode.workers.max(conv_workers);
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
 }
 
 // ---------------------------------------------------------------------------
@@ -3124,7 +3862,13 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
             }
             b"PLTE" => palette = payload.to_vec(),
             b"tRNS" => trns = Some(payload.to_vec()),
-            b"IDAT" => compressed.extend_from_slice(payload),
+            b"IDAT" => {
+                check_preview_allocation(
+                    compressed.len().saturating_add(payload.len()),
+                    resident.saturating_add(data.len()),
+                )?;
+                compressed.extend_from_slice(payload);
+            }
             b"cICP" if clen == 4 => {
                 let primaries = match payload[0] {
                     9 => "bt2020",
@@ -3196,6 +3940,10 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         offset += 12 + clen;
     }
 
+    let file_len = data.len();
+    drop(data);
+    let mut peak_bytes = file_len.saturating_add(compressed.len());
+
     if !ended || width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
         return Err(format!("{}: invalid or incomplete PNG", path.display()));
     }
@@ -3222,14 +3970,18 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("PNG dimensions overflow")?;
-    let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
-    let budget = crate::memory_budget::shared_status();
-    let max_inflate = if budget.mode.is_yolo() {
-        usize::MAX
-    } else {
-        usize::try_from(budget.headroom_system).unwrap_or(usize::MAX)
+    let max_inflate = match active_preview_headroom(resident.saturating_add(compressed.len()))? {
+        None => usize::MAX,
+        Some(rem) => usize::try_from(rem).unwrap_or(usize::MAX),
     };
     let raw = inflate_zlib(&compressed, max_inflate)?;
+    peak_bytes = peak_bytes.max(compressed.len().saturating_add(raw.len()));
+    drop(compressed);
+    let mut rgba16 = checked_u16_buffer(pixels * 4, resident.saturating_add(raw.len()))?;
+    peak_bytes = peak_bytes.max(
+        raw.len()
+            .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>())),
+    );
     let bpp = (channels * usize::from(depth)).div_ceil(8).max(1);
     let has_alpha = matches!(color_type, 4 | 6) || trns.is_some();
 
@@ -3377,6 +4129,7 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         }
     }
 
+    drop(raw);
     let bit_depth = if depth == 16 { 16 } else { 8 };
     let media = MediaMetadata {
         kind: "image".to_owned(),
@@ -3393,7 +4146,18 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(width, height, rgba16, bit_depth, has_alpha, color, media)
+    let mut frame = FrameData::from_rgba16_within_budget(
+        width,
+        height,
+        rgba16,
+        bit_depth,
+        has_alpha,
+        color,
+        media,
+        resident,
+    )?;
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_bytes);
+    Ok(frame)
 }
 
 // ---------------------------------------------------------------------------
@@ -4055,5 +4819,159 @@ mod tests {
         let err2 = write_output_frame(Path::new("nested/../escape_preview.ppm"), &frame, 8)
             .expect_err("nested parent traversal must be rejected");
         assert!(err2.contains(".."), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn ppm_streaming_decode_accounts_all_live_buffers_and_parallelizes_conversion() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        struct BudgetGuard(BudgetConfig);
+        impl Drop for BudgetGuard {
+            fn drop(&mut self) {
+                let _ = crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _guard = BudgetGuard(crate::memory_budget::shared_config());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "disc_ppm_budget_parallel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let w = 128u32;
+        let h = 64u32;
+        let pixels = (w * h) as usize;
+        let rgba16_bytes = pixels * 8;
+        let rgb_bytes = pixels * 3;
+        let frame_bytes = rgba16_bytes + rgb_bytes; // 90,112 bytes
+
+        // 1. 8-bit PPM with comment + CRLF separator + distinct pixel values.
+        let ppm8_path = tmp.join("grad8.ppm");
+        let mut ppm8 = format!("P6\r\n# comment line\r\n{w} {h}\r\n255\r\n").into_bytes();
+        for i in 0..pixels {
+            ppm8.push((i % 256) as u8);
+            ppm8.push(((i * 3) % 256) as u8);
+            ppm8.push(((i * 7) % 256) as u8);
+        }
+        std::fs::write(&ppm8_path, &ppm8).unwrap();
+
+        // 2. 8-bit PPM with custom maxval=15 and whitespace first pixel byte (0x0a).
+        let ppm15_path = tmp.join("max15.ppm");
+        let mut ppm15 = b"P6\n2 1\n15\n".to_vec();
+        ppm15.extend_from_slice(&[10, 5, 15, 0, 15, 8]);
+        std::fs::write(&ppm15_path, &ppm15).unwrap();
+
+        // 3. 16-bit PPM (maxval=65535).
+        let ppm16_path = tmp.join("grad16.ppm");
+        let mut ppm16 = format!("P6\n{w} {h}\n65535\n").into_bytes();
+        for i in 0..pixels {
+            let r = ((i * 5) % 65_536) as u16;
+            let g = ((i * 11) % 65_536) as u16;
+            let b = ((i * 17) % 65_536) as u16;
+            ppm16.extend_from_slice(&r.to_be_bytes());
+            ppm16.extend_from_slice(&g.to_be_bytes());
+            ppm16.extend_from_slice(&b.to_be_bytes());
+        }
+        std::fs::write(&ppm16_path, &ppm16).unwrap();
+
+        // Tight Standard ceiling: larger than RGBA16 alone (65,536) and larger than file (24,600),
+        // but smaller than simultaneously live RGBA16 + RGB (90,112). Must refuse!
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes((rgba16_bytes + rgb_bytes / 2) as u64),
+            reserve: None,
+        });
+        let err_ppm = read_source_frame(&ppm8_path, &FrameSelector::default(), 0)
+            .expect_err("8-bit PPM must refuse when RGBA16+RGB exceeds Standard ceiling");
+        assert!(err_ppm.contains("memory budget"), "unexpected error: {err_ppm}");
+
+        // Direct FrameData::from_rgba16 must also refuse when RGBA16 + newly allocated RGB exceeds ceiling.
+        let err_from = FrameData::from_rgba16(
+            w,
+            h,
+            vec![0u16; pixels * 4],
+            8,
+            false,
+            ColorMetadata::default(),
+            MediaMetadata::default(),
+        )
+        .expect_err("from_rgba16 must check RGB allocation against Standard budget");
+        assert!(err_from.contains("memory budget"), "unexpected error: {err_from}");
+
+        // Exact Standard ceiling = frame_bytes (90,112): streaming 8-bit PPM has zero extra
+        // full-file copy, so it MUST succeed while keeping peak <= 90,112!
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(frame_bytes as u64),
+            reserve: None,
+        });
+        let f8 = read_source_frame(&ppm8_path, &FrameSelector::default(), 0)
+            .expect("8-bit streaming PPM fits in exact RGBA16+RGB ceiling");
+        assert_eq!(f8.retained_bytes(), frame_bytes);
+        assert_eq!(f8.peak_resident_bytes(), frame_bytes);
+        assert_eq!(f8.rgb[0], 0);
+        assert_eq!(f8.rgb[3], 1);
+        assert_eq!(f8.rgba16[4], 257);
+        assert_eq!(f8.rgba16[5], 3 * 257);
+        assert_eq!(f8.rgba16[6], 7 * 257);
+        assert_eq!(f8.rgba16[7], 65_535);
+        if crate::memory_budget::host_cpu_cores() > 1 {
+            assert!(
+                f8.decode_workers() > 1,
+                "expected multicore decode workers > 1, got {}",
+                f8.decode_workers()
+            );
+        }
+
+        // Custom maxval=15 + whitespace first pixel byte must preserve exact scaled values.
+        let f15 = read_source_frame(&ppm15_path, &FrameSelector::default(), 0)
+            .expect("maxval=15 PPM decodes");
+        assert_eq!(f15.rgba16[0], scale_maxval_to_u16(10, 15));
+        assert_eq!(f15.rgba16[1], scale_maxval_to_u16(5, 15));
+        assert_eq!(f15.rgba16[2], 65_535);
+        assert_eq!(f15.rgb[0], narrow_u16_to_u8(f15.rgba16[0]));
+        assert_eq!(f15.rgb[2], 255);
+
+        // 16-bit PPM streaming: exact frame_bytes has 0 headroom for chunk buffer -> refuses.
+        let err16 = read_source_frame(&ppm16_path, &FrameSelector::default(), 0)
+            .expect_err("16-bit PPM needs streaming chunk headroom");
+        assert!(err16.contains("memory budget"), "unexpected error: {err16}");
+
+        // Giving 12 KiB chunk headroom (way less than 48 KiB full file!) allows 16-bit streaming.
+        let tight16_ceiling = (frame_bytes + 12 * 1024) as u64;
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(tight16_ceiling),
+            reserve: None,
+        });
+        let f16 = read_source_frame(&ppm16_path, &FrameSelector::default(), 0)
+            .expect("16-bit PPM streams within tight Standard ceiling");
+        assert_eq!(f16.bit_depth, 16);
+        assert!(f16.peak_resident_bytes() as u64 <= tight16_ceiling);
+        assert!(f16.peak_resident_bytes() > frame_bytes);
+        assert_eq!(f16.rgba16[4], 5);
+        assert_eq!(f16.rgba16[5], 11);
+        assert_eq!(f16.rgba16[6], 17);
+        if crate::memory_budget::host_cpu_cores() > 1 {
+            assert!(
+                f16.decode_workers() > 1,
+                "expected multicore 16-bit PPM decode workers > 1, got {}",
+                f16.decode_workers()
+            );
+        }
+
+        // YOLO mode lifts the ceiling completely (even with 1024-byte configured ceiling).
+        let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let f8_yolo = read_source_frame(&ppm8_path, &FrameSelector::default(), 0)
+            .expect("YOLO must lift Standard memory cap for 8-bit PPM");
+        assert_eq!(f8_yolo.retained_bytes(), frame_bytes);
+        let f16_yolo = read_source_frame(&ppm16_path, &FrameSelector::default(), 0)
+            .expect("YOLO must lift Standard memory cap for 16-bit PPM");
+        assert_eq!(f16_yolo.retained_bytes(), frame_bytes);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

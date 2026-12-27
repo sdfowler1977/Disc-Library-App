@@ -6673,27 +6673,21 @@ impl App {
                                 .and_then(OperationValue::as_bool)
                                 .unwrap_or(false);
                             let out = crate::preview_viewport::operation_with_views(&input)?;
-                            if let Some(frame) = out.rendered {
-                                let rendered_xrgb = frame.to_xrgb_with_checkerboard(checkerboard);
-                                let before_xrgb = out
-                                    .before
-                                    .as_ref()
-                                    .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
-                                let after_xrgb = out
-                                    .after
-                                    .as_ref()
-                                    .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
-                                let mut replay_request = input.clone();
-                                if let Some(obj) = replay_request.as_object_mut() {
-                                    obj.remove("output");
-                                }
-                                let media_a = out
-                                    .before
+                            let crate::preview_viewport::PreviewOperationOutput {
+                                receipt,
+                                rendered,
+                                before,
+                                after,
+                            } = out;
+                            if let Some(frame) = rendered {
+                                let frame_w = frame.width;
+                                let frame_h = frame.height;
+                                let initial_frame = frame.media.frame_index;
+                                let media_a = before
                                     .as_ref()
                                     .map(|f| &f.media)
                                     .unwrap_or(&frame.media);
-                                let media_b = out
-                                    .after
+                                let media_b = after
                                     .as_ref()
                                     .map(|f| &f.media)
                                     .unwrap_or(&frame.media);
@@ -6720,7 +6714,38 @@ impl App {
                                     frame.media.frame_count.max(1),
                                     frame.media.timecode
                                 );
-                                let mut rgb_composited = Vec::with_capacity(rendered_xrgb.len() * 3);
+                                let mut live = before
+                                    .as_ref()
+                                    .map_or(0, |f| f.retained_bytes())
+                                    .saturating_add(after.as_ref().map_or(0, |f| f.retained_bytes()));
+                                let rendered_xrgb =
+                                    frame.to_xrgb_with_checkerboard_within_budget(checkerboard, live)?;
+                                drop(frame);
+                                live = live.saturating_add(
+                                    rendered_xrgb.len().saturating_mul(std::mem::size_of::<u32>()),
+                                );
+                                let before_xrgb = before.and_then(|f| {
+                                    let other = live.saturating_sub(f.retained_bytes());
+                                    f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
+                                        .ok()
+                                });
+                                if let Some(ref b) = before_xrgb {
+                                    live = live.saturating_add(
+                                        b.len().saturating_mul(std::mem::size_of::<u32>()),
+                                    );
+                                }
+                                let after_xrgb = after.and_then(|f| {
+                                    let other = live.saturating_sub(f.retained_bytes());
+                                    f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
+                                        .ok()
+                                });
+                                let mut replay_request = input.clone();
+                                if let Some(obj) = replay_request.as_object_mut() {
+                                    obj.remove("output");
+                                }
+                                let rgb_bytes = rendered_xrgb.len().saturating_mul(3);
+                                disc_library::preview_media_io::check_preview_allocation(rgb_bytes, live)?;
+                                let mut rgb_composited = Vec::with_capacity(rgb_bytes);
                                 for &px in &rendered_xrgb {
                                     rgb_composited.push(((px >> 16) & 0xff) as u8);
                                     rgb_composited.push(((px >> 8) & 0xff) as u8);
@@ -6728,8 +6753,8 @@ impl App {
                                 }
                                 let _ = bundle_tx.send(OperationPreviewBundle {
                                     frame: OperationFrame {
-                                        width: frame.width as usize,
-                                        height: frame.height as usize,
+                                        width: frame_w as usize,
+                                        height: frame_h as usize,
                                         channels: 3,
                                         pixels: rgb_composited,
                                     },
@@ -6743,12 +6768,12 @@ impl App {
                                     base_frame_b,
                                     frame_count_a,
                                     frame_count_b,
-                                    initial_frame: frame.media.frame_index,
+                                    initial_frame,
                                     split_ratio,
                                     meta_line,
                                 });
                             }
-                            Ok(out.receipt)
+                            Ok(receipt)
                         });
                     let _ = tx.send(result);
                 });
@@ -10040,6 +10065,82 @@ mod operation_tests {
             crate::radio_recorder::effective_max_concurrent_stations(Some(260)),
             260
         );
+
+        // 4. UI preview frame push moves without transient cloning and sync_preview_frame_to_transport
+        //    accounts for live decoded + XRGB buffers under Standard ceilings while keeping YOLO uncapped.
+        app.preview_frames.clear();
+        app.preview_current = None;
+        app.apply_studio_json_setting("preview_viewport.cache_max_frames", "0")
+            .unwrap();
+        app.apply_studio_json_setting("preview_viewport.cache_max_bytes", "0")
+            .unwrap();
+        let move_buf = vec![0x00AA_BBCCu32; 64 * 32]; // 8,192 bytes
+        let move_ptr = move_buf.as_ptr();
+        app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+            Some(42),
+            420,
+            crate::preview_viewport::Size::new(64, 32),
+            false,
+            move_buf,
+            None,
+        ));
+        assert_eq!(app.preview_frames.len(), 1);
+        assert_eq!(
+            app.preview_frames.entries()[0].before.as_ptr(),
+            move_ptr,
+            "push_preview_frame must move entry into cache without a transient clone"
+        );
+
+        // Real 64x32 PPM: FrameData = 64*32*11 = 22,528 bytes; XRGB = 8,192 bytes; live peak = 30,720 bytes.
+        let ppm_path = data.path.join("ui_budget_test.ppm");
+        {
+            let mut bytes = b"P6\n64 32\n255\n".to_vec();
+            for _ in 0..(64 * 32) {
+                bytes.extend_from_slice(&[20, 180, 40]);
+            }
+            std::fs::write(&ppm_path, bytes).unwrap();
+        }
+        app.preview_source = Some(ppm_path.clone());
+        app.preview_view.set_picture(crate::preview_viewport::Picture {
+            size: crate::preview_viewport::Size::new(64, 32),
+            pixel_aspect: (1, 1),
+            duration_ms: 42,
+            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+        });
+        app.preview_frames.clear();
+        app.preview_current = None;
+        // Standard ceiling = 24,000 bytes: fits decoded FrameData (22,528), but NOT decoded + XRGB (30,720)!
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(24_000),
+            reserve: None,
+        });
+        app.sync_preview_frame_to_transport();
+        assert!(
+            app.preview_frames.is_empty() && app.preview_current.is_none(),
+            "UI transport sync must not exceed Standard budget during XRGB conversion"
+        );
+
+        // Standard ceiling = 32,000 bytes: fits decoded + XRGB (30,720) -> succeeds and caches frame.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(32_000),
+            reserve: None,
+        });
+        app.sync_preview_frame_to_transport();
+        assert_eq!(app.preview_frames.len(), 1);
+        assert_eq!(app.preview_frames.retained_bytes(), 8_192);
+
+        // YOLO mode with tiny 1,024-byte ceiling still decodes & caches uncapped.
+        app.preview_frames.clear();
+        app.preview_current = None;
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Yolo,
+            ceiling: crate::memory_budget::Ceiling::Bytes(1_024),
+            reserve: None,
+        });
+        app.sync_preview_frame_to_transport();
+        assert_eq!(app.preview_frames.len(), 1);
 
         crate::memory_budget::apply_shared_config(prev_budget);
     }

@@ -2059,3 +2059,147 @@ fn prores_quicktime_mkv_high_fps_and_radio_concurrency_cli_e2e() {
     assert_eq!(rr_yolo["concurrency_uncapped"], true);
     assert_eq!(rr_yolo["yolo_mode"], true);
 }
+
+#[test]
+fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_uncapped() {
+    let root = workspace("ppm-budget-workers");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 257 x 259 = 66,563 pixels:
+    // - 8-bit PPM file: 199,704 bytes
+    // - RGBA16 buffer:  532,504 bytes (8 B/px)
+    // - RGB8 buffer:    199,689 bytes (3 B/px)
+    // - Total FrameData: 732,193 bytes (11 B/px)
+    let w = 257u32;
+    let h = 259u32;
+    let pixels = (w * h) as u64;
+    let rgba16_bytes = pixels * 8;
+    let total_frame_bytes = pixels * 11;
+
+    let ppm8 = root.join("sample8.ppm");
+    ppm(&ppm8, w, h, [40, 180, 90]);
+
+    let ppm16 = root.join("sample16.ppm");
+    {
+        let mut bytes = format!("P6\n{w} {h}\n65535\n").into_bytes();
+        for i in 0..(pixels as usize) {
+            let r = ((i * 3) % 65_536) as u16;
+            let g = ((i * 7) % 65_536) as u16;
+            let b = ((i * 13) % 65_536) as u16;
+            bytes.extend_from_slice(&r.to_be_bytes());
+            bytes.extend_from_slice(&g.to_be_bytes());
+            bytes.extend_from_slice(&b.to_be_bytes());
+        }
+        fs::write(&ppm16, bytes).expect("write 16-bit PPM");
+    }
+
+    let run_inspect = |source: &Path, mode: &str, ceiling_bytes: u64| {
+        let payload = json!({"action": "inspect", "source": source}).to_string();
+        Command::new(binary())
+            .current_dir(&root)
+            .env("DISC_LIBRARY_DATA", &data)
+            .env(
+                "DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES",
+                ceiling_bytes.to_string(),
+            )
+            .args(["--memory-budget-mode", mode, "--preview-viewport", &payload])
+            .output()
+            .expect("run inspect")
+    };
+
+    // 1. Standard ceiling between RGBA16 (532,504) and RGBA16+RGB (732,193):
+    //    must refuse in Standard mode and succeed uncapped in YOLO mode!
+    let between_ceiling = 600_000u64;
+    assert!(between_ceiling > rgba16_bytes && between_ceiling < total_frame_bytes);
+    let std_refused = run_inspect(&ppm8, "standard", between_ceiling);
+    assert!(
+        !std_refused.status.success(),
+        "Standard mode must refuse inspect when RGBA16+RGB ({total_frame_bytes}) exceeds {between_ceiling}"
+    );
+    assert!(
+        String::from_utf8_lossy(&std_refused.stderr).contains("memory budget"),
+        "expected memory budget refusal, got: {}",
+        String::from_utf8_lossy(&std_refused.stderr)
+    );
+
+    let yolo_ok = run_inspect(&ppm8, "yolo", between_ceiling);
+    assert!(
+        yolo_ok.status.success(),
+        "YOLO mode must lift ceiling: {}",
+        String::from_utf8_lossy(&yolo_ok.stderr)
+    );
+    let yolo_json: Value = serde_json::from_slice(&yolo_ok.stdout).expect("JSON");
+    assert_eq!(yolo_json["execution"]["memory_mode"], "yolo");
+    assert_eq!(
+        yolo_json["execution"]["resident_bytes"].as_u64(),
+        Some(total_frame_bytes)
+    );
+
+    // 2. Standard ceiling = 750,000 (> 732,193 streamed FrameData, < 931,897 unstreamed):
+    //    streaming 8-bit PPM succeeds within budget, reports exact 732,193 bytes, and
+    //    parallelizes pixel conversion across >1 CPU workers on multicore hosts.
+    let tight_ok_ceiling = 750_000u64;
+    let std_ok = run_inspect(&ppm8, "standard", tight_ok_ceiling);
+    assert!(
+        std_ok.status.success(),
+        "Streamed 8-bit PPM inspect must fit in {tight_ok_ceiling} bytes: {}",
+        String::from_utf8_lossy(&std_ok.stderr)
+    );
+    let std_json: Value = serde_json::from_slice(&std_ok.stdout).expect("JSON");
+    assert_eq!(
+        std_json["execution"]["resident_bytes"].as_u64(),
+        Some(total_frame_bytes),
+        "inspect must report actual RGBA16+RGB memory, got {}",
+        std_json["execution"]
+    );
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = std_json["execution"]["workers"].as_u64().unwrap() as usize;
+    if cores > 1 {
+        assert!(
+            workers > 1 && workers <= cores,
+            "default inspect decode must use multiple CPU workers (got {workers} on {cores} cores)"
+        );
+    } else {
+        assert_eq!(workers, 1);
+    }
+
+    // 3. 16-bit PPM (~399 KB on disk + 732 KB FrameData = 1.13 MB if unstreamed):
+    //    streams cleanly within 800,000 byte Standard ceiling and reports actual peak memory & workers.
+    let std16_ok = run_inspect(&ppm16, "standard", 800_000);
+    assert!(
+        std16_ok.status.success(),
+        "Streamed 16-bit PPM inspect must fit in 800,000 bytes: {}",
+        String::from_utf8_lossy(&std16_ok.stderr)
+    );
+    let std16_json: Value = serde_json::from_slice(&std16_ok.stdout).expect("JSON");
+    let res16 = std16_json["execution"]["resident_bytes"].as_u64().unwrap();
+    assert!(
+        res16 >= total_frame_bytes && res16 <= 800_000,
+        "16-bit PPM peak memory {res16} must lie in [{total_frame_bytes}, 800000]"
+    );
+    let workers16 = std16_json["execution"]["workers"].as_u64().unwrap() as usize;
+    if cores > 1 {
+        assert!(
+            workers16 > 1 && workers16 <= cores,
+            "16-bit PPM inspect must use multiple CPU workers (got {workers16} on {cores} cores)"
+        );
+    }
+
+    // 4. MCP/RPC inspect reports the same actual memory and multicore workers.
+    let server = Serve::start(&data);
+    let rpc_res = server.structured(
+        "preview_viewport",
+        json!({"input": {"action": "inspect", "source": ppm8}}),
+    );
+    assert_eq!(
+        rpc_res["execution"]["resident_bytes"].as_u64(),
+        Some(total_frame_bytes)
+    );
+    let rpc_workers = rpc_res["execution"]["workers"].as_u64().unwrap() as usize;
+    if cores > 1 {
+        assert!(rpc_workers > 1 && rpc_workers <= cores);
+    }
+}

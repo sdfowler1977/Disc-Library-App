@@ -768,7 +768,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -776,6 +776,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         false,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -1138,7 +1139,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -1146,6 +1147,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         has_alpha,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -1246,7 +1248,7 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -1254,6 +1256,7 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         color,
         media,
+        resident,
     )
 }
 
@@ -1396,6 +1399,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         }
     }
 
+    drop(raw);
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "tga".to_owned(),
@@ -1405,7 +1409,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -1413,6 +1417,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -1571,7 +1576,7 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -1579,6 +1584,7 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         has_alpha,
         color,
         media,
+        resident,
     )
 }
 
@@ -1879,7 +1885,8 @@ pub fn decode_gif_bytes(
         timecode: format_smpte_timecode(target as u64, fps),
         interlaced: false,
     };
-    FrameData::from_rgba16(
+    drop(frames);
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -1887,6 +1894,7 @@ pub fn decode_gif_bytes(
         any_alpha,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -1997,7 +2005,16 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             has_alpha: false,
             ..Default::default()
         };
-        return FrameData::from_rgba16(width as u32, height as u32, rgba16, 16, false, color, media);
+        return FrameData::from_rgba16_within_budget(
+            width as u32,
+            height as u32,
+            rgba16,
+            16,
+            false,
+            color,
+            media,
+            resident,
+        );
     }
 
     let mut rgba16 = checked_u16_buffer(pixels * 4, resident)?;
@@ -2097,7 +2114,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         width as u32,
         height as u32,
         rgba16,
@@ -2105,6 +2122,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         false,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -2644,6 +2662,7 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         rgba16[i * 4 + 2] = b * 257;
         rgba16[i * 4 + 3] = if has_alpha { a * 257 } else { 65_535 };
     }
+    drop(pixels);
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "webp".to_owned(),
@@ -2653,7 +2672,7 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         has_alpha,
         ..Default::default()
     };
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         orig_w as u32,
         orig_h as u32,
         rgba16,
@@ -2661,6 +2680,7 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         has_alpha,
         ColorMetadata::default(),
         media,
+        resident,
     )
 }
 
@@ -2704,7 +2724,16 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 has_alpha: false,
                 ..Default::default()
             };
-            return FrameData::from_rgba16(w as u32, h as u32, rgba16, 8, false, color, media);
+            return FrameData::from_rgba16_within_budget(
+                w as u32,
+                h as u32,
+                rgba16,
+                8,
+                false,
+                color,
+                media,
+                resident,
+            );
         }
     }
     Err("WebP file contains no decodable VP8 or VP8L image chunk".into())

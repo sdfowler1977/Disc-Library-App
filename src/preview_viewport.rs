@@ -19,7 +19,7 @@ pub use crate::preview_media_io::{
     parse_smpte_timecode, read_source_frame, validate_smpte_timecode_syntax, ColorMetadata,
     FrameData, FrameSelector, MediaMetadata, OutputFormat,
 };
-use crate::preview_media_io::{checked_u16_buffer, rgba16_to_rgb8, write_output_frame};
+use crate::preview_media_io::{checked_u16_buffer, rgba16_to_rgb8_into, write_output_frame};
 use disc_os_ffi::simd_kernels::{
     active_vector_backend, composite_over_opaque_bg_rgba16, detected_cpu_isa, diff_metrics_rgba16,
     resample_horizontal_rgba_f32, resample_vertical_rgba_f32, RowDiffAccum,
@@ -1292,18 +1292,18 @@ impl PreviewFrameCache {
         self.enforce_limits(max_frames, max_bytes, 0, 0);
     }
 
-    /// Insert a cached preview frame, replacing any prior entry for the same exact
-    /// frame index and enforcing byte and frame limits under `policy`.
-    /// Returns `true` if retained in the cache, `false` if a single frame exceeded
-    /// the active byte budget.
-    pub fn push(
+    /// Insert a cached preview frame by value without cloning, replacing any
+    /// prior entry for the same exact frame index and enforcing byte and frame
+    /// limits under `policy`. Returns `Ok(())` when retained in the cache, or
+    /// `Err(entry)` if a single frame exceeded the active byte budget.
+    pub fn try_push(
         &mut self,
         entry: CachedPreviewFrame,
         policy: &crate::memory_budget::BudgetPolicy,
         available_headroom_bytes: u64,
         configured_max_frames: usize,
         configured_max_bytes: u64,
-    ) -> bool {
+    ) -> Result<(), CachedPreviewFrame> {
         if let Some(target_idx) = entry.frame_index {
             let mut i = 0;
             while i < self.entries.len() {
@@ -1324,12 +1324,36 @@ impl PreviewFrameCache {
         );
         let incoming = entry.retained_bytes();
         self.enforce_limits(max_frames, max_bytes, incoming, 1);
-        if max_bytes.is_some_and(|limit| (self.retained_bytes as u64).saturating_add(incoming as u64) > limit) {
-            return false;
+        if max_bytes
+            .is_some_and(|limit| (self.retained_bytes as u64).saturating_add(incoming as u64) > limit)
+        {
+            return Err(entry);
         }
         self.retained_bytes = self.retained_bytes.saturating_add(incoming);
         self.entries.push(entry);
-        true
+        Ok(())
+    }
+
+    /// Insert a cached preview frame, replacing any prior entry for the same exact
+    /// frame index and enforcing byte and frame limits under `policy`.
+    /// Returns `true` if retained in the cache, `false` if a single frame exceeded
+    /// the active byte budget.
+    pub fn push(
+        &mut self,
+        entry: CachedPreviewFrame,
+        policy: &crate::memory_budget::BudgetPolicy,
+        available_headroom_bytes: u64,
+        configured_max_frames: usize,
+        configured_max_bytes: u64,
+    ) -> bool {
+        self.try_push(
+            entry,
+            policy,
+            available_headroom_bytes,
+            configured_max_frames,
+            configured_max_bytes,
+        )
+        .is_ok()
     }
 
     /// Find an exact cached frame matching both `frame_index` and `checkerboard`.
@@ -1862,7 +1886,7 @@ fn row_bands_generic<E: Send, T: Send>(
         return (Vec::new(), 1);
     }
     let rows = slice.len() / stride;
-    let count = crate::memory_budget::host_cpu_cores().min(rows).max(1);
+    let count = crate::media_pipeline::compute::pool_workers().min(rows).max(1);
     if count == 1 {
         return (vec![work(0, slice)], 1);
     }
@@ -1954,10 +1978,8 @@ fn apply_color_management(
         ),
     };
 
-    let mut out_rgba16 = checked_u16_buffer(
-        picture.rgba16.len(),
-        picture.rgba16.len() * std::mem::size_of::<u16>(),
-    )?;
+    let src_bytes = picture.retained_bytes();
+    let mut out_rgba16 = checked_u16_buffer(picture.rgba16.len(), src_bytes)?;
     let stride = (picture.width as usize) * 4;
     let src_ref = &picture.rgba16;
     let (results, _) = row_bands_generic(&mut out_rgba16, stride, |start_row, band| {
@@ -2002,7 +2024,7 @@ fn apply_color_management(
     color.display_peak_nits = display_peak_nits;
     color.target_space = target_space_name.to_owned();
     color.target_transfer = target_transfer_name.to_owned();
-    FrameData::from_rgba16(
+    FrameData::from_rgba16_within_budget(
         picture.width,
         picture.height,
         out_rgba16,
@@ -2010,6 +2032,7 @@ fn apply_color_management(
         picture.has_alpha,
         color,
         picture.media.clone(),
+        src_bytes,
     )
 }
 
@@ -2140,8 +2163,9 @@ fn resample_rgba16(
 
     // 1:1 identity fast path: exact copy preserves every bit without ringing.
     if sw == dw && sh == dh {
-        let out = picture.rgba16.clone();
-        let bytes = (out.len() * 2) as u64;
+        let mut out = checked_u16_buffer(picture.rgba16.len(), resident_bytes)?;
+        out.copy_from_slice(&picture.rgba16);
+        let bytes = (out.len() * std::mem::size_of::<u16>()) as u64;
         let id_fallback = if matches!(requested_accel, "gpu" | "npu") {
             Some((
                 requested_accel.to_owned(),
@@ -2565,11 +2589,10 @@ fn render_framed_rgba16(
         .checked_mul(ah)
         .and_then(|p| p.checked_mul(4))
         .ok_or("Viewport size overflow")?;
-    let pic_bytes = picture.rgba16.len() * 2;
-    let mut out_rgba16 = checked_u16_buffer(out_samples, pic_bytes)?;
-
-    // Resample picture into its framed pixel dimensions (or keep exact 1:1).
-    let (scaled_rgba, receipt) = resample_rgba16(
+    let pic_bytes = picture.retained_bytes();
+    // Resample picture into its framed pixel dimensions first so intermediate
+    // resampler buffers are released before allocating the output viewport buffer.
+    let (scaled_rgba, mut receipt) = resample_rgba16(
         picture,
         rect.w.max(1) as u32,
         rect.h.max(1) as u32,
@@ -2577,6 +2600,12 @@ fn render_framed_rgba16(
         requested_accel,
         pic_bytes,
     )?;
+    let scaled_bytes = scaled_rgba.len().saturating_mul(std::mem::size_of::<u16>());
+    let mut out_rgba16 = checked_u16_buffer(out_samples, pic_bytes.saturating_add(scaled_bytes))?;
+    let out_bytes = out_rgba16.len().saturating_mul(std::mem::size_of::<u16>());
+    receipt.resident_bytes = receipt
+        .resident_bytes
+        .max(pic_bytes.saturating_add(scaled_bytes).saturating_add(out_bytes) as u64);
 
     let allow_simd = requested_accel != "cpu";
     let scaled_w = rect.w.max(1) as usize;
@@ -2887,16 +2916,16 @@ fn compare_and_compose(
         0.0
     };
 
+    let inputs_bytes = before
+        .retained_bytes()
+        .saturating_add(after.retained_bytes());
     let (out_w, out_h, split_x, out_rgba) = match mode {
         "side_by_side" => {
             let combined_w = before
                 .width
                 .checked_add(after.width)
                 .ok_or("Side-by-side comparison width overflow")?;
-            let mut out = checked_u16_buffer(
-                (combined_w as usize) * h * 4,
-                (before_rgba.len() + after_rgba.len()) * 2,
-            )?;
+            let mut out = checked_u16_buffer((combined_w as usize) * h * 4, inputs_bytes)?;
             let out_stride = (combined_w as usize) * 4;
             row_bands_generic(&mut out, out_stride, |start_row, band| {
                 let rows = band.len() / out_stride;
@@ -2910,10 +2939,7 @@ fn compare_and_compose(
             (combined_w, before.height, before.width, out)
         }
         "difference" => {
-            let mut out = checked_u16_buffer(
-                before_rgba.len(),
-                (before_rgba.len() + after_rgba.len()) * 2,
-            )?;
+            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -2936,10 +2962,7 @@ fn compare_and_compose(
         "overlay" => {
             let alpha_b = ratio.clamp(0.0, 1.0);
             let alpha_a = 1.0 - alpha_b;
-            let mut out = checked_u16_buffer(
-                before_rgba.len(),
-                (before_rgba.len() + after_rgba.len()) * 2,
-            )?;
+            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -2964,10 +2987,7 @@ fn compare_and_compose(
             let wipe = mode == "wipe";
             let split_x = (ratio * before.width as f64).round() as u32;
             let split = (split_x as usize).min(w) * 4;
-            let mut out = checked_u16_buffer(
-                before_rgba.len(),
-                (before_rgba.len() + after_rgba.len()) * 2,
-            )?;
+            let mut out = checked_u16_buffer(before_rgba.len(), inputs_bytes)?;
             row_bands_generic(&mut out, stride, |start_row, band| {
                 let rows = band.len() / stride;
                 for r in 0..rows {
@@ -2990,7 +3010,7 @@ fn compare_and_compose(
 
     let mut media = before.media.clone();
     media.has_alpha = before.has_alpha || after.has_alpha;
-    let frame = FrameData::from_rgba16(
+    let frame = FrameData::from_rgba16_within_budget(
         out_w,
         out_h,
         out_rgba,
@@ -2998,6 +3018,7 @@ fn compare_and_compose(
         media.has_alpha,
         before.color.clone(),
         media,
+        inputs_bytes,
     )?;
     let metrics = json!({
         "mae": mae_8,
@@ -3008,7 +3029,7 @@ fn compare_and_compose(
         "max_delta_16bit": total.max_delta_16,
         "changed_pixels_percent": changed_pct,
     });
-    let resident = ((before_rgba.len() + after_rgba.len() + frame.rgba16.len()) * 2) as u64;
+    let resident = inputs_bytes.saturating_add(frame.retained_bytes()) as u64;
     let cmp_fallback = if matches!(requested_accel, "gpu" | "npu") {
         Some((
             requested_accel.to_owned(),
@@ -3285,10 +3306,31 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let framing = frame(area, picture_size, &fit, zoom, pan)?;
     let guides = guides_for(area.width, area.height);
     let include_scopes = field_bool(input, "include_scopes", false)?;
-    let resident = picture
-        .as_ref()
-        .map(|p| (p.rgba16.len() * 2) as u64)
-        .unwrap_or(0);
+    let scopes_json = if include_scopes {
+        match &picture {
+            Some(pic) => Some(scopes_report(pic)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (workers, resident) = match &picture {
+        Some(pic) => {
+            let mut peak = pic.peak_resident_bytes();
+            let mut active_workers = pic.decode_workers();
+            if scopes_json.is_some() {
+                let planes = if pic.has_alpha { 4usize } else { 3usize };
+                let scope_bytes = (pic.width as usize)
+                    .saturating_mul(pic.height as usize)
+                    .saturating_mul(planes)
+                    .saturating_mul(std::mem::size_of::<u16>());
+                peak = peak.max(pic.retained_bytes().saturating_add(scope_bytes));
+                active_workers = active_workers.max(crate::memory_budget::host_cpu_cores());
+            }
+            (active_workers, peak as u64)
+        }
+        None => (1, 0),
+    };
     let inspect_fallback = if matches!(settings.accelerator.as_str(), "gpu" | "npu") {
         Some((
             settings.accelerator.clone(),
@@ -3299,7 +3341,7 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     };
     let exec = make_cpu_receipt(
         &settings.accelerator,
-        1,
+        workers,
         resident,
         None,
         inspect_fallback,
@@ -3345,8 +3387,8 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
         });
         result["media"] = picture.media.to_json();
         result["color"] = picture.color.to_json();
-        if include_scopes {
-            result["scopes"] = scopes_report(picture)?;
+        if let Some(scopes) = scopes_json {
+            result["scopes"] = scopes;
         }
     }
     Ok(PreviewOperationOutput {
@@ -3382,7 +3424,7 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         pan,
     )?;
     let guides = guides_for(area.width, area.height);
-    let (mut rgba16, exec) = render_framed_rgba16(
+    let (mut rgba16, mut exec) = render_framed_rgba16(
         area,
         &managed_picture,
         &framing,
@@ -3393,7 +3435,8 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
     if settings.show_guides {
         draw_safe_guides_rgba16(&mut rgba16, area, &guides);
     }
-    let out_frame = FrameData::from_rgba16(
+    let managed_bytes = managed_picture.retained_bytes();
+    let out_frame = FrameData::from_rgba16_within_budget(
         area.width,
         area.height,
         rgba16,
@@ -3401,7 +3444,16 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOu
         managed_picture.has_alpha && !settings.checkerboard,
         managed_picture.color.clone(),
         managed_picture.media.clone(),
+        managed_bytes,
     )?;
+    exec.resident_bytes = exec
+        .resident_bytes
+        .max(raw_picture.peak_resident_bytes() as u64)
+        .max(managed_bytes.saturating_add(out_frame.retained_bytes()) as u64);
+    exec.workers = exec
+        .workers
+        .max(raw_picture.decode_workers())
+        .max(out_frame.decode_workers());
     let include_scopes = field_bool(input, "include_scopes", false)?;
     let mut result = json!({
         "action": "transform",
@@ -3515,7 +3567,7 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let target_cs = field_text(input, "target_color_space", "source")?;
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let raw_before = read_source_frame(&before_path, &sel_a, 0)?;
-    let raw_after = read_source_frame(&after_path, &sel_b, raw_before.rgba16.len() * 2)?;
+    let raw_after = read_source_frame(&after_path, &sel_b, raw_before.retained_bytes())?;
     let before_managed = apply_color_management(&raw_before, &settings.tone_map, &target_cs, display_peak)?;
     let after_managed = apply_color_management(&raw_after, &settings.tone_map, &target_cs, display_peak)?;
 
@@ -3567,7 +3619,7 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let guides = guides_for(area.width, area.height);
     if settings.show_guides {
         draw_safe_guides_rgba16(&mut composed.rgba16, area, &guides);
-        composed.rgb = rgba16_to_rgb8(&composed.rgba16);
+        let _ = rgba16_to_rgb8_into(&composed.rgba16, &mut composed.rgb);
     }
     let include_scopes = field_bool(input, "include_scopes", false)?;
     let mut result = json!({
@@ -3656,7 +3708,15 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     let display_peak = field_float(input, "display_peak_nits", 100.0)?;
     let picture = apply_color_management(&raw, &settings.tone_map, &target_cs, display_peak)?;
     let scopes = scopes_report(&picture)?;
-    let workers = crate::memory_budget::host_cpu_cores();
+    let workers = crate::memory_budget::host_cpu_cores().max(picture.decode_workers());
+    let scope_planes = if picture.has_alpha { 4usize } else { 3usize };
+    let scope_bytes = (picture.width as usize)
+        .saturating_mul(picture.height as usize)
+        .saturating_mul(scope_planes)
+        .saturating_mul(std::mem::size_of::<u16>());
+    let resident_bytes = picture
+        .peak_resident_bytes()
+        .max(picture.retained_bytes().saturating_add(scope_bytes)) as u64;
     let scopes_fallback = if matches!(settings.accelerator.as_str(), "gpu" | "npu") {
         Some((
             settings.accelerator.clone(),
@@ -3669,7 +3729,7 @@ fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperati
     let exec = make_cpu_receipt(
         &settings.accelerator,
         workers,
-        (picture.rgba16.len() * 2) as u64,
+        resident_bytes,
         Some(started.elapsed().as_micros() as u64),
         scopes_fallback,
         &accels,
@@ -4375,5 +4435,76 @@ mod tests {
         assert_eq!(f0.before[0], 0);
         assert_eq!(f1.before[0], 1);
         assert_eq!(f2.before[0], 2);
+    }
+
+    #[test]
+    fn inspect_reports_actual_memory_and_multicore_workers_and_try_push_moves_without_cloning() {
+        use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "disc_pv_inspect_workers_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ppm_path = tmp.join("sample.ppm");
+        let w = 128u32;
+        let h = 64u32;
+        let pixels = (w * h) as usize;
+        let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for i in 0..pixels {
+            bytes.push((i % 256) as u8);
+            bytes.push(((i * 3) % 256) as u8);
+            bytes.push(((i * 5) % 256) as u8);
+        }
+        std::fs::write(&ppm_path, &bytes).unwrap();
+
+        let report = operation(&json!({
+            "action": "inspect",
+            "source": ppm_path,
+        }))
+        .expect("inspect PPM succeeds");
+        let expected_bytes = (pixels * 11) as u64; // RGBA16 (8B/px) + RGB8 (3B/px)
+        let reported_bytes = report["execution"]["resident_bytes"].as_u64().unwrap();
+        assert_eq!(
+            reported_bytes, expected_bytes,
+            "inspect must report actual RGBA16+RGB resident bytes (not RGBA16-only {})",
+            pixels * 8
+        );
+        let reported_workers = report["execution"]["workers"].as_u64().unwrap() as usize;
+        let cores = crate::memory_budget::host_cpu_cores();
+        if cores > 1 {
+            assert!(
+                reported_workers > 1 && reported_workers <= cores,
+                "default inspect decode must use multiple CPU workers (got {reported_workers} on {cores} cores)"
+            );
+        } else {
+            assert_eq!(reported_workers, 1);
+        }
+
+        // Verify PreviewFrameCache::try_push moves buffers without cloning on both accept and reject.
+        let cap = MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false);
+        let std_policy = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let mut cache = PreviewFrameCache::new();
+        let buf = vec![0x0011_2233u32; 256]; // 1024 bytes
+        let orig_ptr = buf.as_ptr();
+        let entry = CachedPreviewFrame::new(Some(0), 0, Size::new(16, 16), false, buf, None);
+        let returned = cache
+            .try_push(entry, &std_policy, 512, 10, 512)
+            .expect_err("1024-byte entry exceeds 512-byte limit");
+        assert_eq!(
+            returned.before.as_ptr(),
+            orig_ptr,
+            "try_push must return the original buffer without cloning"
+        );
+        cache
+            .try_push(returned, &std_policy, 2048, 10, 2048)
+            .expect("1024-byte entry fits in 2048-byte limit");
+        assert_eq!(
+            cache.entries()[0].before.as_ptr(),
+            orig_ptr,
+            "try_push must move the original buffer into the cache without cloning"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

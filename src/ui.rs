@@ -956,10 +956,41 @@ impl App {
             if let Some(rx) = &self.stream {
                 match rx.try_recv() {
                     Ok(Ok((buf, size, ms))) => {
-                        let xrgb: Vec<u32> = buf
-                            .iter()
-                            .map(|&p| ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff))
-                            .collect();
+                        let xrgb_bytes = buf.len().saturating_mul(std::mem::size_of::<u32>());
+                        let mut xrgb_allowed = true;
+                        loop {
+                            let current_bytes = self
+                                .preview_current
+                                .as_ref()
+                                .map_or(0, |cur| cur.retained_bytes());
+                            let live = self
+                                .preview_frames
+                                .retained_bytes()
+                                .saturating_add(current_bytes)
+                                .saturating_add(xrgb_bytes);
+                            if disc_library::preview_media_io::check_preview_allocation(xrgb_bytes, live)
+                                .is_ok()
+                            {
+                                break;
+                            }
+                            if self.preview_current.is_some() {
+                                self.preview_current = None;
+                            } else if self.preview_frames.pop_oldest().is_none() {
+                                xrgb_allowed = false;
+                                break;
+                            }
+                        }
+                        let xrgb: Option<Vec<u32>> = if xrgb_allowed {
+                            Some(
+                                buf.iter()
+                                    .map(|&p| {
+                                        ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff)
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
                         self.viewport.publish_program(
                             buf,
                             crate::preview_viewport::Size::new(size.0, size.1),
@@ -973,14 +1004,18 @@ impl App {
                         if ms_u64 > self.preview_view.transport.duration_ms {
                             self.preview_view.transport.duration_ms = ms_u64;
                         }
-                        self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
-                            None,
-                            ms,
-                            frame_size,
-                            false,
-                            xrgb,
-                            None,
-                        ));
+                        if let Some(xrgb) = xrgb {
+                            self.push_preview_frame(
+                                crate::preview_viewport::CachedPreviewFrame::new(
+                                    None,
+                                    ms,
+                                    frame_size,
+                                    false,
+                                    xrgb,
+                                    None,
+                                ),
+                            );
+                        }
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
@@ -1187,31 +1222,33 @@ impl App {
         let headroom = crate::memory_budget::shared_status().headroom_system;
         let max_frames = self.preview_cache_max_frames();
         let max_bytes = self.preview_cache_max_bytes();
+        // Release any previous uncached current frame before pushing so two uncached
+        // buffers are never simultaneously live. Move `entry` without cloning.
+        self.preview_current = None;
         let entry_bytes = entry.retained_bytes() as u64;
-        let retained = self.preview_frames.push(
-            entry.clone(),
+        if let Err(entry) = self.preview_frames.try_push(
+            entry,
             &policy,
             headroom,
             max_frames,
             max_bytes,
-        );
-        if retained {
-            self.preview_current = None;
-        } else if policy.mode.is_yolo()
-            || policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING
-            || entry_bytes <= headroom
-        {
-            self.preview_current = Some(entry);
-        } else {
-            self.preview_current = None;
+        ) {
+            let total_after = (self.preview_frames.retained_bytes() as u64)
+                .saturating_add(entry_bytes);
+            if policy.mode.is_yolo()
+                || policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING
+                || total_after <= headroom
+            {
+                self.preview_current = Some(entry);
+            }
         }
     }
 
     /// Look up the exact cached frame for the active `PreviewView` playhead,
     /// decoding on demand from `preview_source` whenever the exact requested
     /// frame is not already cached. Accounts for all bytes retained in the
-    /// preview cache against the active R16 memory budget, evicting older
-    /// frames before failing under memory pressure.
+    /// preview cache and transient conversion buffers against the active R16
+    /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
@@ -1231,9 +1268,19 @@ impl App {
                 timecode: None,
             };
             let decoded_res = loop {
-                let resident = self.preview_frames.retained_bytes();
+                let current_bytes = self
+                    .preview_current
+                    .as_ref()
+                    .map_or(0, |cur| cur.retained_bytes());
+                let resident = self
+                    .preview_frames
+                    .retained_bytes()
+                    .saturating_add(current_bytes);
                 match crate::preview_viewport::read_source_frame(&path, &sel, resident) {
                     Ok(decoded) => break Ok(decoded),
+                    Err(e) if e.contains("memory budget") && self.preview_current.is_some() => {
+                        self.preview_current = None;
+                    }
                     Err(e) if e.contains("memory budget") && !self.preview_frames.is_empty() => {
                         self.preview_frames.pop_oldest();
                     }
@@ -1241,20 +1288,44 @@ impl App {
                 }
             };
             if let Ok(decoded) = decoded_res {
-                let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
-                let frame_size =
-                    crate::preview_viewport::Size::new(decoded.width, decoded.height);
-                self.preview_view.viewport.size = frame_size;
-                let ms = decoded.media.time_ms as i64;
-                self.ms = ms;
-                self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
-                    Some(target_frame),
-                    ms,
-                    frame_size,
-                    checkerboard,
-                    xrgb,
-                    None,
-                ));
+                let xrgb_res = loop {
+                    let current_bytes = self
+                        .preview_current
+                        .as_ref()
+                        .map_or(0, |cur| cur.retained_bytes());
+                    let resident = self
+                        .preview_frames
+                        .retained_bytes()
+                        .saturating_add(current_bytes);
+                    match decoded.to_xrgb_with_checkerboard_within_budget(checkerboard, resident) {
+                        Ok(xrgb) => break Ok(xrgb),
+                        Err(e) if e.contains("memory budget") && self.preview_current.is_some() => {
+                            self.preview_current = None;
+                        }
+                        Err(e)
+                            if e.contains("memory budget") && !self.preview_frames.is_empty() =>
+                        {
+                            self.preview_frames.pop_oldest();
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                if let Ok(xrgb) = xrgb_res {
+                    let frame_size =
+                        crate::preview_viewport::Size::new(decoded.width, decoded.height);
+                    let ms = decoded.media.time_ms as i64;
+                    drop(decoded);
+                    self.preview_view.viewport.size = frame_size;
+                    self.ms = ms;
+                    self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                        Some(target_frame),
+                        ms,
+                        frame_size,
+                        checkerboard,
+                        xrgb,
+                        None,
+                    ));
+                }
             }
         }
     }
@@ -1311,17 +1382,16 @@ impl App {
             }
             let _ = crate::engine_cli::sync_memory_budget_settings();
             if let Ok(out) = crate::preview_viewport::operation_with_views(&req) {
-                if let Some(frame) = out.rendered {
-                    let rendered_xrgb = frame.to_xrgb_with_checkerboard(checkerboard);
-                    let before_xrgb = out
-                        .before
-                        .as_ref()
-                        .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
-                    let after_xrgb = out
-                        .after
-                        .as_ref()
-                        .map(|f| f.to_xrgb_with_checkerboard(checkerboard));
-                    self.operation.preview_meta = format!(
+                let crate::preview_viewport::PreviewOperationOutput {
+                    receipt,
+                    rendered,
+                    before,
+                    after,
+                } = out;
+                if let Some(frame) = rendered {
+                    let frame_w = frame.width;
+                    let frame_h = frame.height;
+                    let meta = format!(
                         "{} ({}, {}-bit) · {} × {} · frame {}/{} · {}",
                         frame.media.container.to_uppercase(),
                         frame.media.codec,
@@ -1332,24 +1402,60 @@ impl App {
                         frame.media.frame_count.max(1),
                         frame.media.timecode
                     );
-                    let mut rgb_composited = Vec::with_capacity(rendered_xrgb.len() * 3);
-                    for &px in &rendered_xrgb {
-                        rgb_composited.push(((px >> 16) & 0xff) as u8);
-                        rgb_composited.push(((px >> 8) & 0xff) as u8);
-                        rgb_composited.push((px & 0xff) as u8);
+                    let mut live = before.as_ref().map_or(0, |f| f.retained_bytes())
+                        .saturating_add(after.as_ref().map_or(0, |f| f.retained_bytes()));
+                    if let Ok(rendered_xrgb) =
+                        frame.to_xrgb_with_checkerboard_within_budget(checkerboard, live)
+                    {
+                        drop(frame);
+                        live = live.saturating_add(
+                            rendered_xrgb.len().saturating_mul(std::mem::size_of::<u32>()),
+                        );
+                        let before_xrgb = before.and_then(|f| {
+                            let other = live.saturating_sub(f.retained_bytes());
+                            f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
+                                .ok()
+                        });
+                        if let Some(ref b) = before_xrgb {
+                            live = live.saturating_add(
+                                b.len().saturating_mul(std::mem::size_of::<u32>()),
+                            );
+                        }
+                        let after_xrgb = after.and_then(|f| {
+                            let other = live.saturating_sub(f.retained_bytes());
+                            f.to_xrgb_with_checkerboard_within_budget(checkerboard, other)
+                                .ok()
+                        });
+                        let rgb_bytes = rendered_xrgb.len().saturating_mul(3);
+                        self.operation.picture_frame = if disc_library::preview_media_io::check_preview_allocation(
+                            rgb_bytes,
+                            live,
+                        )
+                        .is_ok()
+                        {
+                            let mut rgb_composited = Vec::with_capacity(rgb_bytes);
+                            for &px in &rendered_xrgb {
+                                rgb_composited.push(((px >> 16) & 0xff) as u8);
+                                rgb_composited.push(((px >> 8) & 0xff) as u8);
+                                rgb_composited.push((px & 0xff) as u8);
+                            }
+                            Some(OperationFrame {
+                                width: frame_w as usize,
+                                height: frame_h as usize,
+                                channels: 3,
+                                pixels: rgb_composited,
+                            })
+                        } else {
+                            None
+                        };
+                        self.operation.preview_meta = meta;
+                        self.operation.preview_view.viewport.size =
+                            crate::preview_viewport::Size::new(frame_w, frame_h);
+                        self.operation.preview_before = before_xrgb;
+                        self.operation.preview_after = after_xrgb;
+                        self.operation.preview_rendered = Some(rendered_xrgb);
+                        self.operation.last_response = Some(receipt);
                     }
-                    self.operation.picture_frame = Some(OperationFrame {
-                        width: frame.width as usize,
-                        height: frame.height as usize,
-                        channels: 3,
-                        pixels: rgb_composited,
-                    });
-                    self.operation.preview_view.viewport.size =
-                        crate::preview_viewport::Size::new(frame.width, frame.height);
-                    self.operation.preview_before = before_xrgb;
-                    self.operation.preview_after = after_xrgb;
-                    self.operation.preview_rendered = Some(rendered_xrgb);
-                    self.operation.last_response = Some(out.receipt);
                 }
             }
             return;
@@ -1368,8 +1474,9 @@ impl App {
             timecode: None,
         };
         if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
-            let xrgb = decoded.to_xrgb_with_checkerboard(checkerboard);
-            self.operation.preview_meta = format!(
+            let dec_w = decoded.width;
+            let dec_h = decoded.height;
+            let meta = format!(
                 "{} · {} × {} · frame {}/{} · {}",
                 decoded.media.container.to_uppercase(),
                 decoded.width,
@@ -1378,20 +1485,48 @@ impl App {
                 decoded.media.frame_count.max(1),
                 decoded.media.timecode
             );
-            let mut rgb_composited = Vec::with_capacity(xrgb.len() * 3);
-            for &px in &xrgb {
-                rgb_composited.push(((px >> 16) & 0xff) as u8);
-                rgb_composited.push(((px >> 8) & 0xff) as u8);
-                rgb_composited.push((px & 0xff) as u8);
+            if let Ok(xrgb) = decoded.to_xrgb_with_checkerboard_within_budget(checkerboard, 0) {
+                drop(decoded);
+                let xrgb_bytes = xrgb.len().saturating_mul(std::mem::size_of::<u32>());
+                let rgb_bytes = xrgb.len().saturating_mul(3);
+                self.operation.preview_meta = meta;
+                self.operation.picture_frame =
+                    if disc_library::preview_media_io::check_preview_allocation(rgb_bytes, xrgb_bytes)
+                        .is_ok()
+                    {
+                        let mut rgb_composited = Vec::with_capacity(rgb_bytes);
+                        for &px in &xrgb {
+                            rgb_composited.push(((px >> 16) & 0xff) as u8);
+                            rgb_composited.push(((px >> 8) & 0xff) as u8);
+                            rgb_composited.push((px & 0xff) as u8);
+                        }
+                        Some(OperationFrame {
+                            width: dec_w as usize,
+                            height: dec_h as usize,
+                            channels: 3,
+                            pixels: rgb_composited,
+                        })
+                    } else {
+                        None
+                    };
+                self.operation.preview_before =
+                    if disc_library::preview_media_io::check_preview_allocation(
+                        xrgb_bytes,
+                        xrgb_bytes.saturating_add(
+                            self.operation
+                                .picture_frame
+                                .as_ref()
+                                .map_or(0, |f| f.pixels.len()),
+                        ),
+                    )
+                    .is_ok()
+                    {
+                        Some(xrgb.clone())
+                    } else {
+                        None
+                    };
+                self.operation.preview_rendered = Some(xrgb);
             }
-            self.operation.picture_frame = Some(OperationFrame {
-                width: decoded.width as usize,
-                height: decoded.height as usize,
-                channels: 3,
-                pixels: rgb_composited,
-            });
-            self.operation.preview_before = Some(xrgb.clone());
-            self.operation.preview_rendered = Some(xrgb);
         }
     }
 

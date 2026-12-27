@@ -393,9 +393,21 @@ fn pool() -> &'static ThreadPool {
         // The calling thread joins every job and the pipeline keeps one
         // producer thread decoding the next picture, so one worker slot per
         // core would oversubscribe the machine and a preempted worker would
-        // stall the barrier for a full scheduler quantum.
-        ThreadPool::new(cores.saturating_sub(2))
+        // stall the barrier for a full scheduler quantum. Ensure a 2-core host
+        // still gets 1 background worker (2 total workers) under R4.
+        let bg_workers = if cores <= 1 {
+            0
+        } else {
+            cores.saturating_sub(2).max(1)
+        };
+        ThreadPool::new(bg_workers)
     })
+}
+
+/// Total number of worker threads participating in a top-level [`parallel_for`]
+/// dispatch (the calling thread plus the background pool workers).
+pub fn pool_workers() -> usize {
+    pool().workers + 1
 }
 
 /// A raw pointer that can be shared with pool workers when each worker
