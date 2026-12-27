@@ -97,6 +97,12 @@ const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+const IID_IUNKNOWN: G = g(0x00000000_0000_0000_c000_000000000046);
+const IID_IAGILE_OBJECT: G = g(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
+const IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER: G =
+    g(0x41d949ab_9862_444a_80f6_c261334da5eb);
+const IID_IAUDIO_SESSION_MANAGER2: G = g(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
+const IID_IAUDIO_SESSION_CONTROL2: G = g(0xbfb7ff88_7239_4fc9_8fa2_07c950be9c6d);
 // EDataFlow / ERole / device-state values for endpoint enumeration.
 const EDATAFLOW_RENDER: u32 = 0;
 const EROLE_CONSOLE: u32 = 0;
@@ -104,6 +110,21 @@ const DEVICE_STATE_ACTIVE: u32 = 1;
 const STGM_READ: u32 = 0;
 const VT_BSTR: u16 = 8;
 const VT_LPWSTR: u16 = 31;
+const VT_BLOB: u16 = 65;
+const AUDIO_SESSION_STATE_ACTIVE: u32 = 1;
+const AUDIO_SESSION_STATE_EXPIRED: u32 = 2;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const STILL_ACTIVE: u32 = 259;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const E_POINTER: i32 = 0x8000_4003u32 as i32;
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
+const PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: u32 = 0;
+const PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: u32 = 1;
+const VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK: &str = "VAD\\Process_Loopback";
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
@@ -192,6 +213,7 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = G(0x0000_0003, 0x0000, 0x0010, [0x80,
 
 /// Inspect a WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer returned by
 /// `IAudioClient::GetMixFormat`, extracting `(channels, sample_rate, bits, is_float, channel_mask)`.
+/// Preserves the actual native channel count reported by the OS without artificial clamping.
 unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
     let w = &*(fmt_ptr as *const WaveFormatEx);
     let (is_float, channel_mask) = if w.format_tag == 0xFFFE && w.cb_size >= 22 {
@@ -205,12 +227,12 @@ unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
     } else {
         (w.format_tag == 3, 0u32)
     };
-    (w.channels.clamp(1, 8), w.samples_per_sec.max(8_000), w.bits_per_sample, is_float, channel_mask)
+    (w.channels.max(1), w.samples_per_sec.max(8_000), w.bits_per_sample, is_float, channel_mask)
 }
 
-/// Decode one WASAPI capture packet of `frames` frames across ALL `1..=8` native
+/// Decode one WASAPI capture packet of `frames` frames across all native
 /// device channels (supporting 32-bit IEEE float, 32-bit PCM, 24-bit packed PCM,
-/// and 16-bit PCM without folding surround channels to stereo).
+/// and 16-bit PCM without folding surround channels to stereo or clamping channels).
 pub fn decode_wasapi_packet_multichannel(
     raw: &[u8],
     channels: usize,
@@ -220,7 +242,7 @@ pub fn decode_wasapi_packet_multichannel(
     silent: bool,
     out: &mut Vec<i16>,
 ) {
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     let total_samples = frames.saturating_mul(ch);
     if total_samples == 0 {
         return;
@@ -306,7 +328,7 @@ pub fn decode_wasapi_packet_f32(
 }
 
 fn fold_multichannel_to_stereo_i16(samples: &[i16], ch: usize) -> Vec<i16> {
-    let ch = ch.clamp(1, 8);
+    let ch = ch.max(1);
     if ch == 2 {
         return samples.to_vec();
     }
@@ -415,10 +437,23 @@ struct SizeI32 {
     height: i32,
 }
 
+use crate::win_kernel::CloseHandle;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
     fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> P;
+    fn GetProcAddress(h_module: P, lp_proc_name: *const u8) -> P;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> P;
+    fn QueryFullProcessImageNameW(
+        h_process: P,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+    fn GetExitCodeProcess(h_process: P, lp_exit_code: *mut u32) -> i32;
+    fn GetLastError() -> u32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -1428,39 +1463,550 @@ fn co_create_mmdevice_enumerator() -> Result<Com, i32> {
     Ok(enumerator)
 }
 
-impl WasapiLoopback {
-    pub fn open() -> Option<Self> {
-        let enumerator = co_create_mmdevice_enumerator().ok()?;
-        let mut device = Com::default();
-        if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0 {
+fn guid_eq(a: &G, b: &G) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+/// Ensure COM is initialized on the calling thread (`COINIT_MULTITHREADED` if
+/// uninitialized; tolerates `S_FALSE` and `RPC_E_CHANGED_MODE`).
+fn ensure_com_initialized() {
+    // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) initialize COM on this thread.
+    unsafe {
+        let _ = CoInitializeEx(nil(), 0);
+    }
+}
+
+#[repr(C)]
+struct AudioClientProcessLoopbackParams {
+    target_process_id: u32,
+    process_loopback_mode: u32,
+}
+
+#[repr(C)]
+struct AudioClientActivationParams {
+    activation_type: u32,
+    process_loopback_params: AudioClientProcessLoopbackParams,
+}
+
+#[repr(C)]
+struct PropVariantBlob {
+    vt: u16,
+    reserved: [u16; 3],
+    cb_size: u32,
+    p_blob_data: *mut u8,
+}
+
+type ActivateAudioInterfaceAsyncFn = unsafe extern "system" fn(
+    *const u16,
+    *const G,
+    *mut PropVariantBlob,
+    P,
+    *mut P,
+) -> i32;
+
+fn load_activate_audio_interface_async() -> R<ActivateAudioInterfaceAsyncFn> {
+    static FN: std::sync::OnceLock<Result<ActivateAudioInterfaceAsyncFn, String>> =
+        std::sync::OnceLock::new();
+    FN.get_or_init(|| {
+        let dll: Vec<u16> = "mmdevapi.dll\0".encode_utf16().collect();
+        // SAFETY: dll is a NUL-terminated UTF-16 system DLL name retained for process lifetime.
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            return Err("cannot load mmdevapi.dll for Windows per-process audio loopback".into());
+        }
+        // SAFETY: module is a live HMODULE and proc name is NUL-terminated ASCII.
+        let sym = unsafe { GetProcAddress(module, b"ActivateAudioInterfaceAsync\0".as_ptr()) };
+        if sym.is_null() {
+            return Err(
+                "ActivateAudioInterfaceAsync is unavailable in mmdevapi.dll (requires Windows 10 20348+ / Windows 11)"
+                    .into(),
+            );
+        }
+        // SAFETY: symbol matches the documented Win32 ActivateAudioInterfaceAsync signature.
+        Ok(unsafe { std::mem::transmute::<P, ActivateAudioInterfaceAsyncFn>(sym) })
+    })
+    .clone()
+}
+
+struct SendCom(P);
+
+// SAFETY: the contained COM interface pointer is moved across the completion
+// callback boundary under a mutex and released exactly once via Com::drop.
+unsafe impl Send for SendCom {}
+
+impl Drop for SendCom {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let ptr = std::mem::replace(&mut self.0, nil());
+            drop(Com(ptr));
+        }
+    }
+}
+
+#[repr(C)]
+struct CompletionHandlerVtbl {
+    query_interface: unsafe extern "system" fn(P, *const G, *mut P) -> i32,
+    add_ref: unsafe extern "system" fn(P) -> u32,
+    release: unsafe extern "system" fn(P) -> u32,
+    activate_completed: unsafe extern "system" fn(P, P) -> i32,
+}
+
+#[repr(C)]
+struct ProcessLoopbackHandler {
+    vtbl: *const CompletionHandlerVtbl,
+    refs: std::sync::atomic::AtomicU32,
+    state: Arc<(std::sync::Mutex<Option<(i32, SendCom)>>, std::sync::Condvar)>,
+}
+
+unsafe extern "system" fn handler_query_interface(this: P, riid: *const G, ppv: *mut P) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if riid.is_null() {
+        *ppv = nil();
+        return E_NOINTERFACE;
+    }
+    let iid = &*riid;
+    if guid_eq(iid, &IID_IUNKNOWN)
+        || guid_eq(iid, &IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER)
+        || guid_eq(iid, &IID_IAGILE_OBJECT)
+    {
+        let obj = &*(this as *const ProcessLoopbackHandler);
+        obj.refs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *ppv = this;
+        0
+    } else {
+        *ppv = nil();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn handler_add_ref(this: P) -> u32 {
+    let obj = &*(this as *const ProcessLoopbackHandler);
+    obj.refs
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1
+}
+
+unsafe extern "system" fn handler_release(this: P) -> u32 {
+    let obj = &*(this as *const ProcessLoopbackHandler);
+    let prev = obj
+        .refs
+        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        drop(Box::from_raw(this as *mut ProcessLoopbackHandler));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn handler_activate_completed(this: P, operation: P) -> i32 {
+    let obj = &*(this as *const ProcessLoopbackHandler);
+    let mut activate_hr: i32 = E_FAIL;
+    let mut activated: P = nil();
+    if !operation.is_null() {
+        // IActivateAudioInterfaceAsyncOperation::GetActivateResult is vtable slot 3.
+        let vtbl = *(operation as *const *const P);
+        let get_result: unsafe extern "system" fn(P, *mut i32, *mut P) -> i32 =
+            std::mem::transmute(*vtbl.add(3));
+        let hr = get_result(operation, &mut activate_hr, &mut activated);
+        if hr < 0 {
+            activate_hr = hr;
+            activated = nil();
+        } else if activate_hr >= 0 && !activated.is_null() {
+            let punk_vtbl = *(activated as *const *const P);
+            let qi: unsafe extern "system" fn(P, *const G, *mut P) -> i32 =
+                std::mem::transmute(*punk_vtbl.add(0));
+            let rel: unsafe extern "system" fn(P) -> u32 =
+                std::mem::transmute(*punk_vtbl.add(2));
+            let mut client: P = nil();
+            let qi_hr = qi(activated, &IID_IAUDIO_CLIENT, &mut client);
+            rel(activated);
+            if qi_hr >= 0 && !client.is_null() {
+                activated = client;
+            } else {
+                activate_hr = qi_hr;
+                activated = nil();
+            }
+        }
+    }
+    let (lock, cvar) = &*obj.state;
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((activate_hr, SendCom(activated)));
+        cvar.notify_all();
+    } else if !activated.is_null() {
+        drop(Com(activated));
+    }
+    0
+}
+
+static COMPLETION_HANDLER_VTBL: CompletionHandlerVtbl = CompletionHandlerVtbl {
+    query_interface: handler_query_interface,
+    add_ref: handler_add_ref,
+    release: handler_release,
+    activate_completed: handler_activate_completed,
+};
+
+/// Check whether `pid` refers to a currently running Windows process.
+/// Returns `true` when running or protected (`ERROR_ACCESS_DENIED`),
+/// `false` when not running or already exited.
+fn windows_process_is_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle take scalar process IDs and valid pointers.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        let _ = CloseHandle(handle);
+        ok && exit_code == STILL_ACTIVE
+    }
+}
+
+/// Resolve the executable stem (e.g. `"firefox"`) for a running Windows PID.
+fn windows_process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: valid writable UTF-16 buffer and handle closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
             return None;
         }
-        Self::from_device(&device)
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let file_name = std::path::Path::new(&full)
+            .file_stem()
+            .or_else(|| std::path::Path::new(&full).file_name())?
+            .to_string_lossy()
+            .into_owned();
+        (!file_name.is_empty()).then_some(file_name)
+    }
+}
+
+fn default_render_mix_format() -> Option<(u16, u32, u16, bool, u32)> {
+    let enumerator = co_create_mmdevice_enumerator().ok()?;
+    let mut device = Com::default();
+    if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0
+        || device.0.is_null()
+    {
+        return None;
+    }
+    let mut client = Com::default();
+    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0
+        || client.0.is_null()
+    {
+        return None;
+    }
+    let mut fmt_ptr: P = nil();
+    if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE freed below.
+    let parsed = unsafe { parse_wasapi_mix_format(fmt_ptr) };
+    // SAFETY: fmt_ptr was allocated by GetMixFormat via CoTaskMemAlloc.
+    unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
+    Some(parsed)
+}
+
+impl WasapiLoopback {
+    pub fn open() -> Option<Self> {
+        Self::open_result().ok()
+    }
+
+    /// Open a loopback capture on the system default WASAPI render endpoint,
+    /// returning a detailed OS error message on failure.
+    pub fn open_result() -> R<Self> {
+        let enumerator = co_create_mmdevice_enumerator()
+            .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
+        let mut device = Com::default();
+        let hr = vcall!(
+            enumerator,
+            4,
+            u32 => EDATAFLOW_RENDER,
+            u32 => EROLE_CONSOLE,
+            *mut P => &mut device.0
+        );
+        if hr < 0 || device.0.is_null() {
+            return Err(format!(
+                "no default WASAPI render endpoint (0x{:08x})",
+                hr as u32
+            ));
+        }
+        Self::from_device_result(&device, "default render endpoint")
     }
 
     /// Open a loopback capture on the render endpoint with this device id.
     pub fn open_device(id: &str) -> Option<Self> {
-        let enumerator = co_create_mmdevice_enumerator().ok()?;
+        Self::open_device_result(id).ok()
+    }
+
+    /// Open a loopback capture on the render endpoint with this device id,
+    /// returning a detailed OS error message on failure.
+    pub fn open_device_result(id: &str) -> R<Self> {
+        let enumerator = co_create_mmdevice_enumerator()
+            .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
         // IMMDeviceEnumerator::GetDevice is vtable slot 5 (slot 4 is GetDefaultAudioEndpoint).
         let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
         let mut device = Com::default();
-        if vcall!(enumerator, 5, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
-            || device.0.is_null()
-        {
-            return None;
+        let hr = vcall!(
+            enumerator,
+            5,
+            *const u16 => wide.as_ptr(),
+            *mut P => &mut device.0
+        );
+        if hr < 0 || device.0.is_null() {
+            return Err(format!(
+                "no WASAPI render endpoint {id} (0x{:08x})",
+                hr as u32
+            ));
         }
-        Self::from_device(&device)
+        Self::from_device_result(&device, id)
+    }
+
+    /// Open a Windows per-process WASAPI loopback capture for `process_id`
+    /// through `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK)`.
+    ///
+    /// When `include_tree` is `true`, audio rendered by `process_id` and its
+    /// child processes is captured (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`).
+    /// When `false`, audio from every process EXCEPT `process_id`'s tree is captured.
+    pub fn open_process(process_id: u32, include_tree: bool) -> R<Self> {
+        if process_id == 0 {
+            return Err("Windows per-process audio loopback requires a non-zero process id".into());
+        }
+        if !windows_process_is_running(process_id) {
+            return Err(format!(
+                "Windows application audio process {process_id} is not running"
+            ));
+        }
+        ensure_com_initialized();
+        let activate_async = load_activate_audio_interface_async()?;
+
+        let mut params = AudioClientActivationParams {
+            activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            process_loopback_params: AudioClientProcessLoopbackParams {
+                target_process_id: process_id,
+                process_loopback_mode: if include_tree {
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                } else {
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                },
+            },
+        };
+        let mut prop = PropVariantBlob {
+            vt: VT_BLOB,
+            reserved: [0; 3],
+            cb_size: std::mem::size_of::<AudioClientActivationParams>() as u32,
+            p_blob_data: (&mut params as *mut AudioClientActivationParams).cast::<u8>(),
+        };
+
+        let state = Arc::new((
+            std::sync::Mutex::new(None::<(i32, SendCom)>),
+            std::sync::Condvar::new(),
+        ));
+        let handler_raw = Box::into_raw(Box::new(ProcessLoopbackHandler {
+            vtbl: &COMPLETION_HANDLER_VTBL,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: state.clone(),
+        })) as P;
+        let _handler_guard = Com(handler_raw);
+
+        let virtual_path: Vec<u16> = VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut async_op = Com::default();
+        // SAFETY: all pointers remain valid through ActivateAudioInterfaceAsync;
+        // handler_raw carries an active COM reference and implements IAgileObject.
+        let hr = unsafe {
+            activate_async(
+                virtual_path.as_ptr(),
+                &IID_IAUDIO_CLIENT,
+                &mut prop,
+                handler_raw,
+                &mut async_op.0,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "ActivateAudioInterfaceAsync(process {process_id}) failed: 0x{:08x}",
+                hr as u32
+            ));
+        }
+
+        let (lock, cvar) = &*state;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "ActivateAudioInterfaceAsync(process {process_id}) timed out waiting for WASAPI"
+                ));
+            }
+            let (g, _) = cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        let (activate_hr, mut send_client) = guard.take().unwrap();
+        drop(guard);
+        drop(async_op);
+
+        if activate_hr < 0 || send_client.0.is_null() {
+            return Err(format!(
+                "WASAPI process loopback activation for PID {process_id} failed: 0x{:08x}",
+                activate_hr as u32
+            ));
+        }
+        let client = Com(std::mem::replace(&mut send_client.0, nil()));
+
+        // Process-loopback IAudioClient does not implement GetMixFormat (E_NOTIMPL);
+        // initialize with the active render endpoint's native sample rate and
+        // channel count as 32-bit IEEE float, falling back to 48 kHz stereo float
+        // if the OS rejects the multichannel layout.
+        let (pref_channels, pref_rate, _pref_bits, _pref_float, pref_mask) =
+            default_render_mix_format().unwrap_or((2, 48_000, 32, true, 0x3));
+        let candidates: Vec<(u16, u32, u32)> = if pref_channels != 2 || pref_rate != 48_000 {
+            vec![
+                (pref_channels.max(1), pref_rate.max(8_000), pref_mask),
+                (2, 48_000, 0x3),
+            ]
+        } else {
+            vec![(2, 48_000, 0x3)]
+        };
+
+        let mut initialized = None;
+        let mut last_hr = E_FAIL;
+        'outer: for (ch, rate, mask) in candidates {
+            let block_align = ch.saturating_mul(4);
+            let avg_bytes = rate.saturating_mul(u32::from(block_align));
+            let ext = WaveFormatExtensible {
+                format: WaveFormatEx {
+                    format_tag: if ch > 2 || mask != 0 { 0xFFFE } else { 3 },
+                    channels: ch,
+                    samples_per_sec: rate,
+                    avg_bytes_per_sec: avg_bytes,
+                    block_align,
+                    bits_per_sample: 32,
+                    cb_size: if ch > 2 || mask != 0 { 22 } else { 0 },
+                },
+                valid_bits_per_sample: 32,
+                channel_mask: mask,
+                sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            };
+            let plain = WaveFormatEx {
+                format_tag: 3,
+                channels: ch,
+                samples_per_sec: rate,
+                avg_bytes_per_sec: avg_bytes,
+                block_align,
+                bits_per_sample: 32,
+                cb_size: 0,
+            };
+            let fmt_ptr: P = if ch > 2 || mask != 0 {
+                &ext as *const WaveFormatExtensible as P
+            } else {
+                &plain as *const WaveFormatEx as P
+            };
+            for flags in [
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            ] {
+                let hr = vcall!(
+                    client,
+                    3,
+                    u32 => AUDCLNT_SHAREMODE_SHARED,
+                    u32 => flags,
+                    i64 => 10_000_000,
+                    i64 => 0,
+                    P => fmt_ptr,
+                    P => nil()
+                );
+                if hr >= 0 {
+                    initialized = Some((ch, rate, mask));
+                    break 'outer;
+                }
+                last_hr = hr;
+            }
+        }
+        let Some((channels, sample_rate, channel_mask)) = initialized else {
+            return Err(format!(
+                "WASAPI process loopback Initialize(PID {process_id}) failed: 0x{:08x}",
+                last_hr as u32
+            ));
+        };
+        let mut capture = Com::default();
+        let cap_hr = vcall!(
+            client,
+            14,
+            *const G => &IID_IAUDIO_CAPTURE_CLIENT,
+            *mut P => &mut capture.0
+        );
+        if cap_hr < 0 || capture.0.is_null() {
+            return Err(format!(
+                "WASAPI process loopback GetService(IAudioCaptureClient, PID {process_id}) failed: 0x{:08x}",
+                cap_hr as u32
+            ));
+        }
+        let start_hr = vcall!(client, 10);
+        if start_hr < 0 {
+            return Err(format!(
+                "WASAPI process loopback Start(PID {process_id}) failed: 0x{:08x}",
+                start_hr as u32
+            ));
+        }
+        Ok(Self {
+            client,
+            capture,
+            channels,
+            sample_rate,
+            bits: 32,
+            is_float: true,
+            channel_mask,
+        })
     }
 
     /// Build a loopback capture client on an already-resolved render endpoint.
-    fn from_device(device: &Com) -> Option<Self> {
+    fn from_device_result(device: &Com, label: &str) -> R<Self> {
         let mut client = Com::default();
-        if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0 {
-            return None;
+        let act_hr = vcall!(
+            device,
+            3,
+            *const G => &IID_IAUDIO_CLIENT,
+            u32 => 23,
+            P => nil(),
+            *mut P => &mut client.0
+        );
+        if act_hr < 0 || client.0.is_null() {
+            return Err(format!(
+                "IMMDevice::Activate(IAudioClient) for {label} failed: 0x{:08x}",
+                act_hr as u32
+            ));
         }
         let mut fmt_ptr: P = nil();
-        if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
-            return None;
+        let fmt_hr = vcall!(client, 8, *mut P => &mut fmt_ptr);
+        if fmt_hr < 0 || fmt_ptr.is_null() {
+            return Err(format!(
+                "IAudioClient::GetMixFormat for {label} failed: 0x{:08x}",
+                fmt_hr as u32
+            ));
         }
         // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE
         // that outlives this read (freed below after Initialize).
@@ -1480,16 +2026,32 @@ impl WasapiLoopback {
         // exactly once here.
         unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
         if init_hr < 0 {
-            return None;
+            return Err(format!(
+                "IAudioClient::Initialize(LOOPBACK) for {label} failed: 0x{:08x}",
+                init_hr as u32
+            ));
         }
         let mut capture = Com::default();
-        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0 {
-            return None;
+        let cap_hr = vcall!(
+            client,
+            14,
+            *const G => &IID_IAUDIO_CAPTURE_CLIENT,
+            *mut P => &mut capture.0
+        );
+        if cap_hr < 0 || capture.0.is_null() {
+            return Err(format!(
+                "IAudioClient::GetService(IAudioCaptureClient) for {label} failed: 0x{:08x}",
+                cap_hr as u32
+            ));
         }
-        if vcall!(client, 10) < 0 {
-            return None;
+        let start_hr = vcall!(client, 10);
+        if start_hr < 0 {
+            return Err(format!(
+                "IAudioClient::Start for {label} failed: 0x{:08x}",
+                start_hr as u32
+            ));
         }
-        Some(Self {
+        Ok(Self {
             client,
             capture,
             channels,
@@ -1500,7 +2062,7 @@ impl WasapiLoopback {
         })
     }
 
-    /// Native captured channel count reported by the WASAPI device mix format (`1..=8`).
+    /// Native captured channel count reported by the WASAPI device mix format.
     pub fn channels(&self) -> u16 {
         self.channels
     }
@@ -1584,7 +2146,7 @@ impl WasapiLoopback {
 
     fn drain_native_i16(&self) -> Vec<i16> {
         let mut native_src: Vec<i16> = Vec::new();
-        let ch = usize::from(self.channels.clamp(1, 8));
+        let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
@@ -1641,13 +2203,13 @@ impl WasapiLoopback {
         native_src
     }
 
-    /// Drain available WASAPI loopback audio preserving ALL native device channels (`1..=8`)
+    /// Drain available WASAPI loopback audio preserving ALL native device channels
     /// resampled to 48 kHz 16-bit interleaved PCM. Returns `(captured_channels, pcm_le_bytes)`.
     pub fn read_multichannel_48k_pcm(
         &self,
         resample_multi_i16: fn(&[i16], usize, u32, u32) -> Vec<i16>,
     ) -> (u16, Vec<u8>) {
-        let ch = self.channels.clamp(1, 8);
+        let ch = self.channels.max(1);
         let native_src = self.drain_native_i16();
         if native_src.is_empty() {
             return (ch, Vec::new());
@@ -1829,6 +2391,167 @@ pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
     Ok(devices)
 }
 
+/// One Windows application audio session discovered via `IAudioSessionManager2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasapiApplicationSession {
+    /// Owning Windows process id usable with [`WasapiLoopback::open_process`].
+    pub process_id: u32,
+    /// Human-readable session label.
+    pub name: String,
+    /// Owning executable / application name.
+    pub application: String,
+    /// Render endpoint id where this session was observed.
+    pub device_id: String,
+    /// Endpoint native mix sample rate in Hz.
+    pub sample_rate: u32,
+    /// Endpoint native mix channel count.
+    pub channels: u16,
+    /// Endpoint native mix bit depth per sample.
+    pub bits_per_sample: u16,
+    /// Endpoint speaker layout bitmask.
+    pub channel_mask: u32,
+    /// Whether the audio session is currently active (`AudioSessionStateActive`).
+    pub active: bool,
+}
+
+/// Enumerate active and idle (non-expired) per-application audio sessions across
+/// active Windows WASAPI render endpoints via `IAudioSessionManager2`.
+pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
+    let enumerator = co_create_mmdevice_enumerator()
+        .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
+    let mut collection = Com::default();
+    ck(
+        vcall!(
+            enumerator,
+            3,
+            u32 => EDATAFLOW_RENDER,
+            u32 => DEVICE_STATE_ACTIVE,
+            *mut P => &mut collection.0
+        ),
+        "EnumAudioEndpoints",
+    )?;
+    if collection.0.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut count: u32 = 0;
+    ck(vcall!(collection, 3, *mut u32 => &mut count), "GetCount")?;
+
+    let mut by_pid: std::collections::BTreeMap<u32, WasapiApplicationSession> =
+        std::collections::BTreeMap::new();
+
+    for index in 0..count {
+        let mut device = Com::default();
+        if vcall!(collection, 4, u32 => index, *mut P => &mut device.0) < 0 || device.0.is_null() {
+            continue;
+        }
+        let device_id = com_device_id(&device);
+        let (channels, sample_rate, bits_per_sample, channel_mask) =
+            com_device_mix_format(&device).unwrap_or((2, 48_000, 32, 0));
+
+        let mut mgr = Com::default();
+        if vcall!(
+            device,
+            3,
+            *const G => &IID_IAUDIO_SESSION_MANAGER2,
+            u32 => 23,
+            P => nil(),
+            *mut P => &mut mgr.0
+        ) < 0
+            || mgr.0.is_null()
+        {
+            continue;
+        }
+        let mut session_enum = Com::default();
+        // IAudioSessionManager2::GetSessionEnumerator is vtable slot 5.
+        if vcall!(mgr, 5, *mut P => &mut session_enum.0) < 0 || session_enum.0.is_null() {
+            continue;
+        }
+        let mut session_count: i32 = 0;
+        if vcall!(session_enum, 3, *mut i32 => &mut session_count) < 0 || session_count <= 0 {
+            continue;
+        }
+        for s_idx in 0..session_count {
+            let mut ctrl = Com::default();
+            if vcall!(session_enum, 4, i32 => s_idx, *mut P => &mut ctrl.0) < 0 || ctrl.0.is_null() {
+                continue;
+            }
+            let mut ctrl2 = Com::default();
+            if vcall!(ctrl, 0, *const G => &IID_IAUDIO_SESSION_CONTROL2, *mut P => &mut ctrl2.0) < 0
+                || ctrl2.0.is_null()
+            {
+                continue;
+            }
+            let mut state: u32 = 0;
+            if vcall!(ctrl2, 3, *mut u32 => &mut state) < 0 || state == AUDIO_SESSION_STATE_EXPIRED {
+                continue;
+            }
+            // IsSystemSoundsSession is vtable slot 15; S_OK (0) means system sounds, not an app.
+            if vcall!(ctrl2, 15) == 0 {
+                continue;
+            }
+            let mut pid: u32 = 0;
+            // GetProcessId is vtable slot 14.
+            if vcall!(ctrl2, 14, *mut u32 => &mut pid) < 0 || pid == 0 {
+                continue;
+            }
+            let mut display_ptr: P = nil();
+            let display_name = if vcall!(ctrl2, 4, *mut P => &mut display_ptr) >= 0
+                && !display_ptr.is_null()
+            {
+                let text = wide_view(display_ptr as *mut u16);
+                // SAFETY: GetDisplayName allocates via CoTaskMemAlloc.
+                unsafe { CoTaskMemFree(display_ptr as *mut u16) };
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.starts_with('@') {
+                    String::new()
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                String::new()
+            };
+            let exe = windows_process_exe_name(pid).unwrap_or_default();
+            let application = if !exe.is_empty() {
+                exe.clone()
+            } else if !display_name.is_empty() {
+                display_name.clone()
+            } else {
+                format!("pid-{pid}")
+            };
+            let name = if !display_name.is_empty() && !display_name.eq_ignore_ascii_case(&application)
+            {
+                format!("{display_name} ({application}, PID {pid})")
+            } else {
+                format!("{application} (PID {pid})")
+            };
+            let active = state == AUDIO_SESSION_STATE_ACTIVE;
+            let candidate = WasapiApplicationSession {
+                process_id: pid,
+                name,
+                application,
+                device_id: device_id.clone(),
+                sample_rate,
+                channels,
+                bits_per_sample,
+                channel_mask,
+                active,
+            };
+            match by_pid.get(&pid) {
+                Some(existing) if existing.active && !candidate.active => {}
+                _ => {
+                    by_pid.insert(pid, candidate);
+                }
+            }
+        }
+    }
+
+    let mut sessions: Vec<WasapiApplicationSession> = by_pid.into_values().collect();
+    sessions.sort_by(|a, b| {
+        (b.active, &a.application, a.process_id).cmp(&(a.active, &b.application, b.process_id))
+    });
+    Ok(sessions)
+}
+
 /// Real Windows WASAPI default microphone / capture interface (`eCapture` endpoint, shared mode,
 /// capturing all `1..=8` native hardware channels resampled to 48 kHz i16 PCM).
 pub struct WasapiMicCapture {
@@ -1992,7 +2715,7 @@ impl WasapiMicCapture {
 
     fn drain_native_i16(&self) -> Vec<i16> {
         let mut native_src: Vec<i16> = Vec::new();
-        let ch = usize::from(self.channels.clamp(1, 8));
+        let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
@@ -2048,13 +2771,13 @@ impl WasapiMicCapture {
         native_src
     }
 
-    /// Drain available WASAPI capture audio preserving ALL native device channels (`1..=8`)
+    /// Drain available WASAPI capture audio preserving ALL native device channels
     /// resampled to 48 kHz 16-bit interleaved PCM. Returns `(captured_channels, pcm_le_bytes)`.
     pub fn read_multichannel_48k_pcm(
         &self,
         resample_multi_i16: fn(&[i16], usize, u32, u32) -> Vec<i16>,
     ) -> (u16, Vec<u8>) {
-        let ch = self.channels.clamp(1, 8);
+        let ch = self.channels.max(1);
         let native_src = self.drain_native_i16();
         if native_src.is_empty() {
             return (ch, Vec::new());
@@ -2773,5 +3496,83 @@ mod tests {
             let expected = (((c as i32) + 1) * 1024 * 256) as f32 / 8_388_608.0;
             assert!((f32_24[c] - expected).abs() < 1e-5, "24-bit f32 ch {c} mismatch");
         }
+    }
+
+    #[test]
+    fn parse_wasapi_mix_format_preserves_native_channel_counts_above_eight() {
+        for (ch, rate, bits, is_float, mask) in [
+            (12u16, 96_000u32, 32u16, true, 0x0003_563Fu32),
+            (16u16, 192_000u32, 32u16, true, 0u32),
+            (32u16, 48_000u32, 24u16, false, 0u32),
+        ] {
+            let ext = WaveFormatExtensible {
+                format: WaveFormatEx {
+                    format_tag: 0xFFFE,
+                    channels: ch,
+                    samples_per_sec: rate,
+                    avg_bytes_per_sec: rate * u32::from(ch) * u32::from(bits / 8),
+                    block_align: ch * (bits / 8),
+                    bits_per_sample: bits,
+                    cb_size: 22,
+                },
+                valid_bits_per_sample: bits,
+                channel_mask: mask,
+                sub_format: if is_float {
+                    KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                } else {
+                    PCM
+                },
+            };
+            let parsed = unsafe { parse_wasapi_mix_format(&ext as *const WaveFormatExtensible as P) };
+            assert_eq!(parsed, (ch, rate, bits, is_float, mask));
+        }
+
+        // Verify 12-channel 32-bit float decode preserves all 12 channels without clamping to 8.
+        let mut raw_12ch = Vec::new();
+        for c in 0..12 {
+            let v = ((c as f32) + 1.0) / 20.0;
+            raw_12ch.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut f32_out = Vec::new();
+        decode_wasapi_packet_f32(&raw_12ch, 12, 32, true, 1, false, &mut f32_out);
+        assert_eq!(f32_out.len(), 12);
+        for c in 0..12 {
+            let expected = ((c as f32) + 1.0) / 20.0;
+            assert!((f32_out[c] - expected).abs() < 1e-6, "ch {c} mismatch");
+        }
+        let mut i16_out = Vec::new();
+        decode_wasapi_packet_multichannel(&raw_12ch, 12, 32, true, 1, false, &mut i16_out);
+        assert_eq!(i16_out.len(), 12);
+        assert!(i16_out[11] > i16_out[0], "channel 12 must not be dropped");
+    }
+
+    #[test]
+    fn windows_per_process_loopback_opens_real_process_and_rejects_invalid_pids() {
+        assert!(
+            WasapiLoopback::open_process(0, true).is_err(),
+            "PID 0 must be rejected"
+        );
+        let dead_err = WasapiLoopback::open_process(u32::MAX - 3, true)
+            .err()
+            .expect("nonexistent PID must return an error");
+        assert!(
+            dead_err.contains("not running"),
+            "unexpected dead PID error: {dead_err}"
+        );
+
+        let sessions = wasapi_application_sessions()
+            .expect("IAudioSessionManager2 enumeration should succeed on Windows");
+        for s in &sessions {
+            assert!(s.process_id > 0);
+            assert!(!s.application.is_empty());
+        }
+
+        let pid = std::process::id();
+        let loopback = WasapiLoopback::open_process(pid, true)
+            .expect("ActivateAudioInterfaceAsync per-process loopback should open for current PID");
+        assert!(loopback.sample_rate() >= 8_000);
+        assert!(loopback.channels() >= 1);
+        assert_eq!(loopback.bits_per_sample(), 32);
+        let _samples = loopback.read_native_f32();
     }
 }

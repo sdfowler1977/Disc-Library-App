@@ -794,14 +794,16 @@ fn run(
         audio_dsp.mic_1_disabled = false;
     }
     let studio_desktop_selectors = audio_dsp.effective_desktop_selectors();
-    let mut audio = (!embedded_sound).then(|| {
-        AudioSource::open_selected(
+    let mut audio = if embedded_sound {
+        None
+    } else {
+        Some(AudioSource::open_selected(
             &studio_desktop_selectors,
             !audio_dsp.mic_1_disabled,
             audio_dsp.channel_count,
             audio_dsp.desktop_sync_offset_ms,
-        )
-    });
+        )?)
+    };
     let mut input_offset = 0;
     let mut crop = None;
     if settings.automation.start || settings.automation.crop {
@@ -2340,11 +2342,25 @@ impl AudioMixDspConfig {
         if !sel.enabled {
             return Vec::new();
         }
+        let is_app_kind = sel
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("application"));
         let mut out = Vec::new();
         if sel.has_explicit_selector() {
             if let Some(id) = sel.device.or(sel.device_name) {
-                out.push(id);
+                let formatted = if is_app_kind
+                    && !id.trim().starts_with("app_audio:")
+                    && !id.trim().starts_with("application_audio:")
+                {
+                    format!("app_audio:{}", id.trim())
+                } else {
+                    id
+                };
+                out.push(formatted);
             }
+        } else if is_app_kind {
+            out.push("app_audio".to_string());
         } else if !is_disabled(&self.desktop_device_1) {
             out.push(self.desktop_device_1.clone());
         }
@@ -4124,15 +4140,22 @@ fn register_scene_sources(
                     continue;
                 }
                 let sel = disc_library::desktop_audio_loopback::selected_studio_source();
-                let (_, limit) = disc_library::desktop_audio_loopback::resolve_queue_limit_samples(
-                    disc_library::desktop_audio_loopback::NATIVE_SAMPLE_RATE,
-                    disc_library::desktop_audio_loopback::NATIVE_CHANNELS,
+                let mode_override = sel
+                    .resource_mode
+                    .as_deref()
+                    .and_then(disc_library::memory_budget::ResourceMode::parse);
+                let target_kind = if kind == SourceKind::ApplicationAudio {
+                    disc_library::desktop_audio_loopback::SourceTargetKind::Application
+                } else {
+                    disc_library::desktop_audio_loopback::SourceTargetKind::Monitor
+                };
+                let source = DesktopAudioFrameSource::open_for_kind_with_budget(
+                    target_kind,
+                    &id,
                     sel.queue_limit_ms,
-                    sel.resource_mode
-                        .as_deref()
-                        .and_then(disc_library::memory_budget::ResourceMode::parse),
-                );
-                let source = DesktopAudioFrameSource::open(&id, limit, sel.sync_offset_ms)?;
+                    mode_override,
+                    sel.sync_offset_ms,
+                )?;
                 session.registry_mut().register(&id, Box::new(source));
             }
             _ => {}
@@ -5317,34 +5340,110 @@ pub struct DesktopAudioFrameSource {
 }
 
 impl DesktopAudioFrameSource {
-    /// Open a live desktop monitor or application audio source by selector
-    /// (supports raw id, display name, `"audio_output:<id>"`, `"app_audio:<id>"`,
-    /// or `"default"` / `"audio_output"` / `"app_audio"`).
+    /// Open a live desktop monitor or application audio source by selector,
+    /// computing the queue limit from the **actual opened source's** native
+    /// sample rate and channel count.
+    pub fn open_with_budget(
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        Self::open_for_kind_with_budget(
+            disc_library::desktop_audio_loopback::SourceTargetKind::Any,
+            selector,
+            queue_limit_ms,
+            mode_override,
+            sync_offset_ms,
+        )
+    }
+
+    /// Open a live desktop monitor or application audio source with an explicit
+    /// `SourceTargetKind`, computing the queue limit from the opened source's
+    /// actual native sample rate and channel count.
+    pub fn open_for_kind_with_budget(
+        target_kind: disc_library::desktop_audio_loopback::SourceTargetKind,
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        let trimmed = selector.trim();
+        let (effective_kind, stripped) = if let Some(rest) = trimmed
+            .strip_prefix("app_audio:")
+            .or_else(|| trimmed.strip_prefix("application_audio:"))
+        {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                rest.trim(),
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("audio_output:") {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Monitor,
+                rest.trim(),
+            )
+        } else if trimmed.eq_ignore_ascii_case("app_audio")
+            || trimmed.eq_ignore_ascii_case("application_audio")
+        {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                "",
+            )
+        } else if trimmed.eq_ignore_ascii_case("audio_output") {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Monitor,
+                "",
+            )
+        } else {
+            (target_kind, trimmed)
+        };
+
+        let source = if effective_kind
+            == disc_library::desktop_audio_loopback::SourceTargetKind::Application
+        {
+            if stripped.is_empty() || stripped.eq_ignore_ascii_case("default") {
+                return Err(
+                    "application audio source requires a process id (pid:<pid>) or application name"
+                        .into(),
+                );
+            }
+            disc_library::desktop_audio_loopback::open_source_with_budget(
+                Some(stripped),
+                Some(stripped),
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+            )?
+        } else if stripped.is_empty() || stripped.eq_ignore_ascii_case("default") {
+            disc_library::desktop_audio_loopback::open_source_with_budget(
+                None,
+                None,
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+            )?
+        } else {
+            disc_library::desktop_audio_loopback::open_source_with_budget(
+                Some(stripped),
+                Some(stripped),
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+            )?
+        };
+        Ok(Self::from_source(source, sync_offset_ms))
+    }
+
+    /// Open a live desktop monitor or application audio source by selector with
+    /// an explicit interleaved sample queue limit.
     pub fn open(
         selector: &str,
         sample_limit: Option<usize>,
         sync_offset_ms: f64,
     ) -> R<Self> {
-        let trimmed = selector.trim();
-        let stripped = trimmed
-            .strip_prefix("audio_output:")
-            .or_else(|| trimmed.strip_prefix("app_audio:"))
-            .unwrap_or(trimmed)
-            .trim();
-        let use_default = stripped.is_empty()
-            || stripped.eq_ignore_ascii_case("default")
-            || stripped.eq_ignore_ascii_case("audio_output")
-            || stripped.eq_ignore_ascii_case("app_audio");
-        let source = if use_default {
-            disc_library::desktop_audio_loopback::open_source(None, None, sample_limit)?
-        } else {
-            disc_library::desktop_audio_loopback::open_source(
-                Some(stripped),
-                Some(stripped),
-                sample_limit,
-            )?
-        };
-        Ok(Self::from_source(source, sync_offset_ms))
+        let frame_src = Self::open_with_budget(selector, Some(0), None, sync_offset_ms)?;
+        frame_src.source.set_queue_limit_samples(sample_limit);
+        Ok(frame_src)
     }
 
     /// Wrap an already-opened desktop/app `CaptureSource` (real OS loopback or
@@ -5374,6 +5473,18 @@ impl DesktopAudioFrameSource {
 
     pub fn channels(&self) -> u16 {
         self.source.channels().clamp(1, 8)
+    }
+
+    pub fn native_channels(&self) -> u16 {
+        self.source.channels().max(1)
+    }
+
+    pub fn native_sample_rate(&self) -> u32 {
+        self.source.sample_rate().max(1)
+    }
+
+    pub fn queue_limit_samples(&self) -> Option<usize> {
+        self.source.queue_limit_samples()
     }
 
     /// Drain available samples resampled to 48 kHz preserving native `1..=8` channels.
@@ -5451,7 +5562,7 @@ struct AudioSource {
 
 impl AudioSource {
     #[allow(dead_code)]
-    fn open(enable_mic: bool, requested_channels: usize) -> Self {
+    fn open(enable_mic: bool, requested_channels: usize) -> R<Self> {
         Self::open_selected(&["Default".to_string()], enable_mic, requested_channels, 0.0)
     }
 
@@ -5460,21 +5571,38 @@ impl AudioSource {
         enable_mic: bool,
         requested_channels: usize,
         sync_offset_ms: f64,
-    ) -> Self {
+    ) -> R<Self> {
+        #[cfg(target_os = "linux")]
         let req_ch = requested_channels.clamp(1, 8) as u8;
+        #[cfg(not(target_os = "linux"))]
+        let _ = requested_channels;
         let sel = disc_library::desktop_audio_loopback::selected_studio_source();
-        let (_, sample_limit) = disc_library::desktop_audio_loopback::resolve_queue_limit_samples(
-            disc_library::desktop_audio_loopback::NATIVE_SAMPLE_RATE,
-            req_ch as u16,
-            sel.queue_limit_ms,
-            sel.resource_mode
-                .as_deref()
-                .and_then(disc_library::memory_budget::ResourceMode::parse),
-        );
+        let mode_override = sel
+            .resource_mode
+            .as_deref()
+            .and_then(disc_library::memory_budget::ResourceMode::parse);
         let mut loopback_sources = Vec::new();
         for selector in desktop_selectors {
-            if let Ok(src) = DesktopAudioFrameSource::open(selector, sample_limit, sync_offset_ms) {
-                loopback_sources.push(src);
+            let trimmed = selector.trim();
+            let is_implicit_default =
+                trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default");
+            match DesktopAudioFrameSource::open_with_budget(
+                selector,
+                sel.queue_limit_ms,
+                mode_override,
+                sync_offset_ms,
+            ) {
+                Ok(src) => loopback_sources.push(src),
+                Err(err) => {
+                    if !is_implicit_default {
+                        return Err(format!(
+                            "failed to open selected desktop audio source '{trimmed}': {err}"
+                        ));
+                    }
+                    // On headless systems with no audio hardware attached, an
+                    // implicit Default selector falls back cleanly below (and
+                    // Linux may still open its PulseAudio/ALSA fallback).
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -5489,18 +5617,18 @@ impl AudioSource {
         };
         #[cfg(windows)]
         {
-            Self {
+            Ok(Self {
                 loopback_sources,
                 mic: if enable_mic {
                     disc_os_ffi::capture_win::WasapiMicCapture::open()
                 } else {
                     None
                 },
-            }
+            })
         }
         #[cfg(target_os = "linux")]
         {
-            Self {
+            Ok(Self {
                 loopback_sources,
                 linux_fallback_loopback,
                 mic: if enable_mic {
@@ -5508,12 +5636,12 @@ impl AudioSource {
                 } else {
                     None
                 },
-            }
+            })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (enable_mic, req_ch);
-            Self { loopback_sources }
+            let _ = enable_mic;
+            Ok(Self { loopback_sources })
         }
     }
 
@@ -8917,8 +9045,63 @@ mod tests {
         assert_eq!(dsp_selected.channel_count, 6);
         assert_eq!(
             dsp_selected.effective_desktop_selectors()[0],
-            "app-node-42"
+            "app_audio:app-node-42"
         );
+
+        // Explicit missing monitor and application selectors must surface errors instead of
+        // silently skipping open failures.
+        assert!(
+            AudioSource::open_selected(
+                &["nonexistent-monitor-device-xyz".to_string()],
+                false,
+                2,
+                0.0,
+            )
+            .is_err(),
+            "missing selected desktop monitor must return an error"
+        );
+        assert!(
+            AudioSource::open_selected(
+                &["app_audio:pid:4294967292".to_string()],
+                false,
+                2,
+                0.0,
+            )
+            .is_err(),
+            "dead/missing selected app_audio PID must return an error"
+        );
+        assert!(
+            DesktopAudioFrameSource::open_for_kind_with_budget(
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                "default",
+                None,
+                None,
+                0.0,
+            )
+            .is_err(),
+            "ApplicationAudio without an explicit process/app target must not fall back to default monitor"
+        );
+
+        #[cfg(windows)]
+        {
+            let pid_selector = format!("app_audio:pid:{}", std::process::id());
+            let app_src = DesktopAudioFrameSource::open_with_budget(
+                &pid_selector,
+                None,
+                Some(disc_library::memory_budget::ResourceMode::Standard),
+                0.0,
+            )
+            .expect("Windows per-process loopback frame source should open for current PID");
+            let (_, expected_limit) =
+                disc_library::desktop_audio_loopback::resolve_queue_limit_samples(
+                    app_src.native_sample_rate(),
+                    app_src.native_channels(),
+                    None,
+                    Some(disc_library::memory_budget::ResourceMode::Standard),
+                );
+            assert_eq!(app_src.queue_limit_samples(), expected_limit);
+            assert!(app_src.describe().contains("wasapi application audio loopback"));
+        }
 
         // 2. Live AudioSource wrapping a 6ch 96 kHz desktop/app fixture preserves
         //    all 6 discrete channels into the Studio mixer, updates Track 3 meter,

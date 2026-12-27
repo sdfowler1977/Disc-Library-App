@@ -324,7 +324,19 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
         None,
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    let write_deadline = Instant::now() + Duration::from_secs(5);
+    while session_status(&label)
+        .ok()
+        .and_then(|st| st["frames"].as_u64())
+        .unwrap_or(0)
+        == 0
+    {
+        assert!(
+            Instant::now() < write_deadline,
+            "first session never wrote audio frames"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let out3 = scratch.path().join("second_replacement.wav");
     let req3 = CaptureRequest::simple(out3.clone(), 48_000, 2, 16, 0.0, label.clone());
@@ -510,7 +522,7 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "name": "source_switch",
             "arguments": {
                 "kind": "app_audio",
-                "id": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+                "id": format!("pid:{}", std::process::id()),
                 "layer": "GameAudio"
             }
         }
@@ -518,5 +530,138 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{app_resp}");
     assert_ne!(app_resp["result"]["isError"], json!(true), "{app_resp}");
 
+    // Windows per-process loopback E2E via CLI & served MCP:
+    // - dead PID surfaces an explicit error (never silently falls back to desktop monitor)
+    // - live current PID starts, captures a real WAV file with unlimited queue_limit_ms=0,
+    //   accounts & reports actual memory used, and stops cleanly.
+    #[cfg(windows)]
+    {
+        let dead_start = Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--desktop-audio-loopback",
+                "start",
+                r#"{"kind":"application","device":"pid:4294967292","output":"dead.wav"}"#,
+            ])
+            .output()
+            .expect("run CLI dead PID start");
+        assert!(
+            !dead_start.status.success(),
+            "nonexistent Windows PID must fail explicitly"
+        );
+
+        let app_wav = scratch.path().join("app_process_loopback.wav");
+        let app_label = format!("e2e-win-pid-{}", std::process::id());
+        let (code, start_resp) = server.post_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_audio_loopback",
+                "arguments": {
+                    "action": "start",
+                    "kind": "application",
+                    "device": format!("pid:{}", std::process::id()),
+                    "output": app_wav.to_string_lossy(),
+                    "native_format": true,
+                    "queue_limit_ms": 0,
+                    "resource_mode": "standard",
+                    "label": app_label
+                }
+            }
+        }));
+        assert_eq!(code, 200, "{start_resp}");
+        assert_ne!(start_resp["result"]["isError"], json!(true), "{start_resp}");
+        let start_text = start_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        let start_val: Value = serde_json::from_str(start_text).unwrap();
+        assert_eq!(start_val["queue_unlimited"], json!(true));
+        assert!(start_val["queue_limit_samples"].is_null());
+        assert!(
+            start_val["source"]
+                .as_str()
+                .unwrap_or("")
+                .contains("wasapi application audio loopback"),
+            "unexpected Windows app source: {start_val}"
+        );
+
+        std::thread::sleep(Duration::from_millis(80));
+        let (code, stop_resp) = server.post_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_audio_loopback",
+                "arguments": {
+                    "action": "stop",
+                    "label": app_label
+                }
+            }
+        }));
+        assert_eq!(code, 200, "{stop_resp}");
+        assert_ne!(stop_resp["result"]["isError"], json!(true), "{stop_resp}");
+        let stop_text = stop_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        let stop_val: Value = serde_json::from_str(stop_text).unwrap();
+        assert_eq!(stop_val["queue_unlimited"], json!(true));
+        assert!(
+            stop_val["peak_memory_bytes"].as_u64().unwrap_or(0) > 0,
+            "unlimited queue capture must still report non-zero peak_memory_bytes: {stop_val}"
+        );
+        assert!(
+            stop_val["reserved_memory_bytes"].as_u64().unwrap_or(0) > 0,
+            "unlimited queue capture must still report non-zero reserved_memory_bytes: {stop_val}"
+        );
+        assert!(app_wav.exists(), "Windows per-process loopback WAV must be written");
+        let parsed = parse_wav_header(&fs::read(&app_wav).unwrap()).unwrap();
+        assert!(parsed.sample_rate >= 8_000);
+        assert!(parsed.channels >= 1);
+    }
+
     clear_studio_source();
+}
+
+#[test]
+fn unlimited_queue_and_twelve_channel_native_format_e2e() {
+    let scratch = Scratch::new("unlimited-and-12ch");
+    let path = scratch.path().join("atmos_12ch_96k.wav");
+
+    // 12-channel 96 kHz source with large 120,000-sample chunks (> 48 kHz stereo 1s cap)
+    // captured under Standard mode with queue_limit_ms=0 (unlimited queue, still memory-accounted).
+    let burst_frames = 10_000usize;
+    let channels = 12u16;
+    let source = FixtureSource::multichannel_tones(0.5, 96_000, channels, 120.0, 0.5)
+        .with_chunk_frames(burst_frames);
+    let mut req = CaptureRequest::simple(path.clone(), 0, 0, 32, 0.0, "e2e-12ch-unlimited");
+    req.native_format = true;
+    req.resource_mode = Some(ResourceMode::Standard);
+    req.queue_limit_ms = Some(0);
+    let report = capture_to_file(
+        &source,
+        &req,
+        Some(Duration::from_millis(125)),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.sample_rate, 96_000);
+    assert_eq!(report.channels, 12);
+    assert_eq!(report.queue_limit_samples, None);
+    assert!(report.queue_unlimited);
+    let min_burst_bytes = (burst_frames * usize::from(channels) * 4) as u64;
+    assert!(
+        report.peak_memory_bytes >= min_burst_bytes,
+        "peak_memory_bytes={} < {min_burst_bytes}",
+        report.peak_memory_bytes
+    );
+    assert!(
+        report.reserved_memory_bytes >= min_burst_bytes,
+        "reserved_memory_bytes={} < {min_burst_bytes}",
+        report.reserved_memory_bytes
+    );
+    let parsed = parse_wav_header(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(parsed.sample_rate, 96_000);
+    assert_eq!(parsed.channels, 12);
+    assert_eq!(parsed.bit_depth, 32);
 }

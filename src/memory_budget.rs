@@ -1059,6 +1059,25 @@ struct DispatchReservation {
 /// the accounting after the caller has released its buffers.
 pub struct DispatchLease {
     id: u64,
+    host_bytes: u64,
+}
+
+impl DispatchLease {
+    /// Bytes currently accounted for in this reservation.
+    pub fn host_bytes(&self) -> u64 {
+        self.host_bytes
+    }
+
+    /// Atomically adjust this live reservation's host memory bytes against
+    /// `policy` and the current process configuration without releasing and
+    /// re-acquiring the slot.
+    pub fn resize(&mut self, policy: &BudgetPolicy, host_bytes: u64) -> Result<(), String> {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let live = shared_config().to_policy(policy.capacity);
+        ledger.resize_with_limits(self.id, policy, &live, host_bytes)?;
+        self.host_bytes = host_bytes;
+        Ok(())
+    }
 }
 
 impl Drop for DispatchLease {
@@ -1081,7 +1100,7 @@ pub fn reserve_dispatch(
     // both its original plan and the current process configuration.
     let live = shared_config().to_policy(policy.capacity);
     let id = ledger.reserve_with_limits(policy, &live, host_bytes, local)?;
-    Ok(DispatchLease { id })
+    Ok(DispatchLease { id, host_bytes })
 }
 
 impl ResidencyLedger {
@@ -1170,6 +1189,51 @@ impl ResidencyLedger {
             local: local.map(|(name, bytes, total)| (name.to_owned(), bytes, total)),
         });
         Ok(id)
+    }
+
+    fn resize_with_limits(
+        &mut self,
+        id: u64,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        host_bytes: u64,
+    ) -> Result<(), String> {
+        let resident_host = self
+            .resident_system()
+            .checked_add(if self.policy.capacity.unified {
+                self.resident_accelerator()
+            } else {
+                0
+            })
+            .ok_or("host memory accounting overflow")?;
+        let other_host = self
+            .dispatches
+            .iter()
+            .filter(|r| r.id != id)
+            .try_fold(resident_host, |sum, r| sum.checked_add(r.host))
+            .ok_or("host memory accounting overflow")?;
+        let host_used = other_host
+            .checked_add(host_bytes)
+            .ok_or("host memory accounting overflow")?;
+        let host_limit = policy.system_ceiling().min(live.system_ceiling());
+        if host_used > host_limit {
+            return Err(format!(
+                "host memory ceiling exceeded: {host_used} > {host_limit}"
+            ));
+        }
+        let outstanding = host_used - resident_host;
+        if host_bytes != 0
+            && policy.capacity.system_available != 0
+            && outstanding > policy.capacity.system_available
+        {
+            return Err("host allocation exceeds currently available memory".into());
+        }
+        if let Some(entry) = self.dispatches.iter_mut().find(|r| r.id == id) {
+            entry.host = host_bytes;
+            Ok(())
+        } else {
+            Err("dispatch reservation no longer exists".into())
+        }
     }
 }
 

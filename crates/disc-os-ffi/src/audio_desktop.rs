@@ -1438,6 +1438,7 @@ struct Mix {
     channels: u16,
     limit: Option<usize>,
     captured: u64,
+    peak_bytes: u64,
     failure: Option<&'static str>,
     disconnected: bool,
     started: bool,
@@ -1465,10 +1466,19 @@ impl Mix {
             channels,
             limit,
             captured: 0,
+            peak_bytes: 0,
             failure: None,
             disconnected: false,
             started: false,
         })
+    }
+
+    fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit.map(|size| size.max(self.channels as usize));
+    }
+
+    fn queued_bytes(&self) -> u64 {
+        (self.samples.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64)
     }
 
     fn state(&mut self, index: usize, state: c_int) {
@@ -1504,6 +1514,7 @@ impl Mix {
                 .captured
                 .saturating_add(((end - len) / self.channels as usize) as u64);
         }
+        self.peak_bytes = self.peak_bytes.max(self.queued_bytes());
         Ok(())
     }
 
@@ -1945,6 +1956,29 @@ impl DesktopCapture {
     pub fn is_running(&self) -> bool {
         let mix = self.mix.lock().unwrap_or_else(|e| e.into_inner());
         mix.failure.is_none() && !mix.disconnected
+    }
+
+    pub fn queue_limit_samples(&self) -> Option<usize> {
+        self.mix.lock().unwrap_or_else(|e| e.into_inner()).limit
+    }
+
+    pub fn set_queue_limit_samples(&self, limit: Option<usize>) {
+        self.mix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_limit(limit);
+    }
+
+    pub fn queued_memory_bytes(&self) -> u64 {
+        self.mix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued_bytes()
+    }
+
+    pub fn peak_memory_bytes(&self) -> u64 {
+        let mix = self.mix.lock().unwrap_or_else(|e| e.into_inner());
+        mix.peak_bytes.max(mix.queued_bytes())
     }
 }
 
