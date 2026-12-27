@@ -915,7 +915,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
 }
 
 /// Encode a source using a pre-opened multi-accelerator neural pool when
-/// encoding an MPEG-2 program stream (e.g. Hexagon NPU + Adreno GPU in
+/// encoding an MPEG-2 program stream (e.g. NPU + Adreno GPU in
 /// parallel, or multi-GPU RTX 3090/4090/5090 desktops).
 pub fn encode_with_neural_pool(
     request: &mut EncodeRequest,
@@ -2080,7 +2080,7 @@ fn encode_program_stream(
         // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
         // encoding and MP4 muxing on a dedicated scoped thread via a bounded
         // 2-frame channel. At 1080p and 4K, H.264 encoding hides completely
-        // behind the Hexagon NPU frame window.
+        // behind the NPU frame window.
         enum PreparedItem {
             Video {
                 y: Vec<u8>,
@@ -3451,8 +3451,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]
@@ -3590,11 +3591,12 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
+
+#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
-#[path = "../src/streaming_backend.rs"]
-mod streaming_backend;
 #[cfg(windows)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
@@ -3622,12 +3624,13 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
 #[cfg(windows)]
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+#[cfg(windows)]
+use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
@@ -4920,7 +4923,7 @@ fn sr_topology_bounds_workers_by_cores_and_memory() {
 #[test]
 fn npu_scheduler_routes_deterministically_and_relocates() {
     let devices = vec![
-        DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false),
+        DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 8u64 << 30, false),
         DeviceProfile::accelerator(NpuEngine::Vulkan, FORMAT_ALL, 4u64 << 30, false),
     ];
     let router = ComputeRouter::new(devices, standard_policy());
@@ -4929,7 +4932,7 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // carries it, and the same inputs always produce the same decision.
     let quantized = compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25));
     let first = router.route(&quantized).expect("routes");
-    assert_eq!(first.engine, NpuEngine::HexagonNpu);
+    assert_eq!(first.engine, NpuEngine::Npu);
     assert_eq!(first.per_sample_bytes, quantized.per_sample_bytes().unwrap());
     assert!(!first.preferred_honored);
     assert_eq!(first.budget_bytes, 4u64 << 30);
@@ -4954,11 +4957,11 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // A failure relocates the job to the next eligible engine, and the
     // relocation is recorded with its cause.
     let relocated = router
-        .route_after_failure(&quantized, NpuEngine::HexagonNpu, RelocationCause::ExecutionFailed)
+        .route_after_failure(&quantized, NpuEngine::Npu, RelocationCause::ExecutionFailed)
         .expect("relocates");
     assert_eq!(relocated.engine, NpuEngine::Vulkan);
     let relocation = relocated.relocated.expect("the relocation is recorded");
-    assert_eq!(relocation.from, NpuEngine::HexagonNpu);
+    assert_eq!(relocation.from, NpuEngine::Npu);
     assert_eq!(relocation.to, NpuEngine::Vulkan);
     assert_eq!(relocation.cause, RelocationCause::ExecutionFailed);
 
@@ -4971,7 +4974,7 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
         MemoryCapacity::new(64, 32, 0, 0, false),
     );
     let tight = ComputeRouter::new(
-        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 64, false)],
+        vec![DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 64, false)],
         tiny,
     );
     match tight.route(&quantized) {
@@ -5052,7 +5055,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     // the quantized path, a graphics device exposed for compute work drives
     // the graphics-compute path, and one that is not exposed for compute
     // work makes no engine.
-    assert_eq!(engine_for(&npu), Some(NpuEngine::HexagonNpu));
+    assert_eq!(engine_for(&npu), Some(NpuEngine::Npu));
     assert_eq!(engine_for(&gpu), Some(NpuEngine::Graphics));
     assert_eq!(engine_for(&idle), None);
 
@@ -5066,7 +5069,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     let quantized = router
         .route(&compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
         .expect("routes");
-    assert_eq!(quantized.engine, NpuEngine::HexagonNpu);
+    assert_eq!(quantized.engine, NpuEngine::Npu);
 
     // A machine without accelerators keeps the CPU baseline, and the report
     // says why the other engines were passed over.
@@ -5079,7 +5082,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         decision
             .skipped
             .iter()
-            .any(|s| s.engine == NpuEngine::HexagonNpu && s.reason == SkipReason::NotPresent)
+            .any(|s| s.engine == NpuEngine::Npu && s.reason == SkipReason::NotPresent)
     );
 
     // The system's compute preference puts the discrete adapter ahead of
@@ -5105,7 +5108,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         assert!(!accelerator.device.name.is_empty());
         match accelerator.device.kind {
             Kind::Npu => {
-                assert_eq!(engine_for(&accelerator), Some(NpuEngine::HexagonNpu));
+                assert_eq!(engine_for(&accelerator), Some(NpuEngine::Npu));
             }
             Kind::Gpu if accelerator.compute => {
                 assert!(engine_for(&accelerator).is_some());
@@ -5214,4 +5217,50 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
     assert_eq!(scale_from_dpi(72), 75);
     assert_eq!(scale_from_dpi(0), 50);
     assert_eq!(scale_from_dpi(10_000), 500);
+}
+
+#[test]
+fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    disc_library::streaming_outputs::reset_live_vcam_ring();
+    // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(0, 0, 180, 30, 0, &[])
+            .is_err(),
+        "zero width must return an error"
+    );
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+            0,
+            64,
+            36,
+            30,
+            0,
+            &[0u8; 16],
+        )
+        .is_err(),
+        "truncated BGRA payload must return an error"
+    );
+
+    let bgra = vec![0x80u8; 64 * 36 * 4];
+    let r1 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        0, 64, 36, 30, 0, &bgra,
+    )
+    .expect("valid production virtual camera frame publishes");
+    assert!(r1.accepted);
+    assert_eq!(r1.frames_published, 1);
+    assert_eq!(r1.ring_depth, 1);
+    assert_eq!(r1.width, 64);
+    assert_eq!(r1.height, 36);
+
+    let r2 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        1, 64, 36, 30, 33, &bgra,
+    )
+    .expect("second frame publishes to the same shared production ring");
+    assert_eq!(r2.frames_published, 2);
+    assert_eq!(r2.ring_depth, 2);
+    let last = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+        .expect("last receipt recorded");
+    assert_eq!(last.frames_published, 2);
+    assert_eq!(last.pts_ms, 33);
+    disc_library::streaming_outputs::reset_live_vcam_ring();
 }

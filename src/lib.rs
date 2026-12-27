@@ -7,10 +7,12 @@ pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
 pub mod memory_budget;
+pub mod parse_budget;
 pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod stream_health;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -36,6 +38,7 @@ pub mod audio_restoration;
 pub mod live_voice_chain;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod broadcast_capture;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
@@ -137,10 +140,14 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod dvd_remote;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.
@@ -152,6 +159,15 @@ pub fn dispatch_shortcut(
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
+    } else if input["profile"].is_object() {
+        Engine::new(Profile::from_json(&input["profile"])?)?
+    } else if input["bindings"].is_array() {
+        let mut document = Profile::default().to_json();
+        document["bindings"] = input["bindings"].clone();
+        if let Some(macros) = input.get("macros") {
+            document["macros"] = macros.clone();
+        }
+        Engine::new(Profile::from_json(&document)?)?
     } else {
         let mut profile = Profile::default();
         for (key, operation) in input["bindings"].as_object().ok_or("Provide bindings or a profile")? {
