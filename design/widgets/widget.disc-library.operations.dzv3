@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0928c3f90fef996b35abce93a78bd64d05cf5ea3deb8ca37682398576556497a",
+  "content_digest": "sha256:5aa309b9f3da375a62563f9d43b488c11415b6e2bd292c9af6e7c70a193e9d87",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -768,7 +768,10 @@
         "width:uint",
         "height:uint",
         "name:text",
-        "source_wav:path"
+        "source_wav:path",
+        "container:choice:mp4|mkv|mov",
+        "output_dir:path",
+        "name_pattern:text"
       ]
     },
     "crash_safe_recover": {
@@ -1579,6 +1582,70 @@
         "enabled:bool"
       ],
       "label": "Radio and podcasts"
+    },
+    "premiere_ingest": {
+      "label": "Premiere ingest",
+      "actions": [
+        "status",
+        "analyze",
+        "plan",
+        "render",
+        "split",
+        "proxy"
+      ],
+      "fields": [
+        "input:path",
+        "output:path",
+        "proxy_output:path",
+        "output_dir:path",
+        "frame_rate:text",
+        "codec:choice:prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq|dnxhr_hqx|h264",
+        "preset:choice:prores_422_master|prores_hq_master|prores_proxy_edit|dnxhr_lb_master|dnxhr_hq_master|dnxhr_sq_master|dnxhr_hqx_master|h264_vbr_1pass_1080p|h264_vbr_2pass_1080p|h264_vbr_1pass_4k|h264_vbr_2pass_4k|h264_crf_18",
+        "rate_control:choice:vbr_1pass|vbr_2pass|crf|cqp",
+        "target_bitrate:uint",
+        "max_bitrate:uint",
+        "crf:uint",
+        "stem_layout:choice:track|channel",
+        "proxy_scale:choice:half|quarter|eighth",
+        "resource_mode:choice:standard|performance|yolo",
+        "workers:uint",
+        "mkv_metadata_limit_bytes:uint"
+      ]
+    },
+    "cd_rip": {
+      "label": "Audio CD Rip",
+      "actions": [
+        "status",
+        "drives",
+        "inspect",
+        "cdtext",
+        "rip"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "tracks:list:number.uint",
+        "output_format:choice:wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff",
+        "name_template:text",
+        "write_tags:bool",
+        "write_track_sheet:bool",
+        "include_pregap:bool",
+        "overwrite:bool",
+        "bitrate_kbps:uint",
+        "extraction_mode:choice:burst|secure",
+        "verify_reads:uint",
+        "max_rereads:uint",
+        "jitter_correction:bool",
+        "overlap_frames:uint",
+        "read_offset_samples:int",
+        "abort_on_unrecoverable:bool",
+        "block_frames:uint",
+        "transfer_frames:uint",
+        "album:text",
+        "artist:text",
+        "genre:text",
+        "year:text"
+      ]
     }
   }
 }
