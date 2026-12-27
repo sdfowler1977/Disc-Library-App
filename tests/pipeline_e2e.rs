@@ -136,6 +136,12 @@ mod media_pipeline {
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
     pub mod vp8;
+    #[path = "../../src/media_pipeline/av1_keyframe.rs"]
+    pub mod av1_keyframe;
+    #[path = "../../src/media_pipeline/hevc.rs"]
+    pub mod hevc;
+    #[path = "../../src/media_pipeline/vp9_keyframe.rs"]
+    pub mod vp9_keyframe;
     #[cfg(test)]
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;
@@ -3523,6 +3529,9 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3591,10 +3600,6 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
-
-#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
 #[cfg(windows)]
@@ -3605,6 +3610,10 @@ mod audio_mastering;
 mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
+#[path = "../src/legacy_footage"]
+mod hevc_root {
+    pub mod hevc;
+}
 #[path = "../src/crash_safe_mp4.rs"]
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]

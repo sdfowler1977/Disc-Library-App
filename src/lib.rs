@@ -37,11 +37,14 @@ pub mod audio_codecs;
 pub mod audio_restoration;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
+pub mod hdr_color;
+pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
 #[path = "legacy_footage"]
@@ -61,6 +64,8 @@ pub mod media_pipeline {
     pub mod audio_sync;
     #[path = "av1.rs"]
     pub mod av1;
+    #[path = "av1_keyframe.rs"]
+    pub mod av1_keyframe;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -121,6 +126,8 @@ pub mod media_pipeline {
     pub mod vp8;
     #[path = "vp9.rs"]
     pub mod vp9;
+    #[path = "vp9_keyframe.rs"]
+    pub mod vp9_keyframe;
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};
@@ -144,6 +151,20 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+#[cfg(windows)]
+#[path = "win_platform.rs"]
+pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "linux_platform.rs"]
+pub mod native;
+pub mod snapshot_png;
+pub mod paint;
+pub mod design_widgets;
+pub mod mezzanine_codecs;
+pub mod preview_av_codecs;
+pub mod preview_media_io;
+pub mod preview_stills;
+pub mod preview_viewport;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;

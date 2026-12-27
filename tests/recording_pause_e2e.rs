@@ -82,6 +82,12 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
     pub mod vp8;
+    #[path = "../../src/media_pipeline/av1_keyframe.rs"]
+    pub mod av1_keyframe;
+    #[path = "../../src/media_pipeline/hevc.rs"]
+    pub mod hevc;
+    #[path = "../../src/media_pipeline/vp9_keyframe.rs"]
+    pub mod vp9_keyframe;
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
@@ -107,6 +113,10 @@ pub use disc_library::live_chapter_markers;
 pub use disc_library::recording_pause;
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
+#[path = "../src/legacy_footage"]
+mod hevc_root {
+    pub mod hevc;
+}
 #[path = "../src/crash_safe_mp4.rs"]
 pub mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]

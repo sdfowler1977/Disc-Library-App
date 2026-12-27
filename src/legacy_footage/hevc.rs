@@ -34,11 +34,10 @@ use crate::hevc_av1::{
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
 use crate::media_pipeline::h264::{RateControlMode, RateController};
-use tables::{
-    ctx, map_chroma_qp_420, CABAC_INIT_VALUES, DIAG_SCAN_2X2_X, DIAG_SCAN_2X2_Y, DIAG_SCAN_4X4_X,
-    DIAG_SCAN_4X4_Y, HEVC_CONTEXT_COUNT, IDCT_MATRIX_32, LEVEL_SCALE, RANGE_TAB_LPS, SIG_CTX_MAP,
-    TRANS_IDX_LPS, TRANS_IDX_MPS,
-};
+// The seam re-export above already brings the shared tables into this module's
+// scope for the decoder; only the three tables the encoder does not consume are
+// imported privately here.
+use tables::{RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
 
 type R<T> = Result<T, String>;
 

@@ -91,7 +91,7 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec edited natively by non-linear editors without transcode.
     H264,
     /// Edit-ready all-intra H.264 (every frame is an IDR keyframe).
     H264Intra,
