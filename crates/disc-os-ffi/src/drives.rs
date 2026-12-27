@@ -76,65 +76,55 @@ pub fn mci_send_string(command: &str) -> u32 {
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
 
-/// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR`
-/// + `CDROMEJECT` ioctls (zero external `eject` binary invocation).
+/// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR` / `CDROMEJECT`
+/// ioctls with zero external `eject` subprocess.
+#[cfg(target_os = "linux")]
+pub fn linux_eject_optical(dev: &std::path::Path, mount_root: Option<&std::path::Path>) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_ulong, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    const MNT_DETACH: c_int = 2;
+    const O_NONBLOCK: c_int = 0x800;
+    const CDROMEJECT: c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: c_ulong = 0x5329;
+
+    extern "C" {
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    if let Some(root) = mount_root {
+        if let Ok(root_c) = CString::new(root.as_os_str().as_bytes()) {
+            // SAFETY: `root_c` is NUL-terminated; MNT_DETACH detaches an active mount cleanly.
+            // Ignore errors if already unmounted or unprivileged (CDROMEJECT may still succeed).
+            let _ = unsafe { umount2(root_c.as_ptr(), MNT_DETACH) };
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(dev)
+        .map_err(|_| "Please eject manually".to_owned())?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open Linux optical block device descriptor; CDROM_LOCKDOOR(0) unlocks the tray
+    // and CDROMEJECT triggers hardware tray eject directly in the kernel driver.
+    unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0 as c_int);
+        if ioctl(fd, CDROMEJECT, 0 as c_int) == 0 {
+            return Ok(());
+        }
+    }
+    Err("Please eject manually".into())
+}
+
+/// Eject an optical device through the Linux kernel without an external process.
 #[cfg(target_os = "linux")]
 pub fn eject_optical_device(
     dev: &std::path::Path,
     mount_point: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    use std::ffi::{c_char, c_int, c_ulong, CString};
-    use std::os::unix::ffi::OsStrExt;
-
-    const O_RDONLY: c_int = 0;
-    const O_NONBLOCK: c_int = 0o4000;
-    const CDROMEJECT: c_ulong = 0x5309;
-    const CDROM_LOCKDOOR: c_ulong = 0x5329;
-
-    #[link(name = "c")]
-    extern "C" {
-        fn umount2(target: *const c_char, flags: c_int) -> c_int;
-        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
-        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-        fn close(fd: c_int) -> c_int;
-    }
-
-    if let Some(mp) = mount_point {
-        if let Ok(mp_c) = CString::new(mp.as_os_str().as_bytes()) {
-            // SAFETY: `mp_c` is a NUL-terminated path; best-effort unmount before ejecting tray.
-            let _ = unsafe { umount2(mp_c.as_ptr(), 0) };
-        }
-    }
-
-    let dev_c = CString::new(dev.as_os_str().as_bytes())
-        .map_err(|_| "Optical device path contains interior NUL byte".to_string())?;
-    // SAFETY: `dev_c` is a valid NUL-terminated device path opened non-blocking read-only.
-    let fd = unsafe { open(dev_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
-    if fd < 0 {
-        return Err(format!(
-            "Please eject manually (could not open {}: {})",
-            dev.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // SAFETY: `fd` is an open Linux optical block device descriptor.
-    unsafe {
-        let _ = ioctl(fd, CDROM_LOCKDOOR, 0 as c_int);
-    }
-    // SAFETY: `CDROMEJECT` takes no pointer argument on Linux cdrom driver.
-    let rc = unsafe { ioctl(fd, CDROMEJECT, 0 as c_int) };
-    let err = if rc != 0 {
-        Some(std::io::Error::last_os_error())
-    } else {
-        None
-    };
-    // SAFETY: closes the descriptor opened above exactly once.
-    unsafe { close(fd) };
-
-    if let Some(e) = err {
-        Err(format!("Please eject manually ({e})"))
-    } else {
-        Ok(())
-    }
+    linux_eject_optical(dev, mount_point)
 }
