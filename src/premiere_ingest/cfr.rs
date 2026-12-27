@@ -42,50 +42,12 @@ impl FrameRate {
 
     /// Read a frame rate from the usual spellings.
     ///
-    /// Plain numbers, the decimal forms editors use (`23.976`, `29.97`,
-    /// `59.94`) and explicit fractions (`24000/1001`) are all accepted.
+    /// Plain numbers, decimals (`12.5`, `0.5`), NTSC broadcast shorthand
+    /// (`23.976`, `29.97`, `59.94`), scientific notation (`1.25e1`), and
+    /// explicit fractions (`24000/1001`) are all accepted whenever they name a
+    /// positive finite rational representable as a reduced 32-bit `num/den`.
     pub fn parse(raw: &str) -> Option<Self> {
-        let text = raw.trim().to_ascii_lowercase();
-        if text.is_empty() {
-            return None;
-        }
-        if let Some((num, den)) = text.split_once('/') {
-            let num = num.trim().parse::<u32>().ok()?;
-            let den = den.trim().parse::<u32>().ok()?;
-            if num == 0 || den == 0 {
-                return None;
-            }
-            return Some(Self::new(num, den));
-        }
-        match text.as_str() {
-            "23.976" | "23.98" => return Some(Self::new(24_000, 1_001)),
-            "29.97" => return Some(Self::new(30_000, 1_001)),
-            "59.94" => return Some(Self::new(60_000, 1_001)),
-            _ => {}
-        }
-        let fps = text.parse::<f64>().ok()?;
-        if !(1.0..=480.0).contains(&fps) {
-            return None;
-        }
-        // The decimal forms are the NTSC rates, not rounded frame counts, and
-        // any other decimal is kept as the exact fraction it names.
-        if (fps - 24_000.0 / 1_001.0).abs() < 0.005 {
-            return Some(Self::new(24_000, 1_001));
-        }
-        if (fps - 30_000.0 / 1_001.0).abs() < 0.005 {
-            return Some(Self::new(30_000, 1_001));
-        }
-        if (fps - 60_000.0 / 1_001.0).abs() < 0.005 {
-            return Some(Self::new(60_000, 1_001));
-        }
-        if (fps - fps.round()).abs() < 1e-9 {
-            return Some(Self::new(fps.round() as u32, 1));
-        }
-        let thousandths = (fps * 1_000.0).round() as u32;
-        if thousandths == 0 {
-            return None;
-        }
-        Some(Self::new(thousandths, 1_000))
+        resolve_rate(raw).ok()
     }
 
     /// The frames per second as a decimal, for reports.
@@ -128,6 +90,162 @@ fn gcd(a: u32, b: u32) -> u32 {
         a = t;
     }
     a.max(1)
+}
+
+/// The greatest common divisor of two 128-bit numbers.
+fn gcd_u128(a: u128, b: u128) -> u128 {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
+}
+
+/// Reduce a positive rational pair into a 32-bit `FrameRate`, refusing values
+/// whose reduced numerator or denominator cannot fit in `u32`.
+fn reduce_to_frame_rate(raw: &str, num: u128, den: u128) -> R<FrameRate> {
+    if den == 0 {
+        return Err(format!(
+            "premiere_ingest: frame_rate {raw:?} has a zero denominator and is not a valid frame rate"
+        ));
+    }
+    if num == 0 {
+        return Err(format!(
+            "premiere_ingest: frame_rate {raw:?} must be a positive frame rate"
+        ));
+    }
+    let divisor = gcd_u128(num, den);
+    let reduced_num = num / divisor;
+    let reduced_den = den / divisor;
+    let num = u32::try_from(reduced_num).map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+        )
+    })?;
+    let den = u32::try_from(reduced_den).map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+        )
+    })?;
+    Ok(FrameRate { num, den })
+}
+
+/// Parse an unsigned decimal or scientific-notation token into an exact
+/// reduced 32-bit rational frame rate without floating-point rounding drift.
+fn parse_decimal_rate(raw: &str, text: &str) -> R<FrameRate> {
+    let (negative, unsigned) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    if unsigned.is_empty() {
+        return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+    }
+    let (mantissa, exp_part) = match unsigned.split_once('e') {
+        Some((m, e)) => (m, Some(e)),
+        None => (unsigned, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if frac_part.contains('.')
+        || (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+    }
+    let exp_explicit: i32 = match exp_part {
+        Some(exp_str) => {
+            if exp_str.is_empty()
+                || exp_str.contains('e')
+                || !exp_str
+                    .strip_prefix(['+', '-'])
+                    .unwrap_or(exp_str)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            {
+                return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+            }
+            exp_str.parse::<i32>().map_err(|_| {
+                format!(
+                    "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+                )
+            })?
+        }
+        None => 0,
+    };
+    if negative {
+        return Err(format!(
+            "premiere_ingest: frame_rate {raw:?} must be a positive frame rate"
+        ));
+    }
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_leading = digits.trim_start_matches('0');
+    let significant = trimmed_leading.trim_end_matches('0');
+    if significant.is_empty() {
+        return Err(format!(
+            "premiere_ingest: frame_rate {raw:?} must be a positive frame rate"
+        ));
+    }
+    let trailing_zeros = trimmed_leading.len() - significant.len();
+    let frac_len = i32::try_from(frac_part.len()).map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+        )
+    })?;
+    let trailing_i32 = i32::try_from(trailing_zeros).map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+        )
+    })?;
+    let exp10 = exp_explicit
+        .checked_sub(frac_len)
+        .and_then(|v| v.checked_add(trailing_i32))
+        .ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+
+    let sig = significant.parse::<u128>().map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+        )
+    })?;
+    if exp10 >= 0 {
+        let pow = 10u128.checked_pow(exp10 as u32).ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        let num = sig.checked_mul(pow).ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        reduce_to_frame_rate(raw, num, 1)
+    } else {
+        let neg_exp = exp10.checked_neg().ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        let pow = 10u128.checked_pow(neg_exp as u32).ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        reduce_to_frame_rate(raw, sig, pow)
+    }
 }
 
 /// One sound track of the source.
@@ -208,32 +326,78 @@ pub struct SourceTiming {
     pub tick_durations: Vec<u64>,
 }
 
-/// The frame rates the lock offers and the panel lists.
+/// The named preset frame rates offered as defaults and quick choices.
 pub const FRAME_RATES: &[&str] = &[
     "23.976", "24", "25", "29.97", "30", "48", "50", "59.94", "60", "120",
 ];
 
-/// Read a frame rate the lock offers, or explain why it cannot be read.
+/// Parse and validate any positive finite rational target frame rate
+/// representable as a reduced 32-bit `num/den` pair.
 ///
-/// The rates the panel offers are the rates a request may name, so the
-/// command line, the served surface and the panel all accept the same set.
+/// Accepts named preset rates, arbitrary positive decimals (for example `12.5`
+/// or `0.5`), scientific notation, and explicit fractions (`24000/1001`),
+/// rejecting only non-positive, non-finite, malformed, or unrepresentable
+/// rates with a scoped error.
 pub fn resolve_rate(raw: &str) -> R<FrameRate> {
-    let rate = FrameRate::parse(raw)
-        .ok_or_else(|| format!("premiere_ingest: {raw:?} is not a frame rate"))?;
-    let offered = FRAME_RATES
-        .iter()
-        .filter_map(|entry| FrameRate::parse(entry))
-        .any(|entry| entry == rate);
-    if !offered {
+    let text = raw.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return Err(
+            "premiere_ingest: frame_rate must be a positive finite decimal or rational frame rate"
+                .to_owned(),
+        );
+    }
+    if matches!(
+        text.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    ) {
         return Err(format!(
-            "premiere_ingest: frame_rate must be one of the frame rates the panel offers: {}",
-            FRAME_RATES.join(", ")
+            "premiere_ingest: frame_rate {raw:?} is not a finite frame rate"
         ));
     }
-    Ok(rate)
+    if let Some((num_raw, den_raw)) = text.split_once('/') {
+        let num_str = num_raw.trim();
+        let den_str = den_raw.trim();
+        if num_str.is_empty() || den_str.is_empty() || den_str.contains('/') {
+            return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+        }
+        let num_neg = num_str.starts_with('-');
+        let den_neg = den_str.starts_with('-');
+        let num_digits = num_str.strip_prefix(['+', '-']).unwrap_or(num_str);
+        let den_digits = den_str.strip_prefix(['+', '-']).unwrap_or(den_str);
+        if num_digits.is_empty()
+            || den_digits.is_empty()
+            || !num_digits.bytes().all(|b| b.is_ascii_digit())
+            || !den_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+        }
+        if num_neg || den_neg {
+            return Err(format!(
+                "premiere_ingest: frame_rate {raw:?} must be a positive frame rate"
+            ));
+        }
+        let num = num_digits.parse::<u128>().map_err(|_| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        let den = den_digits.parse::<u128>().map_err(|_| {
+            format!(
+                "premiere_ingest: frame_rate {raw:?} is not representable as a 32-bit rational frame rate"
+            )
+        })?;
+        return reduce_to_frame_rate(raw, num, den);
+    }
+    match text.as_str() {
+        "23.976" | "23.98" => return Ok(FrameRate::new(24_000, 1_001)),
+        "29.97" => return Ok(FrameRate::new(30_000, 1_001)),
+        "59.94" => return Ok(FrameRate::new(60_000, 1_001)),
+        _ => {}
+    }
+    parse_decimal_rate(raw, &text)
 }
 
-/// The frame rates the lock accepts.
+/// The named preset frame rates offered as defaults and quick choices.
 pub fn frame_rate_catalog() -> Value {
     json!(FRAME_RATES)
 }
@@ -467,9 +631,30 @@ pub fn plan_constant_rate(timing: &SourceTiming, rate: FrameRate) -> R<RatePlan>
         .zip(timing.tick_durations.last())
         .map(|(pts, dur)| u128::from(pts + dur))
         .unwrap_or(0);
-    let output_frames = ((end_tick * rate_num + source_timescale * rate_den - 1)
-        / (source_timescale * rate_den))
-        .max(1) as usize;
+    let denom = source_timescale.checked_mul(rate_den).ok_or_else(|| {
+        format!(
+            "premiere_ingest: frame_rate {} is not representable against source timescale {}",
+            rate.key(),
+            timing.tick_timescale
+        )
+    })?;
+    let scaled_end = end_tick
+        .checked_mul(rate_num)
+        .and_then(|v| v.checked_add(denom - 1))
+        .ok_or_else(|| {
+            format!(
+                "premiere_ingest: frame_rate {} overflows output frame calculation",
+                rate.key()
+            )
+        })?;
+    let output_frames_u128 = (scaled_end / denom).max(1);
+    let output_frames_u32 = u32::try_from(output_frames_u128).map_err(|_| {
+        format!(
+            "premiere_ingest: frame_rate {} produces {output_frames_u128} output frames, which is not representable in container sample tables",
+            rate.key()
+        )
+    })?;
+    let output_frames = output_frames_u32 as usize;
 
     let mut mapping = Vec::with_capacity(output_frames);
     let mut index = 0usize;

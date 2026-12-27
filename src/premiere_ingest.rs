@@ -104,14 +104,32 @@ pub fn validate_numeric_bounds(
     Ok(())
 }
 
+/// Accept `frame_rate` as either a string (`"12.5"`, `"24000/1001"`) or a
+/// JSON number (`12.5`, `24`) while keeping explicit validation in
+/// `cfr::resolve_rate`.
+fn deserialize_optional_frame_rate<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Value> = Option::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(Value::Number(num)) => Ok(Some(num.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "frame_rate must be a string or number, got {other}"
+        ))),
+    }
+}
+
 // One declaration drives deserialization, flat MCP properties and the
 // per-action field filter used by the desktop and command line.
 macro_rules! ingest_request {
-    ($($field:ident: $ty:ty, $schema:expr, $actions:pat,)+) => {
+    ($($(#[$meta:meta])* $field:ident: $ty:ty, $schema:expr, $actions:pat,)+) => {
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct IngestRequest {
-            $(pub $field: Option<$ty>,)+
+            $($(#[$meta])* pub $field: Option<$ty>,)+
         }
 
         impl IngestRequest {
@@ -137,7 +155,15 @@ ingest_request! {
     output: String, json!({"type":"string", "minLength":1}), "render" | "proxy",
     proxy_output: String, json!({"type":"string", "minLength":1}), "render",
     output_dir: String, json!({"type":"string", "minLength":1}), "render" | "split",
-    frame_rate: String, json!({"type":"string", "enum":FRAME_RATE_CHOICES}), "plan" | "render" | "split" | "proxy",
+    #[serde(default, deserialize_with = "deserialize_optional_frame_rate")]
+    frame_rate: String, json!({
+        "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "number", "exclusiveMinimum": 0}
+        ],
+        "examples": FRAME_RATE_CHOICES,
+        "description": "Target constant frame rate as a positive decimal or rational num/den (for example 12.5 or 24000/1001). Preset choices: 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120."
+    }), "plan" | "render" | "split" | "proxy",
     codec: String, json!({"type":"string", "enum":CODEC_CHOICES}), "render" | "proxy",
     rate_control: String, json!({"type":"string", "enum":RATE_CONTROL_CHOICES}), "render",
     target_bitrate: u32, json!({"type":"integer", "minimum":MIN_BITRATE_KBPS, "maximum":MAX_BITRATE_KBPS}), "render",
@@ -176,6 +202,9 @@ impl IngestRequest {
             }
         }
         validate_numeric_bounds(request.target_bitrate, request.max_bitrate, request.crf)?;
+        if let Some(raw) = request.frame_rate.as_deref() {
+            cfr::resolve_rate(raw)?;
+        }
         Ok(())
     }
 }

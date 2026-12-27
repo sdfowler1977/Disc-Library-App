@@ -1895,9 +1895,12 @@ fn stream_one_track<S: AudioChunkStream>(
     let meta = stream.metadata();
     let sample_rate = meta.sample_rate.max(1);
     let channels = meta.channels.max(1);
-    let frames = plan.output_frames as u128 * u128::from(rate.den) * u128::from(sample_rate);
+    let frames = (plan.output_frames as u128)
+        .checked_mul(u128::from(rate.den))
+        .and_then(|v| v.checked_mul(u128::from(sample_rate)))
+        .ok_or_else(|| "premiere_ingest: audio duration overflow".to_owned())?;
     let samples_per_channel =
-        u64::try_from((frames + u128::from(rate.num / 2)) / u128::from(rate.num))
+        u64::try_from((frames.saturating_add(u128::from(rate.num / 2))) / u128::from(rate.num))
             .map_err(|_| "premiere_ingest: audio duration overflow")?;
     let offset_samples = exact_offset_samples(
         meta.start_delay_ticks,

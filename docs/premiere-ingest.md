@@ -29,6 +29,9 @@ the JSON object as one argument. The command already supplies the action.
   is one quarter of each picture dimension.
 - Omit `output_dir` to skip WAV stems. The default layout keeps the channels
   of each audio track together.
+- `frame_rate` accepts any positive finite decimal or rational `num/den` rate
+  (for example `12.5` or `24000/1001`) as well as the named preset rates
+  (`23.976`, `24`, `25`, `29.97`, `30`, `48`, `50`, `59.94`, `60`, `120`).
 - Use different paths for the source, master and proxy. The returned
   `proxy.relink.master` identifies the full-resolution file.
 - For a standalone job, `proxy` uses `output` and `split` uses `output_dir`.

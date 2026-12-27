@@ -844,10 +844,38 @@ fn the_saved_defaults_accept_only_the_fields_the_operation_reads() {
     assert!(refused.contains("unknown codec"), "{refused}");
 
     premiere_ingest::validate_default_field("frame_rate", json!("23.976"))
-        .expect("a frame rate is accepted");
-    let refused = premiere_ingest::validate_default_field("frame_rate", json!("12.5"))
-        .expect_err("a bad frame rate is refused");
-    assert!(refused.contains("frame rate"), "{refused}");
+        .expect("a preset frame rate is accepted");
+    for valid in [
+        json!("12.5"),
+        json!(12.5),
+        json!("24000/1001"),
+        json!("0.5"),
+        json!("144"),
+    ] {
+        premiere_ingest::validate_default_field("frame_rate", valid.clone())
+            .unwrap_or_else(|e| panic!("valid rational frame rate {valid} must be accepted: {e}"));
+    }
+    for invalid in [
+        json!("0"),
+        json!(0),
+        json!("-12.5"),
+        json!(-12.5),
+        json!("nan"),
+        json!("inf"),
+        json!("-inf"),
+        json!("24/0"),
+        json!("0/1"),
+        json!("-24/1"),
+        json!("4294967296"),
+        json!("1/4294967296"),
+        json!("1e20"),
+        json!("1e-20"),
+        json!("twelve"),
+    ] {
+        let refused = premiere_ingest::validate_default_field("frame_rate", invalid.clone())
+            .expect_err(&format!("invalid frame rate {invalid} must be refused"));
+        assert!(refused.contains("frame rate"), "{invalid}: {refused}");
+    }
 }
 
 /// The binary the test drives.
@@ -1075,6 +1103,52 @@ fn flat_mcp_ingest_and_cli_use_the_same_request() {
         plan["result"]["structuredContent"]["output_frames"], 17,
         "{plan}"
     );
+    for (rate_arg, expected_key, expected_frames) in [
+        (json!("12.5"), "25/2", 9),
+        (json!(12.5), "25/2", 9),
+        (json!("24000/1001"), "24000/1001", 17),
+    ] {
+        let custom_plan = call(
+            port,
+            &key,
+            "premiere_ingest",
+            json!({"input":source, "action":"plan", "frame_rate":rate_arg}),
+        );
+        assert_eq!(custom_plan["result"]["isError"], false, "{custom_plan}");
+        assert_eq!(
+            custom_plan["result"]["structuredContent"]["frame_rate"],
+            json!(expected_key),
+            "{custom_plan}"
+        );
+        assert_eq!(
+            custom_plan["result"]["structuredContent"]["output_frames"],
+            json!(expected_frames),
+            "{custom_plan}"
+        );
+    }
+    for bad_rate in [
+        json!("0"),
+        json!(0),
+        json!("-12.5"),
+        json!(-12.5),
+        json!("nan"),
+        json!("inf"),
+        json!("24/0"),
+        json!("4294967296"),
+    ] {
+        let bad = call(
+            port,
+            &key,
+            "premiere_ingest",
+            json!({"input":source, "action":"plan", "frame_rate":bad_rate}),
+        );
+        assert_eq!(bad["result"]["isError"], true, "{bad_rate}: {bad}");
+    }
+    // Scoped frame-rate errors leave the MCP server and other operations healthy.
+    let status_after = call(port, &key, "premiere_ingest", json!({"action":"status"}));
+    assert_eq!(status_after["result"]["isError"], false, "{status_after}");
+    let health_after = call(port, &key, "stream_health", json!({"action":"status"}));
+    assert_eq!(health_after["result"]["isError"], false, "{health_after}");
     let dest = dir.join("served.mov");
     let render = call(
         port,
@@ -1197,6 +1271,10 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
         .iter()
         .map(|field| field.as_str().expect("the field is text"))
         .collect::<Vec<&str>>();
+    assert!(
+        fields.iter().any(|field| *field == "frame_rate:text"),
+        "the panel must allow arbitrary rational frame_rate entry via frame_rate:text"
+    );
     let mut named = BTreeSet::new();
     for field in &fields {
         let (name, rest) = field.split_once(':').expect("the field names a type");
@@ -1204,7 +1282,6 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
         if let Some(choices) = rest.strip_prefix("choice:") {
             let offered = choices.split('|').collect::<Vec<&str>>();
             let accepted: Vec<&str> = match name {
-                "frame_rate" => premiere_ingest::FRAME_RATE_CHOICES.to_vec(),
                 "codec" => premiere_ingest::CODEC_CHOICES.to_vec(),
                 "preset" => premiere_ingest::PRESET_CHOICES.to_vec(),
                 "rate_control" => premiere_ingest::RATE_CONTROL_CHOICES.to_vec(),
@@ -3725,4 +3802,202 @@ fn field_coded_mpeg2_ts_indexes_displayed_frames_and_renders_cleanly() {
         "codec": "prores_422",
     }));
     assert_eq!(es_rendered["output_frames"], json!(4), "{es_rendered}");
+}
+
+#[test]
+fn arbitrary_valid_rational_target_frame_rates_work_across_core_cli_and_settings_on_real_media() {
+    use disc_library::media_pipeline::h264::{parse_avcc_timing_info, BaselineH264Decoder};
+
+    let dir = scratch("custom-rational-rates");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).expect("the data directory is created");
+    let source = dir.join("source.mov");
+    // Real VFR + stereo PCM QuickTime source (~700 ms duration).
+    build_source(&source);
+
+    // 1. Plan, ProRes render, H.264 render, proxy, and split at non-catalog
+    //    decimal, fractional, sub-1-fps, and high-fps rational rates.
+    for (rate_json, expected_key, expected_num, expected_den, expected_frames) in [
+        (json!("12.5"), "25/2", 25u32, 2u32, 9usize),
+        (json!(12.5), "25/2", 25u32, 2u32, 9usize),
+        (json!("24000/1001"), "24000/1001", 24_000u32, 1_001u32, 17usize),
+        (json!("15000/1001"), "15000/1001", 15_000u32, 1_001u32, 11usize),
+        (json!("0.5"), "1/2", 1u32, 2u32, 1usize),
+        (json!("144"), "144", 144u32, 1u32, 98usize),
+    ] {
+        let planned = run(json!({
+            "action": "plan",
+            "input": source,
+            "frame_rate": rate_json,
+        }));
+        assert_eq!(planned["frame_rate"], json!(expected_key), "{planned}");
+        assert_eq!(planned["output_frames"], json!(expected_frames), "{planned}");
+
+        let tag = expected_key.replace('/', "_");
+        let prores_out = dir.join(format!("prores_{tag}.mov"));
+        let proxy_out = dir.join(format!("proxy_{tag}.mov"));
+        let stem_dir = dir.join(format!("stems_{tag}"));
+        let rendered = run(json!({
+            "action": "render",
+            "input": source,
+            "output": prores_out,
+            "proxy_output": proxy_out,
+            "proxy_scale": "half",
+            "output_dir": stem_dir,
+            "codec": "prores_422",
+            "frame_rate": rate_json,
+        }));
+        assert_eq!(rendered["frame_rate"], json!(expected_key), "{rendered}");
+        assert_eq!(rendered["output_frames"], json!(expected_frames), "{rendered}");
+        assert_eq!(rendered["proxy"]["frame_rate"], json!(expected_key), "{rendered}");
+        assert_eq!(rendered["proxy"]["output_frames"], json!(expected_frames), "{rendered}");
+
+        for file in [&prores_out, &proxy_out] {
+            let track = video_track(file);
+            assert_eq!(track.timescale, expected_num, "{} timescale", file.display());
+            assert_eq!(track.sample_delta, expected_den, "{} sample_delta", file.display());
+            assert_eq!(track.sizes.len(), expected_frames, "{} frame count", file.display());
+            assert!(
+                track.sample_durations.iter().all(|&d| d == expected_den),
+                "{} sample durations must all be {expected_den}",
+                file.display()
+            );
+        }
+    }
+
+    // 2. H.264 encode at 12.5 fps (25/2) preserves container rational clock,
+    //    SPS VUI timing info, and decodes cleanly through the in-product decoder.
+    let h264_12_5 = dir.join("h264_12_5.mov");
+    let h264_report = run(json!({
+        "action": "render",
+        "input": source,
+        "output": h264_12_5,
+        "codec": "h264",
+        "rate_control": "vbr_1pass",
+        "target_bitrate": 1_500,
+        "frame_rate": "12.5",
+    }));
+    assert_eq!(h264_report["frame_rate"], json!("25/2"), "{h264_report}");
+    assert_eq!(h264_report["output_frames"], json!(9), "{h264_report}");
+    let h264_track = video_track(&h264_12_5);
+    assert_eq!(h264_track.timescale, 25);
+    assert_eq!(h264_track.sample_delta, 2);
+    assert_eq!(h264_track.sizes.len(), 9);
+    let vui = parse_avcc_timing_info(&h264_track.avcc_record)
+        .expect("12.5 fps H.264 stream must carry VUI timing");
+    assert_eq!(vui.frame_rate(), Some((25, 2)));
+    let mut dec = BaselineH264Decoder::from_avcc(&h264_track.avcc_record)
+        .expect("12.5 fps H.264 decoder initializes");
+    let mut f = fs::File::open(&h264_12_5).expect("12.5 fps H.264 file opens");
+    for idx in 0..h264_track.sizes.len() {
+        let sample = read_sample(&mut f, &h264_track, idx).expect("sample reads");
+        let pic = dec.decode_avcc_sample(&sample).expect("sample decodes");
+        assert_eq!((pic.width, pic.height), (WIDTH as usize, HEIGHT as usize));
+    }
+
+    // 3. Standalone split and proxy actions accept custom rational rates.
+    let split_dir = dir.join("split_12_5");
+    let split_report = run(json!({
+        "action": "split",
+        "input": source,
+        "output_dir": split_dir,
+        "frame_rate": "12.5",
+    }));
+    assert_eq!(split_report["frame_rate"], json!("25/2"), "{split_report}");
+    let standalone_proxy = dir.join("standalone_proxy_12_5.mov");
+    let proxy_report = run(json!({
+        "action": "proxy",
+        "input": source,
+        "output": standalone_proxy,
+        "proxy_scale": "half",
+        "frame_rate": "12.5",
+    }));
+    assert_eq!(proxy_report["frame_rate"], json!("25/2"), "{proxy_report}");
+    assert_eq!(video_track(&standalone_proxy).timescale, 25);
+    assert_eq!(video_track(&standalone_proxy).sample_delta, 2);
+
+    // 4. Real CLI binary: saved setting + direct CLI render/plan accept 12.5 and 24000/1001,
+    //    and reject invalid rates cleanly with a scoped error.
+    let exe = binary();
+    for valid_setting in ["12.5", "24000/1001"] {
+        let out = Command::new(&exe)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--settings-set", &format!("premiere_ingest.frame_rate={valid_setting}")])
+            .output()
+            .expect("settings-set runs");
+        assert!(
+            out.status.success(),
+            "settings-set {valid_setting} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Setting saved to 12.5 flows into a CLI plan that omits frame_rate.
+    let set_12_5 = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--settings-set", "premiere_ingest.frame_rate=12.5"])
+        .output()
+        .expect("settings-set 12.5 runs");
+    assert!(set_12_5.status.success());
+    let cli_plan_inherited = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--premiere-ingest",
+            "plan",
+            &json!({"input": source}).to_string(),
+        ])
+        .output()
+        .expect("CLI plan runs");
+    assert!(
+        cli_plan_inherited.status.success(),
+        "CLI inherited 12.5 plan failed: {}",
+        String::from_utf8_lossy(&cli_plan_inherited.stderr)
+    );
+    let inherited_json: Value =
+        serde_json::from_slice(&cli_plan_inherited.stdout).expect("CLI JSON");
+    assert_eq!(inherited_json["frame_rate"], json!("25/2"), "{inherited_json}");
+    assert_eq!(inherited_json["output_frames"], json!(9), "{inherited_json}");
+
+    // Explicit CLI numeric & fraction overrides and scoped rejection of invalid rates.
+    let cli_plan_frac = Command::new(&exe)
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--premiere-ingest",
+            "plan",
+            &json!({"input": source, "frame_rate": "24000/1001"}).to_string(),
+        ])
+        .output()
+        .expect("CLI fraction plan runs");
+    assert!(cli_plan_frac.status.success());
+    let frac_json: Value = serde_json::from_slice(&cli_plan_frac.stdout).expect("CLI JSON");
+    assert_eq!(frac_json["frame_rate"], json!("24000/1001"), "{frac_json}");
+
+    for invalid_setting in ["0", "-5", "nan", "inf", "24/0", "4294967296"] {
+        let bad = Command::new(&exe)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--settings-set", &format!("premiere_ingest.frame_rate={invalid_setting}")])
+            .output()
+            .expect("settings-set invalid runs");
+        assert!(
+            !bad.status.success(),
+            "settings-set must reject invalid rate {invalid_setting}"
+        );
+    }
+    for invalid_rate in [
+        json!("0"),
+        json!("-12.5"),
+        json!("nan"),
+        json!("inf"),
+        json!("24/0"),
+        json!("4294967296"),
+        json!("1/4294967296"),
+        json!("1e20"),
+    ] {
+        let refused = premiere_ingest::operation(&json!({
+            "action": "plan",
+            "input": source,
+            "frame_rate": invalid_rate,
+        }))
+        .expect_err(&format!("invalid rate {invalid_rate} must be refused"));
+        assert!(refused.contains("frame rate"), "{invalid_rate}: {refused}");
+    }
 }

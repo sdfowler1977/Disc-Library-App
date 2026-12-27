@@ -1742,6 +1742,47 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
     assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(0)).is_ok());
     assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(51)).is_ok());
 
+    // frame_rate accepts named preset choices and arbitrary valid positive
+    // finite rational/decimal rates, rejecting only invalid rates.
+    for valid_rate in ["23.976", "24", "12.5", "24000/1001", "0.5", "144", "1000"] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(valid_rate.into())
+            )
+            .is_ok(),
+            "premiere_ingest.frame_rate must accept {valid_rate:?}"
+        );
+    }
+    for bad_rate in [
+        "",
+        "   ",
+        "0",
+        "0.0",
+        "-12.5",
+        "-24",
+        "nan",
+        "inf",
+        "-inf",
+        "24/0",
+        "0/1",
+        "-24/1",
+        "4294967296",
+        "1/4294967296",
+        "1e20",
+        "1e-20",
+        "twelve",
+    ] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(bad_rate.into())
+            )
+            .is_err(),
+            "premiere_ingest.frame_rate must refuse {bad_rate:?}"
+        );
+    }
+
     // workers accepts 0 (auto) and any positive u32 (runtime configurable, uncapped).
     assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(-1)).is_err());
     assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(0)).is_ok());

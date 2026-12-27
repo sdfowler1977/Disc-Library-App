@@ -1231,32 +1231,46 @@ impl App {
                             .filter(|(k, _)| k == view.key)
                             .map(|(_, d)| d.clone())
                             .unwrap_or(val_text);
-                        let ehot = self.hit(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:edit:{}", view.key));
+                        let has_presets = view.key == "premiere_ingest.frame_rate";
+                        let box_w = if has_presets { 192 } else { 250 };
+                        let ehot = self.hit(c, ctrl_x, ry + 3, box_w, 26, &format!("cfg:edit:{}", view.key));
                         c.panel(
                             ctrl_x,
                             ry + 3,
-                            250,
+                            box_w,
                             26,
                             4,
                             if editing && self.all { CYAN_DIM } else { PANEL },
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
-                        c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                        c.txt(ctrl_x + 8, ry + 9, box_w - 16, &shown, 12, false, WHITE);
                         if editing {
                             self.record_text_caret(
                                 c,
                                 ctrl_x,
                                 ry + 3,
-                                250,
+                                box_w,
                                 26,
                                 ctrl_x + 8,
                                 ry + 9,
-                                234,
+                                box_w - 16,
                                 20,
                                 &shown,
                                 12,
                                 false,
                                 false,
+                            );
+                        }
+                        if has_presets {
+                            self.btn(
+                                c,
+                                ctrl_x + box_w + 6,
+                                ry + 3,
+                                52,
+                                26,
+                                &format!("cfg:cycle:{}", view.key),
+                                "Preset",
+                                0,
                             );
                         }
                     }
@@ -1555,13 +1569,19 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
-            let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
-                Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
-                _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+            let choices = if setting_key == "premiere_ingest.frame_rate" {
+                crate::premiere_ingest::FRAME_RATE_CHOICES
+            } else {
+                match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
+                    Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
+                    _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+                }
             };
             let cur = self.studio_settings.get_text(setting_key).unwrap_or_default();
-            let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
-            let next = choices[(pos + 1) % choices.len()];
+            let next = match choices.iter().position(|c| *c == cur) {
+                Some(pos) => choices[(pos + 1) % choices.len()],
+                None => choices[0],
+            };
             return Some(self.apply_studio_json_setting(setting_key, next));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {

@@ -49,62 +49,63 @@ pub enum PacketKind {
     /// Primary Program Mix audio block (Track 0). Audio keeps its own timeline
     /// and interleaves with the picture packets.
     Audio,
-    /// Isolated auxiliary audio track block (`1..=5`, e.g. Track 1 = Microphone,
-    /// Track 2 = VOD Clean, Track 3 = Desktop Audio) carried alongside Track 0
-    /// for OBS-grade multi-track instant replay clips.
-    AudioAux(u8),
+    /// Isolated auxiliary audio block, indexed in the active recording layout.
+    AudioAux(usize),
 }
 
 impl PacketKind {
-    /// Maximum simultaneous audio tracks retained in one replay ring.
-    pub const MAX_AUDIO_TRACKS: u8 = 6;
+    /// Original clip format used single-byte codes for these six slots.
+    pub const INLINE_AUDIO_TRACKS: usize = 6;
+    pub const EXTENDED_AUDIO_CODE: u8 = 0x80;
 
     /// Whether this packet carries audio samples (primary or auxiliary track).
     pub fn is_audio(self) -> bool {
         matches!(self, PacketKind::Audio | PacketKind::AudioAux(_))
     }
 
-    /// Zero-based audio track index (`0` = Program Mix, `1` = Microphone,
-    /// `2` = VOD Clean, `3` = Desktop Audio, `4..=5` = Aux), or `None` for video/config.
-    pub fn audio_track_index(self) -> Option<u8> {
+    /// Zero-based audio track index, or `None` for video/config.
+    pub fn audio_track_index(self) -> Option<usize> {
         match self {
             PacketKind::Audio => Some(0),
-            PacketKind::AudioAux(track) => Some(track.clamp(1, Self::MAX_AUDIO_TRACKS - 1)),
+            PacketKind::AudioAux(track) => Some(track),
             _ => None,
         }
     }
 
     /// Construct the packet kind for a zero-based audio track index.
-    pub fn audio_for_track(track_index: u8) -> PacketKind {
+    pub fn audio_for_track(track_index: usize) -> PacketKind {
         if track_index == 0 {
             PacketKind::Audio
         } else {
-            PacketKind::AudioAux(track_index.min(Self::MAX_AUDIO_TRACKS - 1))
+            PacketKind::AudioAux(track_index)
         }
     }
 
     /// Human-readable MP4 track label for a zero-based audio track index.
-    pub fn audio_track_label(track_index: u8) -> &'static str {
+    pub fn audio_track_label(track_index: usize) -> &'static str {
         match track_index {
             0 => "Program Mix",
             1 => "Microphone",
             2 => "VOD Clean",
             3 => "Desktop Audio",
             4 => "Aux Track 5",
-            _ => "Aux Track 6",
+            5 => "Aux Track 6",
+            _ => "Auxiliary Audio",
         }
     }
 
     /// The wire byte for this kind.
     /// Primary stream packets use `0..=3`; auxiliary multi-track audio packets
-    /// use the high-bit namespace `0x81..=0x85` (`0x80 | track_index`).
+    /// use `0x81..=0x85` or `0x80` followed by the full index in the clip.
     pub fn code(self) -> u8 {
         match self {
             PacketKind::Config => 0,
             PacketKind::KeyFrame => 1,
             PacketKind::DeltaFrame => 2,
             PacketKind::Audio => 3,
-            PacketKind::AudioAux(track) => 0x80 | track.clamp(1, Self::MAX_AUDIO_TRACKS - 1),
+            PacketKind::AudioAux(track) if (1..Self::INLINE_AUDIO_TRACKS).contains(&track) =>
+                0x80 | track as u8,
+            PacketKind::AudioAux(_) => Self::EXTENDED_AUDIO_CODE,
         }
     }
 
@@ -115,7 +116,7 @@ impl PacketKind {
             1 => PacketKind::KeyFrame,
             2 => PacketKind::DeltaFrame,
             3 => PacketKind::Audio,
-            0x81..=0x85 => PacketKind::AudioAux(code & 0x7F),
+            0x81..=0x85 => PacketKind::AudioAux(usize::from(code & 0x7F)),
             _ => return None,
         })
     }
@@ -309,6 +310,9 @@ impl std::error::Error for ReplayError {}
 /// byte budget. It holds no thread, no file and no unsafe code.
 #[derive(Clone, Debug)]
 pub struct ReplayBuffer {
+    /// Recording-only layout. Isolated application stems can contain material
+    /// deliberately excluded from streaming and must stay off the network.
+    pub recording_labels: Vec<String>,
     config: ReplayConfig,
     retained: Vec<ReplayPacket>,
     resident: u64,
@@ -327,6 +331,7 @@ impl ReplayBuffer {
     /// Build an empty ring for a configuration.
     pub fn new(config: ReplayConfig) -> ReplayBuffer {
         ReplayBuffer {
+            recording_labels: Vec::new(),
             config,
             retained: Vec::new(),
             resident: 0,
@@ -422,11 +427,11 @@ impl ReplayBuffer {
     /// Non-destructive read of up to `max_packets` most recent retained audio
     /// packets as `(track_index, pts_ms, pcm_bytes)`.
     #[allow(dead_code)]
-    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(u8, u64, Vec<u8>)> {
+    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(usize, u64, Vec<u8>)> {
         if max_packets == 0 {
             return Vec::new();
         }
-        let mut out: Vec<(u8, u64, Vec<u8>)> = self
+        let mut out: Vec<(usize, u64, Vec<u8>)> = self
             .retained
             .iter()
             .rev()
@@ -871,8 +876,8 @@ pub struct FlushedClip {
 
 impl FlushedClip {
     /// Sorted unique zero-based audio track indices present in this clip.
-    pub fn audio_track_indices(&self) -> Vec<u8> {
-        let mut tracks: Vec<u8> = self
+    pub fn audio_track_indices(&self) -> Vec<usize> {
+        let mut tracks: Vec<usize> = self
             .packets
             .iter()
             .filter_map(|p| p.kind.audio_track_index())
@@ -1511,7 +1516,7 @@ mod tests {
 
     #[test]
     fn multitrack_audio_roundtrips_wire_codes_and_flushes_all_tracks_aligned() {
-        for idx in 0..PacketKind::MAX_AUDIO_TRACKS {
+        for idx in 0..PacketKind::INLINE_AUDIO_TRACKS {
             let kind = PacketKind::audio_for_track(idx);
             assert!(kind.is_audio());
             assert_eq!(kind.audio_track_index(), Some(idx));
