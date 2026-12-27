@@ -21,7 +21,40 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
+
+/// Coordinates access to the shared host PipeWire graph and default speaker
+/// mute across parallel test threads. Always lock `LIVE_GRAPH` before
+/// `SPEAKER_MUTE` to prevent deadlock.
+static LIVE_GRAPH: RwLock<()> = RwLock::new(());
+static SPEAKER_MUTE: Mutex<()> = Mutex::new(());
+
+struct LiveGuard {
+    _mute: Option<MutexGuard<'static, ()>>,
+    _graph_read: Option<RwLockReadGuard<'static, ()>>,
+    _graph_write: Option<RwLockWriteGuard<'static, ()>>,
+}
+
+fn live_graph_shared(mutes_speakers: bool) -> LiveGuard {
+    let graph_read = LIVE_GRAPH.read().unwrap_or_else(|e| e.into_inner());
+    let mute = mutes_speakers.then(|| SPEAKER_MUTE.lock().unwrap_or_else(|e| e.into_inner()));
+    LiveGuard {
+        _mute: mute,
+        _graph_read: Some(graph_read),
+        _graph_write: None,
+    }
+}
+
+fn live_graph_exclusive(mutes_speakers: bool) -> LiveGuard {
+    let graph_write = LIVE_GRAPH.write().unwrap_or_else(|e| e.into_inner());
+    let mute = mutes_speakers.then(|| SPEAKER_MUTE.lock().unwrap_or_else(|e| e.into_inner()));
+    LiveGuard {
+        _mute: mute,
+        _graph_read: None,
+        _graph_write: Some(graph_write),
+    }
+}
 
 /// The operation the per-app audio surface is reached through everywhere.
 const OPERATION: &str = "per_app_audio";
@@ -222,6 +255,45 @@ fn write_tone(path: &Path, frequency_hz: f32, seconds: f32) {
     fs::write(path, document).expect("the tone file is written");
 }
 
+/// A real multichannel WAV file where each channel carries its own sine tone.
+fn write_multichannel_tones(
+    path: &Path,
+    sample_rate: u32,
+    channel_frequencies: &[f32],
+    seconds: f32,
+) {
+    let channels = channel_frequencies.len() as u16;
+    let frames = (seconds * sample_rate as f32).round() as usize;
+    let mut body = Vec::with_capacity(frames * usize::from(channels) * 2);
+    for frame in 0..frames {
+        for &frequency_hz in channel_frequencies {
+            let value = (2.0 * std::f32::consts::PI * frequency_hz * frame as f32
+                / sample_rate as f32)
+                .sin()
+                * 0.7;
+            let sample = (value * 32767.0).round() as i16;
+            body.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let mut document = Vec::with_capacity(44 + body.len());
+    document.extend_from_slice(b"RIFF");
+    document.extend_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+    document.extend_from_slice(b"WAVE");
+    document.extend_from_slice(b"fmt ");
+    document.extend_from_slice(&16u32.to_le_bytes());
+    document.extend_from_slice(&1u16.to_le_bytes());
+    document.extend_from_slice(&channels.to_le_bytes());
+    document.extend_from_slice(&sample_rate.to_le_bytes());
+    document.extend_from_slice(&byte_rate.to_le_bytes());
+    document.extend_from_slice(&((u32::from(channels) * 2) as u16).to_le_bytes());
+    document.extend_from_slice(&16u16.to_le_bytes());
+    document.extend_from_slice(b"data");
+    document.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    document.extend_from_slice(&body);
+    fs::write(path, document).expect("the multichannel tone file is written");
+}
+
 /// A child process that plays a tone until the test ends it, whatever the
 /// test does in between.
 struct ChildGuard {
@@ -240,6 +312,27 @@ impl ChildGuard {
             .stderr(Stdio::null())
             .spawn()
             .expect("the tone child starts");
+        let pid = child.id();
+        Self { child, pid }
+    }
+
+    fn spawn_with_format(tone: &Path, rate: u32, channels: u16, channel_map: &str) -> Self {
+        let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
+        let child = Command::new(pw_cat)
+            .arg("-p")
+            .arg("--target=0")
+            .arg("--rate")
+            .arg(rate.to_string())
+            .arg("--channels")
+            .arg(channels.to_string())
+            .arg("--channel-map")
+            .arg(channel_map)
+            .arg(tone)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the formatted tone child starts");
         let pid = child.id();
         Self { child, pid }
     }
@@ -285,19 +378,20 @@ struct WavFile {
     byte_rate: u32,
     block_align: u16,
     bits_per_sample: u16,
+    channel_mask: u32,
     data_size: usize,
     samples: Vec<f32>,
 }
 
 /// Reads a WAV file back: asserts the RIFF/WAVE magic, walks the chunks,
-/// and decodes the 16-bit little-endian payload to normalised samples.
+/// and decodes 16-bit, 24-bit integer, or 32-bit float PCM payloads.
 fn parse_wav(bytes: &[u8]) -> WavFile {
     assert!(bytes.len() > 12, "the recording is not truncated");
     assert_eq!(&bytes[0..4], b"RIFF", "the recording carries RIFF magic bytes");
     assert_eq!(&bytes[8..12], b"WAVE", "the recording carries the WAVE form");
     let mut offset = 12usize;
-    let mut header: Option<(u16, u16, u32, u32, u16, u16)> = None;
-    let mut data: Option<(usize, Vec<f32>)> = None;
+    let mut header: Option<(u16, u16, u32, u32, u16, u16, u32)> = None;
+    let mut raw_data: Option<(usize, &[u8])> = None;
     while offset + 8 <= bytes.len() {
         let id = &bytes[offset..offset + 4];
         let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().expect("size bytes"))
@@ -311,23 +405,43 @@ fn parse_wav(bytes: &[u8]) -> WavFile {
                 let le32 = |at: usize| {
                     u32::from_le_bytes(bytes[body + at..body + at + 4].try_into().expect("bytes"))
                 };
-                header = Some((le16(0), le16(2), le32(4), le32(8), le16(12), le16(14)));
+                let fmt_tag = le16(0);
+                let mask = if fmt_tag == 0xFFFE && size >= 40 {
+                    le32(20)
+                } else {
+                    0
+                };
+                header = Some((fmt_tag, le16(2), le32(4), le32(8), le16(12), le16(14), mask));
             }
-            b"data" if data.is_none() => {
+            b"data" if raw_data.is_none() => {
                 let end = (body + size).min(bytes.len());
-                let mut samples = Vec::with_capacity((end - body) / 2);
-                for pair in bytes[body..end].chunks_exact(2) {
-                    samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
-                }
-                data = Some((size, samples));
+                raw_data = Some((size, &bytes[body..end]));
             }
             _ => {}
         }
         offset = body + size + (size & 1);
     }
-    let (pcm_format, channels, sample_rate, byte_rate, block_align, bits) =
+    let (pcm_format, channels, sample_rate, byte_rate, block_align, bits, channel_mask) =
         header.expect("the recording carries a fmt chunk");
-    let (data_size, samples) = data.expect("the recording carries a data chunk");
+    let (data_size, payload) = raw_data.expect("the recording carries a data chunk");
+    let samples = match bits {
+        16 => payload
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0)
+            .collect(),
+        24 => payload
+            .chunks_exact(3)
+            .map(|p| {
+                let sign = if p[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                i32::from_le_bytes([p[0], p[1], p[2], sign]) as f32 / 8_388_608.0
+            })
+            .collect(),
+        32 => payload
+            .chunks_exact(4)
+            .map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+            .collect(),
+        other => panic!("unexpected WAV bit depth {other}"),
+    };
     WavFile {
         pcm_format,
         channels,
@@ -335,6 +449,7 @@ fn parse_wav(bytes: &[u8]) -> WavFile {
         byte_rate,
         block_align,
         bits_per_sample: bits,
+        channel_mask,
         data_size,
         samples,
     }
@@ -616,8 +731,54 @@ fn strict_validation_refuses_malformed_requests() {
         (start(json!({"output": wrong_extension.display().to_string()})), "must end in .wav"),
         (start(json!({"output": ""})), "must not be blank"),
         (start(json!({"duration_ms": 0})), "at least 1"),
-        (start(json!({"bitrate_kbps": 191})), "bitrate_kbps"),
-        (start(json!({"bitrate_kbps": 577})), "bitrate_kbps"),
+        (start(json!({"bitrate_kbps": 15})), "bitrate_kbps"),
+        (start(json!({"bitrate_kbps": 4609})), "bitrate_kbps"),
+        (
+            start(json!({
+                "format": "aac",
+                "output": scratch.recordings.join("stereo-over.aac").display().to_string(),
+                "sample_rate": 48000,
+                "channels": 2,
+                "bitrate_kbps": 577,
+            })),
+            "bitrate_kbps",
+        ),
+        (start(json!({"sample_rate": 0})), "sample_rate"),
+        (start(json!({"channels": 0})), "channels"),
+        (start(json!({"channels": 65})), "channels"),
+        (
+            start(json!({"channel_layout": "surround_9_9"})),
+            "channel_layout",
+        ),
+        (
+            start(json!({"channels": 2, "channel_layout": "surround_5_1"})),
+            "conflicts",
+        ),
+        (start(json!({"channel_map": ["INVALID"]})), "channel_map"),
+        (
+            start(json!({
+                "format": "flac",
+                "output": scratch.recordings.join("too-wide.flac").display().to_string(),
+                "channels": 10,
+            })),
+            "FLAC supports 1 to 8 channels",
+        ),
+        (
+            start(json!({
+                "format": "aac",
+                "output": scratch.recordings.join("too-fast.aac").display().to_string(),
+                "sample_rate": 192000,
+            })),
+            "AAC-LC ADTS",
+        ),
+        (
+            start(json!({
+                "format": "aac",
+                "output": scratch.recordings.join("seven-ch.aac").display().to_string(),
+                "channels": 7,
+            })),
+            "AAC-LC supports",
+        ),
         (start(json!({"bit_depth": 20})), "bit_depth"),
         (start(json!({"window": "title:class:exe"})), "exactly one"),
         (start(json!({"match_priority": "unknown"})), "match_priority"),
@@ -696,6 +857,7 @@ fn without_an_audio_server_the_operation_reports_an_honest_error() {
 /// speakers restored even on that failure path.
 #[test]
 fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -749,6 +911,7 @@ fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
 /// and the speakers come back exactly as they were.
 #[test]
 fn a_known_tone_is_captured_to_a_real_wav_file() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -856,6 +1019,7 @@ fn reset_default_interrupt_signals(command: &mut Command) {
 /// on the re-raised signal after finalizing the recording.
 #[test]
 fn an_interrupt_finalizes_the_recording_early() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -942,6 +1106,7 @@ fn an_interrupt_finalizes_the_recording_early() {
 fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
     use std::os::unix::process::ExitStatusExt;
 
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1061,6 +1226,7 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
 /// after finalizing.
 #[test]
 fn an_interrupt_ends_an_active_recording_without_a_request() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1128,6 +1294,7 @@ fn an_interrupt_ends_an_active_recording_without_a_request() {
 /// frame walk tiles the file and matches the reported duration.
 #[test]
 fn flac_and_aac_outputs_carry_their_real_magic() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1206,6 +1373,7 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
 /// target process, not the mixed speakers.
 #[test]
 fn a_second_process_audio_is_excluded() {
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1259,6 +1427,7 @@ fn a_second_process_audio_is_excluded() {
 /// in the served process and spans separate requests.
 #[test]
 fn the_served_mcp_surface_runs_the_operation() {
+    let _live = live_graph_shared(true);
     let scratch = Scratch::new();
     let mut server = LiveServer::start(&scratch.root);
 
@@ -1276,6 +1445,28 @@ fn the_served_mcp_surface_runs_the_operation() {
     assert_eq!(properties["output"]["minLength"], 1);
     assert_eq!(properties["bit_depth"]["enum"], json!([16,24,32]));
     assert_eq!(properties["match_priority"]["enum"], json!(["class","executable","title"]));
+    assert_eq!(properties["sample_rate"]["minimum"], 1);
+    assert_eq!(properties["sample_rate"]["maximum"], 655350);
+    assert_eq!(properties["channels"]["minimum"], 1);
+    assert_eq!(properties["channels"]["maximum"], 64);
+    assert_eq!(properties["bitrate_kbps"]["minimum"], 16);
+    assert_eq!(properties["bitrate_kbps"]["maximum"], 4608);
+    assert_eq!(
+        properties["channel_layout"]["enum"],
+        json!([
+            "source",
+            "mono",
+            "stereo",
+            "surround_2_1",
+            "surround_3_0",
+            "surround_4_0",
+            "surround_5_0",
+            "surround_5_1",
+            "surround_7_1"
+        ])
+    );
+    assert_eq!(properties["channel_map"]["type"], json!("array"));
+    assert_eq!(properties["channel_map"]["maxItems"], 64);
     assert_eq!(
         tool["inputSchema"]["additionalProperties"],
         json!(false),
@@ -1352,11 +1543,11 @@ fn the_served_mcp_surface_runs_the_operation() {
 
     let strict_refused =
         server.call_error(OPERATION, json!({"input": {"action": "status", "bogus": 1}}));
+    let strict_text = strict_refused["result"]["content"][0]["text"]
+        .as_str()
+        .expect("the refusal carries text");
     assert!(
-        strict_refused["result"]["content"][0]["text"]
-            .as_str()
-            .expect("the refusal carries text")
-            .contains("unknown field"),
+        strict_text.to_ascii_lowercase().contains("unknown") && strict_text.contains("bogus"),
         "unknown fields are refused on the served surface: {strict_refused}"
     );
 
@@ -1485,6 +1676,7 @@ fn the_audio_source_gate_is_honest() {
 /// real file in that format.
 #[test]
 fn saved_capture_preferences_fill_omitted_request_fields() {
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1563,6 +1755,7 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
 /// output stream of its own.
 #[test]
 fn include_tree_captures_a_child_processes_audio() {
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
@@ -1732,6 +1925,7 @@ fn destination_preflight_rejects_overwrite_traversal_and_symlinks_before_audio()
 
 #[test]
 fn two_live_labels_are_independent_and_system_exclusion_omits_selected_tree() {
+    let _live = live_graph_exclusive(true);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
@@ -1802,6 +1996,7 @@ fn two_live_labels_are_independent_and_system_exclusion_omits_selected_tree() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_executable_subscription_reattaches_after_a_player_restart() {
+    let _live = live_graph_exclusive(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
@@ -1858,6 +2053,7 @@ fn an_executable_subscription_reattaches_after_a_player_restart() {
 #[cfg(target_os = "linux")]
 #[test]
 fn recording_obeys_shared_memory_policy_and_streams_before_publication() {
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) {
         assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
@@ -1952,6 +2148,239 @@ fn recording_obeys_shared_memory_policy_and_streams_before_publication() {
     let result: Value = serde_json::from_slice(&uncapped.stdout).unwrap();
     assert_eq!(result.get("queue_limit_samples"), Some(&Value::Null));
     assert!(result["frames"].as_u64().unwrap() > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
+    let _live = live_graph_shared(false);
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    // 5.1 surround at 96 kHz with six distinct per-channel frequencies.
+    let freqs = [330.0f32, 440.0, 550.0, 110.0, 660.0, 770.0];
+    let tone = scratch.root.join("surround-51-96k.wav");
+    write_multichannel_tones(&tone, 96_000, &freqs, 25.0);
+    let child = ChildGuard::spawn_with_format(&tone, 96_000, 6, "surround-51");
+    let listed = wait_for_session(&scratch, child.pid);
+    let session = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["pid"] == json!(child.pid))
+        .expect("5.1 session listed");
+    assert_eq!(session["sample_rate"], json!(96_000), "session={session}");
+    assert_eq!(session["channels"], json!(6), "session={session}");
+    assert_eq!(
+        session["channel_layout"],
+        json!("surround_5_1"),
+        "session={session}"
+    );
+    assert_eq!(
+        session["channel_map"],
+        json!(["FL", "FR", "FC", "LFE", "SL", "SR"]),
+        "session={session}"
+    );
+
+    // 1. Default recording ("source" layout & native sample rate) into 24-bit WAV.
+    let wav_path = scratch.recordings.join("surround.wav");
+    let wav_report = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "audio_source": "per_application",
+        "format": "wav",
+        "bit_depth": 24,
+        "output": wav_path.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1400,
+    }));
+    assert_eq!(wav_report["sample_rate"], json!(96_000));
+    assert_eq!(wav_report["channels"], json!(6));
+    assert_eq!(wav_report["channel_layout"], json!("surround_5_1"));
+    assert_eq!(
+        wav_report["channel_map"],
+        json!(["FL", "FR", "FC", "LFE", "SL", "SR"])
+    );
+    let wav_bytes = fs::read(&wav_path).unwrap();
+    let wav = parse_wav(&wav_bytes);
+    assert_eq!(wav.pcm_format, 0xFFFE, "multichannel WAV uses WAVE_FORMAT_EXTENSIBLE");
+    assert_eq!(wav.channels, 6);
+    assert_eq!(wav.sample_rate, 96_000);
+    assert_eq!(wav.bits_per_sample, 24);
+    assert_eq!(wav.channel_mask, 0x0000_060F);
+    for (ch, &want_hz) in freqs.iter().enumerate() {
+        let ch_samples: Vec<f32> = wav
+            .samples
+            .iter()
+            .skip(ch)
+            .step_by(6)
+            .copied()
+            .collect();
+        let wanted = tone_magnitude(&ch_samples, wav.sample_rate, want_hz);
+        let neighbor = tone_magnitude(&ch_samples, wav.sample_rate, freqs[(ch + 1) % 6]);
+        assert!(
+            wanted > 0.04 && wanted > 10.0 * neighbor,
+            "WAV channel {ch} expected {want_hz} Hz ({wanted}) over neighbor ({neighbor})"
+        );
+    }
+
+    // 2. Default recording into 24-bit FLAC preserves 96 kHz, 6 channels and mask metadata.
+    let flac_path = scratch.recordings.join("surround.flac");
+    let flac_report = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "audio_source": "per_application",
+        "format": "flac",
+        "bit_depth": 24,
+        "output": flac_path.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1200,
+    }));
+    assert_eq!(flac_report["sample_rate"], json!(96_000));
+    assert_eq!(flac_report["channels"], json!(6));
+    let flac_bytes = fs::read(&flac_path).unwrap();
+    let header_text = String::from_utf8_lossy(&flac_bytes[..200.min(flac_bytes.len())]);
+    assert!(
+        header_text.contains("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0000060F"),
+        "FLAC header missing multichannel mask"
+    );
+    let decoded_flac = disc_library::audio_codecs::flac::decode_flac(&flac_bytes).unwrap();
+    assert_eq!((decoded_flac.sample_rate, decoded_flac.channels), (96_000, 6));
+    for (ch, &want_hz) in freqs.iter().enumerate() {
+        let ch_samples: Vec<f32> = decoded_flac
+            .samples
+            .iter()
+            .skip(ch)
+            .step_by(6)
+            .copied()
+            .collect();
+        let wanted = tone_magnitude(&ch_samples, decoded_flac.sample_rate, want_hz);
+        let neighbor = tone_magnitude(&ch_samples, decoded_flac.sample_rate, freqs[(ch + 1) % 6]);
+        assert!(
+            wanted > 0.04 && wanted > 10.0 * neighbor,
+            "FLAC channel {ch} expected {want_hz} Hz ({wanted}) over neighbor ({neighbor})"
+        );
+    }
+
+    // 3. Multichannel 96 kHz 5.1 AAC-LC ADTS at 768 kbps (above old stereo 576 kbps cap).
+    let aac_path = scratch.recordings.join("surround.aac");
+    let aac_report = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "audio_source": "per_application",
+        "format": "aac",
+        "bitrate_kbps": 768,
+        "output": aac_path.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1200,
+    }));
+    assert_eq!(aac_report["sample_rate"], json!(96_000));
+    assert_eq!(aac_report["channels"], json!(6));
+    assert_eq!(aac_report["bitrate_kbps"], json!(768));
+    let adts = parse_adts(&fs::read(&aac_path).unwrap());
+    assert_eq!(adts.profile, 1);
+    assert_eq!(adts.sampling_frequency_index, 0, "ADTS index 0 = 96 kHz");
+    assert_eq!(adts.channel_configuration, 6, "ADTS config 6 = 5.1");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configurable_sample_rate_and_channel_layout_work_via_cli_mcp_and_settings() {
+    let _live = live_graph_shared(false);
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("stereo-48k.wav");
+    write_tone(&tone, 440.0, 25.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    // 1. CLI explicit override: 44.1 kHz mono.
+    let mono_path = scratch.recordings.join("mono-44k.wav");
+    let mono = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "audio_source": "per_application",
+        "format": "wav",
+        "sample_rate": 44_100,
+        "channel_layout": "mono",
+        "output": mono_path.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1200,
+    }));
+    assert_eq!(mono["sample_rate"], json!(44_100));
+    assert_eq!(mono["channels"], json!(1));
+    assert_eq!(mono["channel_layout"], json!("mono"));
+    let mono_wav = parse_wav(&fs::read(&mono_path).unwrap());
+    assert_eq!((mono_wav.sample_rate, mono_wav.channels), (44_100, 1));
+    assert!(
+        tone_magnitude(&mono_wav.samples, mono_wav.sample_rate, 440.0) > 0.04,
+        "resampled mono capture carries the 440 Hz tone"
+    );
+
+    // 2. Served MCP explicit override: 96 kHz 7.1 surround.
+    let mut server = LiveServer::start(&scratch.root);
+    let srv_path = scratch.recordings.join("served-71-96k.wav");
+    let started = server.call(
+        OPERATION,
+        json!({
+            "action": "start",
+            "pid": child.pid,
+            "audio_source": "per_application",
+            "format": "wav",
+            "sample_rate": 96_000,
+            "channel_layout": "surround_7_1",
+            "output": srv_path.display().to_string(),
+            "mute_speakers": false,
+        }),
+    );
+    assert_eq!(started["sample_rate"], json!(96_000));
+    assert_eq!(started["channels"], json!(8));
+    assert_eq!(started["channel_layout"], json!("surround_7_1"));
+    std::thread::sleep(Duration::from_millis(900));
+    let stopped = server.call(OPERATION, json!({"action": "stop"}));
+    assert_eq!(stopped["sample_rate"], json!(96_000));
+    assert_eq!(stopped["channels"], json!(8));
+    let wav71 = parse_wav(&fs::read(&srv_path).unwrap());
+    assert_eq!(wav71.pcm_format, 0xFFFE);
+    assert_eq!((wav71.sample_rate, wav71.channels), (96_000, 8));
+    assert_eq!(wav71.channel_mask, 0x0000_063F);
+    server.stop();
+
+    // 3. Saved settings fill omitted sample_rate and channel_layout.
+    for pair in [
+        "capture.audio_source=per_application",
+        "capture.mute_speakers_while_recording=false",
+        "capture.per_app_audio_sample_rate_hz=44100",
+        "capture.per_app_audio_channel_layout=surround_4_0",
+    ] {
+        let out = scratch
+            .command()
+            .args(["--settings-set", pair])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pair}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let quad_path = scratch.recordings.join("saved-quad-44k.wav");
+    let quad = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "output": quad_path.display().to_string(),
+        "duration_ms": 1100,
+    }));
+    assert_eq!(quad["sample_rate"], json!(44_100));
+    assert_eq!(quad["channels"], json!(4));
+    assert_eq!(quad["channel_layout"], json!("surround_4_0"));
+    let quad_wav = parse_wav(&fs::read(&quad_path).unwrap());
+    assert_eq!(quad_wav.pcm_format, 0xFFFE);
+    assert_eq!((quad_wav.sample_rate, quad_wav.channels), (44_100, 4));
+    assert_eq!(quad_wav.channel_mask, 0x0000_0033);
 }
 
 include!("support/application_recording.rs");

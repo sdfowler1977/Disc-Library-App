@@ -4183,6 +4183,17 @@ fn audio_session_label(session: &OperationValue) -> String {
             line.push_str(&format!("  ·  {detail}"));
         }
     }
+    if let Some(rate) = session["sample_rate"].as_u64().filter(|&r| r > 0) {
+        line.push_str(&format!("  ·  {rate} Hz"));
+    }
+    if let Some(ch) = session["channels"].as_u64().filter(|&c| c > 0) {
+        let layout = session["channel_layout"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('_', " "))
+            .unwrap_or_else(|| format!("{ch}ch"));
+        line.push_str(&format!("  ·  {layout} ({ch}ch)"));
+    }
     if let Some(node) = session["node_id"].as_u64() {
         line.push_str(&format!("  ·  node {node}"));
     }
@@ -4209,6 +4220,17 @@ fn audio_track_label(track: &OperationValue) -> String {
         } else if let Some(depth) = track["bit_depth"].as_u64() {
             parts.push(format!("{depth}-bit"));
         }
+    }
+    if let Some(sr) = track["sample_rate"].as_u64().filter(|&r| r > 0) {
+        parts.push(format!("{sr} Hz"));
+    }
+    if let Some(ch) = track["channels"].as_u64().filter(|&c| c > 0) {
+        let layout = track["channel_layout"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('_', " "))
+            .unwrap_or_else(|| format!("{ch}ch"));
+        parts.push(format!("{layout} ({ch}ch)"));
     }
     parts.join("  ·  ")
 }
@@ -5402,6 +5424,27 @@ impl OperationPanel {
             {
                 continue;
             }
+            if self.kind == "per_app_audio" && key == "channel_layout"
+                && raw == "source"
+                && (!self.field("channels").trim().is_empty()
+                    || !self.field("channel_map").trim().is_empty())
+            {
+                continue;
+            }
+            let value = if self.kind == "per_app_audio" && key == "channel_map" {
+                let items: Vec<OperationValue> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| OperationValue::String(s.to_ascii_uppercase()))
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                OperationValue::Array(items)
+            } else {
+                value
+            };
             if self.kind == "audio_track_splitter" {
                 let keep = match self.action {
                     "analyze" => matches!(
@@ -5547,8 +5590,18 @@ impl OperationPanel {
                 return Err("Enter an output file for this recording.".into());
             }
             if let Some(rate) = values.get("bitrate_kbps").and_then(OperationValue::as_u64) {
-                if !(192..=576).contains(&rate) {
-                    return Err("AAC bitrate must be between 192 and 576 kbps.".into());
+                if !(16..=4608).contains(&rate) {
+                    return Err("AAC bitrate must be between 16 and 4608 kbps.".into());
+                }
+            }
+            if let Some(sr) = values.get("sample_rate").and_then(OperationValue::as_u64) {
+                if sr == 0 || sr > 655_350 {
+                    return Err("Sample rate must be between 1 and 655350 Hz.".into());
+                }
+            }
+            if let Some(ch) = values.get("channels").and_then(OperationValue::as_u64) {
+                if !(1..=64).contains(&ch) {
+                    return Err("Channels must be between 1 and 64.".into());
                 }
             }
             if values.get("duration_ms").and_then(OperationValue::as_u64) == Some(0) {
@@ -6316,6 +6369,22 @@ impl App {
                 ] {
                     let n = settings.get_int(setting).map_err(|e| e.to_string())?;
                     fields.insert(field.into(), n.to_string());
+                }
+                let sample_rate = settings
+                    .get_int("capture.per_app_audio_sample_rate_hz")
+                    .map_err(|e| e.to_string())?;
+                if sample_rate > 0 {
+                    fields.insert("sample_rate".into(), sample_rate.to_string());
+                }
+                let channel_layout = settings
+                    .get_text("capture.per_app_audio_channel_layout")
+                    .map_err(|e| e.to_string())?;
+                fields.insert("channel_layout".into(), channel_layout);
+                let channels = settings
+                    .get_int("capture.per_app_audio_channels")
+                    .map_err(|e| e.to_string())?;
+                if channels > 0 {
+                    fields.insert("channels".into(), channels.to_string());
                 }
                 let mute = settings.get_bool("capture.mute_speakers_while_recording")
                     .map_err(|e| e.to_string())?;
@@ -7682,12 +7751,24 @@ impl App {
                         .iter()
                         .position(|&option| option == current)
                         .map_or(0, |i| (i + 1) % choices.len());
-                    let label = if current.is_empty() {
-                        "Choose"
+                    let label = if self.operation.kind == "per_app_audio" && key == "channel_layout" {
+                        match current {
+                            "" | "source" => "Preserve source".to_owned(),
+                            "mono" => "Mono (1.0)".to_owned(),
+                            "stereo" => "Stereo (2.0)".to_owned(),
+                            "surround_2_1" => "2.1".to_owned(),
+                            "surround_3_0" => "3.0".to_owned(),
+                            "surround_4_0" => "4.0 (Quad)".to_owned(),
+                            "surround_5_0" => "5.0".to_owned(),
+                            "surround_5_1" => "5.1 Surround".to_owned(),
+                            "surround_7_1" => "7.1 Surround".to_owned(),
+                            other => other.replace('_', " "),
+                        }
+                    } else if current.is_empty() {
+                        "Choose".to_owned()
                     } else {
-                        current
-                    }
-                    .replace('_', " ");
+                        current.replace('_', " ")
+                    };
                     self.btn(
                         c,
                         fx,
@@ -7778,7 +7859,10 @@ impl App {
                         "executable" => "Executable name".to_owned(),
                         "label" => "Recording label".to_owned(),
                         "output" => "Output file".to_owned(),
-                        "bitrate_kbps" => format!("AAC kbps (192–576, default {})", self.operation.field("default_bitrate")),
+                        "sample_rate" => "Sample rate Hz (blank = source)".to_owned(),
+                        "channels" => "Channels 1–64 (blank = layout/source)".to_owned(),
+                        "channel_map" => "Channel map (e.g. FL,FR,FC,LFE,SL,SR)".to_owned(),
+                        "bitrate_kbps" => format!("AAC kbps (16–4608, default {})", self.operation.field("default_bitrate")),
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
                     }
@@ -9369,13 +9453,34 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
         assert!(!app.hits.iter().any(|h| h.action == "op:choice:bit_depth:24"));
         app.action("op:field:bitrate_kbps").unwrap();
-        app.input("191");
+        app.input("15");
         assert!(app.operation.payload().is_err());
-        app.input("\u{8}\u{8}\u{8}320");
+        app.input("\u{8}\u{8}320");
         let aac: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(aac["bitrate_kbps"], 320);
         assert_eq!(aac["output"], "speech.aac");
         assert!(aac.get("bit_depth").is_none() && aac.get("overwrite").is_none());
+        // Multichannel layout, custom sample rate and channel map round-trip through the form.
+        app.action("op:choice:format:wav").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("\u{8}\u{8}\u{8}wav");
+        app.action("op:choice:channel_layout:surround_5_1").unwrap();
+        app.action("op:field:sample_rate").unwrap();
+        app.input("96000");
+        let multi = app.operation.payload().unwrap();
+        let multi_input = crate::engine_cli::operation_input("per_app_audio", &multi, true).unwrap();
+        assert_eq!(multi_input["sample_rate"], 96000);
+        assert_eq!(multi_input["channel_layout"], "surround_5_1");
+        app.action("op:choice:channel_layout:source").unwrap();
+        app.action("op:field:channels").unwrap();
+        app.input("6");
+        app.action("op:field:channel_map").unwrap();
+        app.input("FL, FR, FC, LFE, RL, RR");
+        let custom = app.operation.payload().unwrap();
+        let custom_input = crate::engine_cli::operation_input("per_app_audio", &custom, true).unwrap();
+        assert_eq!(custom_input["channels"], 6);
+        assert_eq!(custom_input["channel_map"], serde_json::json!(["FL","FR","FC","LFE","RL","RR"]));
+        assert!(custom_input.get("channel_layout").is_none());
         for action in ["status", "stop"] {
             app.action(&format!("op:action:{action}")).unwrap();
             let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();

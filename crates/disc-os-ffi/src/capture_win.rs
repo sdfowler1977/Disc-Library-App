@@ -163,12 +163,17 @@ pub(crate) struct WaveFormatEx {
 
 impl WaveFormatEx {
     pub(crate) fn stereo_float(sample_rate: u32) -> Self {
+        Self::pcm_float(sample_rate, 2)
+    }
+
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16) -> Self {
+        let block_align = channels.saturating_mul(4);
         Self {
             format_tag: 3,
-            channels: 2,
+            channels,
             samples_per_sec: sample_rate,
-            avg_bytes_per_sec: sample_rate * 8,
-            block_align: 8,
+            avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+            block_align,
             bits_per_sample: 32,
             cb_size: 0,
         }
@@ -178,11 +183,31 @@ impl WaveFormatEx {
 const _: () = assert!(std::mem::size_of::<WaveFormatEx>() == 18);
 
 #[repr(C)]
-struct WaveFormatExtensible {
+pub(crate) struct WaveFormatExtensible {
     format: WaveFormatEx,
     valid_bits_per_sample: u16,
     channel_mask: u32,
     sub_format: G,
+}
+
+impl WaveFormatExtensible {
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16, channel_mask: u32) -> Self {
+        let block_align = channels.saturating_mul(4);
+        Self {
+            format: WaveFormatEx {
+                format_tag: 0xFFFE,
+                channels,
+                samples_per_sec: sample_rate,
+                avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+                block_align,
+                bits_per_sample: 32,
+                cb_size: 22,
+            },
+            valid_bits_per_sample: 32,
+            channel_mask,
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        }
+    }
 }
 
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT `{00000003-0000-0010-8000-00aa00389b71}`

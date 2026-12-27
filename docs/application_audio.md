@@ -23,9 +23,10 @@ Executable and window subscriptions look for replacement sessions after a restar
 
 ## Recording formats and files
 
-- WAV supports 16- or 24-bit integer PCM and 32-bit floating point. Large files switch to RF64.
-- FLAC supports 16-, 24- and 32-bit integer PCM.
-- AAC-LC uses ADTS framing. Set `bitrate_kbps` between 192 (default) and 576, the stereo 48 kHz frame limit.
+- **Multichannel & sample rates:** By default (`channel_layout: "source"`, `sample_rate` omitted), the capture preserves the application's native sample rate, channel count (1–64 on PipeWire), and channel position map. Set `sample_rate` (Hz), `channel_layout` (`source`, `mono`, `stereo`, `surround_2_1`, `surround_3_0`, `surround_4_0`, `surround_5_0`, `surround_5_1`, `surround_7_1`), `channels` (1–64), or `channel_map` (e.g. `["FL","FR","FC","LFE","SL","SR"]`) to override per recording, or persist defaults via `capture.per_app_audio_sample_rate_hz`, `capture.per_app_audio_channel_layout`, and `capture.per_app_audio_channels`.
+- WAV supports 16- or 24-bit integer PCM and 32-bit floating point across 1–64 channels (`WAVE_FORMAT_EXTENSIBLE` with channel mask for >2 channels). Large files switch to RF64.
+- FLAC supports 16-, 24- and 32-bit integer PCM across 1–8 channels up to 655,350 Hz, embedding `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` for multichannel layouts.
+- AAC-LC uses ADTS framing across 1, 2, 3, 4, 5, 6, or 8 channels at ISO/IEC 14496-3 sample rates (7350–96000 Hz). `bitrate_kbps` scales to the ISO/IEC 14496-3 per-channel block limit (6144 bits/channel/block, 16–4608 kbps).
 - Set `bit_depth` for WAV or FLAC. The default is 16. The file extension must match `format`. Duration is a positive whole number of milliseconds with no one-hour cutoff.
 
 The parent directory must already exist. Use a plain filename or a path without dot components, symlinks or junctions. Existing files require explicit `overwrite: true`. An in-progress recording streams to a private sibling file and is published after finalization. Speaker mute is shared until the last muting track finishes. Set `mute_speakers` to false to leave speakers alone. Standard and Performance charge capture queues to the shared memory budget. YOLO removes the software queue limit. All modes write incrementally.

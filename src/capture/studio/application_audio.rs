@@ -54,8 +54,13 @@ impl ApplicationSources {
         let desk = ApplicationDesk::new(inputs, mic, stream_track, vod)?;
         let mut streams = Vec::new();
         for input in inputs {
+            let mut target = input.target();
+            // Studio's ApplicationDesk mixes 48 kHz stereo blocks. Request that
+            // exact stream format so multichannel or high-rate sources adapt cleanly.
+            target["sample_rate"] = serde_json::json!(48_000);
+            target["channels"] = serde_json::json!(2);
             streams.push(
-                AppStream::open(&input.target()).map_err(|e| format!("{}: {e}", input.label))?,
+                AppStream::open(&target).map_err(|e| format!("{}: {e}", input.label))?,
             );
         }
         Ok(Self {

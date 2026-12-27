@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Application selection and continuous, bounded stereo input shared by
-//! Studio and the audio-only recorder.
+//! Application selection and continuous, bounded multichannel PCM input shared
+//! by Studio and the audio-only recorder.
 use super::{text, R};
 use crate::memory_budget;
 #[cfg(windows)]
 use disc_os_ffi::audio_sessions::{enumerate_sessions, windows, PerAppCapture};
-use disc_os_ffi::pipewire_audio::AudioSession;
+use disc_os_ffi::pipewire_audio::{
+    channel_layout_name, channel_layout_positions, parse_channel_position, AudioSession,
+    CaptureFormat, MAX_AUDIO_CHANNELS,
+};
 #[cfg(target_os = "linux")]
 use disc_os_ffi::{
     pipewire_audio::{enumerate_sessions, PerAppCapture},
@@ -37,13 +40,141 @@ fn executable(session: &AudioSession) -> String {
 pub(super) fn list_sessions() -> R<Value> {
     let sessions = enumerate_sessions()?;
     let inventory = windows();
-    let entries: Vec<_> = sessions.iter().map(|s| {
-        let windows: Vec<_> = inventory.iter().filter(|w| w.0 == s.pid).map(|w|
-            json!({"title":w.1,"class":w.2,"executable":w.3,"window":format!("{}:{}:{}",w.1,w.2,w.3)})
-        ).collect();
-        json!({"pid":s.pid,"node_id":s.node_id,"name":s.name,"detail":s.detail,"windows":windows,"executable":executable(s)})
-    }).collect();
-    Ok(json!({"status":"ok","count":entries.len(),"sessions":entries}))
+    let entries: Vec<_> = sessions
+        .iter()
+        .map(|s| {
+            let windows: Vec<_> = inventory
+                .iter()
+                .filter(|w| w.0 == s.pid)
+                .map(|w| {
+                    json!({
+                        "title": w.1,
+                        "class": w.2,
+                        "executable": w.3,
+                        "window": format!("{}:{}:{}", w.1, w.2, w.3)
+                    })
+                })
+                .collect();
+            let mut entry = json!({
+                "pid": s.pid,
+                "node_id": s.node_id,
+                "name": s.name,
+                "detail": s.detail,
+                "windows": windows,
+                "executable": executable(s),
+            });
+            if s.sample_rate > 0 {
+                entry["sample_rate"] = json!(s.sample_rate);
+            }
+            if s.channels > 0 {
+                entry["channels"] = json!(s.channels);
+                entry["channel_layout"] = json!(channel_layout_name(s.channels, &s.channel_map));
+                if !s.channel_map.is_empty() {
+                    entry["channel_map"] = json!(s.channel_map);
+                }
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({"status": "ok", "count": entries.len(), "sessions": entries}))
+}
+
+pub(super) fn parse_capture_format(input: &Value) -> R<CaptureFormat> {
+    let sample_rate = match input.get("sample_rate") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let rate = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or("sample_rate must be a whole number of Hz greater than zero.")?;
+            Some(rate)
+        }
+    };
+    let explicit_channels = match input.get("channels") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let ch = v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| (1..=MAX_AUDIO_CHANNELS).contains(&n))
+                .ok_or_else(|| {
+                    format!("channels must be a whole number between 1 and {MAX_AUDIO_CHANNELS}.")
+                })?;
+            Some(ch)
+        }
+    };
+    let layout_positions = match text(input, "channel_layout")? {
+        None => None,
+        Some(layout) if layout.eq_ignore_ascii_case("source") => None,
+        Some(layout) => Some(channel_layout_positions(layout).ok_or(
+            "Unsupported channel_layout. Choose source, mono, stereo, surround_2_1, surround_3_0, surround_4_0, surround_5_0, surround_5_1 or surround_7_1.",
+        )?),
+    };
+    let explicit_map = match input.get("channel_map") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if items.is_empty() || items.len() > usize::from(MAX_AUDIO_CHANNELS) {
+                return Err(format!(
+                    "channel_map must list between 1 and {MAX_AUDIO_CHANNELS} channel names."
+                ));
+            }
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('\0'))
+                    .ok_or("Each entry in channel_map must be a non-empty channel name.")?;
+                if parse_channel_position(raw).is_none() {
+                    return Err(format!("Unsupported channel_map entry {raw:?}."));
+                }
+                names.push(raw.to_ascii_uppercase());
+            }
+            Some(names)
+        }
+        Some(_) => return Err("channel_map must be an array of channel names.".into()),
+    };
+
+    if let (Some(ch), Some(layout)) = (explicit_channels, &layout_positions) {
+        if usize::from(ch) != layout.len() {
+            return Err(format!(
+                "channels ({ch}) conflicts with channel_layout ({} channels).",
+                layout.len()
+            ));
+        }
+    }
+    if let (Some(ch), Some(map)) = (explicit_channels, &explicit_map) {
+        if usize::from(ch) != map.len() {
+            return Err(format!(
+                "channels ({ch}) conflicts with channel_map ({} entries).",
+                map.len()
+            ));
+        }
+    }
+    if let (Some(layout), Some(map)) = (&layout_positions, &explicit_map) {
+        if layout.len() != map.len() {
+            return Err(format!(
+                "channel_layout ({} channels) conflicts with channel_map ({} entries).",
+                layout.len(),
+                map.len()
+            ));
+        }
+    }
+
+    let channel_map = explicit_map.or(layout_positions).unwrap_or_default();
+    let channels = explicit_channels.or_else(|| {
+        if channel_map.is_empty() {
+            None
+        } else {
+            Some(channel_map.len() as u16)
+        }
+    });
+    Ok(CaptureFormat {
+        sample_rate,
+        channels,
+        channel_map,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +323,10 @@ struct Selection {
     pid: u32,
     #[cfg(target_os = "linux")]
     nodes: Vec<u32>,
+    #[cfg(target_os = "linux")]
+    hint_rate: u32,
+    #[cfg(target_os = "linux")]
+    hint_channels: u16,
 }
 
 #[cfg(target_os = "linux")]
@@ -238,19 +373,38 @@ impl Selection {
             if nodes.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(Self { pid, nodes }))
+            let hint_rate = sessions
+                .iter()
+                .filter(|s| nodes.contains(&s.node_id))
+                .map(|s| s.sample_rate)
+                .max()
+                .filter(|&r| r > 0)
+                .unwrap_or(48_000);
+            let hint_channels = sessions
+                .iter()
+                .filter(|s| nodes.contains(&s.node_id))
+                .map(|s| s.channels)
+                .max()
+                .filter(|&c| c > 0)
+                .unwrap_or(2);
+            Ok(Some(Self {
+                pid,
+                nodes,
+                hint_rate,
+                hint_channels,
+            }))
         }
         #[cfg(windows)]
         Ok(Some(Self { pid }))
     }
-    fn open(&self, mode: Mode, limit: Option<usize>) -> R<PerAppCapture> {
+    fn open(&self, mode: Mode, limit: Option<usize>, format: &CaptureFormat) -> R<PerAppCapture> {
         #[cfg(target_os = "linux")]
         {
             let _ = mode;
-            PerAppCapture::open_nodes(&self.nodes, limit)
+            PerAppCapture::open_nodes_with_format(&self.nodes, limit, format)
         }
         #[cfg(windows)]
-        PerAppCapture::open(self.pid, mode.name(), limit)
+        PerAppCapture::open_with_format(self.pid, mode.name(), limit, format)
     }
 }
 
@@ -262,7 +416,7 @@ struct Reservation {
     samples: Option<usize>,
 }
 impl Reservation {
-    fn acquire() -> R<Self> {
+    fn acquire(sample_rate: u32, channels: u16) -> R<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let policy = memory_budget::shared_policy();
         let key = format!("audio input {}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -271,7 +425,7 @@ impl Reservation {
             .unwrap_or_else(|p| p.into_inner());
         ledger.refresh_host_capacity(policy.capacity);
         let available = ledger.status().headroom_system;
-        let samples = queue_limit(&policy, available)?;
+        let samples = queue_limit(&policy, available, sample_rate, channels)?;
         let bytes = samples.map_or(0, |s| s as u64 * 16);
         ledger
             .load(&key, bytes, 0)
@@ -285,23 +439,37 @@ impl Drop for Reservation {
     }
 }
 
-fn queue_limit(policy: &memory_budget::BudgetPolicy, available: u64) -> R<Option<usize>> {
+fn queue_limit(
+    policy: &memory_budget::BudgetPolicy,
+    available: u64,
+    sample_rate: u32,
+    channels: u16,
+) -> R<Option<usize>> {
     if policy.mode.is_yolo() {
         return Ok(None);
     }
-    let second = 48_000 * 2 * 4;
+    let ch = u64::from(channels.max(1));
+    let rate = u64::from(sample_rate.max(1));
+    let second = rate.saturating_mul(ch).saturating_mul(4);
     let working = if policy.mode == memory_budget::ResourceMode::Performance {
-        second * 8
+        second.saturating_mul(8)
     } else {
-        second * 2
+        second.saturating_mul(2)
     };
+    let min_bytes = 1024u64.saturating_mul(ch).saturating_mul(4);
     let bytes = memory_budget::capture_ring_budget(policy, working)
         .min(working)
         .min(available / 4);
-    if bytes < 2048 * 4 {
-        return Err("Insufficient memory budget for a stereo audio block.".into());
+    if bytes < min_bytes {
+        return Err("Insufficient memory budget for an audio block.".into());
     }
-    Ok(Some((bytes / 8 * 2) as usize))
+    let frames = bytes / (4 * ch);
+    Ok(Some((frames * ch) as usize))
+}
+
+#[cfg(target_os = "linux")]
+fn transient_graph_error(error: &str) -> bool {
+    error.contains("is unavailable") || error.contains("disconnected during setup")
 }
 
 // Discovery runs outside the real-time Studio tick. Only a graph change
@@ -315,6 +483,9 @@ pub(crate) struct AppStream {
     capture: Option<PerAppCapture>,
     pid: u32,
     mode: Mode,
+    sample_rate: u32,
+    channels: u16,
+    channel_map: Vec<String>,
     updates: mpsc::Receiver<Update>,
     cancel: mpsc::Sender<Command>,
     restartable: bool,
@@ -326,56 +497,104 @@ impl AppStream {
         let selector = Selector::parse(input)?;
         let restartable = !matches!(selector, Selector::Pid(_));
         let mode = Mode::parse(input)?;
-        let budget = Reservation::acquire()?;
-        let limit = budget.samples;
-        let mut active = Selection::current(&selector, mode, None)?;
-        let selected = active
-            .as_ref()
-            .ok_or("The selected application has no audio output stream matching this target.")?;
+        let requested_format = parse_capture_format(input)?;
+
+        let mut last_error = None;
+        let mut opened = None;
+        for attempt in 0..3 {
+            let active = Selection::current(&selector, mode, None)?;
+            let selected = active.ok_or(
+                "The selected application has no audio output stream matching this target.",
+            )?;
+            #[cfg(target_os = "linux")]
+            let (est_rate, est_channels) = (
+                requested_format.sample_rate.unwrap_or(selected.hint_rate),
+                requested_format.channels.unwrap_or(selected.hint_channels),
+            );
+            #[cfg(windows)]
+            let (est_rate, est_channels) = (
+                requested_format.sample_rate.unwrap_or(48_000),
+                requested_format.channels.unwrap_or(2),
+            );
+            let budget = Reservation::acquire(est_rate, est_channels)?;
+            let limit = budget.samples;
+            match selected.open(mode, limit, &requested_format) {
+                Ok(capture) => {
+                    opened = Some((selected, budget, capture));
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                Err(err) if attempt < 2 && transient_graph_error(&err) => {
+                    last_error = Some(err);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let (selected, budget, capture) = opened.ok_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                "The selected application has no audio output stream matching this target.".into()
+            })
+        })?;
+
         let pid = selected.pid;
-        let capture = Some(selected.open(mode, limit)?);
+        let sample_rate = capture.sample_rate();
+        let channels = capture.channels();
+        let channel_map = capture.channel_map().to_vec();
+        // Lock reconnects to the negotiated stream format so the active
+        // encoder never receives a mismatched sample rate or channel count.
+        let locked_format = CaptureFormat {
+            sample_rate: Some(sample_rate),
+            channels: Some(channels),
+            channel_map: channel_map.clone(),
+        };
+        let limit = budget.samples;
+        let mut active = Some(selected);
+        let capture = Some(capture);
         let (tx, updates) = mpsc::sync_channel(1);
         let (cancel, stop) = mpsc::channel();
         std::thread::Builder::new()
             .name("audio sessions".into())
-            .spawn(move || {
-                loop {
-                    match stop.recv_timeout(Duration::from_millis(250)) {
-                        Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Ok(Command::Refresh) => active = None,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+            .spawn(move || loop {
+                match stop.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(Command::Refresh) => active = None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let next =
+                    match Selection::current(&selector, mode, active.as_ref().map(|s| s.pid)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    };
+                if next == active {
+                    continue;
+                }
+                let update = next
+                    .as_ref()
+                    .map(|selection| {
+                        selection
+                            .open(mode, limit, &locked_format)
+                            .map(|c| (selection.pid, c))
+                    })
+                    .transpose();
+                if let Err(error) = update {
+                    // The session graph can change between discovery and bind.
+                    // Discard the old selection and retry with a fresh snapshot.
+                    if active.is_none() {
+                        let _ = tx.send(Err(error));
+                        break;
                     }
-                    let next =
-                        match Selection::current(&selector, mode, active.as_ref().map(|s| s.pid)) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                                break;
-                            }
-                        };
-                    if next == active {
-                        continue;
+                    active = None;
+                    if tx.send(Ok(None)).is_err() {
+                        break;
                     }
-                    let update = next
-                        .as_ref()
-                        .map(|selection| selection.open(mode, limit).map(|c| (selection.pid, c)))
-                        .transpose();
-                    if let Err(error) = update {
-                        // The session graph can change between discovery and bind.
-                        // Discard the old selection and retry with a fresh snapshot.
-                        if active.is_none() {
-                            let _ = tx.send(Err(error));
-                            break;
-                        }
-                        active = None;
-                        if tx.send(Ok(None)).is_err() {
-                            break;
-                        }
-                    } else {
-                        active = next;
-                        if tx.send(update).is_err() {
-                            break;
-                        }
+                } else {
+                    active = next;
+                    if tx.send(update).is_err() {
+                        break;
                     }
                 }
             })
@@ -384,6 +603,9 @@ impl AppStream {
             capture,
             pid,
             mode,
+            sample_rate,
+            channels,
+            channel_map,
             updates,
             cancel,
             restartable,
@@ -484,10 +706,10 @@ fn process_tree(root: u32) -> R<Vec<u32>> {
     Ok(tree)
 }
 
-pub(super) fn validate(input: &Value) -> R<()> {
+pub(super) fn validate(input: &Value) -> R<CaptureFormat> {
     Mode::parse(input)?;
     Selector::parse(input)?;
-    Ok(())
+    parse_capture_format(input)
 }
 impl AppStream {
     pub(super) fn pid(&self) -> u32 {
@@ -501,6 +723,18 @@ impl AppStream {
     }
     pub(super) fn sample_limit(&self) -> Option<usize> {
         self._budget.samples
+    }
+    pub(super) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    pub(super) fn channels(&self) -> u16 {
+        self.channels
+    }
+    pub(super) fn channel_map(&self) -> &[String] {
+        &self.channel_map
+    }
+    pub(super) fn channel_layout(&self) -> String {
+        channel_layout_name(self.channels, &self.channel_map)
     }
 }
 
@@ -541,6 +775,9 @@ mod tests {
                 node_id,
                 name: "player".into(),
                 detail: String::new(),
+                sample_rate: 48_000,
+                channels: 2,
+                channel_map: vec!["FL".into(), "FR".into()],
             });
         assert_eq!(select_nodes(Mode::Single, &[1, 2], &sessions), [100, 101]);
         assert_eq!(
@@ -567,11 +804,41 @@ mod tests {
                 Ceiling::Bytes(65536),
             );
             if mode.is_yolo() {
-                assert_eq!(queue_limit(&policy, 0).unwrap(), None);
+                assert_eq!(queue_limit(&policy, 0, 96_000, 6).unwrap(), None);
             } else {
-                assert!(queue_limit(&policy, 1024).is_err());
-                assert_eq!(queue_limit(&policy, 65536).unwrap(), Some(4096));
+                assert!(queue_limit(&policy, 1024, 48_000, 2).is_err());
+                assert_eq!(queue_limit(&policy, 65536, 48_000, 2).unwrap(), Some(4096));
+                assert_eq!(queue_limit(&policy, 131_072, 96_000, 6).unwrap(), Some(8190));
             }
         }
+    }
+
+    #[test]
+    fn capture_format_parses_multichannel_and_rejects_conflicts() {
+        let fmt = parse_capture_format(&json!({
+            "sample_rate": 96_000,
+            "channel_layout": "surround_5_1"
+        }))
+        .unwrap();
+        assert_eq!(fmt.sample_rate, Some(96_000));
+        assert_eq!(fmt.channels, Some(6));
+        assert_eq!(fmt.channel_map, ["FL", "FR", "FC", "LFE", "SL", "SR"]);
+
+        let custom = parse_capture_format(&json!({
+            "sample_rate": 44_100,
+            "channels": 4,
+            "channel_map": ["fl", "fr", "rl", "rr"]
+        }))
+        .unwrap();
+        assert_eq!(custom.sample_rate, Some(44_100));
+        assert_eq!(custom.channels, Some(4));
+        assert_eq!(custom.channel_map, ["FL", "FR", "RL", "RR"]);
+
+        assert!(parse_capture_format(&json!({"sample_rate": 0})).is_err());
+        assert!(parse_capture_format(&json!({"channels": 0})).is_err());
+        assert!(parse_capture_format(&json!({"channels": 65})).is_err());
+        assert!(parse_capture_format(&json!({"channel_layout": "surround_9_9"})).is_err());
+        assert!(parse_capture_format(&json!({"channels": 2, "channel_layout": "surround_5_1"})).is_err());
+        assert!(parse_capture_format(&json!({"channel_map": ["INVALID"]})).is_err());
     }
 }

@@ -1851,8 +1851,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "start" => &[
                     "action",
                     "pid",
-                    "window", "executable", "match_priority", "label",
-                    "overwrite", "bitrate_kbps", "bit_depth",
+                    "window",
+                    "executable",
+                    "match_priority",
+                    "label",
+                    "overwrite",
+                    "bitrate_kbps",
+                    "bit_depth",
+                    "sample_rate",
+                    "channels",
+                    "channel_layout",
+                    "channel_map",
                     "mode",
                     "audio_source",
                     "format",
@@ -5803,6 +5812,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" =>
             validate_strict_operation_fields(name, fields),
+        "per_app_audio" => crate::per_app_audio::validate_request(request),
         _ => Ok(()),
     };
     match detail {
@@ -5821,7 +5831,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
     // Report unknown keys even when an action-specific validator would
     // otherwise stop at a missing discriminator.
-    if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
+    if matches!(name, "library_catalog" | "streaming_outputs" | "per_app_audio")
+        && !explicit.contains_key("action")
+    {
         crate::operation_contract::check(name, request, false)?;
     }
     if name == "per_app_audio"
@@ -5841,12 +5853,31 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             ("format", "capture.per_app_audio_format"),
             ("mute_speakers", "capture.mute_speakers_while_recording"),
             ("audio_source", "capture.audio_source"),
+            ("sample_rate", "capture.per_app_audio_sample_rate_hz"),
+            ("channel_layout", "capture.per_app_audio_channel_layout"),
+            ("channels", "capture.per_app_audio_channels"),
         ] {
             if explicit.contains_key(field) {
                 continue;
             }
+            if field == "channel_layout"
+                && (explicit.contains_key("channels") || explicit.contains_key("channel_map"))
+            {
+                continue;
+            }
+            if field == "channels"
+                && (explicit.contains_key("channel_layout") || explicit.contains_key("channel_map"))
+            {
+                continue;
+            }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             if origin == Origin::BuiltInDefault {
+                continue;
+            }
+            if matches!(field, "sample_rate" | "channels") && saved.as_int() == Some(0) {
+                continue;
+            }
+            if field == "channel_layout" && saved.as_text() == Some("source") {
                 continue;
             }
             // A legacy saved exclusion meant PID-only. Never broaden a saved recording.

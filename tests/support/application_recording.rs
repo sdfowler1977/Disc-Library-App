@@ -7,6 +7,7 @@
 #[test]
 fn studio_records_labeled_applications_and_microphone() {
     use disc_library::media_pipeline::{mkv, mp4};
+    let _live = live_graph_shared(false);
     let scratch = Scratch::new();
     if !live_audio_available(&scratch) || !runtime_dir().join("pulse/native").exists() {
         eprintln!("Skipped live Studio capture: no local audio session with microphone support");

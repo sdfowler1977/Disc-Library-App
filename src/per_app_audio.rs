@@ -10,7 +10,10 @@ use disc_os_ffi::audio_sessions::MuteGuard;
 #[cfg(target_os = "linux")]
 use disc_os_ffi::pipewire_audio::MuteGuard;
 use disc_os_ffi::stop_signal::{reraise_stop, stop_requested, StopSignalGuard};
-use encoding::Encoder;
+use encoding::{
+    aac_bitrate_bounds, default_aac_bitrate_kbps, validate_format_compatibility, Encoder,
+    AAC_GLOBAL_MAX_KBPS, AAC_GLOBAL_MIN_KBPS,
+};
 use serde_json::{json, Value};
 pub(crate) use source::AppStream;
 use std::{
@@ -68,7 +71,7 @@ struct Request {
     label: String,
     format: String,
     depth: u16,
-    bitrate: u32,
+    bitrate: Option<u32>,
     mute: bool,
     duration: Option<Duration>,
     path: PathBuf,
@@ -76,7 +79,7 @@ struct Request {
 }
 impl Request {
     fn parse(input: &Value) -> R<Self> {
-        source::validate(input)?;
+        let capture_format = source::validate(input)?;
         let format = text(input, "format")?.unwrap_or("wav").to_ascii_lowercase();
         if !matches!(format.as_str(), "wav" | "flac" | "aac") {
             return Err("Unsupported per-app audio format. Choose wav, flac or aac.".into());
@@ -100,9 +103,37 @@ impl Request {
         if !matches!(depth, 16 | 24 | 32) {
             return Err("bit_depth must be 16, 24 or 32.".into());
         }
-        let bitrate = number(input, "bitrate_kbps", 192)?;
-        if !(192..=576).contains(&bitrate) {
-            return Err("bitrate_kbps must be at least 192 and fit the 48 kHz stereo AAC-LC limit of 576 (6144 bits per channel per block).".into());
+        let explicit_bitrate = match input.get("bitrate_kbps") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let kbps = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("bitrate_kbps must be a whole number.")?;
+                if !(AAC_GLOBAL_MIN_KBPS..=AAC_GLOBAL_MAX_KBPS).contains(&kbps) {
+                    return Err(format!(
+                        "bitrate_kbps must be between {AAC_GLOBAL_MIN_KBPS} and {AAC_GLOBAL_MAX_KBPS} kbps."
+                    ));
+                }
+                Some(kbps)
+            }
+        };
+        if let (Some(rate), Some(ch)) = (capture_format.sample_rate, capture_format.channels) {
+            validate_format_compatibility(&format, rate, ch)?;
+            if format == "aac" {
+                if let Some(kbps) = explicit_bitrate {
+                    let (min_kbps, max_kbps) = aac_bitrate_bounds(rate, ch);
+                    if !(min_kbps..=max_kbps).contains(&kbps) {
+                        return Err(format!(
+                            "bitrate_kbps must be between {min_kbps} and {max_kbps} kbps for {rate} Hz {ch}-channel AAC-LC (6144 bits per channel per block)."
+                        ));
+                    }
+                }
+            }
+        } else if let Some(rate) = capture_format.sample_rate {
+            validate_format_compatibility(&format, rate, 2)?;
+        } else if let Some(ch) = capture_format.channels {
+            validate_format_compatibility(&format, 48_000, ch)?;
         }
         let label = text(input, "label")?.unwrap_or_else(|| {
             path.file_stem()
@@ -116,12 +147,17 @@ impl Request {
             label: label.into(),
             format,
             depth: depth as u16,
-            bitrate: bitrate as u32,
+            bitrate: explicit_bitrate,
             mute: toggle(input, "mute_speakers", true)?,
             duration: duration(input)?,
             path,
             replace: toggle(input, "overwrite", false)?,
         })
+    }
+
+    fn effective_bitrate(&self, sample_rate: u32, channels: u16) -> u32 {
+        self.bitrate
+            .unwrap_or_else(|| default_aac_bitrate_kbps(sample_rate, channels))
     }
 }
 
@@ -236,13 +272,15 @@ fn record(
     duration: Option<Duration>,
 ) -> R<Value> {
     let start = Instant::now();
+    let sample_rate = stream.sample_rate();
+    let channels = usize::from(stream.channels().max(1));
     let mut frames = 0u64;
     loop {
         let samples = stream.read()?;
         if !samples.is_empty() {
             encoder.write(&samples)?;
             frames = frames
-                .checked_add((samples.len() / 2) as u64)
+                .checked_add((samples.len() / channels) as u64)
                 .ok_or("Recording frame count overflow")?;
         }
         let elapsed = start.elapsed();
@@ -276,7 +314,7 @@ fn record(
     report["recording"] = json!(false);
     report["frames"] = json!(frames);
     report["bytes"] = json!(bytes);
-    report["duration_seconds"] = json!(frames as f64 / 48000.0);
+    report["duration_seconds"] = json!(frames as f64 / f64::from(sample_rate));
     report["interrupted"] = json!(stop_requested());
     report["restored_mute"] = json!(still_muted || speakers.previous);
     report["mute_held_by_other_track"] = json!(still_muted);
@@ -288,10 +326,23 @@ fn start(input: &Value) -> R<Value> {
     // Reserve a private sibling before opening any audio device. Preflight
     // also runs for compressed audio and explicitly authorized replacement.
     let (destination, file) = Destination::prepare(&request.path, request.replace)?;
-    let encoder = Encoder::new(file, &request.format, request.depth, request.bitrate)?;
-    let label = request.label;
+    let label = request.label.clone();
     let signals = Signals::acquire();
     let stream = AppStream::open(input)?;
+    let sample_rate = stream.sample_rate();
+    let channels = stream.channels();
+    let channel_map = stream.channel_map().to_vec();
+    let channel_layout = stream.channel_layout();
+    let bitrate = request.effective_bitrate(sample_rate, channels);
+    let encoder = Encoder::new(
+        file,
+        &request.format,
+        sample_rate,
+        channels,
+        &channel_map,
+        request.depth,
+        bitrate,
+    )?;
     let mut tracks = lock(&TRACKS);
     if tracks.contains_key(&label) {
         return Err(format!("Track {label:?} already exists; stop it first."));
@@ -300,12 +351,26 @@ fn start(input: &Value) -> R<Value> {
         return Err("A recording already owns this output.".into());
     }
     let speakers = Speakers::acquire(request.mute)?;
-    let mut initial = json!({"status":"recording","recording":true,"pid":stream.pid(),"label":label,
-        "mode":stream.mode(),"output":request.path,"format":request.format,"sample_rate":48000,
-        "channels":2,"muted_speakers":request.mute,"previous_mute":speakers.previous,
-        "frames_captured":0,"attached":true,"queue_limit_samples":stream.sample_limit()});
+    let mut initial = json!({
+        "status": "recording",
+        "recording": true,
+        "pid": stream.pid(),
+        "label": label,
+        "mode": stream.mode(),
+        "output": request.path,
+        "format": request.format,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "channel_layout": channel_layout,
+        "channel_map": channel_map,
+        "muted_speakers": request.mute,
+        "previous_mute": speakers.previous,
+        "frames_captured": 0,
+        "attached": true,
+        "queue_limit_samples": stream.sample_limit()
+    });
     if request.format == "aac" {
-        initial["bitrate_kbps"] = json!(request.bitrate);
+        initial["bitrate_kbps"] = json!(bitrate);
     } else {
         initial["bit_depth"] = json!(request.depth);
     }
@@ -400,6 +465,18 @@ fn inspect(label: Option<&str>, stop: bool, closing: bool) -> R<Value> {
     }
     let active = reports.iter().any(|r| r["recording"] == true);
     Ok(json!({"status":if active{"recording"}else{"stopped"},"recording":active,"tracks":reports}))
+}
+
+pub(crate) fn validate_request(input: &Value) -> R<()> {
+    match text(input, "action")?
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "start" => Request::parse(input).map(|_| ()),
+        "list_sessions" | "stop" | "status" => Ok(()),
+        _ => Err("Choose list_sessions, start, stop or status.".into()),
+    }
 }
 
 pub fn operation(input: &Value) -> R<Value> {

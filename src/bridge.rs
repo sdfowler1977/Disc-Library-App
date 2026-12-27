@@ -5716,7 +5716,11 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "format": {"type": "string", "enum": ["wav", "flac", "aac"]},
                     "output": {"type": "string", "minLength": 1},
                     "overwrite": {"type": "boolean"},
-                    "bitrate_kbps": {"type": "integer", "minimum": 192, "maximum": 576},
+                    "sample_rate": {"type": "integer", "minimum": 1, "maximum": 655350},
+                    "channels": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "channel_layout": {"type": "string", "enum": ["source", "mono", "stereo", "surround_2_1", "surround_3_0", "surround_4_0", "surround_5_0", "surround_5_1", "surround_7_1"]},
+                    "channel_map": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 64},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 4608},
                     "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
                     "mute_speakers": {"type": "boolean"},
                     "duration_ms": {"type": "integer", "minimum": 1}

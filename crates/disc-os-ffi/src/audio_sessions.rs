@@ -115,10 +115,16 @@ struct Pending {
 }
 
 impl Pending {
-    fn append(&mut self, frames: u32, samples: Option<&[f32]>, limit: Option<usize>) -> Result<()> {
+    fn append(
+        &mut self,
+        frames: u32,
+        channels: u16,
+        samples: Option<&[f32]>,
+        limit: Option<usize>,
+    ) -> Result<()> {
         let count = (frames as usize)
-            .checked_mul(2)
-            .ok_or("Stereo sample count overflow")?;
+            .checked_mul(usize::from(channels))
+            .ok_or("Audio sample count overflow")?;
         let total = self
             .samples
             .len()
@@ -155,10 +161,13 @@ mod platform {
         capture_devices::enumerate_windows,
         capture_win::{
             audio_capture_service, audio_endpoints, ck, g, vcall, CoInitializeEx, CoTaskMemFree,
-            CoUninitialize, Com, WaveFormatEx, AUDCLNT_SHAREMODE_SHARED,
+            CoUninitialize, Com, WaveFormatEx, WaveFormatExtensible, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK, G, H, IID_IAUDIO_CLIENT, P,
         },
-        pipewire_audio::AudioSession,
+        pipewire_audio::{
+            channel_map_wave_mask, default_channel_map, AudioSession, CaptureFormat,
+            MAX_AUDIO_CHANNELS,
+        },
         platform_win::wide,
     };
     use std::{
@@ -441,6 +450,9 @@ mod platform {
                     name,
                     node_id: pid,
                     detail,
+                    sample_rate: 0,
+                    channels: 0,
+                    channel_map: Vec::new(),
                 }
             });
         }
@@ -780,12 +792,18 @@ mod platform {
         client: Com,
         available: OwnedHandle,
         target: Arc<Target>,
+        channels: u16,
         started: bool,
         first: bool,
     }
 
     impl Stream {
-        fn start(target: Arc<Target>) -> Result<Self> {
+        fn start(
+            target: Arc<Target>,
+            sample_rate: u32,
+            channels: u16,
+            channel_mask: u32,
+        ) -> Result<Self> {
             const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
             const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
             let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -794,13 +812,22 @@ mod platform {
             let available = event(false)?;
             let client = loopback_client(target.pid, target.mode)?;
             // The virtual process device doesn't expose GetMixFormat. Negotiate
-            // the exact shared format consumed by the studio mixer instead.
-            let format = WaveFormatEx::stereo_float(48_000);
-            ck(
-                vcall!(client, 3, u32 => AUDCLNT_SHAREMODE_SHARED, u32 => flags,
-                i64 => 0, i64 => 0, *const WaveFormatEx => &format, *const G => null()),
-                "Process loopback IAudioClient::Initialize",
-            )?;
+            // the requested PCM float format (extensible for multichannel).
+            if channels > 2 {
+                let format = WaveFormatExtensible::pcm_float(sample_rate, channels, channel_mask);
+                ck(
+                    vcall!(client, 3, u32 => AUDCLNT_SHAREMODE_SHARED, u32 => flags,
+                    i64 => 0, i64 => 0, *const WaveFormatExtensible => &format, *const G => null()),
+                    "Process loopback IAudioClient::Initialize",
+                )?;
+            } else {
+                let format = WaveFormatEx::pcm_float(sample_rate, channels);
+                ck(
+                    vcall!(client, 3, u32 => AUDCLNT_SHAREMODE_SHARED, u32 => flags,
+                    i64 => 0, i64 => 0, *const WaveFormatEx => &format, *const G => null()),
+                    "Process loopback IAudioClient::Initialize",
+                )?;
+            }
             ck(
                 vcall!(client, 13, P => available.as_raw_handle()),
                 "IAudioClient::SetEventHandle",
@@ -812,6 +839,7 @@ mod platform {
                 client,
                 available,
                 target,
+                channels,
                 started: false,
                 first: true,
             };
@@ -849,14 +877,14 @@ mod platform {
                         return Err("Process loopback returned invalid sample data".into());
                     }
                     let len = (frames as usize)
-                        .checked_mul(2)
+                        .checked_mul(usize::from(self.channels))
                         .filter(|len| *len <= isize::MAX as usize / 4)
                         .ok_or("Invalid process loopback frame count")?;
-                    // SAFETY: negotiated stereo IEEE float, owned by WASAPI
+                    // SAFETY: negotiated interleaved IEEE float, owned by WASAPI
                     // and valid for exactly this packet until ReleaseBuffer.
                     Some(unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) })
                 };
-                pending.append(frames, samples, limit)
+                pending.append(frames, self.channels, samples, limit)
             })();
             let released = ck(
                 vcall!(self.capture, 4, u32 => frames),
@@ -915,6 +943,9 @@ mod platform {
         pending: Arc<Mutex<Pending>>,
         worker: Option<JoinHandle<Result<()>>>,
         target: Arc<Target>,
+        sample_rate: u32,
+        channels: u16,
+        channel_map: Vec<String>,
     }
 
     impl PerAppCapture {
@@ -922,9 +953,43 @@ mod platform {
         /// single_pid mode accepts only monitored leaf processes. The OS
         /// cannot reveal descendants which live entirely between snapshots.
         pub fn open(pid: u32, mode: &str, sample_limit: Option<usize>) -> Result<Self> {
+            Self::open_with_format(pid, mode, sample_limit, &CaptureFormat::default())
+        }
+
+        pub fn open_with_format(
+            pid: u32,
+            mode: &str,
+            sample_limit: Option<usize>,
+            requested: &CaptureFormat,
+        ) -> Result<Self> {
             let mode = Mode::parse(pid, mode)?;
-            if sample_limit.is_some_and(|limit| limit < 2) {
-                return Err("Process audio budget cannot hold a stereo frame".into());
+            let sample_rate = requested.sample_rate.unwrap_or(48_000);
+            if sample_rate == 0 {
+                return Err("Process audio sample_rate must be greater than zero".into());
+            }
+            let (channels, channel_map) = if !requested.channel_map.is_empty() {
+                if requested.channel_map.len() > usize::from(MAX_AUDIO_CHANNELS) {
+                    return Err(format!(
+                        "Process audio channel_map supports at most {MAX_AUDIO_CHANNELS} channels"
+                    ));
+                }
+                let ch = requested.channel_map.len() as u16;
+                if requested.channels.is_some_and(|want| want != ch) {
+                    return Err("Process audio channels does not match channel_map length".into());
+                }
+                (ch, requested.channel_map.clone())
+            } else {
+                let ch = requested.channels.unwrap_or(2);
+                if !(1..=MAX_AUDIO_CHANNELS).contains(&ch) {
+                    return Err(format!(
+                        "Process audio channels must be between 1 and {MAX_AUDIO_CHANNELS}"
+                    ));
+                }
+                (ch, default_channel_map(ch))
+            };
+            let channel_mask = channel_map_wave_mask(&channel_map);
+            if sample_limit.is_some_and(|limit| limit < usize::from(channels)) {
+                return Err("Process audio budget cannot hold a single audio frame".into());
             }
             let target = Arc::new(Target::open(pid, mode)?);
             let stop = Arc::new(event(true)?);
@@ -937,7 +1002,7 @@ mod platform {
                 .name("Audio input".into())
                 .spawn(move || {
                     let _apartment = Apartment::enter()?;
-                    let mut stream = Stream::start(source)?;
+                    let mut stream = Stream::start(source, sample_rate, channels, channel_mask)?;
                     ready
                         .send(())
                         .map_err(|_| "Process loopback startup cancelled")?;
@@ -960,7 +1025,22 @@ mod platform {
                 pending,
                 worker: Some(worker),
                 target,
+                sample_rate,
+                channels,
+                channel_map,
             })
+        }
+
+        pub fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        pub fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        pub fn channel_map(&self) -> &[String] {
+            &self.channel_map
         }
 
         /// Wait on the original process object so PID reuse cannot mask an exit.
@@ -1236,15 +1316,18 @@ mod tests {
     fn packets_preserve_float_headroom_and_refuse_partial_or_over_budget_audio() {
         let mut pending = Pending::default();
         let data = [1.2, -1.5, 0.2, 0.6];
-        pending.append(2, Some(&data), Some(6)).unwrap();
-        pending.append(1, None, Some(6)).unwrap();
-        assert!(pending.append(1, None, Some(6)).is_err());
+        pending.append(2, 2, Some(&data), Some(6)).unwrap();
+        pending.append(1, 2, None, Some(6)).unwrap();
+        assert!(pending.append(1, 2, None, Some(6)).is_err());
         assert_eq!(pending.drain().unwrap(), [1.2, -1.5, 0.2, 0.6, 0.0, 0.0]);
         assert!(pending.drain().unwrap().is_empty());
-        assert!(pending.append(1, Some(&data), None).is_err());
-        assert!(pending.append(1, Some(&[f32::NAN, 1.0]), None).is_err());
-        pending.append(2, Some(&data), None).unwrap();
+        assert!(pending.append(1, 2, Some(&data), None).is_err());
+        assert!(pending.append(1, 2, Some(&[f32::NAN, 1.0]), None).is_err());
+        pending.append(2, 2, Some(&data), None).unwrap();
         assert_eq!(pending.drain().unwrap(), data);
+        let surround = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        pending.append(1, 6, Some(&surround), Some(6)).unwrap();
+        assert_eq!(pending.drain().unwrap(), surround);
         pending.failure = Some("device disconnected".into());
         assert!(pending.drain().is_err());
         assert!(pending.drain().is_err());

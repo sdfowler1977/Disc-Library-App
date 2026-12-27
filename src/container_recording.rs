@@ -3211,7 +3211,7 @@ impl FlacStreamEncoder {
             _ => 16,
         };
         Self {
-            sample_rate: sample_rate.clamp(8_000, 192_000),
+            sample_rate: sample_rate.clamp(1, 655_350),
             channels: channels.clamp(1, 8),
             bits_per_sample: bps,
             block_size: 1024,
@@ -3464,18 +3464,49 @@ enum MuxBackend {
 }
 
 /// Incremental standalone FLAC on an already reserved output handle. Only the
-/// 42-byte stream header is rewritten after the last block has been emitted.
+/// 34-byte STREAMINFO payload is rewritten after the last block has been emitted.
 pub(crate) struct FlacFile {
     file: File,
     encoder: FlacStreamEncoder,
 }
 
+fn flac_vorbis_comment_block(tags: &[String]) -> Vec<u8> {
+    let vendor = b"disc-library";
+    let mut body = Vec::new();
+    body.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    body.extend_from_slice(vendor);
+    body.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+    for tag in tags {
+        body.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        body.extend_from_slice(tag.as_bytes());
+    }
+    let len = body.len();
+    let mut block = Vec::with_capacity(4 + len);
+    // Last-metadata-block flag (0x80) | block type 4 (VORBIS_COMMENT)
+    block.push(0x84);
+    block.push(((len >> 16) & 0xFF) as u8);
+    block.push(((len >> 8) & 0xFF) as u8);
+    block.push((len & 0xFF) as u8);
+    block.extend_from_slice(&body);
+    block
+}
+
 impl FlacFile {
     pub(crate) fn new(
+        file: File,
+        sample_rate: u32,
+        channels: usize,
+        bits_per_sample: u16,
+    ) -> std::io::Result<Self> {
+        Self::new_with_channel_mask(file, sample_rate, channels, bits_per_sample, 0)
+    }
+
+    pub(crate) fn new_with_channel_mask(
         mut file: File,
         sample_rate: u32,
         channels: usize,
         bits_per_sample: u16,
+        channel_mask: u32,
     ) -> std::io::Result<Self> {
         let encoder = FlacStreamEncoder::new(sample_rate, channels, bits_per_sample);
         if encoder.channels != channels || encoder.sample_rate != sample_rate
@@ -3483,7 +3514,14 @@ impl FlacFile {
         {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid FLAC format."));
         }
-        file.write_all(&encoder.mkv_codec_private())?;
+        let mut header = encoder.mkv_codec_private();
+        if channels > 2 && channel_mask != 0 {
+            // Clear is_last on STREAMINFO (byte 4) because VORBIS_COMMENT follows.
+            header[4] &= 0x7F;
+            let tag = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x{channel_mask:08X}");
+            header.extend_from_slice(&flac_vorbis_comment_block(&[tag]));
+        }
+        file.write_all(&header)?;
         Ok(Self { file, encoder })
     }
 
@@ -3514,8 +3552,10 @@ impl FlacFile {
         if let Some((frame, _)) = self.encoder.flush() {
             self.file.write_all(&frame)?;
         }
-        self.file.rewind()?;
-        self.file.write_all(&self.encoder.mkv_codec_private())?;
+        // Rewrite only the 34-byte STREAMINFO body (bytes 8..42) so any
+        // trailing VORBIS_COMMENT block (e.g. multichannel mask) is preserved.
+        self.file.seek(std::io::SeekFrom::Start(8))?;
+        self.file.write_all(&self.encoder.streaminfo())?;
         Ok(self.file)
     }
 }
