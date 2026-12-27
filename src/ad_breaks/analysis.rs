@@ -536,7 +536,7 @@ pub(super) fn detect(
             let first = later.partition_point(|end| end.split_ms - start.split_ms < cfg.min_ad_ms);
             for &end in &later[first..] {
                 let elapsed = end.split_ms - start.split_ms;
-                if elapsed > cfg.max_ad_ms {
+                if cfg.max_ad_ms > 0 && elapsed > cfg.max_ad_ms {
                     break;
                 }
                 pairs.push((start, end));
@@ -697,5 +697,83 @@ mod tests {
                 end_ms: 110500,
             }
         );
+    }
+
+    #[test]
+    fn ad_break_longer_than_3600000_ms_is_detected_without_hard_cap() {
+        // 30s program, 1s silence, 3660s (61 min > 3,600,000 ms) loud high-frequency
+        // commercial block, 1s silence, 30s returning program -> total 3722s.
+        let sr = 1280usize;
+        let total_s = 3722usize;
+        let mut samples = Vec::with_capacity(total_s * sr);
+        for s in 0..total_s {
+            let is_gap = s == 30 || s == 3691;
+            let is_ad = (31..3691).contains(&s);
+            for i in 0..sr {
+                let v = if is_gap {
+                    0.0
+                } else if is_ad {
+                    if i % 4 < 2 { 0.8 } else { -0.8 }
+                } else if i % 64 < 32 {
+                    0.08
+                } else {
+                    -0.08
+                };
+                samples.push(v);
+            }
+        }
+        let track = Soundtrack::new(sr as u32, 1, samples);
+
+        // 1. Default config (max_ad_ms == 0, uncapped) detects > 3,600,000 ms break.
+        let default_cfg = config();
+        assert_eq!(default_cfg.max_ad_ms, 0);
+        let (gaps, decisions) =
+            detect((total_s as u64) * 1000, Some((&track, 0)), vec![], &default_cfg);
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(decisions.len(), 1, "default uncapped config must detect >3,600,000ms break");
+        assert_eq!(
+            decisions[0].cut,
+            Cut {
+                start_ms: 30500,
+                end_ms: 3691500,
+            }
+        );
+        assert!(decisions[0].cut.end_ms - decisions[0].cut.start_ms > 3_600_000);
+
+        // 2. Explicit max_ad_ms > 3,600,000 ms is accepted by thresholds & settings registry.
+        let mut map = serde_json::Map::new();
+        map.insert("max_ad_ms".into(), serde_json::json!(4_500_000));
+        let explicit_cfg = super::super::thresholds(&map)
+            .expect("max_ad_ms above 3,600,000 ms must be accepted");
+        assert_eq!(explicit_cfg.max_ad_ms, 4_500_000);
+        let (_, explicit_decisions) = detect(
+            (total_s as u64) * 1000,
+            Some((&track, 0)),
+            vec![],
+            &explicit_cfg,
+        );
+        assert_eq!(explicit_decisions.len(), 1);
+        assert_eq!(explicit_decisions[0].cut, decisions[0].cut);
+
+        let mut reg = crate::settings_registry::SettingsRegistry::new();
+        reg.set(
+            "ad_breaks.max_ad_ms",
+            crate::settings_registry::SettingValue::Int(4_500_000),
+            crate::settings_registry::Origin::UserOverride,
+        )
+        .expect("settings registry must allow max_ad_ms beyond 3,600,000 ms");
+        assert!(reg.audit().is_empty(), "settings audit must report zero findings");
+
+        // 3. Explicit smaller user cap (e.g. 240,000 ms) is still honored.
+        let mut capped_map = serde_json::Map::new();
+        capped_map.insert("max_ad_ms".into(), serde_json::json!(240_000));
+        let capped_cfg = super::super::thresholds(&capped_map).unwrap();
+        let (_, capped_decisions) = detect(
+            (total_s as u64) * 1000,
+            Some((&track, 0)),
+            vec![],
+            &capped_cfg,
+        );
+        assert!(capped_decisions.is_empty());
     }
 }

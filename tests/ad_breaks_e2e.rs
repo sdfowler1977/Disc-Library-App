@@ -1101,3 +1101,327 @@ fn transport_stream_pgs_subtitles_are_preserved_and_shifted_across_cuts() {
         ]
     );
 }
+
+#[test]
+fn transport_stream_split_and_late_psi_pgs_subtitles_survive_export() {
+    let job = Job::new("ts-late-split-pgs");
+    let source = job.0.join("late_split_pgs.ts");
+    let segment = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 150,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 100,
+    });
+    let make_pes = |stream_id: u8, pts_90k: u64, body: &[u8]| -> Vec<u8> {
+        let mut pes = Vec::with_capacity(14 + body.len());
+        pes.extend_from_slice(&[0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5]);
+        pes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
+        pes.push((pts_90k >> 22) as u8);
+        pes.push(0x01 | (((pts_90k >> 15) as u8 & 0x7F) << 1));
+        pes.push((pts_90k >> 7) as u8);
+        pes.push(0x01 | (((pts_90k as u8) & 0x7F) << 1));
+        pes.extend_from_slice(body);
+        pes
+    };
+    let pgs_ds = |num_objs: u8, tag: u8| -> Vec<u8> {
+        let mut pcs = vec![
+            0x00, 0x40, 0x00, 0x30, 0x10, 0x00, tag, 0x80, 0x00, 0x00, num_objs,
+        ];
+        if num_objs > 0 {
+            pcs.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10]);
+        }
+        let mut ds = Vec::new();
+        ds.push(0x16);
+        ds.extend_from_slice(&(pcs.len() as u16).to_be_bytes());
+        ds.extend_from_slice(&pcs);
+        ds.extend_from_slice(&[0x80, 0x00, 0x00]);
+        ds
+    };
+    let mut stream = Vec::with_capacity(9 * 1024 * 1024);
+    // Place > 8 MiB of leading null TS packets (PID 0x1FFF) before PAT and split PMT.
+    let mut null_pkt = [0xffu8; 188];
+    null_pkt[0] = 0x47;
+    null_pkt[1] = 0x1F;
+    null_pkt[2] = 0xFF;
+    null_pkt[3] = 0x10;
+    for _ in 0..46_000 {
+        stream.extend_from_slice(&null_pkt);
+    }
+
+    let mut cc = [0u8; 4096];
+    let mut emit_ts = |pid: u16, payload: &[u8]| {
+        for (i, chunk) in payload.chunks(184).enumerate() {
+            let mut p = [0xffu8; 188];
+            p[0] = 0x47;
+            p[1] = ((pid >> 8) as u8 & 0x1F) | if i == 0 { 0x40 } else { 0 };
+            p[2] = pid as u8;
+            let c = cc[pid as usize] & 15;
+            cc[pid as usize] = cc[pid as usize].wrapping_add(1);
+            let pad = 184 - chunk.len();
+            if pad == 0 {
+                p[3] = 0x10 | c;
+                p[4..].copy_from_slice(chunk);
+            } else {
+                p[3] = 0x30 | c;
+                p[4] = (pad - 1) as u8;
+                if pad > 1 {
+                    p[5] = 0;
+                }
+                p[188 - chunk.len()..].copy_from_slice(chunk);
+            }
+            stream.extend_from_slice(&p);
+        }
+    };
+
+    // PAT -> PMT PID 0x0100
+    emit_ts(
+        0,
+        &[0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0],
+    );
+    // Multi-packet (>200 byte) PMT spanning 2 TS packets with continuation support
+    let mut prog_desc = Vec::new();
+    for _ in 0..8 {
+        prog_desc.push(0x05);
+        prog_desc.push(20);
+        prog_desc.extend_from_slice(b"HDMV0123456789ABCDEF");
+    }
+    let info_len = prog_desc.len() as u16;
+    let mut sec = vec![
+        0x02,
+        0xB0,
+        0x00,
+        0x00,
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
+        0xE1,
+        0x01,
+        0xF0 | ((info_len >> 8) as u8 & 0x0F),
+        info_len as u8,
+    ];
+    sec.extend_from_slice(&prog_desc);
+    sec.extend_from_slice(&[
+        0x02, 0xE1, 0x01, 0xF0, 0x00,
+        0x90, 0xE1, 0x02, 0xF0, 0x06, 0x0A, 0x04, b'f', b'r', b'a', 0x00,
+        0, 0, 0, 0,
+    ]);
+    let slen = (sec.len() - 3) as u16;
+    sec[1] = 0xB0 | ((slen >> 8) as u8 & 0x0F);
+    sec[2] = slen as u8;
+    let mut pmt = vec![0u8];
+    pmt.extend_from_slice(&sec);
+    emit_ts(0x0100, &pmt);
+
+    emit_ts(0x0101, &make_pes(0xE0, 90_000, &segment));
+    let ds_before = pgs_ds(1, 1);
+    let ds_clear = pgs_ds(0, 2);
+    let ds_after = pgs_ds(1, 3);
+    emit_ts(0x0102, &make_pes(0xBD, 90_000 + 500 * 90, &ds_before));
+    emit_ts(0x0102, &make_pes(0xBD, 90_000 + 1000 * 90, &ds_clear));
+    emit_ts(0x0102, &make_pes(0xBD, 90_000 + 4000 * 90, &ds_after));
+    fs::write(&source, &stream).unwrap();
+
+    let out = job.0.join("late_split_cut.mkv");
+    let resp = job.operation(
+        "export",
+        json!({"source":source,"output":out,"cuts":[{"start_ms":1500,"end_ms":3500}]}),
+    );
+    let cut_len = resp["cuts"][0]["end_ms"].as_u64().unwrap()
+        - resp["cuts"][0]["start_ms"].as_u64().unwrap();
+    let demux = disc_library::media_pipeline::mkv::read_mkv_media(&out).unwrap();
+    let sub = demux
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 17 && t.codec_id == "S_HDMV/PGS")
+        .expect("late/split PSI PGS subtitle track must be discovered and preserved");
+    assert_eq!(sub.language, *b"fra");
+    let sub_blocks: Vec<_> = demux
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == sub.track_number)
+        .map(|b| (b.pts_ms, b.data.clone()))
+        .collect();
+    assert_eq!(
+        sub_blocks,
+        vec![
+            (500, ds_before),
+            (1000, ds_clear),
+            (4000 - cut_len, ds_after),
+        ]
+    );
+}
+
+#[test]
+fn corrupt_transport_pgs_subtitle_stream_surfaces_error_instead_of_silently_omitting() {
+    let job = Job::new("ts-corrupt-pgs");
+    let source = job.0.join("corrupt_pgs.ts");
+    let segment = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 90,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 100,
+    });
+    let make_pes = |stream_id: u8, pts_90k: u64, body: &[u8]| -> Vec<u8> {
+        let mut pes = Vec::with_capacity(14 + body.len());
+        pes.extend_from_slice(&[0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5]);
+        pes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
+        pes.push((pts_90k >> 22) as u8);
+        pes.push(0x01 | (((pts_90k >> 15) as u8 & 0x7F) << 1));
+        pes.push((pts_90k >> 7) as u8);
+        pes.push(0x01 | (((pts_90k as u8) & 0x7F) << 1));
+        pes.extend_from_slice(body);
+        pes
+    };
+    let mut stream = Vec::new();
+    let mut cc = [0u8; 4096];
+    let mut emit_ts = |pid: u16, payload: &[u8]| {
+        for (i, chunk) in payload.chunks(183).enumerate() {
+            let mut p = [0xffu8; 188];
+            p[0] = 0x47;
+            p[1] = (pid >> 8) as u8 | if i == 0 { 0x40 } else { 0 };
+            p[2] = pid as u8;
+            let c = cc[pid as usize] & 15;
+            cc[pid as usize] = cc[pid as usize].wrapping_add(1);
+            let pad = 184 - chunk.len();
+            if pad == 0 {
+                p[3] = 0x10 | c;
+                p[4..].copy_from_slice(chunk);
+            } else {
+                p[3] = 0x30 | c;
+                p[4] = (pad - 1) as u8;
+                if pad > 1 {
+                    p[5] = 0;
+                }
+                p[188 - chunk.len()..].copy_from_slice(chunk);
+            }
+            stream.extend(p);
+        }
+    };
+    emit_ts(
+        0,
+        &[0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0],
+    );
+    let mut sec = vec![
+        0x02, 0xB0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00,
+        0x02, 0xE1, 0x01, 0xF0, 0x00,
+        0x90, 0xE1, 0x02, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00,
+        0, 0, 0, 0,
+    ];
+    let slen = (sec.len() - 3) as u16;
+    sec[1] = 0xB0 | ((slen >> 8) as u8 & 0x0F);
+    sec[2] = slen as u8;
+    let mut pmt = vec![0u8];
+    pmt.extend_from_slice(&sec);
+    emit_ts(0x0100, &pmt);
+    emit_ts(0x0101, &make_pes(0xE0, 90_000, &segment));
+    // Valid PES framing carrying a corrupt/truncated PGS segment so footage::read
+    // succeeds while read_transport_subtitles must surface the PGS error.
+    emit_ts(
+        0x0102,
+        &make_pes(0xBD, 90_000 + 500 * 90, &[0x16, 0x00, 0x40, 0x00, 0x40]),
+    );
+    fs::write(&source, &stream).unwrap();
+
+    let out = job.0.join("must_not_exist.mkv");
+    let res = job.run(&[
+        "--ad-breaks",
+        "export",
+        &json!({"source":source,"output":out,"cuts":[{"start_ms":500,"end_ms":1500}]}).to_string(),
+    ]);
+    assert!(
+        !res.status.success(),
+        "corrupt PGS subtitle stream must fail instead of silently omitting subtitles"
+    );
+    assert!(!out.exists(), "output file must not be written on subtitle error");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("PGS"),
+        "error output should mention PGS subtitle failure, got: {stderr}"
+    );
+}
+
+#[test]
+fn ad_break_beyond_3600000_ms_is_accepted_and_detected_e2e() {
+    let job = Job::new("long-ad-break");
+    // Verify settings registry accepts max_ad_ms > 3,600,000 ms and 0 (unlimited) with clean audit.
+    job.ok(&["--settings-set", "ad_breaks.max_ad_ms=7200000"]);
+    assert_eq!(
+        job.ok(&["--settings-get", "ad_breaks.max_ad_ms"])["value"],
+        json!(7200000)
+    );
+    job.ok(&["--settings-set", "ad_breaks.max_ad_ms=0"]);
+    assert_eq!(
+        job.ok(&["--settings-get", "ad_breaks.max_ad_ms"])["value"],
+        json!(0)
+    );
+    assert!(
+        disc_library::settings_registry::SettingsRegistry::new()
+            .audit()
+            .is_empty(),
+        "settings audit must stay clean"
+    );
+
+    // Synthesize a 62-minute (3,722,000 ms) mono 16-bit WAV at 1280 Hz (~9.5 MB)
+    // containing a 3,661,000 ms (> 3,600,000 ms) commercial break between two 1s silence gaps.
+    let source = job.0.join("long_break.wav");
+    let sr = 1280u32;
+    let total_s = 3722u32;
+    let frames = total_s * sr;
+    let data_bytes = frames * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in 0..total_s {
+        let is_gap = s == 30 || s == 3691;
+        let is_ad = (31..3691).contains(&s);
+        for i in 0..sr {
+            let sample: i16 = if is_gap {
+                0
+            } else if is_ad {
+                if i % 4 < 2 { 22000 } else { -22000 }
+            } else if i % 64 < 32 {
+                2500
+            } else {
+                -2500
+            };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    fs::write(&source, &wav).unwrap();
+
+    // Default uncapped max_ad_ms (0) detects the > 3,600,000 ms commercial break.
+    let scan = job.operation("analyze", json!({"source":source}));
+    assert_eq!(
+        scan["proposed_cuts"],
+        json!([{"start_ms":30500,"end_ms":3691500}]),
+        "ad break beyond 3,600,000 ms must be detected: {scan}"
+    );
+
+    // Explicit max_ad_ms > 3,600,000 ms also succeeds and detects the same break.
+    let explicit = job.operation(
+        "analyze",
+        json!({"source":source,"max_ad_ms":4500000}),
+    );
+    assert_eq!(
+        explicit["proposed_cuts"],
+        json!([{"start_ms":30500,"end_ms":3691500}]),
+        "explicit max_ad_ms beyond 3,600,000 ms must be accepted and honored: {explicit}"
+    );
+}

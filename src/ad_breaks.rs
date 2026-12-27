@@ -43,15 +43,18 @@ fn thresholds(values: &Map<String, Value>) -> R<Thresholds> {
         let number = match values.get(field) {
             Some(v) => v
                 .as_i64()
-                .filter(|n| (min..=max).contains(n))
-                .ok_or_else(|| format!("{field} must be a whole number from {min} to {max}"))?,
+                .filter(|&n| n >= min && max.is_none_or(|hi| n <= hi))
+                .ok_or_else(|| match max {
+                    Some(hi) => format!("{field} must be a whole number from {min} to {hi}"),
+                    None => format!("{field} must be a whole number of at least {min}"),
+                })?,
             None => default,
         };
         resolved.insert(field.into(), number.into());
     }
     let cfg: Thresholds =
         serde_json::from_value(Value::Object(resolved)).map_err(|e| e.to_string())?;
-    if cfg.min_ad_ms > cfg.max_ad_ms {
+    if cfg.max_ad_ms > 0 && cfg.min_ad_ms > cfg.max_ad_ms {
         return Err("min_ad_ms exceeds max_ad_ms".into());
     }
     Ok(cfg)
@@ -85,7 +88,11 @@ pub(crate) fn properties() -> Value {
             "additionalProperties":false,"properties":{"at_ms":{"type":"integer","minimum":0},"label":{"type":"string","minLength":1}}}}
     });
     for &(key, label, _, default, min, max) in AD_THRESHOLDS {
-        fields[key.trim_start_matches("ad_breaks.")] = json!({"type":"integer","description":label,"default":default,"minimum":min,"maximum":max});
+        let mut schema = json!({"type":"integer","description":label,"default":default,"minimum":min});
+        if let Some(hi) = max {
+            schema["maximum"] = json!(hi);
+        }
+        fields[key.trim_start_matches("ad_breaks.")] = schema;
     }
     fields
 }

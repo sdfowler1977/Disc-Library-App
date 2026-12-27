@@ -28,6 +28,7 @@ mod replay_buffer;
 mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
+mod color_scopes;
 mod command;
 mod content_match;
 mod crash_safe_mp4;

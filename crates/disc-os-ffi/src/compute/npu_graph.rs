@@ -1,4 +1,4 @@
-//! Direct HTP graph execution for padded NHWC half precision tiles.
+//! Direct NPU graph execution for padded NHWC half precision tiles.
 use std::ffi::{c_char, c_void};
 use std::io::Write;
 use std::ptr::{null, null_mut};
@@ -72,7 +72,7 @@ struct GraphConfig {
     custom: *const c_void,
 }
 #[repr(C)]
-struct HtpConfig {
+struct NpuConfig {
     option: u32,
     value: [u64; 6],
 }
@@ -186,8 +186,8 @@ const _: () = {
     assert!(std::mem::offset_of!(TensorDescriptor, data) == 96);
     assert!(std::mem::size_of::<OpConfig>() == 80);
     assert!(std::mem::size_of::<Param>() == 160);
-    assert!(std::mem::size_of::<HtpConfig>() == 56);
-    assert!(std::mem::offset_of!(HtpConfig, value) == 8);
+    assert!(std::mem::size_of::<NpuConfig>() == 56);
+    assert!(std::mem::offset_of!(NpuConfig, value) == 8);
 };
 
 /// QNN_PROPERTY_GROUP_DEVICE = QNN_PROPERTY_GROUP_CORE (0) + 1500.
@@ -270,7 +270,7 @@ pub(crate) fn probe_hvx_vector_bytes() -> u32 {
 }
 
 /// Bounded capture of formatted QNN error-level messages emitted during the
-/// active HTP session. Because `HtpSessionLock` serializes HTP sessions, each
+/// active NPU session. Because `NpuSessionLock` serializes NPU sessions, each
 /// session clears this buffer on entry and drains it into any error diagnostic
 /// so callers and retry classification receive the formatted QNN reason while
 /// default runs keep stderr at 0 bytes.
@@ -745,7 +745,7 @@ fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else if super::npu_lock::is_contention_status(code) {
-        Err(format!("{trace}; {name} failed with {code:#x} (HTP contention)"))
+        Err(format!("{trace}; {name} failed with {code:#x} (NPU contention)"))
     } else {
         Err(format!("{trace}; {name} failed with {code:#x}"))
     }
@@ -919,7 +919,7 @@ pub(super) fn execute(
         output_bytes: bytes(output_len)?,
     };
     // Resolve QNN provider package and CDSP transport paths outside
-    // `HtpSessionLock` whenever no active scoped session is open yet so
+    // `NpuSessionLock` whenever no active scoped session is open yet so
     // registry/SetupAPI enumeration never extends the cross-process mutex hold.
     let need_prepare = session_scope_depth() == 0
         || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
@@ -929,7 +929,7 @@ pub(super) fn execute(
         None
     };
     super::npu_lock::retry_on_contention(
-        super::npu_lock::HTP_MAX_RETRIES,
+        super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
         || execute_attempt(input, filters, &plan, &mut prepared),
@@ -996,7 +996,7 @@ pub(super) fn execute_model_into(
         None
     };
     super::npu_lock::retry_on_contention(
-        super::npu_lock::HTP_MAX_RETRIES,
+        super::npu_lock::NPU_MAX_RETRIES,
         std::process::id(),
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
         || execute_model_attempt(input, layers, &plan, &mut prepared, output),
@@ -1008,7 +1008,7 @@ const MAX_SESSION_GRAPHS: usize = 512;
 thread_local! {
     static SESSION_SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(windows)]
-    static ACTIVE_SESSION: std::cell::RefCell<Option<HtpSession>> =
+    static ACTIVE_SESSION: std::cell::RefCell<Option<NpuSession>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1135,14 +1135,14 @@ struct FusedGraph {
     compile_trace: String,
 }
 
-/// Active Hexagon HTP session holding cross-process mutex ownership and QNN
+/// Active NPU session holding cross-process mutex ownership and QNN
 /// device/context handles for one bounded batch (probe or tiled frame).
 ///
 /// Field declaration order enforces Rust's top-to-bottom drop sequence across
 /// normal closes, errors, and panics:
-/// `power` -> `handles` -> `_library` -> `_stdout_silence` -> `_htp_lock`.
+/// `power` -> `handles` -> `_library` -> `_stdout_silence` -> `_npu_lock`.
 #[cfg(windows)]
-struct HtpSession {
+struct NpuSession {
     compiled: Vec<CompiledGraph>,
     fused: Vec<FusedGraph>,
     next_graph_id: usize,
@@ -1152,7 +1152,7 @@ struct HtpSession {
     handles: Handles,
     _library: super::npu_package::Library,
     _stdout_silence: super::StdoutSilence,
-    _htp_lock: super::npu_lock::HtpSessionLock,
+    _npu_lock: super::npu_lock::NpuSessionLock,
 }
 
 #[cfg(windows)]
@@ -1168,17 +1168,17 @@ fn execute_attempt(
             if prepared.is_none() {
                 *prepared = Some(super::npu_package::prepare()?);
             }
-            let session = HtpSession::open(prepared.as_ref().unwrap())?;
+            let session = NpuSession::open(prepared.as_ref().unwrap())?;
             ACTIVE_SESSION.with_borrow_mut(|slot| *slot = Some(session));
         }
         let result = ACTIVE_SESSION.with_borrow_mut(|slot| {
             slot.as_mut()
-                .expect("active HTP session initialized")
+                .expect("active NPU session initialized")
                 .execute_plan(input, filters, plan)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_htp_contention_error(err) {
-                // Release `StdoutSilence` and `HtpSessionLock` in strict reverse
+            if super::npu_lock::is_npu_contention_error(err) {
+                // Release `StdoutSilence` and `NpuSessionLock` in strict reverse
                 // order before `retry_on_contention` sleeps its backoff delay.
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
@@ -1188,7 +1188,7 @@ fn execute_attempt(
         if prepared.is_none() {
             *prepared = Some(super::npu_package::prepare()?);
         }
-        let mut session = HtpSession::open(prepared.as_ref().unwrap())?;
+        let mut session = NpuSession::open(prepared.as_ref().unwrap())?;
         let exec_result = session.execute_plan(input, filters, plan);
         let close_result = session.close();
         match (exec_result, close_result) {
@@ -1216,16 +1216,16 @@ fn execute_model_attempt(
             if prepared.is_none() {
                 *prepared = Some(super::npu_package::prepare()?);
             }
-            let session = HtpSession::open(prepared.as_ref().unwrap())?;
+            let session = NpuSession::open(prepared.as_ref().unwrap())?;
             ACTIVE_SESSION.with_borrow_mut(|slot| *slot = Some(session));
         }
         let result = ACTIVE_SESSION.with_borrow_mut(|slot| {
             slot.as_mut()
-                .expect("active HTP session initialized")
+                .expect("active NPU session initialized")
                 .execute_model_plan(input, layers, plan, output)
         });
         if let Err(err) = &result {
-            if super::npu_lock::is_htp_contention_error(err) {
+            if super::npu_lock::is_npu_contention_error(err) {
                 let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
             }
         }
@@ -1234,7 +1234,7 @@ fn execute_model_attempt(
         if prepared.is_none() {
             *prepared = Some(super::npu_package::prepare()?);
         }
-        let mut session = HtpSession::open(prepared.as_ref().unwrap())?;
+        let mut session = NpuSession::open(prepared.as_ref().unwrap())?;
         let exec_result = session.execute_model_plan(input, layers, plan, output);
         let close_result = session.close();
         match (exec_result, close_result) {
@@ -1310,16 +1310,16 @@ impl FusedGraphArena {
 }
 
 #[cfg(windows)]
-impl HtpSession {
+impl NpuSession {
     fn open(prepared: &super::npu_package::PreparedProvider) -> Result<Self, String> {
-        // Lock order invariant: acquire the cross-process HTP mutex FIRST, then
+        // Lock order invariant: acquire the cross-process NPU mutex FIRST, then
         // silence native C/OS stdout SECOND. Drop runs in strict reverse order
         // (power -> handles -> library -> stdout silence -> cross-process mutex)
         // across normal returns, errors, and panics.
-        let htp_lock = super::npu_lock::HtpSessionLock::acquire()?;
+        let npu_lock = super::npu_lock::NpuSessionLock::acquire()?;
         let stdout_silence = super::StdoutSilence::enter();
         clear_session_errors();
-        let opened = Self::init_locked(&htp_lock, prepared);
+        let opened = Self::init_locked(&npu_lock, prepared);
         let captured_errors = take_session_errors();
         match opened {
             Ok((fns, trace_header, power, handles, library)) => Ok(Self {
@@ -1332,14 +1332,14 @@ impl HtpSession {
                 handles,
                 _library: library,
                 _stdout_silence: stdout_silence,
-                _htp_lock: htp_lock,
+                _npu_lock: npu_lock,
             }),
             Err(error) => Err(attach_session_errors(error, &captured_errors)),
         }
     }
 
     fn init_locked(
-        htp_lock: &super::npu_lock::HtpSessionLock,
+        npu_lock: &super::npu_lock::NpuSessionLock,
         prepared: &super::npu_package::PreparedProvider,
     ) -> Result<
         (
@@ -1353,7 +1353,7 @@ impl HtpSession {
     > {
         let library = super::npu_package::load_prepared(prepared)?;
         let mut trace = format!("package={}; load=ok", library.path);
-        if htp_lock.was_abandoned() {
+        if npu_lock.was_abandoned() {
             trace.push_str("; mutex=abandoned");
         }
         // SAFETY: `load_prepared` resolved QnnInterface_getProviders from the live DLL.
@@ -1386,7 +1386,7 @@ impl HtpSession {
             });
         }
         let selected = super::npu_provider::negotiate(&candidates, len)
-            .ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
+            .ok_or_else(|| format!("{trace}; no NPU provider with core API major 2"))?;
         // SAFETY: `selected` is a position `negotiate` returned for this list,
         // and every slot it named holds a live provider entry.
         let p = unsafe { provider_entry(list, selected) };
@@ -1525,14 +1525,14 @@ impl HtpSession {
         self.next_graph_id = self.next_graph_id.wrapping_add(1);
 
         let mut compile_trace = String::new();
-        let mut fp16 = HtpConfig {
+        let mut fp16 = NpuConfig {
             option: 2,
             value: [0; 6],
         };
         fp16.value[0] = 1;
         let configs = [GraphConfig {
             option: 0,
-            custom: (&mut fp16 as *mut HtpConfig).cast(),
+            custom: (&mut fp16 as *mut NpuConfig).cast(),
         }];
         let config_ptrs = [&configs[0] as *const GraphConfig, null()];
         let mut graph = null_mut();
@@ -1778,7 +1778,7 @@ impl HtpSession {
             Ok(idx) => Ok(idx),
             Err(err)
                 if (!self.compiled.is_empty() || !self.fused.is_empty())
-                    && !super::npu_lock::is_htp_contention_error(&err) =>
+                    && !super::npu_lock::is_npu_contention_error(&err) =>
             {
                 self.reset_context()?;
                 self.compile_graph(filters, plan)
@@ -1802,45 +1802,45 @@ impl HtpSession {
         self.next_graph_id = self.next_graph_id.wrapping_add(1);
 
         let mut compile_trace = String::new();
-        let mut fp16 = HtpConfig {
+        let mut fp16 = NpuConfig {
             option: 2,
             value: [0; 6],
         };
         fp16.value[0] = 1;
         // QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION = 1;
         // type = 1 (GRAPH_FINALIZE_OPTIMIZATION_FLAG), floatValue = 3.0 (O3).
-        let mut opt_o3 = HtpConfig {
+        let mut opt_o3 = NpuConfig {
             option: 1,
             value: [0; 6],
         };
         opt_o3.value[0] = 1u64 | (u64::from(3.0f32.to_bits()) << 32);
         // type = 4 (ENABLE_DLBC), floatValue = 1.0 (hardware DDR bandwidth compression).
-        let mut dlbc = HtpConfig {
+        let mut dlbc = NpuConfig {
             option: 1,
             value: [0; 6],
         };
         dlbc.value[0] = 4u64 | (u64::from(1.0f32.to_bits()) << 32);
         // QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE = 3; 0 = maximum hardware VTCM.
-        let mut vtcm_max = HtpConfig {
+        let mut vtcm_max = NpuConfig {
             option: 3,
             value: [0; 6],
         };
         let configs_full = [
             GraphConfig {
                 option: 0,
-                custom: (&mut fp16 as *mut HtpConfig).cast(),
+                custom: (&mut fp16 as *mut NpuConfig).cast(),
             },
             GraphConfig {
                 option: 0,
-                custom: (&mut opt_o3 as *mut HtpConfig).cast(),
+                custom: (&mut opt_o3 as *mut NpuConfig).cast(),
             },
             GraphConfig {
                 option: 0,
-                custom: (&mut dlbc as *mut HtpConfig).cast(),
+                custom: (&mut dlbc as *mut NpuConfig).cast(),
             },
             GraphConfig {
                 option: 0,
-                custom: (&mut vtcm_max as *mut HtpConfig).cast(),
+                custom: (&mut vtcm_max as *mut NpuConfig).cast(),
             },
         ];
         let config_ptrs_full = [
@@ -2229,7 +2229,7 @@ impl HtpSession {
             Ok(idx) => Ok(idx),
             Err(err)
                 if (!self.compiled.is_empty() || !self.fused.is_empty())
-                    && !super::npu_lock::is_htp_contention_error(&err) =>
+                    && !super::npu_lock::is_npu_contention_error(&err) =>
             {
                 self.reset_context()?;
                 self.compile_fused_graph(layers, plan)
@@ -2651,8 +2651,8 @@ mod tests {
         assert!(!graph_sanitized.contains("%s"), "{graph_sanitized}");
         assert!(!graph_sanitized.contains("%d"), "{graph_sanitized}");
         assert!(
-            super::super::npu_lock::is_htp_contention_error(&graph_sanitized),
-            "sanitized line must still classify as HTP contention: {graph_sanitized}"
+            super::super::npu_lock::is_npu_contention_error(&graph_sanitized),
+            "sanitized line must still classify as NPU contention: {graph_sanitized}"
         );
 
         assert_eq!(
@@ -2674,7 +2674,7 @@ mod tests {
             attached.contains("Graph tile failed in execution with err 6031"),
             "{attached}"
         );
-        assert!(super::super::npu_lock::is_htp_contention_error(&attached));
+        assert!(super::super::npu_lock::is_npu_contention_error(&attached));
     }
 
     #[test]
@@ -2748,8 +2748,8 @@ mod tests {
         // {option, union}: 56 bytes with the union at offset 8.
         assert_eq!(std::mem::size_of::<GraphConfig>(), 16);
         assert_eq!(std::mem::offset_of!(GraphConfig, custom), 8);
-        assert_eq!(std::mem::size_of::<HtpConfig>(), 56);
-        assert_eq!(std::mem::offset_of!(HtpConfig, value), 8);
+        assert_eq!(std::mem::size_of::<NpuConfig>(), 56);
+        assert_eq!(std::mem::offset_of!(NpuConfig, value), 8);
     }
 
     #[test]

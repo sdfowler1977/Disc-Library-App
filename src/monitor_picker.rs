@@ -8,8 +8,7 @@
 //!
 //! The module carries its own reading of the declaration format so it binds
 //! the widget on its own: the document is parsed, checked slot by slot and
-//! node by node, and its content digest is recomputed before any control is
-//! trusted.
+//! node by node. Design validation also checks its declared digest.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -876,33 +875,10 @@ pub fn validate() -> Result<Declaration, BindingError> {
     validate_source(DECLARATION)
 }
 
-/// Validate the shipped declaration on disk when found beside the executable,
-/// current working directory, or repository root, falling back to the embedded
-/// declaration when running as a standalone relocated binary.
+/// Bind the production widget to its compiled declaration. Nearby design files
+/// are editable source material and do not control a running application.
 pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
-            if let Some(parent) = dir.parent() {
-                roots.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    for root in roots {
-        let candidate = root.join(DOCUMENT_PATH);
-        if candidate.is_file() {
-            let text = std::fs::read_to_string(&candidate).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
-            })?;
-            return validate_source(&text);
-        }
-    }
-    validate()
+    validate_source_runtime(DECLARATION)
 }
 
 /// Load the embedded capture monitor picker declaration for live runtime UI

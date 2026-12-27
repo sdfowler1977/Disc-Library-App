@@ -626,34 +626,32 @@ impl Recording {
         } else {
             let mut clip = footage::read(path)?;
             if kind == Some(source::SourceKind::Matroska) {
-                if let Ok(demux) = mkv::read_mkv_media(path) {
-                    for tr in demux.tracks.into_iter().filter(|t| t.track_type == 17) {
-                        let blocks: Vec<mkv::MkvBlock> = demux
-                            .blocks
-                            .iter()
-                            .filter(|b| b.track_number == tr.track_number)
-                            .cloned()
-                            .collect();
-                        recording.subtitles.push(SubtitleStream {
-                            codec_id: tr.codec_id,
-                            codec_private: tr.codec_private,
-                            language: tr.language,
-                            name: tr.name,
-                            blocks,
-                        });
-                    }
+                let demux = mkv::read_mkv_media(path)?;
+                for tr in demux.tracks.into_iter().filter(|t| t.track_type == 17) {
+                    let blocks: Vec<mkv::MkvBlock> = demux
+                        .blocks
+                        .iter()
+                        .filter(|b| b.track_number == tr.track_number)
+                        .cloned()
+                        .collect();
+                    recording.subtitles.push(SubtitleStream {
+                        codec_id: tr.codec_id,
+                        codec_private: tr.codec_private,
+                        language: tr.language,
+                        name: tr.name,
+                        blocks,
+                    });
                 }
             } else if kind == Some(source::SourceKind::TransportStream) {
-                if let Ok(subs) = mkv::read_transport_subtitles(path) {
-                    for (tr, blocks) in subs {
-                        recording.subtitles.push(SubtitleStream {
-                            codec_id: tr.codec_id,
-                            codec_private: tr.codec_private,
-                            language: tr.language,
-                            name: tr.name,
-                            blocks,
-                        });
-                    }
+                let subs = mkv::read_transport_subtitles(path)?;
+                for (tr, blocks) in subs {
+                    recording.subtitles.push(SubtitleStream {
+                        codec_id: tr.codec_id,
+                        codec_private: tr.codec_private,
+                        language: tr.language,
+                        name: tr.name,
+                        blocks,
+                    });
                 }
             }
             if !clip.frames.is_empty() {

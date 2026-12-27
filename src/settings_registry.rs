@@ -535,6 +535,11 @@ pub enum Rule {
         /// The largest value the setting accepts.
         max: i64,
     },
+    /// A whole number with a lower floor and no upper ceiling.
+    MinInt {
+        /// The smallest value the setting accepts.
+        min: i64,
+    },
     /// A display the host reports, named by its index.
     MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
@@ -647,6 +652,12 @@ impl Rule {
                 )),
                 SettingValue::Int(v) if *v > *max => Err(format!(
                     "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::MinInt { min } => match value {
+                SettingValue::Int(v) if *v < *min => Err(format!(
+                    "the value must be at least {min}"
                 )),
                 _ => Ok(()),
             },
@@ -3842,33 +3853,52 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",
     ),
+    (
+        "color_scopes",
+        "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
+        r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
 ];
 
-/// Key, description, unit, default, inclusive lower and upper bound. The same
-/// bounds drive the operation, settings editor and remote parameter schema.
-pub const AD_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
-    ("ad_breaks.silence_db", "Silence ceiling (dBFS)", Unit::Decibels, -45, -120, 0),
-    ("ad_breaks.silence_ms", "Minimum quiet interval", Unit::Milliseconds, 600, 100, 60000),
-    ("ad_breaks.black_luma", "Black luma ceiling", Unit::Level, 24, 0, 255),
-    ("ad_breaks.black_spread", "Black luma spread", Unit::Level, 18, 0, 255),
-    ("ad_breaks.black_chroma", "Black chroma deviation", Unit::Level, 12, 0, 128),
-    ("ad_breaks.black_ms", "Minimum black interval", Unit::Milliseconds, 300, 100, 60000),
-    ("ad_breaks.chapter_ms", "Minimum automatic chapter spacing", Unit::Milliseconds, 2000, 0, 3600000),
-    ("ad_breaks.scene_percent", "Scene change distance (%)", Unit::Level, 55, 1, 100),
-    ("ad_breaks.logo_percent", "Corner detail loss (%)", Unit::Level, 60, 1, 100),
-    ("ad_breaks.level_db", "Audio level change", Unit::Decibels, 5, 1, 80),
-    ("ad_breaks.spectrum_percent", "Audio band change (%)", Unit::Level, 30, 1, 100),
-    ("ad_breaks.repeat_ms", "Repeated sequence length", Unit::Milliseconds, 2500, 500, 30000),
-    ("ad_breaks.min_ad_ms", "Shortest commercial break", Unit::Milliseconds, 8000, 1000, 3600000),
-    ("ad_breaks.max_ad_ms", "Longest commercial break", Unit::Milliseconds, 240000, 1000, 3600000),
-    ("ad_breaks.score", "Minimum evidence score", Unit::Level, 65, 1, 100),
-    ("ad_breaks.snap_ms", "Maximum sync sample adjustment", Unit::Milliseconds, 2000, 0, 30000),
+/// Key, description, unit, default, inclusive lower bound, and optional
+/// inclusive upper bound (`None` = uncapped). The same bounds drive the
+/// operation, settings editor and remote parameter schema.
+pub const AD_THRESHOLDS: &[(&str, &str, Unit, i64, i64, Option<i64>)] = &[
+    ("ad_breaks.silence_db", "Silence ceiling (dBFS)", Unit::Decibels, -45, -120, Some(0)),
+    ("ad_breaks.silence_ms", "Minimum quiet interval", Unit::Milliseconds, 600, 100, Some(60000)),
+    ("ad_breaks.black_luma", "Black luma ceiling", Unit::Level, 24, 0, Some(255)),
+    ("ad_breaks.black_spread", "Black luma spread", Unit::Level, 18, 0, Some(255)),
+    ("ad_breaks.black_chroma", "Black chroma deviation", Unit::Level, 12, 0, Some(128)),
+    ("ad_breaks.black_ms", "Minimum black interval", Unit::Milliseconds, 300, 100, Some(60000)),
+    ("ad_breaks.chapter_ms", "Minimum automatic chapter spacing", Unit::Milliseconds, 2000, 0, None),
+    ("ad_breaks.scene_percent", "Scene change distance (%)", Unit::Level, 55, 1, Some(100)),
+    ("ad_breaks.logo_percent", "Corner detail loss (%)", Unit::Level, 60, 1, Some(100)),
+    ("ad_breaks.level_db", "Audio level change", Unit::Decibels, 5, 1, Some(80)),
+    ("ad_breaks.spectrum_percent", "Audio band change (%)", Unit::Level, 30, 1, Some(100)),
+    ("ad_breaks.repeat_ms", "Repeated sequence length", Unit::Milliseconds, 2500, 500, Some(30000)),
+    ("ad_breaks.min_ad_ms", "Shortest commercial break", Unit::Milliseconds, 8000, 1000, None),
+    ("ad_breaks.max_ad_ms", "Longest commercial break (0 for unlimited)", Unit::Milliseconds, 0, 0, None),
+    ("ad_breaks.score", "Minimum evidence score", Unit::Level, 65, 1, Some(100)),
+    ("ad_breaks.snap_ms", "Maximum sync sample adjustment", Unit::Milliseconds, 2000, 0, Some(30000)),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     for &(key, label, unit, default, min, max) in AD_THRESHOLDS {
-        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default),
-            Rule::BoundedInt { min, max }, BOTH_MODES, 2));
+        let rule = match (min, max) {
+            (_, Some(max)) => Rule::BoundedInt { min, max },
+            (0, None) => Rule::NonNegative,
+            (min, None) => Rule::MinInt { min },
+        };
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(default),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
     }
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor(
