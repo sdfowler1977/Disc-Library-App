@@ -20,7 +20,7 @@ use crate::screen_capture::studio::compositor::render_scene;
 use crate::screen_capture::studio::recorder::DisplaySource;
 use crate::screen_capture::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use crate::screen_capture::studio::sources::{
-    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource,
+    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource, WebPageFrameSource,
 };
 use crate::screen_capture::studio::stream::{Endpoint, SrtStreamSource};
 use crate::screen_capture::studio::whep::{
@@ -373,6 +373,7 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
             | SourceKind::Srt
             | SourceKind::NetworkStream
             | SourceKind::WhepStream
+            | SourceKind::WebPage
     )
 }
 
@@ -637,6 +638,21 @@ impl ProjectorFeed {
                 Ok(LiveHandle {
                     source: Box::new(src),
                     stop: Some(stop),
+                    capture_rect: None,
+                })
+            }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request = crate::web_page::scene_source_request(
+                    &spec.id,
+                    0,
+                    0,
+                    registry.as_ref(),
+                )?;
+                let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+                Ok(LiveHandle {
+                    source: Box::new(WebPageFrameSource::open(request, clock)?),
+                    stop: None,
                     capture_rect: None,
                 })
             }

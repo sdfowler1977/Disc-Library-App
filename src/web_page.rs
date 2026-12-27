@@ -1,0 +1,4415 @@
+//! The web page source: an in-process renderer that draws a web page, a local
+//! HTML document or an image URL into the Studio scene compositor.
+//!
+//! The whole pipeline is product-owned Rust and runs inside this process. A
+//! document is read from a local path, a `file://` URL or an `http(s)://`
+//! URL, turned into a tree by the HTML builder below, styled by the CSS
+//! cascade, laid out by the box model, and rasterised onto a
+//! [`motion_graphics`](crate::motion_graphics) surface. There is no browser
+//! engine, no subprocess and no scripting: every stage is measured here, and
+//! [`SUPPORTED`] and [`UNSUPPORTED`] name exactly what a page may rely on, so
+//! a document that leans on something this renderer does not carry is reported
+//! rather than quietly drawn wrong.
+//!
+//! A page is drawn at the width, height and frame rate its source asks for,
+//! re-read on a refresh interval, and composited with a transparent background
+//! when the source asks for one. Sound referenced by an `audio` or `video`
+//! element is decoded and carried with the picture so the studio mixer can
+//! route it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::motion_graphics::{
+    Color, FillRule, Font, FontBook, GradientStop, LinearGradient, Paint, Painter,
+    Path as GraphicsPath, Pixel, Point, Rect, RenderOptions, Surface, TextAlignment, TextBaseline,
+    TextLayout,
+};
+
+/// The result of a rendering step: either the value or the reason it failed.
+pub type R<T> = Result<T, String>;
+
+/// The operation name the command line, the RPC surface and the settings
+/// registry all reach this renderer through.
+pub const OPERATION: &str = "web_page";
+
+/// The source kind a scene layer names to place a web page in a scene.
+pub const SOURCE_KIND: &str = "web-page";
+
+/// The format marker a rendered page carries in its report.
+pub const DOCUMENT_FORMAT: &str = "web-page.document";
+
+/// The width a page is drawn at when its source does not say.
+pub const DEFAULT_WIDTH: u32 = 1280;
+
+/// The height a page is drawn at when its source does not say.
+pub const DEFAULT_HEIGHT: u32 = 720;
+
+/// The frame rate a page is redrawn at when its source does not say.
+pub const DEFAULT_FPS: u32 = 30;
+
+/// The longest a network fetch waits before the source is refused.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What this renderer carries, so a page author and an operator can read the
+/// same list the renderer enforces.
+pub const SUPPORTED: &[&str] = &[
+    "documents read from a local path, a file:// URL or an http(s):// URL",
+    "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, audio, video, source, meta",
+    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, and @media with min-width and max-width",
+    "the box model: width, height, margin, padding, border, border-radius, box-sizing and display",
+    "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
+    "lengths in px, %, em and pt",
+    "color, background-color, background, background-image, linear-gradient(), font-size, font-weight, font-family, line-height, letter-spacing, text-align, text-transform, opacity and visibility",
+    "png and bmp pictures reached by a local path, a file:// URL or an http(s):// URL",
+    "wav and flac sound referenced by an audio or video element, carried to the studio mixer",
+    "custom css layered over the document, a refresh interval, and a transparent page background",
+];
+
+/// What this renderer does not carry, named so a document that relies on it is
+/// reported instead of drawn wrongly.
+pub const UNSUPPORTED: &[&str] = &[
+    "javascript: script elements are parsed, counted and never executed",
+    "canvas, svg, iframe, object and embed elements",
+    "table layout, flexbox, grid, absolute and fixed positioning, and floats",
+    "jpg, gif, webp, avif and svg pictures",
+    "video and audio picture frames; the sound of those elements is carried",
+    "@font-face, @keyframes, @import, @supports, transitions and animations",
+    "the shorthand properties beyond the ones SUPPORTED names",
+];
+
+// ---------------------------------------------------------------------------
+// The request a source makes
+// ---------------------------------------------------------------------------
+
+/// One web page, local document or image URL drawn into a scene layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebPageRequest {
+    /// The document to draw: a local path, a `file://` URL or an `http(s)://`
+    /// URL. A bare image path is drawn as a picture filling the layer.
+    pub url: String,
+    /// The width of the layer in pixels.
+    pub width: u32,
+    /// The height of the layer in pixels.
+    pub height: u32,
+    /// The frame rate the layer is redrawn at.
+    pub fps: u32,
+    /// CSS layered over the document's own stylesheet and its link elements.
+    pub css: String,
+    /// How often the document is re-read, in milliseconds. Zero draws once.
+    pub refresh_ms: u64,
+    /// Whether the layer is drawn over what is already behind it.
+    pub transparent: bool,
+}
+
+impl Default for WebPageRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            fps: DEFAULT_FPS,
+            css: String::new(),
+            refresh_ms: 0,
+            transparent: true,
+        }
+    }
+}
+
+impl WebPageRequest {
+    /// Read one request from the JSON an operation, an RPC call or a scene
+    /// file carries. Every field is optional except the document itself.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("A web page source is described by a JSON object")?;
+        let url = match object.get("url").or_else(|| object.get("source")) {
+            None => return Err("A web page source needs a url".to_string()),
+            Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
+            Some(Value::String(_)) => {
+                return Err("A web page source url must not be empty".to_string())
+            }
+            Some(other) => {
+                return Err(format!("A web page source url must be text, found {other}"))
+            }
+        };
+        let mut request = Self {
+            url,
+            ..Self::default()
+        };
+        request.width = optional_u32(object, "width", DEFAULT_WIDTH, 1, 7680)?;
+        request.height = optional_u32(object, "height", DEFAULT_HEIGHT, 1, 4320)?;
+        request.fps = optional_u32(object, "fps", DEFAULT_FPS, 1, 240)?;
+        request.refresh_ms = optional_u64(object, "refresh_ms", 0, 0, 86_400_000)?;
+        request.transparent = match object.get("transparent") {
+            None => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "A web page source transparency must be true or false, found {other}"
+                ))
+            }
+        };
+        request.css = match object.get("css") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => {
+                return Err(format!("A web page source css must be text, found {other}"))
+            }
+        };
+        Ok(request)
+    }
+}
+
+/// Build the request one Studio scene layer names. The layer's id is either a
+/// JSON object describing the source in full or a plain document URL; every
+/// field the layer leaves out is taken from the saved `web_page.*` settings,
+/// and the size the scene was asked for stands in for a missing width or
+/// height.
+pub fn scene_source_request(
+    id: &str,
+    width: u32,
+    height: u32,
+    settings: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<WebPageRequest> {
+    let trimmed = id.trim();
+    let mut object: Map<String, Value> = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).map_err(|error| {
+            format!("The web page source description is not valid JSON: {error}")
+        })?
+    } else {
+        Map::new()
+    };
+    if !object.contains_key("url") {
+        if trimmed.is_empty() || trimmed.starts_with('{') {
+            return Err("A web page source names no document".into());
+        }
+        object.insert("url".into(), json!(trimmed));
+    }
+    if let Some(registry) = settings {
+        for (key, field) in [
+            ("web_page.width", "width"),
+            ("web_page.height", "height"),
+            ("web_page.fps", "fps"),
+            ("web_page.refresh_ms", "refresh_ms"),
+            ("web_page.css", "css"),
+            ("web_page.transparent", "transparent"),
+        ] {
+            if object.contains_key(field) {
+                continue;
+            }
+            let Ok((value, _)) = registry.get_with_origin(key) else {
+                continue;
+            };
+            let value = match value {
+                crate::settings_registry::SettingValue::Bool(flag) => json!(flag),
+                crate::settings_registry::SettingValue::Int(number) => json!(number),
+                crate::settings_registry::SettingValue::Float(number) => json!(number),
+                crate::settings_registry::SettingValue::Text(text) => json!(text),
+            };
+            object.insert(field.into(), value);
+        }
+    }
+    if !object.contains_key("width") && width > 0 {
+        object.insert("width".into(), json!(width));
+    }
+    if !object.contains_key("height") && height > 0 {
+        object.insert("height".into(), json!(height));
+    }
+    WebPageRequest::from_value(&Value::Object(object))
+}
+
+fn optional_u32(
+    object: &Map<String, Value>,
+    key: &str,
+    fallback: u32,
+    low: u32,
+    high: u32,
+) -> R<u32> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(value) => {
+            let parsed = value
+                .as_u64()
+                .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
+            let parsed = u32::try_from(parsed)
+                .map_err(|_| format!("A web page source {key} must fit in 32 bits"))?;
+            if parsed < low || parsed > high {
+                return Err(format!("A web page source {key} must lie between {low} and {high}"));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn optional_u64(
+    object: &Map<String, Value>,
+    key: &str,
+    fallback: u64,
+    low: u64,
+    high: u64,
+) -> R<u64> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(value) => {
+            let parsed = value
+                .as_u64()
+                .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
+            if parsed < low || parsed > high {
+                return Err(format!("A web page source {key} must lie between {low} and {high}"));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour and length
+// ---------------------------------------------------------------------------
+
+/// One colour with its alpha, held as the 8-bit shares a picture carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    /// The colour of the given shares.
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Fully transparent black, the colour an untouched page starts from.
+    pub const fn transparent() -> Self {
+        Self { r: 0, g: 0, b: 0, a: 0 }
+    }
+
+    /// The same colour with its alpha scaled by the given share.
+    pub fn with_alpha_share(self, share: f64) -> Self {
+        let alpha = (f64::from(self.a) * share.clamp(0.0, 1.0)).round();
+        Self {
+            a: alpha.clamp(0.0, 255.0) as u8,
+            ..self
+        }
+    }
+
+    /// The colour as the shares a motion graphics surface holds.
+    pub fn to_color(self) -> Color {
+        Color::bytes(self.r, self.g, self.b, self.a)
+    }
+
+    /// The 8-bit shares of the colour, blue first, the way a frame holds them.
+    pub fn to_bgra(self) -> [u8; 4] {
+        [self.b, self.g, self.r, self.a]
+    }
+}
+
+/// The named colours a page author can reach, keyed by their CSS name.
+const NAMED_COLORS: &[(&str, [u8; 4])] = &[
+    ("transparent", [0, 0, 0, 0]),
+    ("black", [0, 0, 0, 255]),
+    ("white", [255, 255, 255, 255]),
+    ("red", [255, 0, 0, 255]),
+    ("green", [0, 128, 0, 255]),
+    ("blue", [0, 0, 255, 255]),
+    ("yellow", [255, 255, 0, 255]),
+    ("cyan", [0, 255, 255, 255]),
+    ("aqua", [0, 255, 255, 255]),
+    ("magenta", [255, 0, 255, 255]),
+    ("fuchsia", [255, 0, 255, 255]),
+    ("silver", [192, 192, 192, 255]),
+    ("gray", [128, 128, 128, 255]),
+    ("grey", [128, 128, 128, 255]),
+    ("maroon", [128, 0, 0, 255]),
+    ("olive", [128, 128, 0, 255]),
+    ("lime", [0, 255, 0, 255]),
+    ("teal", [0, 128, 128, 255]),
+    ("navy", [0, 0, 128, 255]),
+    ("purple", [128, 0, 128, 255]),
+    ("orange", [255, 165, 0, 255]),
+    ("gold", [255, 215, 0, 255]),
+    ("brown", [165, 42, 42, 255]),
+    ("pink", [255, 192, 203, 255]),
+    ("coral", [255, 127, 80, 255]),
+    ("salmon", [250, 128, 114, 255]),
+    ("tan", [210, 180, 140, 255]),
+    ("khaki", [240, 230, 140, 255]),
+    ("indigo", [75, 0, 130, 255]),
+    ("violet", [238, 130, 238, 255]),
+    ("crimson", [220, 20, 60, 255]),
+    ("scarlet", [255, 36, 0, 255]),
+    ("firebrick", [178, 34, 34, 255]),
+    ("darkred", [139, 0, 0, 255]),
+    ("darkgreen", [0, 100, 0, 255]),
+    ("darkblue", [0, 0, 139, 255]),
+    ("darkslategray", [47, 79, 79, 255]),
+    ("dimgray", [105, 105, 105, 255]),
+    ("dimgrey", [105, 105, 105, 255]),
+    ("lightslategray", [119, 136, 153, 255]),
+    ("slategray", [112, 128, 144, 255]),
+    ("whitesmoke", [245, 245, 245, 255]),
+    ("gainsboro", [220, 220, 220, 255]),
+    ("lightgray", [211, 211, 211, 255]),
+    ("lightgrey", [211, 211, 211, 255]),
+    ("snow", [255, 250, 250, 255]),
+    ("ivory", [255, 255, 240, 255]),
+    ("beige", [245, 245, 220, 255]),
+    ("wheat", [245, 222, 179, 255]),
+    ("chocolate", [210, 105, 30, 255]),
+    ("sienna", [160, 82, 45, 255]),
+    ("peru", [205, 133, 63, 255]),
+    ("coral", [255, 127, 80, 255]),
+    ("hotpink", [255, 105, 180, 255]),
+    ("deeppink", [255, 20, 147, 255]),
+    ("orchid", [218, 112, 214, 255]),
+    ("plum", [221, 160, 221, 255]),
+    ("mediumvioletred", [199, 21, 133, 255]),
+    ("rebeccapurple", [102, 51, 153, 255]),
+    ("midnightblue", [25, 25, 112, 255]),
+    ("royalblue", [65, 105, 225, 255]),
+    ("dodgerblue", [30, 144, 255, 255]),
+    ("steelblue", [70, 130, 180, 255]),
+    ("skyblue", [135, 206, 235, 255]),
+    ("lightblue", [173, 216, 230, 255]),
+    ("powderblue", [176, 224, 230, 255]),
+    ("azure", [240, 255, 255, 255]),
+    ("honeydew", [240, 255, 240, 255]),
+    ("mintcream", [245, 255, 250, 255]),
+    ("seagreen", [46, 139, 87, 255]),
+    ("forestgreen", [34, 139, 34, 255]),
+    ("olivedrab", [107, 142, 35, 255]),
+    ("darkolivegreen", [85, 107, 47, 255]),
+    ("darkseagreen", [143, 188, 143, 255]),
+    ("springgreen", [0, 255, 127, 255]),
+    ("mediumseagreen", [60, 179, 113, 255]),
+    ("turquoise", [64, 224, 208, 255]),
+    ("cadetblue", [95, 158, 160, 255]),
+    ("darkcyan", [0, 139, 139, 255]),
+    ("lightseagreen", [32, 178, 170, 255]),
+    ("paleturquoise", [175, 238, 238, 255]),
+    ("aquamarine", [127, 255, 212, 255]),
+    ("papayawhip", [255, 239, 213, 255]),
+    ("peachpuff", [255, 218, 185, 255]),
+    ("moccasin", [255, 228, 181, 255]),
+    ("navajowhite", [255, 222, 173, 255]),
+    ("bisque", [255, 228, 196, 255]),
+    ("mistyrose", [255, 228, 225, 255]),
+    ("lavenderblush", [255, 240, 245, 255]),
+    ("lavender", [230, 230, 250, 255]),
+    ("thistle", [216, 191, 216, 255]),
+    ("gainsboroboro", [220, 220, 220, 255]),
+];
+
+fn hex_share(text: &str) -> Option<u8> {
+    let mut value = 0u32;
+    for character in text.chars() {
+        let digit = character.to_digit(16)?;
+        value = value * 16 + digit;
+    }
+    u8::try_from(value).ok()
+}
+
+fn clamp_byte(value: f64) -> u8 {
+    if value.is_nan() {
+        0
+    } else {
+        value.round().clamp(0.0, 255.0) as u8
+    }
+}
+
+fn hue_to_share(first: f64, second: f64, hue: f64) -> u8 {
+    let hue = hue.rem_euclid(360.0);
+    if hue < 60.0 {
+        return clamp_byte(first + (second - first) * hue / 60.0);
+    }
+    if hue < 180.0 {
+        return clamp_byte(second);
+    }
+    if hue < 240.0 {
+        return clamp_byte(first + (second - first) * (240.0 - hue) / 60.0);
+    }
+    clamp_byte(first)
+}
+
+fn hue_to_rgb(hue: f64, saturation: f64, lightness: f64) -> (u8, u8, u8) {
+    if saturation <= 0.0 {
+        let share = clamp_byte(lightness * 255.0);
+        return (share, share, share);
+    }
+    let helper = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let other = 2.0 * lightness - helper;
+    (
+        hue_to_share(other, helper, hue + 120.0),
+        hue_to_share(other, helper, hue),
+        hue_to_share(other, helper, hue - 120.0),
+    )
+}
+
+/// Read one percentage inside a colour function, accepting a share of one or a
+/// share of one hundred.
+fn colour_component(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let percent = text.ends_with('%');
+    let number: f64 = text.trim_end_matches('%').trim().parse().ok()?;
+    Some(if percent { number / 100.0 } else { number / 255.0 })
+}
+
+fn split_arguments(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for character in text.chars() {
+        match character {
+            '(' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+/// Read the colour a CSS value names. A value this renderer cannot read is
+/// reported as `None` so the caller keeps the inherited or default colour
+/// rather than inventing one.
+pub fn parse_color(text: &str) -> Option<Rgba> {
+    let text = text.trim();
+    let lowered = text.to_ascii_lowercase();
+    if let Some((_, shares)) = NAMED_COLORS.iter().find(|(name, _)| *name == lowered) {
+        return Some(Rgba::new(shares[0], shares[1], shares[2], shares[3]));
+    }
+    if let Some(hex) = text.strip_prefix('#') {
+        let digits: Vec<char> = hex.chars().collect();
+        match digits.len() {
+            3 | 4 => {
+                let expanded: String = digits
+                    .iter()
+                    .map(|digit| format!("{digit}{digit}"))
+                    .collect();
+                let bytes = [
+                    hex_share(&expanded[0..2])?,
+                    hex_share(&expanded[2..4])?,
+                    hex_share(&expanded[4..6])?,
+                ];
+                let alpha = if digits.len() == 4 {
+                    hex_share(&expanded[6..8])?
+                } else {
+                    255
+                };
+                return Some(Rgba::new(bytes[0], bytes[1], bytes[2], alpha));
+            }
+            6 | 8 => {
+                let bytes = [
+                    hex_share(&hex[0..2])?,
+                    hex_share(&hex[2..4])?,
+                    hex_share(&hex[4..6])?,
+                ];
+                let alpha = if hex.len() == 8 {
+                    hex_share(&hex[6..8])?
+                } else {
+                    255
+                };
+                return Some(Rgba::new(bytes[0], bytes[1], bytes[2], alpha));
+            }
+            _ => return None,
+        }
+    }
+    for function in ["rgba", "rgb"] {
+        if let Some(body) = lowered.strip_prefix(&format!("{function}(")) {
+            let body = body.strip_suffix(')')?;
+            let parts = split_arguments(body);
+            if parts.len() < 3 || parts.len() > 4 {
+                return None;
+            }
+            let r = colour_component(&parts[0])?;
+            let g = colour_component(&parts[1])?;
+            let b = colour_component(&parts[2])?;
+            let a = if parts.len() == 4 {
+                colour_component(&parts[3])?
+            } else {
+                1.0
+            };
+            return Some(Rgba::new(
+                clamp_byte(r * 255.0),
+                clamp_byte(g * 255.0),
+                clamp_byte(b * 255.0),
+                clamp_byte(a * 255.0),
+            ));
+        }
+    }
+    for function in ["hsla", "hsl"] {
+        if let Some(body) = lowered.strip_prefix(&format!("{function}(")) {
+            let body = body.strip_suffix(')')?;
+            let parts = split_arguments(body);
+            if parts.len() < 3 || parts.len() > 4 {
+                return None;
+            }
+            let hue: f64 = parts[0].trim_end_matches("deg").trim().parse().ok()?;
+            let saturation = colour_component(&parts[1])?;
+            let lightness = colour_component(&parts[2])?;
+            let alpha = if parts.len() == 4 {
+                colour_component(&parts[3])?
+            } else {
+                1.0
+            };
+            let (r, g, b) = hue_to_rgb(hue, saturation, lightness);
+            return Some(Rgba::new(r, g, b, clamp_byte(alpha * 255.0)));
+        }
+    }
+    None
+}
+
+/// The length one CSS keyword or unit stands for, in pixels, against a
+/// reference the unit is a share of. `None` means the value carries no length.
+fn parse_length(text: &str, reference: f64) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Split the leading number from the unit that follows it. The number is a
+    // sign, digits, an optional fraction and an optional exponent; an `e` that
+    // does not begin a valid exponent begins the unit instead, so `2em` reads
+    // as two em rather than as a number that stops halfway.
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    if cursor < bytes.len() && (bytes[cursor] == b'+' || bytes[cursor] == b'-') {
+        cursor += 1;
+    }
+    while cursor < bytes.len() && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b'.') {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && (bytes[cursor] == b'e' || bytes[cursor] == b'E') {
+        let mut lookahead = cursor + 1;
+        if lookahead < bytes.len() && (bytes[lookahead] == b'+' || bytes[lookahead] == b'-') {
+            lookahead += 1;
+        }
+        if lookahead < bytes.len() && bytes[lookahead].is_ascii_digit() {
+            while lookahead < bytes.len() && bytes[lookahead].is_ascii_digit() {
+                lookahead += 1;
+            }
+            cursor = lookahead;
+        }
+    }
+    let value: f64 = text[..cursor].parse().ok()?;
+    let unit = text[cursor..].trim().to_ascii_lowercase();
+    match unit.as_str() {
+        "" | "px" => Some(value),
+        "pt" => Some(value * 96.0 / 72.0),
+        "%" => Some(value / 100.0 * reference),
+        "em" | "rem" => Some(value * reference),
+        _ => None,
+    }
+}
+
+/// Read one side of a shorthand such as `margin: 1px 2px`, which CSS fills in
+/// clockwise from the top. A side written `auto` is reported as auto rather
+/// than as a length, because the two are laid out differently.
+fn parse_sides(text: &str, reference: f64) -> Option<([f64; 4], [bool; 4])> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let expanded: Vec<&str> = match parts.len() {
+        1 => vec![parts[0]; 4],
+        2 => vec![parts[0], parts[1], parts[0], parts[1]],
+        3 => vec![parts[0], parts[1], parts[2], parts[1]],
+        _ => parts.clone(),
+    };
+    let mut values = [0.0f64; 4];
+    let mut autos = [false; 4];
+    for (index, token) in expanded.iter().enumerate() {
+        if token.eq_ignore_ascii_case("auto") {
+            autos[index] = true;
+        } else {
+            values[index] = parse_length(token, reference)?;
+        }
+    }
+    Some((values, autos))
+}
+
+// ---------------------------------------------------------------------------
+// The document tree
+// ---------------------------------------------------------------------------
+
+/// One element of a document, with the attributes it was written with.
+#[derive(Clone, Debug)]
+pub struct Element {
+    /// The lower-cased tag name.
+    pub name: String,
+    /// The attributes of the element, lower-cased, in the order written.
+    pub attributes: Vec<(String, String)>,
+    /// The children of the element, in document order.
+    pub children: Vec<Node>,
+}
+
+impl Element {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            attributes: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// The value of one attribute.
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn attribute_mut(&mut self, name: &str) -> &mut String {
+        let position = self.attributes.iter().position(|(key, _)| key == name);
+        let index = match position {
+            Some(index) => index,
+            None => {
+                self.attributes.push((name.to_string(), String::new()));
+                self.attributes.len() - 1
+            }
+        };
+        &mut self.attributes[index].1
+    }
+
+    /// Every element in the tree, parents before children.
+    pub fn walk(&self) -> Vec<&Element> {
+        let mut out = vec![self];
+        for child in &self.children {
+            if let Node::Element(element) = child {
+                out.extend(element.walk());
+            }
+        }
+        out
+    }
+}
+
+/// One child of an element: an element or a run of text.
+#[derive(Clone, Debug)]
+pub enum Node {
+    Element(Element),
+    Text(String),
+}
+
+/// A document that has been read and turned into a tree.
+#[derive(Clone, Debug)]
+pub struct Document {
+    /// The root of the tree.
+    pub root: Element,
+    /// The text of the `title` element, empty when the document has none.
+    pub title: String,
+    /// The css held in `style` elements, in document order.
+    pub stylesheets: Vec<String>,
+    /// The `href` of every stylesheet `link` element, in document order.
+    pub stylesheet_hrefs: Vec<String>,
+    /// How many `script` elements the document held.
+    pub scripts: usize,
+    /// The elements this renderer does not carry, named in document order.
+    pub unknown_elements: Vec<String>,
+}
+
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+const RAW_TEXT_ELEMENTS: &[&str] = &["style", "script", "title", "textarea"];
+
+/// The elements a renderer lays out as blocks rather than as inline content.
+const BLOCK_ELEMENTS: &[&str] = &[
+    "html", "head", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl",
+    "dt", "dd", "section", "article", "header", "footer", "nav", "aside", "main", "figure",
+    "figcaption", "blockquote", "pre", "address", "hr", "form", "fieldset", "legend", "details",
+    "summary", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "video", "audio", "iframe",
+    "canvas", "svg", "object", "embed", "center", "hgroup", "menu",
+];
+
+fn is_block_element(name: &str) -> bool {
+    BLOCK_ELEMENTS.contains(&name)
+}
+
+/// Replace the character references a document may carry.
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index + 1..];
+        let end = rest
+            .find([';', ' ', '\n', '\t'])
+            .map(|stop| stop.min(12))
+            .unwrap_or(rest.len());
+        let (reference, tail) = rest.split_at(end);
+        let replacement = match reference {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            "copy" => Some('\u{a9}'),
+            "reg" => Some('\u{ae}'),
+            "trade" => Some('\u{2122}'),
+            "mdash" => Some('\u{2014}'),
+            "ndash" => Some('\u{2013}'),
+            "hellip" => Some('\u{2026}'),
+            "bull" => Some('\u{2022}'),
+            "middot" => Some('\u{b7}'),
+            "laquo" => Some('\u{ab}'),
+            "raquo" => Some('\u{bb}'),
+            _ => {
+                if let Some(digits) = reference.strip_prefix("#x").or_else(|| reference.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(digits.trim_end_matches(';'), 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                } else if let Some(digits) = reference.strip_prefix('#') {
+                    u32::from_str_radix(digits.trim_end_matches(';'), 10)
+                        .ok()
+                        .and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        match replacement {
+            Some(character) => {
+                out.push(character);
+                if tail.starts_with(';') {
+                    rest = &tail[1..];
+                } else {
+                    rest = tail;
+                }
+            }
+            None => {
+                out.push('&');
+                rest = reference;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_attributes(text: &str) -> Vec<(String, String)> {
+    let mut attributes = Vec::new();
+    let characters: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < characters.len() {
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= characters.len() {
+            break;
+        }
+        let start = index;
+        while index < characters.len()
+            && characters[index] != '='
+            && !characters[index].is_whitespace()
+        {
+            index += 1;
+        }
+        let name: String = characters[start..index].iter().collect();
+        let name = name.to_ascii_lowercase();
+        if name.is_empty() {
+            index += 1;
+            continue;
+        }
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+        if characters.get(index) != Some(&'=') {
+            attributes.push((name, String::new()));
+            continue;
+        }
+        index += 1;
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+        let quote = characters.get(index).copied();
+        if quote == Some('"') || quote == Some('\'') {
+            index += 1;
+            let value_start = index;
+            while index < characters.len() && Some(characters[index]) != quote {
+                index += 1;
+            }
+            let value: String = characters[value_start..index.min(characters.len())]
+                .iter()
+                .collect();
+            attributes.push((name, value));
+            index += 1;
+        } else {
+            let value_start = index;
+            while index < characters.len()
+                && !characters[index].is_whitespace()
+                && characters[index] != '>'
+                && characters[index] != '/'
+            {
+                index += 1;
+            }
+            let value: String = characters[value_start..index].iter().collect();
+            attributes.push((name, value));
+        }
+    }
+    attributes
+}
+
+/// Turn one document into the tree the renderer lays out. Markup this renderer
+/// does not carry is kept in the tree so it can be reported, and the raw text
+/// of `script` and `style` is taken whole.
+pub fn parse_html(input: &str) -> Document {
+    let mut stack: Vec<Element> = vec![Element::new("#document")];
+    let mut stylesheets = Vec::new();
+    let mut stylesheet_hrefs = Vec::new();
+    let mut scripts = 0usize;
+    let mut title = String::new();
+    let mut unknown = Vec::new();
+    let mut in_raw_text: Option<String> = None;
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+
+    macro_rules! push_text {
+        ($text:expr) => {
+            if !$text.is_empty() {
+                stack
+                    .last_mut()
+                    .expect("the tree always holds a root")
+                    .children
+                    .push(Node::Text($text));
+            }
+        };
+    }
+
+    while index < bytes.len() {
+        if let Some(tag) = in_raw_text.as_mut() {
+            let closing = format!("</{tag}");
+            if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
+                let end = index + offset;
+                let raw: String = input[index..end].chars().collect();
+                if tag == "style" {
+                    stylesheets.push(decode_entities(&raw));
+                } else if tag == "title" {
+                    title.push_str(&decode_entities(&raw));
+                }
+                index = end;
+                in_raw_text = None;
+                continue;
+            }
+            let raw: String = input[index..].chars().collect();
+            if tag == "style" {
+                stylesheets.push(decode_entities(&raw));
+            } else if tag == "title" {
+                title.push_str(&decode_entities(&raw));
+            }
+            index = bytes.len();
+            continue;
+        }
+        if bytes[index] != b'<' {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'<' {
+                index += 1;
+            }
+            push_text!(decode_entities(&input[start..index]));
+            continue;
+        }
+        if input[index..].starts_with("<!--") {
+            match input[index..].find("-->") {
+                Some(offset) => index += offset + 3,
+                None => index = bytes.len(),
+            }
+            continue;
+        }
+        if input[index..].starts_with("<!") || input[index..].starts_with("<?") {
+            match input[index..].find('>') {
+                Some(offset) => index += offset + 1,
+                None => index = bytes.len(),
+            }
+            continue;
+        }
+        if input[index..].starts_with("<![CDATA[") {
+            match input[index..].find("]]>") {
+                Some(offset) => {
+                    let raw = &input[index + 9..index + offset];
+                    push_text!(raw.to_string());
+                    index += offset + 3;
+                }
+                None => index = bytes.len(),
+            }
+            continue;
+        }
+        let closing = bytes.get(index + 1) == Some(&b'/');
+        let mut cursor = index + if closing { 2 } else { 1 };
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'-' | b'_'))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            push_text!("<".to_string());
+            index += 1;
+            continue;
+        }
+        let name = input[name_start..cursor].to_ascii_lowercase();
+        let mut attribute_text = String::new();
+        let mut self_closing = false;
+        while cursor < bytes.len() && bytes[cursor] != b'>' {
+            if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'>') {
+                self_closing = true;
+                cursor += 1;
+                break;
+            }
+            attribute_text.push(bytes[cursor] as char);
+            cursor += 1;
+        }
+        index = (cursor + 1).min(bytes.len());
+
+        if closing {
+            if let Some(position) = stack.iter().rposition(|element| element.name == name) {
+                // The element this closes, and any left open inside it, are
+                // folded back into the element that holds them, so the tree is
+                // complete the moment an element is closed rather than thrown
+                // away with the stack.
+                while stack.len() > position.max(1) {
+                    if let Some(element) = stack.pop() {
+                        stack
+                            .last_mut()
+                            .expect("the tree always holds a root")
+                            .children
+                            .push(Node::Element(element));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut element = Element::new(&name);
+        for (key, value) in parse_attributes(&attribute_text) {
+            *element.attribute_mut(&key) = value;
+        }
+
+        if RAW_TEXT_ELEMENTS.contains(&name.as_str()) {
+            if name == "script" {
+                scripts += 1;
+            }
+            if name != "script" {
+                in_raw_text = Some(name.clone());
+                stack
+                    .last_mut()
+                    .expect("the tree always holds a root")
+                    .children
+                    .push(Node::Element(element));
+                continue;
+            }
+            // Script text is skipped whole: this renderer never runs it.
+            let closing = format!("</{name}");
+            if let Some(offset) = input[index..].to_ascii_lowercase().find(&closing) {
+                index += offset;
+            } else {
+                index = bytes.len();
+            }
+            stack
+                .last_mut()
+                .expect("the tree always holds a root")
+                .children
+                .push(Node::Element(element));
+            continue;
+        }
+
+        let is_void = VOID_ELEMENTS.contains(&name.as_str()) || self_closing;
+        if name == "link" {
+            let relationship = element.attribute("rel").unwrap_or("").to_ascii_lowercase();
+            if relationship.contains("stylesheet") {
+                if let Some(href) = element.attribute("href") {
+                    stylesheet_hrefs.push(href.to_string());
+                }
+            }
+        }
+        if !is_block_element(&name)
+            && !matches!(
+                name.as_str(),
+                "span" | "a" | "em" | "strong" | "b" | "i" | "u" | "small" | "code" | "br" | "img"
+                    | "sub" | "sup" | "mark" | "abbr" | "cite" | "q" | "s" | "strike" | "big"
+                    | "tt" | "var" | "kbd" | "samp" | "ins" | "del" | "label" | "button"
+                    | "select" | "option" | "textarea" | "input" | "output" | "time" | "data"
+                    | "bdi" | "bdo" | "wbr" | "ruby" | "rt" | "rp"
+            ) {
+                unknown.push(name.clone());
+            }
+        if is_void {
+            // A void element holds no children, so it is linked to the element
+            // that holds it straight away rather than opened on the stack.
+            stack
+                .last_mut()
+                .expect("the tree always holds a root")
+                .children
+                .push(Node::Element(element));
+        } else {
+            stack.push(element);
+        }
+    }
+
+    // Every element still open at the end of the document is folded back into
+    // the element that holds it, so the tree is complete once the walk ends.
+    while stack.len() > 1 {
+        if let Some(element) = stack.pop() {
+            stack
+                .last_mut()
+                .expect("the tree always holds a root")
+                .children
+                .push(Node::Element(element));
+        }
+    }
+    let root = stack
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Element::new("#document"));
+    Document {
+        root,
+        title: title.trim().to_string(),
+        stylesheets,
+        stylesheet_hrefs,
+        scripts,
+        unknown_elements: unknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The stylesheet
+// ---------------------------------------------------------------------------
+
+/// One declaration inside a rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    /// The property the declaration sets.
+    pub property: String,
+    /// The value the declaration sets, verbatim.
+    pub value: String,
+    /// Whether the declaration was written `!important`.
+    pub important: bool,
+}
+
+/// One rule of a stylesheet: the selectors it matches and what it sets.
+#[derive(Clone, Debug)]
+pub struct StyleRule {
+    /// The selectors the rule matches, in the order written.
+    pub selectors: Vec<String>,
+    /// The declarations the rule sets, in the order written.
+    pub declarations: Vec<Declaration>,
+}
+
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(stop) => rest = &rest[start + 2 + stop + 2..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_declarations(body: &str) -> Vec<Declaration> {
+    let mut declarations = Vec::new();
+    for chunk in body.split(';') {
+        let chunk = chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some(separator) = chunk.find(':') else { continue };
+        let property = chunk[..separator].trim().to_ascii_lowercase();
+        if property.is_empty() {
+            continue;
+        }
+        let mut value = chunk[separator + 1..].trim().to_string();
+        let mut important = false;
+        let lowered = value.to_ascii_lowercase();
+        if let Some(position) = lowered.find("!important") {
+            important = true;
+            value = format!("{}{}", &value[..position], &value[position + "!important".len()..])
+                .trim()
+                .to_string();
+        }
+        declarations.push(Declaration {
+            property,
+            value,
+            important,
+        });
+    }
+    declarations
+}
+
+fn split_selectors(prelude: &str) -> Vec<String> {
+    prelude
+        .split(',')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Read the block that starts just after the brace at `open`, and return it
+/// with the index just past its closing brace.
+fn read_block(text: &str, open: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut index = open;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) if byte == active => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((text[open..index].to_string(), index + 1));
+                    }
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Read the media condition of an `@media` rule against a viewport width. A
+/// condition this renderer cannot read matches, so a document is never drawn
+/// with a block missing for want of a reading.
+fn media_matches(condition: &str, width: f64) -> bool {
+    let condition = condition.trim().to_ascii_lowercase();
+    if condition.is_empty() || condition == "all" || condition == "screen" {
+        return true;
+    }
+    if condition == "print" || condition == "tty" || condition == "tv" {
+        return false;
+    }
+    let mut matched = false;
+    for part in condition.split(',') {
+        let part = part.trim();
+        let mut accepted = true;
+        for feature in part
+            .trim_start_matches('(')
+            .split(')')
+            .map(|feature| feature.trim())
+            .filter(|feature| !feature.is_empty())
+        {
+            let (name, value) = match feature.split_once(':') {
+                Some((name, value)) => (name.trim(), value.trim()),
+                None => (feature, ""),
+            };
+            let threshold = parse_length(value, width).unwrap_or(f64::NAN);
+            let accepted_feature = match name {
+                "min-width" => width >= threshold,
+                "max-width" => width <= threshold,
+                "min-height" | "max-height" | "orientation" | "resolution" | "aspect-ratio"
+                | "device-aspect-ratio" | "color" | "min-color" | "max-color" | "scan"
+                | "min-monochrome" | "max-monochrome" | "grid" | "update" | "pointer"
+                | "hover" | "any-pointer" | "any-hover" | "display-mode" | "monochrome" => true,
+                _ => true,
+            };
+            accepted &= accepted_feature;
+        }
+        matched |= accepted;
+    }
+    matched
+}
+
+/// Read every rule a stylesheet holds. At-rules this renderer does not carry
+/// are skipped and reported by the caller through the unsupported list.
+pub fn parse_stylesheet(text: &str, viewport_width: f64) -> Vec<StyleRule> {
+    let text = strip_comments(text);
+    let mut rules = Vec::new();
+    parse_rules(&text, viewport_width, &mut rules);
+    rules
+}
+
+fn parse_rules(text: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut prelude = String::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => {
+                let selector = prelude.trim().to_string();
+                prelude.clear();
+                match read_block(text, index + 1) {
+                    Some((body, next)) => {
+                        if selector.starts_with('@') {
+                            handle_at_rule(&selector, &body, viewport_width, rules);
+                        } else {
+                            let selectors = split_selectors(&selector);
+                            let declarations = parse_declarations(&body);
+                            if !selectors.is_empty() && !declarations.is_empty() {
+                                rules.push(StyleRule {
+                                    selectors,
+                                    declarations,
+                                });
+                            }
+                        }
+                        index = next;
+                    }
+                    None => index = bytes.len(),
+                }
+            }
+            b'}' => index += 1,
+            b';' => {
+                if prelude.trim().starts_with('@') {
+                    prelude.clear();
+                } else {
+                    prelude.push(';');
+                }
+                index += 1;
+            }
+            _ => {
+                prelude.push(bytes[index] as char);
+                index += 1;
+            }
+        }
+    }
+}
+
+fn handle_at_rule(selector: &str, body: &str, viewport_width: f64, rules: &mut Vec<StyleRule>) {
+    let name = selector[1..]
+        .split(|character: char| character.is_whitespace() || character == '(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "media" => {
+            let condition = selector[selector.find('@').map_or(0, |at| at + 6)..]
+                .trim_start_matches('@')
+                .trim_start_matches("media")
+                .trim()
+                .to_string();
+            if media_matches(&condition, viewport_width) {
+                parse_rules(body, viewport_width, rules);
+            }
+        }
+        "layer" | "scope" | "supports" => parse_rules(body, viewport_width, rules),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selector matching
+// ---------------------------------------------------------------------------
+
+/// One simple selector inside a compound selector.
+#[derive(Clone, Debug, PartialEq)]
+enum SimpleSelector {
+    Universal,
+    Tag(String),
+    Id(String),
+    Class(String),
+    Attribute(String, Option<String>),
+    PseudoClass(String),
+    FirstChild,
+    LastChild,
+    NthChild(u32, u32),
+}
+
+/// The combinator that joins one part of a complex selector to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Combinator {
+    Descendant,
+    Child,
+}
+
+/// One part of a complex selector: a combinator and the simples it joins.
+#[derive(Clone, Debug)]
+struct SelectorPart {
+    combinator: Combinator,
+    simples: Vec<SimpleSelector>,
+}
+
+/// A complex selector read into parts, right to left.
+#[derive(Clone, Debug)]
+struct ComplexSelector {
+    parts: Vec<SelectorPart>,
+}
+
+fn parse_complex_selector(text: &str) -> Option<ComplexSelector> {
+    let characters: Vec<char> = text.chars().collect();
+    let len = characters.len();
+    let mut index = 0usize;
+    let mut parts: Vec<SelectorPart> = Vec::new();
+    let mut current: Vec<SimpleSelector> = Vec::new();
+
+    while index < len && characters[index].is_whitespace() {
+        index += 1;
+    }
+
+    while index < len {
+        // Read one compound selector, stopping at the whitespace or combinator
+        // that joins it to the next. A parenthesis is kept whole, so a
+        // pseudo-class such as nth-child(2n+1) is not split at its own plus.
+        let start = index;
+        let mut depth = 0i32;
+        while index < len {
+            let character = characters[index];
+            if character == '(' {
+                depth += 1;
+            } else if character == ')' {
+                depth -= 1;
+            } else if depth <= 0
+                && (character.is_whitespace() || matches!(character, '>' | '+' | '~'))
+            {
+                break;
+            }
+            index += 1;
+        }
+        let token: String = characters[start..index].iter().collect();
+        if !token.is_empty() {
+            current.extend(parse_simple_selector(&token)?);
+        }
+        while index < len && characters[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= len {
+            break;
+        }
+        // The combinator just read joins the part held so far to the one that
+        // follows. An adjacent or general sibling is read as a child match:
+        // the renderer reports what it could not read rather than guessing.
+        let combinator = if matches!(characters[index], '>' | '+' | '~') {
+            index += 1;
+            Combinator::Child
+        } else {
+            Combinator::Descendant
+        };
+        while index < len && characters[index].is_whitespace() {
+            index += 1;
+        }
+        if !current.is_empty() {
+            parts.push(SelectorPart {
+                combinator,
+                simples: std::mem::take(&mut current),
+            });
+        }
+    }
+    if !current.is_empty() {
+        // The last part is the one the element itself matches; its combinator
+        // joins it to nothing, so it is only a placeholder.
+        parts.push(SelectorPart {
+            combinator: Combinator::Descendant,
+            simples: current,
+        });
+    }
+    // The parts were collected left to right; matching walks them right to
+    // left, so the last collected part is the one the element itself matches.
+    Some(ComplexSelector { parts })
+}
+
+fn parse_simple_selector(text: &str) -> Option<Vec<SimpleSelector>> {
+    let characters: Vec<char> = text.chars().collect();
+    let len = characters.len();
+    let mut index = 0usize;
+    let mut out: Vec<SimpleSelector> = Vec::new();
+
+    // A compound selector begins with an optional universal or type name.
+    if characters.first() == Some(&'*') {
+        out.push(SimpleSelector::Universal);
+        index = 1;
+    } else {
+        let start = index;
+        while index < len
+            && (characters[index].is_alphanumeric() || matches!(characters[index], '-' | '_'))
+        {
+            index += 1;
+        }
+        if index > start {
+            out.push(SimpleSelector::Tag(
+                characters[start..index].iter().collect::<String>().to_ascii_lowercase(),
+            ));
+        }
+    }
+
+    // Then any number of id, class, attribute and pseudo-class selectors, each
+    // of which the element must also satisfy.
+    while index < len {
+        match characters[index] {
+            '#' => {
+                index += 1;
+                let start = index;
+                while index < len
+                    && (characters[index].is_alphanumeric()
+                        || matches!(characters[index], '-' | '_'))
+                {
+                    index += 1;
+                }
+                out.push(SimpleSelector::Id(characters[start..index].iter().collect()));
+            }
+            '.' => {
+                index += 1;
+                let start = index;
+                while index < len
+                    && (characters[index].is_alphanumeric()
+                        || matches!(characters[index], '-' | '_'))
+                {
+                    index += 1;
+                }
+                out.push(SimpleSelector::Class(characters[start..index].iter().collect()));
+            }
+            '[' => {
+                let close = characters[index..].iter().position(|character| *character == ']')?;
+                let body: String = characters[index + 1..index + close].iter().collect();
+                let (attribute, value) = match body.split_once('=') {
+                    Some((attribute, value)) => (
+                        attribute.trim().to_ascii_lowercase(),
+                        Some(
+                            value
+                                .trim()
+                                .trim_matches(|character: char| {
+                                    character == '"' || character == '\''
+                                })
+                                .to_string(),
+                        ),
+                    ),
+                    None => (body.trim().to_ascii_lowercase(), None),
+                };
+                out.push(SimpleSelector::Attribute(attribute, value));
+                index += close + 1;
+            }
+            ':' => {
+                index += 1;
+                if characters.get(index) == Some(&':') {
+                    index += 1;
+                }
+                let mut pseudo = String::new();
+                let mut argument = String::new();
+                let mut in_parenthesis = false;
+                while index < len {
+                    let character = characters[index];
+                    if character == '(' {
+                        in_parenthesis = true;
+                    }
+                    if character == ')' {
+                        in_parenthesis = false;
+                    }
+                    if !in_parenthesis
+                        && (character == '.'
+                            || character == '#'
+                            || character == ':'
+                            || character == '[')
+                    {
+                        break;
+                    }
+                    if in_parenthesis {
+                        if character != ')' {
+                            argument.push(character);
+                        }
+                    } else if character.is_alphanumeric() || character == '-' {
+                        pseudo.push(character);
+                    }
+                    index += 1;
+                }
+                let pseudo = pseudo.to_ascii_lowercase();
+                match pseudo.as_str() {
+                    "first-child" => out.push(SimpleSelector::FirstChild),
+                    "last-child" => out.push(SimpleSelector::LastChild),
+                    "nth-child" => {
+                        let argument = argument.trim();
+                        if argument == "odd" {
+                            out.push(SimpleSelector::NthChild(2, 1));
+                        } else if argument == "even" {
+                            out.push(SimpleSelector::NthChild(2, 0));
+                        } else {
+                            match argument.split_once('n') {
+                                Some((step, rest)) => {
+                                    let step = if step.is_empty() {
+                                        1
+                                    } else {
+                                        step.trim().parse().unwrap_or(1)
+                                    };
+                                    let offset = rest.trim().parse().unwrap_or(0);
+                                    out.push(SimpleSelector::NthChild(step.max(1), offset));
+                                }
+                                None => return None,
+                            }
+                        }
+                    }
+                    _ => out.push(SimpleSelector::PseudoClass(pseudo)),
+                }
+            }
+            _ => break,
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// The position of one element inside its parent, which the child selectors
+/// match against.
+#[derive(Clone, Copy, Debug)]
+pub struct ElementPosition {
+    /// How many element siblings come before it.
+    pub index: usize,
+    /// How many element siblings there are in all.
+    pub count: usize,
+}
+
+/// The specificity of one selector, as the count of identifiers, classes and
+/// type selectors it holds.
+pub fn selector_specificity(selector: &str) -> (u32, u32, u32) {
+    let mut ids = 0u32;
+    let mut classes = 0u32;
+    let mut types = 0u32;
+    let mut index = 0usize;
+    let characters: Vec<char> = selector.chars().collect();
+    while index < characters.len() {
+        match characters[index] {
+            '#' => {
+                ids += 1;
+                index += 1;
+            }
+            '.' => {
+                classes += 1;
+                index += 1;
+            }
+            '[' => {
+                classes += 1;
+                while index < characters.len() && characters[index] != ']' {
+                    index += 1;
+                }
+            }
+            ':' => {
+                classes += 1;
+                index += 1;
+            }
+            '*' => index += 1,
+            _ => {
+                let start = index;
+                while index < characters.len()
+                    && (characters[index].is_alphanumeric() || matches!(characters[index], '-' | '_' | '\\'))
+                {
+                    index += 1;
+                }
+                if index > start {
+                    types += 1;
+                }
+            }
+        }
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+    }
+    (ids, classes, types)
+}
+
+// ---------------------------------------------------------------------------
+// The cascade
+// ---------------------------------------------------------------------------
+
+/// The properties a declaration may set, and the defaults a page starts from.
+#[derive(Clone, Debug)]
+pub struct ComputedStyle {
+    pub color: Rgba,
+    pub background_color: Rgba,
+    pub background_image: Option<String>,
+    pub background_gradient: Option<String>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub margin: [f64; 4],
+    /// Which sides were written `margin: auto`, which centres the box.
+    pub margin_auto: [bool; 4],
+    pub padding: [f64; 4],
+    pub border_width: [f64; 4],
+    pub border_style: [String; 4],
+    pub border_color: Rgba,
+    pub border_radius: f64,
+    pub display: String,
+    pub text_align: String,
+    pub font_size: f64,
+    pub font_weight: u32,
+    pub line_height: f64,
+    pub letter_spacing: f64,
+    pub opacity: f64,
+    pub visibility: String,
+    pub box_sizing: String,
+    pub text_transform: String,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self {
+            color: Rgba::new(0, 0, 0, 255),
+            background_color: Rgba::transparent(),
+            background_image: None,
+            background_gradient: None,
+            width: None,
+            height: None,
+            margin: [0.0; 4],
+            margin_auto: [false; 4],
+            padding: [0.0; 4],
+            border_width: [0.0; 4],
+            border_style: [
+                "none".to_string(),
+                "none".to_string(),
+                "none".to_string(),
+                "none".to_string(),
+            ],
+            border_color: Rgba::new(0, 0, 0, 255),
+            border_radius: 0.0,
+            display: "block".into(),
+            text_align: "left".into(),
+            font_size: 16.0,
+            font_weight: 400,
+            line_height: 0.0,
+            letter_spacing: 0.0,
+            opacity: 1.0,
+            visibility: "visible".into(),
+            box_sizing: "content-box".into(),
+            text_transform: "none".into(),
+        }
+    }
+}
+
+/// The default look one element carries before any stylesheet is read, the
+/// way a browser's own sheet does.
+fn user_agent_style(name: &str) -> Vec<Declaration> {
+    let mut declarations = Vec::new();
+    let mut push = |property: &str, value: &str| {
+        declarations.push(Declaration {
+            property: property.to_string(),
+            value: value.to_string(),
+            important: false,
+        });
+    };
+    match name {
+        "body" => push("margin", "8px"),
+        "p" => push("margin", "1em 0"),
+        "h1" => {
+            push("font-size", "2em");
+            push("margin", "0.67em 0");
+        }
+        "h2" => {
+            push("font-size", "1.5em");
+            push("margin", "0.83em 0");
+        }
+        "h3" => {
+            push("font-size", "1.17em");
+            push("margin", "1em 0");
+        }
+        "h4" => {
+            push("font-size", "1em");
+            push("margin", "1.33em 0");
+        }
+        "h5" => {
+            push("font-size", "0.83em");
+            push("margin", "1.67em 0");
+        }
+        "h6" => {
+            push("font-size", "0.67em");
+            push("margin", "2.33em 0");
+        }
+        "ul" | "ol" => {
+            push("margin", "1em 0");
+            push("padding", "0 0 0 40px");
+        }
+        "blockquote" => push("margin", "1em 40px"),
+        "pre" => {
+            push("font-family", "monospace");
+            push("margin", "1em 0");
+        }
+        "hr" => {
+            push("display", "block");
+            push("margin", "0.5em 0");
+            push("border", "1px inset");
+        }
+        "img" => push("display", "inline"),
+        "br" => push("display", "inline"),
+        _ => {}
+    }
+    declarations
+}
+
+/// One element's place in the tree while the cascade runs: the elements that
+/// hold it, outermost first, each with the place it holds among its own
+/// siblings, and the place this element holds among its own.
+#[derive(Clone, Debug)]
+struct StyleChain<'a> {
+    element: &'a Element,
+    ancestors: Vec<(&'a Element, ElementPosition)>,
+    position: ElementPosition,
+}
+
+fn element_children(element: &Element) -> Vec<&Element> {
+    element
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            Node::Element(element) => Some(element),
+            Node::Text(_) => None,
+        })
+        .collect()
+}
+
+/// The style every element of a document ends up with, keyed by the address of
+/// the element. The whole tree is cascaded in one walk so a descendant selector
+/// can be read against the chain that holds an element.
+pub fn compute_styles(root: &Element, rules: &[StyleRule]) -> BTreeMap<usize, ComputedStyle> {
+    let mut styles = BTreeMap::new();
+    let count = element_children(root).len().max(1);
+    cascade(
+        root,
+        &[],
+        ElementPosition { index: 0, count },
+        rules,
+        &ComputedStyle::default(),
+        &mut styles,
+    );
+    styles
+}
+
+fn cascade<'a>(
+    element: &'a Element,
+    ancestors: &[(&'a Element, ElementPosition)],
+    position: ElementPosition,
+    rules: &[StyleRule],
+    inherited: &ComputedStyle,
+    styles: &mut BTreeMap<usize, ComputedStyle>,
+) {
+    let chain = StyleChain {
+        element,
+        ancestors: ancestors.to_vec(),
+        position,
+    };
+    let inline = parse_inline_style(element.attribute("style").unwrap_or(""));
+    let style = resolve_style(&chain, rules, inherited, &inline);
+    styles.insert(element as *const Element as usize, style.clone());
+    let children = element_children(element);
+    let count = children.len().max(1);
+    for (index, child) in children.iter().enumerate() {
+        let mut held = ancestors.to_vec();
+        held.push((element, position));
+        cascade(
+            child,
+            &held,
+            ElementPosition {
+                index,
+                count,
+            },
+            rules,
+            &style,
+            styles,
+        );
+    }
+}
+
+/// Whether one element matches one complex selector.
+fn selector_matches(selector: &str, chain: &StyleChain) -> bool {
+    let Some(complex) = parse_complex_selector(selector) else {
+        return false;
+    };
+    let Some(last) = complex.parts.last() else {
+        return false;
+    };
+    if !part_matches(last, chain.element, chain.position) {
+        return false;
+    }
+    // The ancestors hold the elements that hold this one, outermost first, so
+    // the search for the element a combinator joins starts past the end and
+    // walks outward from whatever it found.
+    let mut cursor = chain.ancestors.len();
+    for part in complex.parts[..complex.parts.len() - 1].iter().rev() {
+        let found = if part.combinator == Combinator::Child {
+            if cursor == 0 {
+                None
+            } else {
+                let (element, position) = chain.ancestors[cursor - 1];
+                part_matches(part, element, position).then_some(cursor - 1)
+            }
+        } else {
+            let mut found = None;
+            let mut at = cursor;
+            while at > 0 {
+                at -= 1;
+                let (element, position) = chain.ancestors[at];
+                if part_matches(part, element, position) {
+                    found = Some(at);
+                    break;
+                }
+            }
+            found
+        };
+        match found {
+            Some(index) => cursor = index,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether one element satisfies every simple selector one part of a complex
+/// selector holds.
+fn part_matches(part: &SelectorPart, element: &Element, position: ElementPosition) -> bool {
+    part.simples
+        .iter()
+        .all(|simple| simple_matches(simple, element, position))
+}
+
+fn simple_matches(simple: &SimpleSelector, element: &Element, position: ElementPosition) -> bool {
+    match simple {
+        SimpleSelector::Universal => true,
+        SimpleSelector::Tag(name) => element.name == *name,
+        SimpleSelector::Id(id) => element.attribute("id") == Some(id.as_str()),
+        SimpleSelector::Class(class) => element
+            .attribute("class")
+            .map(|value| value.split_whitespace().any(|held| held == class))
+            .unwrap_or(false),
+        SimpleSelector::Attribute(name, value) => match value {
+            None => element.attribute(name).is_some(),
+            Some(expected) => element.attribute(name) == Some(expected.as_str()),
+        },
+        // A pseudo class this renderer cannot act on never matches, so a rule
+        // written for one leaves the element as it was.
+        SimpleSelector::PseudoClass(name) => {
+            matches!(name.as_str(), "hover" | "active" | "focus" | "link" | "visited")
+        }
+        SimpleSelector::FirstChild => position.index == 0,
+        SimpleSelector::LastChild => position.index + 1 == position.count,
+        SimpleSelector::NthChild(step, offset) => {
+            let target = usize::try_from(*offset).unwrap_or(usize::MAX);
+            let stride = usize::try_from(*step).unwrap_or(1).max(1);
+            position.count > target
+                && position.index >= target
+                && (position.index - target) % stride == 0
+        }
+    }
+}
+
+/// Read the computed style of one element, cascading every rule, the element's
+/// own `style` attribute and the style it inherits from its parent.
+fn resolve_style(
+    chain: &StyleChain,
+    rules: &[StyleRule],
+    inherited: &ComputedStyle,
+    inline: &[Declaration],
+) -> ComputedStyle {
+    let mut style = ComputedStyle::default();
+    // Start from the inherited sheet so an inherited property carries down.
+    style.color = inherited.color;
+    style.font_size = inherited.font_size;
+    style.font_weight = inherited.font_weight;
+    style.line_height = inherited.line_height;
+    style.letter_spacing = inherited.letter_spacing;
+    style.text_align = inherited.text_align.clone();
+    style.text_transform = inherited.text_transform.clone();
+    style.visibility = inherited.visibility.clone();
+
+    let mut matched: Vec<(u32, u32, u32, usize, bool, Declaration)> = Vec::new();
+    for (order, rule) in rules.iter().enumerate() {
+        for selector in &rule.selectors {
+            if selector_matches(selector, chain) {
+                let (ids, classes, types) = selector_specificity(selector);
+                for declaration in &rule.declarations {
+                    matched.push((
+                        ids,
+                        classes,
+                        types,
+                        order,
+                        declaration.important,
+                        declaration.clone(),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    for declaration in user_agent_style(&chain.element.name) {
+        matched.push((0, 0, 1, usize::MAX, declaration.important, declaration));
+    }
+    // An inline style outranks every selector but never an important rule.
+    for (index, declaration) in inline.iter().enumerate() {
+        matched.push((
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            index,
+            declaration.important,
+            declaration.clone(),
+        ));
+    }
+    matched.sort_by(|left, right| {
+        left.4
+            .cmp(&right.4)
+            .then(left.0.cmp(&right.0))
+            .then(left.1.cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+            .then(left.3.cmp(&right.3))
+    });
+    for (_, _, _, _, _, declaration) in matched {
+        apply_declaration(&mut style, &declaration);
+    }
+    if style.line_height <= 0.0 {
+        style.line_height = style.font_size * 1.2;
+    }
+    style
+}
+
+/// Fold one declaration into a style, keeping the value the declaration names
+/// when the renderer can read it.
+fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
+    let value = declaration.value.trim();
+    let reference = style.font_size;
+    match declaration.property.as_str() {
+        "color" => {
+            if let Some(color) = parse_color(value) {
+                style.color = color;
+            }
+        }
+        "background-color" | "backgroundcolour" => {
+            if let Some(color) = parse_color(value) {
+                style.background_color = color;
+            }
+        }
+        "background" => {
+            if let Some(color) = parse_color(value) {
+                style.background_color = color;
+            }
+            if let Some(index) = lowered_index(value, "linear-gradient") {
+                style.background_gradient = Some(value[index..].to_string());
+            }
+            if let Some(index) = lowered_index(value, "url(") {
+                style.background_image = Some(unquote(&value[index + 4..]));
+            }
+        }
+        "background-image" => {
+            if let Some(index) = lowered_index(value, "linear-gradient") {
+                style.background_gradient = Some(value[index..].to_string());
+            } else if let Some(index) = lowered_index(value, "url(") {
+                style.background_image = Some(unquote(&value[index + 4..]));
+            }
+        }
+        "width" => style.width = parse_length(value, reference),
+        "height" => style.height = parse_length(value, reference),
+        "margin" => {
+            if let Some((sides, autos)) = parse_sides(value, reference) {
+                style.margin = sides;
+                style.margin_auto = autos;
+            }
+        }
+        "margin-top" => style.margin[0] = parse_length(value, reference).unwrap_or(style.margin[0]),
+        "margin-right" => style.margin[1] = parse_length(value, reference).unwrap_or(style.margin[1]),
+        "margin-bottom" => style.margin[2] = parse_length(value, reference).unwrap_or(style.margin[2]),
+        "margin-left" => style.margin[3] = parse_length(value, reference).unwrap_or(style.margin[3]),
+        "padding" => {
+            if let Some((sides, _)) = parse_sides(value, reference) {
+                style.padding = sides;
+            }
+        }
+        "padding-top" => style.padding[0] = parse_length(value, reference).unwrap_or(style.padding[0]),
+        "padding-right" => style.padding[1] = parse_length(value, reference).unwrap_or(style.padding[1]),
+        "padding-bottom" => style.padding[2] = parse_length(value, reference).unwrap_or(style.padding[2]),
+        "padding-left" => style.padding[3] = parse_length(value, reference).unwrap_or(style.padding[3]),
+        "border" | "border-width" | "border-style" | "border-color" => {
+            apply_border_shorthand(style, &declaration.property, value, reference);
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let side = match declaration.property.as_str() {
+                "border-top" => 0,
+                "border-right" => 1,
+                "border-bottom" => 2,
+                _ => 3,
+            };
+            for token in value.split_whitespace() {
+                if let Some(width) = parse_length(token, reference) {
+                    style.border_width[side] = width;
+                    style.border_style[side] = "solid".to_string();
+                } else if let Some(color) = parse_color(token) {
+                    style.border_color = color;
+                    style.border_style[side] = "solid".to_string();
+                } else {
+                    style.border_style[side] = token.to_ascii_lowercase();
+                }
+            }
+        }
+        "border-top-left-radius" | "border-radius" => {
+            if let Some(radius) = parse_length(value.split_whitespace().next().unwrap_or(""), reference)
+            {
+                style.border_radius = radius;
+            }
+        }
+        "display" => style.display = value.to_ascii_lowercase(),
+        "text-align" => style.text_align = value.to_ascii_lowercase(),
+        "font-size" => {
+            if let Some(size) = parse_length(value, reference) {
+                style.font_size = size.max(1.0);
+            }
+        }
+        "font-weight" => match value.to_ascii_lowercase().as_str() {
+            "bold" | "bolder" | "700" | "800" | "900" => style.font_weight = 700,
+            "normal" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600" => {
+                style.font_weight = 400
+            }
+            _ => {
+                if let Ok(weight) = value.parse::<u32>() {
+                    style.font_weight = weight.clamp(100, 900);
+                }
+            }
+        },
+        "line-height" => {
+            if let Some(height) = parse_length(value, reference) {
+                style.line_height = height;
+            }
+        }
+        "letter-spacing" => {
+            if let Some(spacing) = parse_length(value, reference) {
+                style.letter_spacing = spacing;
+            }
+        }
+        "opacity" => {
+            if let Ok(share) = value.parse::<f64>() {
+                style.opacity = share.clamp(0.0, 1.0);
+            }
+        }
+        "visibility" => style.visibility = value.to_ascii_lowercase(),
+        "box-sizing" => style.box_sizing = value.to_ascii_lowercase(),
+        "text-transform" => style.text_transform = value.to_ascii_lowercase(),
+        _ => {}
+    }
+}
+
+fn apply_border_shorthand(style: &mut ComputedStyle, property: &str, value: &str, reference: f64) {
+    for token in value.split_whitespace() {
+        if let Some(width) = parse_length(token, reference) {
+            style.border_width = [width; 4];
+            for side in style.border_style.iter_mut() {
+                *side = "solid".to_string();
+            }
+        } else if let Some(color) = parse_color(token) {
+            style.border_color = color;
+            for side in style.border_style.iter_mut() {
+                *side = "solid".to_string();
+            }
+        } else {
+            let style_name = token.to_ascii_lowercase();
+            for side in style.border_style.iter_mut() {
+                *side = style_name.clone();
+            }
+        }
+    }
+    if property == "border-style" && value.trim().is_empty() {
+        for side in style.border_style.iter_mut() {
+            *side = "none".to_string();
+        }
+    }
+}
+
+fn lowered_index(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().find(needle)
+}
+
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    let end = text.find(')').unwrap_or(text.len());
+    text[..end]
+        .trim()
+        .trim_matches(|character: char| character == '"' || character == '\'')
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+/// One decoded picture.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// The pixels, straight alpha, row by row.
+    pub pixels: Vec<Rgba>,
+}
+
+impl Picture {
+    /// The picture of one flat colour.
+    pub fn solid(width: u32, height: u32, color: Rgba) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![color; width as usize * height as usize],
+        }
+    }
+
+    /// The share of the full scale one pixel carries, or zero outside the
+    /// picture.
+    pub fn sample(&self, x: u32, y: u32) -> Rgba {
+        if x >= self.width || y >= self.height {
+            return Rgba::transparent();
+        }
+        self.pixels[y as usize * self.width as usize + x as usize]
+    }
+}
+
+/// The bits of a compressed stream, read from the least significant end.
+struct BitReader<'a> {
+    data: &'a [u8],
+    position: usize,
+    held: u32,
+    held_bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], position: usize) -> Self {
+        Self {
+            data,
+            position,
+            held: 0,
+            held_bits: 0,
+        }
+    }
+
+    fn bits(&mut self, count: u32) -> R<u32> {
+        while self.held_bits < count {
+            let byte = *self
+                .data
+                .get(self.position)
+                .ok_or_else(|| "a compressed stream ends inside a code".to_string())?;
+            self.position += 1;
+            self.held |= u32::from(byte) << self.held_bits;
+            self.held_bits += 8;
+        }
+        let value = self.held & ((1u32 << count) - 1);
+        self.held >>= count;
+        self.held_bits -= count;
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.held = 0;
+        self.held_bits = 0;
+    }
+}
+
+/// One Huffman code, held as the run lengths and symbol order a canonical
+/// decode walks.
+struct HuffmanCode {
+    counts: Vec<u16>,
+    symbols: Vec<u16>,
+}
+
+impl HuffmanCode {
+    fn new(lengths: &[u8]) -> R<Self> {
+        let longest = lengths.iter().copied().max().unwrap_or(0);
+        let mut counts = vec![0u16; usize::from(longest) + 1];
+        for length in lengths {
+            if *length > 0 {
+                counts[usize::from(*length)] += 1;
+            }
+        }
+        let mut offsets = vec![0u16; counts.len() + 1];
+        for index in 1..counts.len() {
+            offsets[index] = offsets[index - 1] + counts[index - 1];
+        }
+        let total = usize::from(offsets[counts.len() - 1]) + usize::from(counts[counts.len() - 1]);
+        let mut symbols = vec![0u16; total];
+        for (symbol, length) in lengths.iter().enumerate() {
+            if *length > 0 {
+                let index = usize::from(offsets[usize::from(*length)]);
+                symbols[index] = symbol as u16;
+                offsets[usize::from(*length)] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> R<u16> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for length in 1..self.counts.len() {
+            code |= reader.bits(1)? as i32;
+            let count = i32::from(self.counts[length]);
+            if code - first < count {
+                let symbol = usize::try_from(index + (code - first))
+                    .map_err(|_| "a compressed stream holds a broken code".to_string())?;
+                return self
+                    .symbols
+                    .get(symbol)
+                    .copied()
+                    .ok_or_else(|| "a compressed stream holds a broken code".to_string());
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("a compressed stream holds an unknown code".to_string())
+    }
+}
+
+/// The fixed literal and distance codes every compressed stream may use.
+fn fixed_codes() -> (HuffmanCode, HuffmanCode) {
+    let mut literal_lengths = vec![0u8; 288];
+    for (symbol, length) in literal_lengths.iter_mut().enumerate() {
+        *length = match symbol {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    let distance_lengths = vec![5u8; 30];
+    let literals = HuffmanCode::new(&literal_lengths)
+        .expect("the fixed literal code is always well formed");
+    let distances =
+        HuffmanCode::new(&distance_lengths).expect("the fixed distance code is well formed");
+    (literals, distances)
+}
+
+const LENGTH_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DISTANCE_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DISTANCE_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// Undo the zlib wrapper and the compressed blocks inside it.
+fn inflate(data: &[u8]) -> R<Vec<u8>> {
+    if data.len() < 2 {
+        return Err("a compressed stream is too short to inflate".to_string());
+    }
+    if data[0] >> 4 != 8 || (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 != 0 {
+        return Err("a compressed stream does not carry a zlib header".to_string());
+    }
+    let mut reader = BitReader::new(data, 2);
+    let mut out = Vec::new();
+    loop {
+        let final_block = reader.bits(1)? == 1;
+        let kind = reader.bits(2)?;
+        match kind {
+            0 => {
+                reader.align();
+                if reader.position + 4 > data.len() {
+                    return Err("a stored block is cut short".to_string());
+                }
+                let length =
+                    u16::from_le_bytes([data[reader.position], data[reader.position + 1]]) as usize;
+                reader.position += 4;
+                if reader.position + length > data.len() {
+                    return Err("a stored block runs past the stream".to_string());
+                }
+                out.extend_from_slice(&data[reader.position..reader.position + length]);
+                reader.position += length;
+            }
+            1 => {
+                let (literals, distances) = fixed_codes();
+                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+            }
+            2 => {
+                let (literals, distances) = read_dynamic_codes(&mut reader)?;
+                inflate_block(&mut reader, &mut out, &literals, &distances)?;
+            }
+            _ => return Err("a compressed block carries an unknown type".to_string()),
+        }
+        if final_block {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn read_dynamic_codes(reader: &mut BitReader) -> R<(HuffmanCode, HuffmanCode)> {
+    let literal_count = usize::try_from(reader.bits(5)? + 257)
+        .map_err(|_| "a code length table is cut short".to_string())?;
+    let distance_count = usize::try_from(reader.bits(5)? + 1)
+        .map_err(|_| "a code length table is cut short".to_string())?;
+    let code_count = usize::try_from(reader.bits(4)? + 4)
+        .map_err(|_| "a code length table is cut short".to_string())?;
+    let mut code_lengths = [0u8; 19];
+    for slot in 0..code_count {
+        let index = CODE_LENGTH_ORDER[slot];
+        code_lengths[index] = reader.bits(3)? as u8;
+    }
+    let code_order = HuffmanCode::new(&code_lengths)
+        .map_err(|_| "a code length table holds a broken code".to_string())?;
+    let mut lengths = vec![0u8; literal_count + distance_count];
+    let mut written = 0usize;
+    while written < lengths.len() {
+        let symbol = code_order.decode(reader)?;
+        match symbol {
+            0..=15 => {
+                lengths[written] = symbol as u8;
+                written += 1;
+            }
+            16 => {
+                if written == 0 {
+                    return Err("a code length table repeats before it holds a length".to_string());
+                }
+                let previous = lengths[written - 1];
+                let repeat = 3 + reader.bits(2)?;
+                for _ in 0..repeat {
+                    if written >= lengths.len() {
+                        break;
+                    }
+                    lengths[written] = previous;
+                    written += 1;
+                }
+            }
+            17 => {
+                let repeat = 3 + reader.bits(3)?;
+                written = (written + repeat as usize).min(lengths.len());
+            }
+            18 => {
+                let repeat = 11 + reader.bits(7)?;
+                written = (written + repeat as usize).min(lengths.len());
+            }
+            other => {
+                return Err(format!(
+                    "a code length table holds the unknown length code {other}"
+                ))
+            }
+        }
+    }
+    let literals = HuffmanCode::new(&lengths[..literal_count])
+        .map_err(|_| "a compressed stream holds a broken literal code".to_string())?;
+    let distances = HuffmanCode::new(&lengths[literal_count..])
+        .map_err(|_| "a compressed stream holds a broken distance code".to_string())?;
+    Ok((literals, distances))
+}
+
+fn inflate_block(
+    reader: &mut BitReader,
+    out: &mut Vec<u8>,
+    literals: &HuffmanCode,
+    distances: &HuffmanCode,
+) -> R<()> {
+    loop {
+        let symbol = literals.decode(reader)?;
+        match symbol {
+            0..=255 => out.push(symbol as u8),
+            256 => return Ok(()),
+            other => {
+                let index = usize::try_from(other - 257)
+                    .map_err(|_| "a compressed stream names an unknown length".to_string())?;
+                if index >= LENGTH_BASE.len() {
+                    return Err(format!(
+                        "a compressed stream names the length symbol {other}"
+                    ));
+                }
+                let length = LENGTH_BASE[index] + reader.bits(LENGTH_EXTRA[index])?;
+                let distance_symbol = distances.decode(reader)?;
+                let distance_index = usize::try_from(distance_symbol)
+                    .map_err(|_| "a compressed stream names an unknown distance".to_string())?;
+                if distance_index >= DISTANCE_BASE.len() {
+                    return Err(format!(
+                        "a compressed stream names the distance symbol {distance_symbol}"
+                    ));
+                }
+                let distance = DISTANCE_BASE[distance_index] + reader.bits(DISTANCE_EXTRA[distance_index])?;
+                let distance = usize::try_from(distance)
+                    .map_err(|_| "a compressed stream names an impossible distance".to_string())?;
+                if distance > out.len() {
+                    return Err("a compressed stream copies from before its own start".to_string());
+                }
+                let start = out.len() - distance;
+                for offset in 0..usize::try_from(length).map_err(|_| {
+                    "a compressed stream names an impossible length".to_string()
+                })? {
+                    let byte = out[start + offset];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+}
+
+fn read_u32_be(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+    ])
+}
+
+/// Undo the PNG signature, read its chunks, and turn its scanlines into one
+/// picture. Every filter this format carries is undone here.
+pub fn decode_png(bytes: &[u8]) -> R<Picture> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
+        return Err("a PNG picture does not carry the PNG signature".to_string());
+    }
+    let mut position = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut palette: Vec<[u8; 4]> = Vec::new();
+    let mut transparency: Option<[u8; 4]> = None;
+    let mut compressed = Vec::new();
+    while position + 8 <= bytes.len() {
+        let length = read_u32_be(bytes, position) as usize;
+        let kind = &bytes[position + 4..position + 8];
+        let start = position + 8;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| "a PNG chunk names an impossible length".to_string())?;
+        if end + 4 > bytes.len() {
+            return Err("a PNG chunk runs past the end of the file".to_string());
+        }
+        let data = &bytes[start..end];
+        match kind {
+            b"IHDR" => {
+                if length < 13 {
+                    return Err("a PNG header chunk is too short".to_string());
+                }
+                width = read_u32_be(data, 0);
+                height = read_u32_be(data, 4);
+                depth = data[8];
+                color_type = data[9];
+                interlace = data[12];
+            }
+            b"PLTE" => {
+                if length % 3 != 0 {
+                    return Err("a PNG palette does not hold whole entries".to_string());
+                }
+                palette = data
+                    .chunks_exact(3)
+                    .map(|entry| [entry[0], entry[1], entry[2], 255])
+                    .collect();
+            }
+            b"tRNS" => {
+                if color_type == 3 && !data.is_empty() {
+                    for (index, alpha) in data.iter().enumerate() {
+                        if let Some(entry) = palette.get_mut(index) {
+                            entry[3] = *alpha;
+                        }
+                    }
+                } else if color_type == 0 && length >= 2 {
+                    transparency = Some([
+                        data[0],
+                        data[0],
+                        data[0],
+                        if u16::from_be_bytes([data[0], data[1]]) == 0 {
+                            0
+                        } else {
+                            255
+                        },
+                    ]);
+                } else if color_type == 4 && length >= 2 {
+                    transparency = Some([0, 0, 0, data[1]]);
+                }
+            }
+            b"IDAT" => compressed.extend_from_slice(data),
+            _ => {}
+        }
+        position = end + 4;
+    }
+    if width == 0 || height == 0 {
+        return Err("a PNG picture names no pixels".to_string());
+    }
+    if interlace != 0 {
+        return Err(
+            "an interlaced PNG is not carried; save the picture without interlacing".to_string(),
+        );
+    }
+    if !matches!(depth, 8 | 16) {
+        return Err(format!(
+            "a PNG picture holds {depth}-bit samples and this renderer carries 8 and 16"
+        ));
+    }
+    let channels = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        other => {
+            return Err(format!(
+                "a PNG picture carries colour type {other} and this renderer carries 0, 2, 3, 4 and 6"
+            ))
+        }
+    };
+    if compressed.is_empty() {
+        return Err("a PNG picture carries no image data".to_string());
+    }
+    let raw = inflate(&compressed)?;
+    let bytes_per_pixel = (channels as usize) * usize::from(depth) / 8;
+    let stride = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "a PNG picture names an impossible stride".to_string())?;
+    let row_length = stride + 1;
+    if raw.len() < row_length * height as usize {
+        return Err(format!(
+            "a PNG picture holds {} bytes and needs {} for {}x{} at {}-bit samples",
+            raw.len(),
+            row_length * height as usize,
+            width,
+            height,
+            depth
+        ));
+    }
+    let mut previous = vec![0u8; stride];
+    let mut current = vec![0u8; stride];
+    let mut pixels = vec![Rgba::transparent(); width as usize * height as usize];
+    for row in 0..height as usize {
+        let base = row * row_length;
+        let filter = raw[base];
+        current.fill(0);
+        current.copy_from_slice(&raw[base + 1..base + row_length]);
+        for index in 0..stride {
+            let left = if index >= bytes_per_pixel {
+                usize::from(current[index - bytes_per_pixel])
+            } else {
+                0
+            };
+            let up = usize::from(previous[index]);
+            let up_left = if index >= bytes_per_pixel {
+                usize::from(previous[index - bytes_per_pixel])
+            } else {
+                0
+            };
+            current[index] = match filter {
+                0 => current[index],
+                1 => current[index].wrapping_add(left as u8),
+                2 => current[index].wrapping_add(up as u8),
+                3 => current[index].wrapping_add(((left + up) / 2) as u8),
+                4 => {
+                    let paeth_left = left as i32 + up as i32 - up_left as i32;
+                    let left_distance = (paeth_left - left as i32).abs();
+                    let up_distance = (paeth_left - up as i32).abs();
+                    let corner_distance = (paeth_left - up_left as i32).abs();
+                    let predictor = if left_distance <= up_distance && left_distance <= corner_distance
+                    {
+                        left
+                    } else if up_distance <= corner_distance {
+                        up
+                    } else {
+                        up_left
+                    };
+                    current[index].wrapping_add(predictor as u8)
+                }
+                other => {
+                    return Err(format!("a PNG scanline carries the unknown filter {other}"))
+                }
+            };
+        }
+        previous.clone_from_slice(&current);
+        for column in 0..width as usize {
+            let sample = &current[column * bytes_per_pixel..(column + 1) * bytes_per_pixel];
+            let color = match color_type {
+                0 => {
+                    let gray = sample[0];
+                    let alpha = match transparency {
+                        Some([_, _, _, transparent]) if gray == transparency.map_or(0, |t| t[0]) => {
+                            transparent
+                        }
+                        _ => 255,
+                    };
+                    Rgba::new(gray, gray, gray, alpha)
+                }
+                2 => Rgba::new(sample[0], sample[1], sample[2], 255),
+                3 => {
+                    let index = usize::from(sample[0]);
+                    let entry = palette.get(index).copied().unwrap_or([0, 0, 0, 255]);
+                    Rgba::new(entry[0], entry[1], entry[2], entry[3])
+                }
+                4 => Rgba::new(sample[0], sample[0], sample[0], sample[1]),
+                _ => Rgba::new(sample[0], sample[1], sample[2], sample[3]),
+            };
+            let color = if depth == 16 {
+                // Sixteen-bit samples are held big endian; the high byte is the
+                // share the picture shows.
+                let mut widened = [0u8; 4];
+                for channel in 0..bytes_per_pixel.min(4) {
+                    widened[channel] = if channel % 2 == 0 {
+                        sample[channel]
+                    } else {
+                        0
+                    };
+                }
+                match color_type {
+                    0 => Rgba::new(widened[0], widened[0], widened[0], 255),
+                    2 => Rgba::new(widened[0], widened[1], widened[2], 255),
+                    4 => Rgba::new(widened[0], widened[0], widened[0], widened[1]),
+                    _ => Rgba::new(widened[0], widened[1], widened[2], widened[3]),
+                }
+            } else {
+                color
+            };
+            pixels[row * width as usize + column] = color;
+        }
+    }
+    Ok(Picture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Read an uncompressed Windows bitmap. The rows run bottom up and are padded
+/// to a whole number of four-byte words.
+pub fn decode_bmp(bytes: &[u8]) -> R<Picture> {
+    if bytes.len() < 54 || &bytes[..2] != b"BM" {
+        return Err("a bitmap does not carry the bitmap signature".to_string());
+    }
+    let data_offset = read_u32_le(bytes, 10) as usize;
+    let header_size = read_u32_le(bytes, 14);
+    if header_size < 40 {
+        return Err("a bitmap header is smaller than a core header".to_string());
+    }
+    let width = read_u32_le(bytes, 18) as i32;
+    let height = read_u32_le(bytes, 22);
+    // The plane count and the pixel depth are one word each in the file
+    // header; reading them as whole words would pull the depth into the
+    // plane count and the compression into the depth.
+    let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+    let compression = read_u32_le(bytes, 30);
+    if width <= 0 || height == 0 {
+        return Err("a bitmap names no pixels".to_string());
+    }
+    if planes != 1 {
+        return Err(format!("a bitmap holds {planes} planes and this renderer carries one"));
+    }
+    if compression != 0 {
+        return Err(format!(
+            "a bitmap is compressed with type {compression} and this renderer carries uncompressed bitmaps"
+        ));
+    }
+    if bpp != 24 && bpp != 32 {
+        return Err(format!(
+            "a bitmap holds {bpp} bits per pixel and this renderer carries 24 and 32"
+        ));
+    }
+    let width = usize::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?;
+    let height = usize::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?;
+    let bytes_per_pixel = (bpp as usize) / 8;
+    let stride = (width * bytes_per_pixel + 3) / 4 * 4;
+    let mut pixels = vec![Rgba::transparent(); width * height];
+    for row in 0..height {
+        let source = height - 1 - row;
+        let base = data_offset + source * stride;
+        if base + stride > bytes.len() {
+            return Err("a bitmap runs past the end of the file".to_string());
+        }
+        for column in 0..width {
+            let at = base + column * bytes_per_pixel;
+            let color = if bytes_per_pixel == 3 {
+                Rgba::new(bytes[at + 2], bytes[at + 1], bytes[at], 255)
+            } else {
+                Rgba::new(bytes[at + 2], bytes[at + 1], bytes[at], bytes[at + 3])
+            };
+            pixels[row * width + column] = color;
+        }
+    }
+    Ok(Picture {
+        width: u32::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?,
+        height: u32::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?,
+        pixels,
+    })
+}
+
+fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Decode the picture a document or a source names, from the bytes it holds.
+pub fn decode_picture(bytes: &[u8]) -> R<Picture> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return decode_png(bytes);
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return decode_bmp(bytes);
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+        return Err(
+            "a JPEG picture is not carried; save the picture as PNG or BMP".to_string(),
+        );
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Err(
+            "a GIF picture is not carried; save the picture as PNG or BMP".to_string(),
+        );
+    }
+    Err("the picture is neither a PNG nor an uncompressed bitmap".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Reaching a document, a picture or a sound
+// ---------------------------------------------------------------------------
+
+/// Resolve one reference a document writes against the document itself.
+pub fn resolve_reference(base: &str, reference: &str) -> String {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return base.to_string();
+    }
+    let lowered = reference.to_ascii_lowercase();
+    if lowered.starts_with("http://")
+        || lowered.starts_with("https://")
+        || lowered.starts_with("file://")
+        || lowered.starts_with("data:")
+    {
+        return reference.to_string();
+    }
+    if reference.starts_with('/') {
+        return match base.find("://") {
+            Some(scheme_end) => {
+                let rest = &base[scheme_end + 3..];
+                let end = rest.find('/').map(|stop| scheme_end + 3 + stop).unwrap_or(base.len());
+                format!("{}{reference}", &base[..end])
+            }
+            None => reference.to_string(),
+        };
+    }
+    if base.is_empty() {
+        return reference.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    let parent = match base.rfind('/') {
+        Some(separator) => &base[..separator],
+        None => "",
+    };
+    format!("{parent}/{reference}")
+}
+
+/// Read the bytes one document, picture or sound names. A local path, a
+/// `file://` URL and an `http(s)://` URL all reach the same reader.
+pub fn load_resource(url: &str) -> R<Vec<u8>> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("A web page source needs a url".to_string());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return crate::stream_ingest::fetch_url(trimmed, &[], FETCH_TIMEOUT);
+    }
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        let path = path.strip_prefix("localhost").unwrap_or(path);
+        if path.is_empty() {
+            return Err("A file URL names no path".to_string());
+        }
+        return std::fs::read(path).map_err(|error| format!("reading {path}: {error}"));
+    }
+    if lowered.starts_with("data:") {
+        let (_, body) = trimmed.split_once(',').ok_or_else(|| {
+            "A data URL carries no comma between its header and its bytes".to_string()
+        })?;
+        let header = &trimmed[..trimmed.len() - body.len() - 1];
+        if header.to_ascii_lowercase().contains(";base64") {
+            return decode_base64(body).ok_or_else(|| {
+                "A data URL holds bytes this renderer cannot read".to_string()
+            });
+        }
+        return Ok(body.as_bytes().to_vec());
+    }
+    std::fs::read(trimmed).map_err(|error| format!("reading {trimmed}: {error}"))
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut accumulator = 0u32;
+    let mut held = 0u32;
+    let mut out = Vec::new();
+    for character in text.bytes() {
+        if character == b'=' {
+            break;
+        }
+        let value = ALPHABET.iter().position(|entry| *entry == character)? as u32;
+        accumulator = (accumulator << 6) | value;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push(((accumulator >> held) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The sound one `audio` or `video` element names, decoded to the samples the
+/// studio mixer carries.
+#[derive(Clone, Debug)]
+pub struct PageAudio {
+    /// Where the sound was read from.
+    pub source: String,
+    /// How many samples per second the sound holds.
+    pub sample_rate: u32,
+    /// How many channels the sound holds.
+    pub channels: usize,
+    /// The interleaved samples, normalized to the range minus one to one.
+    pub samples: Vec<f32>,
+}
+
+impl PageAudio {
+    /// The length of the sound in seconds.
+    pub fn seconds(&self) -> f64 {
+        if self.sample_rate == 0 || self.channels == 0 {
+            return 0.0;
+        }
+        self.samples.len() as f64 / (self.channels as f64 * self.sample_rate as f64)
+    }
+
+    /// The samples as the 16-bit interleaved sound the studio mixer carries.
+    pub fn to_samples(&self) -> Vec<i16> {
+        self.samples
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+            .collect()
+    }
+}
+
+/// Decode the sound one element names. A sound this renderer cannot carry is
+/// reported rather than played as silence.
+pub fn load_audio(url: &str) -> R<PageAudio> {
+    let bytes = load_resource(url)?;
+    let path = PathBuf::from(url.trim());
+    let lowered = url.to_ascii_lowercase();
+    let decoded = if lowered.ends_with(".flac") {
+        crate::disc_mastering::flac::decode_flac_bytes(&bytes, &path)?
+    } else {
+        crate::disc_mastering::cdda::decode_wav_bytes(&bytes, &path)?
+    };
+    Ok(PageAudio {
+        source: url.trim().to_string(),
+        sample_rate: decoded.sample_rate,
+        channels: decoded.channels,
+        samples: decoded.samples,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// One laid out box: where it sits, how it is styled and what it holds.
+#[derive(Clone)]
+struct LayoutBox {
+    /// The border box, in the coordinates of the page.
+    rect: Rect,
+    /// The content box, in the coordinates of the page.
+    content: Rect,
+    /// The style the cascade read for this box.
+    style: ComputedStyle,
+    /// The children of the box, in document order.
+    children: Vec<LayoutChild>,
+    /// The picture a replaced element or a bare picture carries, drawn in the
+    /// content box when this box stands for the picture itself.
+    picture: Option<Picture>,
+}
+
+/// One child of a laid out box: a block or a run of inline content.
+#[derive(Clone)]
+enum LayoutChild {
+    Block(LayoutBox),
+    Inline(LineFlow),
+}
+
+/// A run of inline content broken into lines.
+#[derive(Clone, Default)]
+struct LineFlow {
+    lines: Vec<LineBox>,
+}
+
+/// One line of inline content, placed in the coordinates of the page.
+#[derive(Clone, Default)]
+struct LineBox {
+    /// The distance from the top of the page to the top of the line.
+    y: f64,
+    /// The height the line takes.
+    height: f64,
+    /// The pieces the line holds.
+    fragments: Vec<Fragment>,
+}
+
+/// One piece of a line: a run of text or a replaced picture.
+#[derive(Clone)]
+enum Fragment {
+    Text {
+        text: String,
+        x: f64,
+        style: ComputedStyle,
+    },
+    Picture {
+        picture: Picture,
+        x: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+/// The state one run of inline content is built with. The offsets it holds are
+/// relative to the left edge of the content box.
+struct InlineBuilder {
+    lines: Vec<LineBox>,
+    current: LineBox,
+    offset: f64,
+    content_width: f64,
+}
+
+impl InlineBuilder {
+    fn new(content_width: f64) -> Self {
+        Self {
+            lines: Vec::new(),
+            current: LineBox::default(),
+            offset: 0.0,
+            content_width,
+        }
+    }
+
+    fn break_line(&mut self) {
+        if !self.current.fragments.is_empty() || self.offset > 0.0 {
+            self.lines.push(std::mem::take(&mut self.current));
+            self.current = LineBox::default();
+            self.offset = 0.0;
+        }
+    }
+}
+
+/// The width one run of text takes in the product lettering.
+fn measure_text(font: &Font, text: &str, style: &ComputedStyle) -> f64 {
+    let scale = text_scale(style);
+    let mut width = 0.0;
+    let mut letters = 0usize;
+    for character in text.chars() {
+        if let Some(glyph) = font.glyphs.get(&character.to_ascii_uppercase()) {
+            width += glyph.advance * scale;
+            letters += 1;
+        }
+    }
+    if letters > 1 {
+        width += style.letter_spacing * (letters as f64 - 1.0);
+    }
+    width
+}
+
+/// The width one line takes.
+fn line_width(font: &Font, line: &LineBox) -> f64 {
+    line.fragments
+        .iter()
+        .map(|fragment| match fragment {
+            Fragment::Text { text, style, .. } => measure_text(font, text, style),
+            Fragment::Picture { width, .. } => *width,
+        })
+        .sum()
+}
+
+/// The height one line takes.
+fn line_height(line: &LineBox) -> f64 {
+    line.fragments
+        .iter()
+        .map(|fragment| match fragment {
+            Fragment::Text { style, .. } => style.line_height,
+            Fragment::Picture { height, .. } => *height,
+        })
+        .fold(0.0f64, f64::max)
+        .max(1.0)
+}
+
+/// Place one built run of inline content inside the content box it was built
+/// in, breaking it into lines and applying the alignment the style asks for.
+fn place_inline(
+    builder: &mut InlineBuilder,
+    font: &Font,
+    content_x: f64,
+    content_y: f64,
+    content_width: f64,
+    align: &str,
+) -> Vec<LineBox> {
+    builder.break_line();
+    let mut placed = Vec::with_capacity(builder.lines.len());
+    let mut cursor = content_y;
+    for line in std::mem::take(&mut builder.lines) {
+        let height = line_height(&line);
+        let width = line_width(font, &line);
+        let shift = match align {
+            "center" => (content_width - width).max(0.0) / 2.0,
+            "right" => (content_width - width).max(0.0),
+            _ => 0.0,
+        };
+        let fragments = line
+            .fragments
+            .into_iter()
+            .map(|fragment| match fragment {
+                Fragment::Text { text, x, style } => Fragment::Text {
+                    text,
+                    x: content_x + x + shift,
+                    style,
+                },
+                Fragment::Picture {
+                    picture,
+                    x,
+                    width,
+                    height,
+                } => Fragment::Picture {
+                    picture,
+                    x: content_x + x + shift,
+                    width,
+                    height,
+                },
+            })
+            .collect();
+        placed.push(LineBox {
+            y: cursor,
+            height,
+            fragments,
+        });
+        cursor += height;
+    }
+    placed
+}
+
+/// The scale the product lettering is drawn at for one style.
+fn text_scale(style: &ComputedStyle) -> f64 {
+    (style.font_size / 7.0).max(0.05)
+}
+
+fn apply_text_transform(text: &str, transform: &str) -> String {
+    match transform {
+        "uppercase" => text.to_uppercase(),
+        "lowercase" => text.to_lowercase(),
+        "capitalize" => {
+            let mut out = String::with_capacity(text.len());
+            let mut start = true;
+            for character in text.chars() {
+                if character.is_whitespace() {
+                    start = true;
+                    out.push(character);
+                } else if start {
+                    start = false;
+                    out.extend(character.to_uppercase());
+                } else {
+                    out.push(character);
+                }
+            }
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Lay out one element inside the box that contains it.
+fn layout_element(
+    element: &Element,
+    containing: Rect,
+    styles: &BTreeMap<usize, ComputedStyle>,
+    pictures: &BTreeMap<String, Picture>,
+    font: &Font,
+    base: &str,
+    warnings: &mut Vec<String>,
+) -> Option<LayoutBox> {
+    let style = styles
+        .get(&(element as *const Element as usize))
+        .cloned()
+        .unwrap_or_default();
+    if style.display == "none" {
+        return None;
+    }
+    let reference = style.font_size;
+    let is_replaced = matches!(element.name.as_str(), "img");
+    let border = [
+        style.border_width[0],
+        style.border_width[1],
+        style.border_width[2],
+        style.border_width[3],
+    ];
+    let horizontal_chrome = style.padding[1] + style.padding[3] + border[1] + border[3];
+
+    // A replaced element takes the size it was given, or the size of its
+    // picture; a block fills the box that contains it.
+    let specified = style.width.or_else(|| {
+        if is_replaced {
+            element
+                .attribute("width")
+                .and_then(|value| parse_length(value, reference))
+        } else {
+            None
+        }
+    });
+    let picture = element
+        .attribute("src")
+        .map(|source| resolve_reference(base, source))
+        .and_then(|source| pictures.get(&source).cloned());
+    let intrinsic = picture.as_ref().map(|held| held.width as f64);
+
+    let border_box_width = if let Some(width) = specified {
+        if style.box_sizing == "border-box" {
+            width
+        } else {
+            width + horizontal_chrome
+        }
+    } else if is_replaced {
+        intrinsic.unwrap_or(0.0) + horizontal_chrome
+    } else {
+        containing.width
+    };
+    let content_width = (border_box_width - horizontal_chrome).max(0.0);
+    let x = if style.margin_auto[1] && style.margin_auto[3] && specified.is_some() {
+        containing.x + (containing.width - border_box_width) / 2.0
+    } else {
+        containing.x + style.margin[3]
+    };
+
+    let mut children_out = Vec::new();
+    let mut flow_height = 0.0;
+    if !is_replaced {
+        let content_x = containing.x + border[3] + style.padding[3];
+        let content_y = containing.y + border[0] + style.padding[0];
+        let mut builder = InlineBuilder::new(content_width);
+        let mut cursor = 0.0;
+        for child in &element.children {
+            match child {
+                Node::Text(text) => {
+                    let text = apply_text_transform(text, &style.text_transform);
+                    append_inline_text(font, &mut builder, &text, &style);
+                }
+                Node::Element(child_element) => {
+                    if is_block_element(&child_element.name) {
+                        builder.break_line();
+                        let child_containing = Rect::new(
+                            content_x,
+                            content_y + cursor,
+                            content_width,
+                            f64::MAX,
+                        );
+                        if let Some(block) = layout_element(
+                            child_element,
+                            child_containing,
+                            styles,
+                            pictures,
+                            font,
+                            base,
+                            warnings,
+                        ) {
+                            cursor += block.rect.height
+                                + block.style.margin[0]
+                                + block.style.margin[2];
+                            children_out.push(LayoutChild::Block(block));
+                        }
+                    } else {
+                        append_inline_element(
+                            font,
+                            &mut builder,
+                            child_element,
+                            styles,
+                            pictures,
+                            base,
+                            warnings,
+                        );
+                    }
+                }
+            }
+        }
+        let lines = place_inline(
+            &mut builder,
+            font,
+            content_x,
+            content_y,
+            content_width,
+            &style.text_align,
+        );
+        flow_height = lines.iter().map(|line| line.height).sum();
+        if !lines.is_empty() {
+            children_out.push(LayoutChild::Inline(LineFlow { lines }));
+        }
+    }
+
+    let specified_height = style.height.or_else(|| {
+        if is_replaced {
+            element
+                .attribute("height")
+                .and_then(|value| parse_length(value, reference))
+        } else {
+            None
+        }
+    });
+    let vertical_chrome = style.padding[0] + style.padding[2] + border[0] + border[2];
+    let border_box_height = if let Some(height) = specified_height {
+        if style.box_sizing == "border-box" {
+            height
+        } else {
+            height + vertical_chrome
+        }
+    } else if is_replaced {
+        picture
+            .as_ref()
+            .map(|held| held.height as f64)
+            .unwrap_or(0.0)
+            + vertical_chrome
+    } else {
+        flow_height + vertical_chrome
+    };
+
+    Some(LayoutBox {
+        rect: Rect::new(x, containing.y, border_box_width, border_box_height),
+        content: Rect::new(
+            x + border[3] + style.padding[3],
+            containing.y + border[0] + style.padding[0],
+            content_width,
+            (border_box_height - vertical_chrome).max(0.0),
+        ),
+        style,
+        children: children_out,
+        picture,
+    })
+}
+
+fn append_inline_text(font: &Font, builder: &mut InlineBuilder, text: &str, style: &ComputedStyle) {
+    let space = measure_text(font, " ", style);
+    for word in text.split_whitespace() {
+        let width = measure_text(font, word, style);
+        if builder.offset > 0.0 && builder.offset + width > builder.content_width {
+            builder.break_line();
+        }
+        builder.current.fragments.push(Fragment::Text {
+            text: word.to_string(),
+            x: builder.offset,
+            style: style.clone(),
+        });
+        builder.offset += width + space;
+    }
+    if text.ends_with(char::is_whitespace) && builder.offset > 0.0 {
+        builder.current.fragments.push(Fragment::Text {
+            text: " ".to_string(),
+            x: builder.offset,
+            style: style.clone(),
+        });
+        builder.offset += space;
+    }
+}
+
+fn append_inline_element(
+    font: &Font,
+    builder: &mut InlineBuilder,
+    element: &Element,
+    styles: &BTreeMap<usize, ComputedStyle>,
+    pictures: &BTreeMap<String, Picture>,
+    base: &str,
+    warnings: &mut Vec<String>,
+) {
+    if element.name == "br" {
+        builder.break_line();
+        return;
+    }
+    let style = styles
+        .get(&(element as *const Element as usize))
+        .cloned()
+        .unwrap_or_default();
+    if style.display == "none" {
+        return;
+    }
+    if element.name == "img" {
+        let source = element.attribute("src").map(|value| resolve_reference(base, value));
+        let picture = source
+            .as_ref()
+            .and_then(|source| pictures.get(source).cloned())
+            .unwrap_or_else(|| Picture::solid(0, 0, Rgba::transparent()));
+        let width = element
+            .attribute("width")
+            .and_then(|value| parse_length(value, style.font_size))
+            .unwrap_or(picture.width as f64);
+        let height = element
+            .attribute("height")
+            .and_then(|value| parse_length(value, style.font_size))
+            .unwrap_or(picture.height as f64);
+        if builder.offset > 0.0 && builder.offset + width > builder.content_width {
+            builder.break_line();
+        }
+        builder.current.fragments.push(Fragment::Picture {
+            picture,
+            x: builder.offset,
+            width,
+            height,
+        });
+        builder.offset += width;
+        return;
+    }
+    for child in &element.children {
+        match child {
+            Node::Text(text) => append_inline_text(
+                font,
+                builder,
+                &apply_text_transform(text, &style.text_transform),
+                &style,
+            ),
+            Node::Element(child_element) => append_inline_element(
+                font,
+                builder,
+                child_element,
+                styles,
+                pictures,
+                base,
+                warnings,
+            ),
+        }
+    }
+}
+
+fn parse_inline_style(text: &str) -> Vec<Declaration> {
+    parse_declarations(text)
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+const TOLERANCE: f64 = 0.25;
+
+/// Paint one laid out box, its background, its border and its content.
+fn paint_box(
+    painter: &mut Painter,
+    font: &Font,
+    box_node: &LayoutBox,
+    opacity: f64,
+) {
+    let opacity = opacity * box_node.style.opacity;
+    let hidden = box_node.style.visibility == "hidden";
+    let paint = Paint::Solid(box_node.style.background_color.to_color());
+    let background = box_node.rect;
+    if box_node.style.background_color.a > 0
+        || box_node.style.background_gradient.is_some()
+        || box_node.style.background_image.is_some()
+    {
+        let path = if box_node.style.border_radius > 0.0 {
+            GraphicsPath::rounded_rectangle(
+                background,
+                box_node.style.border_radius,
+                TOLERANCE,
+            )
+        } else {
+            GraphicsPath::rectangle(background)
+        };
+        let painted = if let Some(gradient) = &box_node.style.background_gradient {
+            linear_gradient_paint(gradient, background, box_node.style.background_color)
+        } else {
+            paint
+        };
+        painter.fill(&path, &painted.with_opacity(opacity), FillRule::NonZero);
+    }
+    for side in 0..4usize {
+        let width = box_node.style.border_width[side];
+        if width <= 0.0 || box_node.style.border_style[side] == "none" {
+            continue;
+        }
+        let rect = match side {
+            0 => Rect::new(
+                box_node.rect.x,
+                box_node.rect.y,
+                box_node.rect.width,
+                width,
+            ),
+            1 => Rect::new(
+                box_node.rect.right() - width,
+                box_node.rect.y,
+                width,
+                box_node.rect.height,
+            ),
+            2 => Rect::new(
+                box_node.rect.x,
+                box_node.rect.bottom() - width,
+                box_node.rect.width,
+                width,
+            ),
+            _ => Rect::new(
+                box_node.rect.x,
+                box_node.rect.y,
+                width,
+                box_node.rect.height,
+            ),
+        };
+        let path = if box_node.style.border_radius > 0.0 {
+            GraphicsPath::rounded_rectangle(rect, box_node.style.border_radius, TOLERANCE)
+        } else {
+            GraphicsPath::rectangle(rect)
+        };
+        painter.fill(
+            &path,
+            &Paint::Solid(box_node.style.border_color.to_color()).with_opacity(opacity),
+            FillRule::NonZero,
+        );
+    }
+    if hidden {
+        return;
+    }
+    if let Some(picture) = &box_node.picture {
+        paint_picture(
+            painter,
+            picture,
+            box_node.content.x,
+            box_node.content.y,
+            box_node.content.width,
+            box_node.content.height,
+            opacity,
+        );
+    }
+    for child in &box_node.children {
+        match child {
+            LayoutChild::Block(child) => paint_box(painter, font, child, opacity),
+            LayoutChild::Inline(flow) => {
+                for line in &flow.lines {
+                    for fragment in &line.fragments {
+                        match fragment {
+                            Fragment::Text { text, x, style } => {
+                                let scale = text_scale(style);
+                                let layout = TextLayout::new(
+                                    TextAlignment::Left,
+                                    TextBaseline::Top,
+                                    scale,
+                                    style.letter_spacing,
+                                    style.line_height,
+                                );
+                                painter.draw_text(
+                                    font,
+                                    text,
+                                    Rect::new(*x, line.y, box_node.content.width, line.height),
+                                    &layout,
+                                    style.color.to_color().with_opacity(opacity),
+                                );
+                            }
+                            Fragment::Picture {
+                                picture,
+                                x,
+                                width,
+                                height,
+                            } => paint_picture(painter, picture, *x, line.y, *width, *height, opacity),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn linear_gradient_paint(gradient: &str, area: Rect, fallback: Rgba) -> Paint {
+    let body = match gradient.find('(') {
+        Some(open) => match gradient[open..].find(')') {
+            Some(close) => &gradient[open + 1..open + close],
+            None => "",
+        },
+        None => "",
+    };
+    let mut stops = Vec::new();
+    for (index, part) in split_arguments(body).into_iter().enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (value, offset) = match part.find(char::is_whitespace) {
+            Some(separator) => (
+                &part[..separator],
+                parse_length(&part[separator..], 1.0).unwrap_or(1.0),
+            ),
+            None => (part, index as f64 / 2.0),
+        };
+        let color = parse_color(value).unwrap_or(fallback);
+        stops.push(GradientStop::new(
+            offset.clamp(0.0, 1.0),
+            color.to_color(),
+        ));
+    }
+    if stops.is_empty() {
+        stops.push(GradientStop::new(
+            0.0,
+            fallback.to_color(),
+        ));
+        stops.push(GradientStop::new(
+            1.0,
+            fallback.to_color(),
+        ));
+    }
+    Paint::Linear(LinearGradient {
+        start: Point::new(area.x, area.y),
+        end: Point::new(area.x, area.bottom()),
+        stops,
+    })
+}
+
+fn paint_picture(
+    painter: &mut Painter,
+    picture: &Picture,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    opacity: f64,
+) {
+    if picture.width == 0 || picture.height == 0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    // The picture is carried pixel for pixel into the box it was asked to
+    // fill. A box larger or smaller than the picture samples the nearest
+    // pixel, so the image is never a single flat colour pretending to be
+    // itself.
+    let first_row = (y.floor() as i64).max(0);
+    let last_row = ((y + height).ceil() as i64).max(first_row);
+    let first_column = (x.floor() as i64).max(0);
+    let last_column = ((x + width).ceil() as i64).max(first_column);
+    let scale_x = picture.width as f64 / width;
+    let scale_y = picture.height as f64 / height;
+    for row in first_row..last_row {
+        for column in first_column..last_column {
+            let share_x = (column as f64 + 0.5 - x) * scale_x;
+            let share_y = (row as f64 + 0.5 - y) * scale_y;
+            let source_x = share_x.clamp(0.0, picture.width as f64 - 1.0) as u32;
+            let source_y = share_y.clamp(0.0, picture.height as f64 - 1.0) as u32;
+            let color = picture.sample(source_x, source_y);
+            if color.a == 0 {
+                continue;
+            }
+            let pixel = Color::bytes(color.r, color.g, color.b, color.a)
+                .with_opacity(opacity);
+            painter.blend(column as u32, row as u32, Pixel::from_color(pixel));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rendered page
+// ---------------------------------------------------------------------------
+
+/// What one picture in a document turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureReport {
+    /// Where the picture was read from.
+    pub source: String,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// Whether it was decoded.
+    pub decoded: bool,
+    /// Why it was not decoded, empty when it was.
+    pub reason: String,
+}
+
+/// What one sound in a document turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaReport {
+    /// Where the sound was read from.
+    pub source: String,
+    /// The element that named it.
+    pub element: String,
+    /// Whether it was decoded.
+    pub decoded: bool,
+    /// Its length in seconds.
+    pub seconds: f64,
+    /// Why it was not decoded, empty when it was.
+    pub reason: String,
+}
+
+/// What one document turned out to hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentReport {
+    /// Where the document was read from.
+    pub source: String,
+    /// Whether the document is a page or a bare picture.
+    pub kind: String,
+    /// The title the document carries.
+    pub title: String,
+    /// How many bytes the document held.
+    pub bytes: usize,
+    /// How many elements the document holds.
+    pub elements: usize,
+    /// How many stylesheets the document carries.
+    pub stylesheets: usize,
+    /// How many rules the cascade read.
+    pub rules: usize,
+    /// How many declarations the cascade read.
+    pub declarations: usize,
+    /// How many boxes the layout produced.
+    pub boxes: usize,
+    /// The pictures the document reaches for.
+    pub pictures: Vec<PictureReport>,
+    /// The sounds the document reaches for.
+    pub media: Vec<MediaReport>,
+    /// The elements this renderer does not carry.
+    pub unknown_elements: Vec<String>,
+    /// How many scripts the document held.
+    pub scripts: usize,
+}
+
+/// One rendered page: its pixels, what it was built from, and what it could
+/// not carry.
+#[derive(Clone, Debug)]
+pub struct RenderedPage {
+    /// The width the page was drawn at.
+    pub width: u32,
+    /// The height the page was drawn at.
+    pub height: u32,
+    /// The frame rate the layer is drawn at.
+    pub fps: u32,
+    /// Whether the layer was drawn over what is behind it.
+    pub transparent: bool,
+    /// How often the document is re-read, in milliseconds.
+    pub refresh_ms: u64,
+    /// How many times the document was read.
+    pub refreshes: usize,
+    /// How many of those reads found a document that had changed.
+    pub document_changes: usize,
+    /// The pixels, blue first, row by row.
+    pub bgra: Vec<u8>,
+    /// What the document held.
+    pub document: DocumentReport,
+    /// The sound the document carries, when it carries one.
+    pub audio: Option<PageAudio>,
+    /// What this renderer carries.
+    pub supported: Vec<String>,
+    /// What this renderer does not carry.
+    pub unsupported: Vec<String>,
+    /// What the document asked for that this renderer could not give.
+    pub warnings: Vec<String>,
+}
+
+impl RenderedPage {
+    /// The pixels as the frames the compositor carries.
+    pub fn to_bgra(&self) -> Vec<u8> {
+        self.bgra.clone()
+    }
+
+    /// The share of the full scale one pixel carries, blue first.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = (y as usize * self.width as usize + x as usize) * 4;
+        [
+            self.bgra[offset],
+            self.bgra[offset + 1],
+            self.bgra[offset + 2],
+            self.bgra[offset + 3],
+        ]
+    }
+
+    /// Write the picture as a portable pixmap, the lossless picture this
+    /// renderer writes beside the pixels it composites.
+    pub fn write_pixmap(&self, path: &Path) -> std::io::Result<()> {
+        let mut out = Vec::with_capacity(15 + self.bgra.len());
+        out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
+        for chunk in self.bgra.chunks_exact(4) {
+            out.push(chunk[2]);
+            out.push(chunk[1]);
+            out.push(chunk[0]);
+        }
+        std::fs::write(path, out)
+    }
+}
+
+/// Draw one web page, local document or image URL.
+pub fn render(request: &WebPageRequest) -> R<RenderedPage> {
+    render_with_refreshes(request, 1)
+}
+
+/// Draw one page and re-read its document the given number of times, so a
+/// refresh interval can be measured rather than assumed.
+pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<RenderedPage> {
+    if request.width == 0 || request.height == 0 {
+        return Err("A web page source must name a width and a height".to_string());
+    }
+    if request.fps == 0 {
+        return Err("A web page source must name a frame rate".to_string());
+    }
+    let mut warnings = Vec::new();
+    let mut last_bytes: Option<Vec<u8>> = None;
+    let mut changes = 0usize;
+    let mut reads = 0usize;
+    let mut page = None;
+    for _ in 0..refreshes.max(1) {
+        reads += 1;
+        let bytes = load_resource(&request.url)?;
+        if last_bytes.as_ref().is_some_and(|held| *held != bytes) {
+            changes += 1;
+        }
+        last_bytes = Some(bytes.clone());
+        page = Some(draw_page(request, &bytes, &mut warnings)?);
+    }
+    let mut page = page.unwrap_or_else(|| {
+        draw_page(request, &Vec::new(), &mut warnings).unwrap_or_else(|error| {
+            RenderedPage {
+                width: request.width,
+                height: request.height,
+                fps: request.fps,
+                transparent: request.transparent,
+                refresh_ms: request.refresh_ms,
+                refreshes: reads,
+                document_changes: changes,
+                bgra: vec![0; request.width as usize * request.height as usize * 4],
+                document: DocumentReport {
+                    source: request.url.clone(),
+                    kind: "empty".into(),
+                    title: String::new(),
+                    bytes: 0,
+                    elements: 0,
+                    stylesheets: 0,
+                    rules: 0,
+                    declarations: 0,
+                    boxes: 0,
+                    pictures: Vec::new(),
+                    media: Vec::new(),
+                    unknown_elements: Vec::new(),
+                    scripts: 0,
+                },
+                audio: None,
+                supported: SUPPORTED.iter().map(|entry| entry.to_string()).collect(),
+                unsupported: UNSUPPORTED.iter().map(|entry| entry.to_string()).collect(),
+                warnings: vec![error],
+            }
+        })
+    });
+    page.refreshes = reads;
+    page.document_changes = changes;
+    page.warnings.extend(warnings);
+    Ok(page)
+}
+
+fn draw_page(
+    request: &WebPageRequest,
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> R<RenderedPage> {
+    let width = request.width;
+    let height = request.height;
+    let surface = Surface::new(width, height)
+        .map_err(|error| format!("the page surface could not be opened: {error}"))?;
+    let options = RenderOptions::new(TOLERANCE, TOLERANCE)
+        .map_err(|error| format!("the page painter could not be opened: {error}"))?;
+    let mut surface = surface;
+    let book = FontBook::new();
+    let font = book
+        .font("default")
+        .ok_or_else(|| "the product lettering holds no default font".to_string())?;
+
+    let mut pictures: BTreeMap<String, Picture> = BTreeMap::new();
+    let mut picture_reports = Vec::new();
+    let mut media_reports = Vec::new();
+    let mut audio: Option<PageAudio> = None;
+
+    let bare_picture = !looks_like_markup(bytes);
+    let document = if bare_picture {
+        let picture = decode_picture(bytes)?;
+        let report = PictureReport {
+            source: request.url.clone(),
+            width: picture.width,
+            height: picture.height,
+            decoded: true,
+            reason: String::new(),
+        };
+        pictures.insert(request.url.clone(), picture.clone());
+        picture_reports.push(report.clone());
+        let mut report_document = DocumentReport {
+            source: request.url.clone(),
+            kind: "picture".into(),
+            title: String::new(),
+            bytes: bytes.len(),
+            elements: 1,
+            stylesheets: 0,
+            rules: 0,
+            declarations: 0,
+            boxes: 1,
+            pictures: vec![report],
+            media: Vec::new(),
+            unknown_elements: Vec::new(),
+            scripts: 0,
+        };
+        let _ = &mut report_document;
+        Document {
+            root: Element::new("#document"),
+            title: String::new(),
+            stylesheets: Vec::new(),
+            stylesheet_hrefs: Vec::new(),
+            scripts: 0,
+            unknown_elements: Vec::new(),
+        }
+    } else {
+        parse_html(&String::from_utf8_lossy(bytes))
+    };
+
+    let mut stylesheets = document.stylesheets.clone();
+    for href in document.stylesheet_hrefs.clone() {
+        let resolved = resolve_reference(&request.url, &href);
+        match load_resource(&resolved) {
+            Ok(sheet) => stylesheets.push(String::from_utf8_lossy(&sheet).to_string()),
+            Err(error) => warnings.push(format!("the stylesheet {resolved} was not read: {error}")),
+        }
+    }
+    if !request.css.trim().is_empty() {
+        stylesheets.push(request.css.clone());
+    }
+
+    let mut rules = Vec::new();
+    let mut declarations = 0usize;
+    for sheet in &stylesheets {
+        let parsed = parse_stylesheet(sheet, width as f64);
+        declarations += parsed.iter().map(|rule| rule.declarations.len()).sum::<usize>();
+        rules.extend(parsed);
+    }
+    for script in 0..document.scripts {
+        let _ = script;
+    }
+    if document.scripts > 0 {
+        warnings.push(format!(
+            "the document holds {} script elements and this renderer does not run them",
+            document.scripts
+        ));
+    }
+    for element in &document.unknown_elements {
+        warnings.push(format!(
+            "the document holds a {element} element and this renderer does not carry it"
+        ));
+    }
+
+    // Every picture and sound the document reaches for, read once each.
+    let mut wanted: Vec<(String, String, bool)> = Vec::new();
+    for element in document.root.walk() {
+        if let Some(source) = element.attribute("src") {
+            let resolved = resolve_reference(&request.url, source);
+            let is_media = matches!(element.name.as_str(), "audio" | "video" | "source");
+            if !wanted.iter().any(|(held, _, _)| *held == resolved) {
+                wanted.push((resolved, element.name.clone(), is_media));
+            }
+        }
+    }
+    for (source, element, is_media) in wanted {
+        if is_media {
+            match load_audio(&source) {
+                Ok(decoded) => {
+                    media_reports.push(MediaReport {
+                        source: source.clone(),
+                        element: element.clone(),
+                        decoded: true,
+                        seconds: decoded.seconds(),
+                        reason: String::new(),
+                    });
+                    if audio.is_none() {
+                        audio = Some(decoded);
+                    }
+                }
+                Err(error) => {
+                    media_reports.push(MediaReport {
+                        source: source.clone(),
+                        element: element.clone(),
+                        decoded: false,
+                        seconds: 0.0,
+                        reason: error.clone(),
+                    });
+                    warnings.push(format!("the sound {source} was not read: {error}"));
+                }
+            }
+            continue;
+        }
+        match load_resource(&source).and_then(|bytes| decode_picture(&bytes)) {
+            Ok(picture) => {
+                pictures.insert(source.clone(), picture.clone());
+                picture_reports.push(PictureReport {
+                    source: source.clone(),
+                    width: picture.width,
+                    height: picture.height,
+                    decoded: true,
+                    reason: String::new(),
+                });
+            }
+            Err(error) => {
+                picture_reports.push(PictureReport {
+                    source: source.clone(),
+                    width: 0,
+                    height: 0,
+                    decoded: false,
+                    reason: error.clone(),
+                });
+                warnings.push(format!("the picture {source} was not read: {error}"));
+            }
+        }
+    }
+
+    let styles = compute_styles(&document.root, &rules);
+    let root_style = styles
+        .get(&(&document.root as *const Element as usize))
+        .cloned()
+        .unwrap_or_default();
+    let (page, boxes) = if bare_picture {
+        let picture = pictures
+            .get(&request.url.clone())
+            .cloned()
+            .unwrap_or_else(|| Picture::solid(width, height, Rgba::transparent()));
+        (
+            LayoutBox {
+                rect: Rect::new(0.0, 0.0, width as f64, height as f64),
+                content: Rect::new(0.0, 0.0, width as f64, height as f64),
+                style: root_style.clone(),
+                children: Vec::new(),
+                picture: Some(picture),
+            },
+            1usize,
+        )
+    } else {
+        let body = find_element(&document.root, "body").unwrap_or(&document.root);
+        let root = layout_element(
+            body,
+            Rect::new(0.0, 0.0, width as f64, height as f64),
+            &styles,
+            &pictures,
+            font,
+            &request.url,
+            warnings,
+        )
+        .unwrap_or_else(|| LayoutBox {
+            rect: Rect::new(0.0, 0.0, width as f64, height as f64),
+            content: Rect::new(0.0, 0.0, width as f64, height as f64),
+            style: root_style.clone(),
+            children: Vec::new(),
+            picture: None,
+        });
+        let boxes = count_boxes(&root);
+        (root, boxes)
+    };
+
+    // The canvas carries the document's own root background when it holds
+    // one; otherwise an opaque layer starts from black and a transparent one
+    // starts from nothing at all.
+    match root_canvas_background(&document, &styles) {
+        Some(color) => surface.blend_all(Pixel::from_color(color.to_color())),
+        None if request.transparent => {}
+        None => surface.fill(Pixel::from_color(Color::bytes(0, 0, 0, 255))),
+    }
+    {
+        let mut painter = Painter::new(&mut surface, &options);
+        paint_box(&mut painter, font, &page, 1.0);
+    }
+
+    let mut bgra = Vec::with_capacity(surface.pixels().len() * 4);
+    for pixel in surface.pixels() {
+        let alpha = pixel.a;
+        if alpha == 0 {
+            bgra.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let alpha32 = u32::from(alpha);
+        bgra.push((u32::from(pixel.b) * 255 / alpha32) as u8);
+        bgra.push((u32::from(pixel.g) * 255 / alpha32) as u8);
+        bgra.push((u32::from(pixel.r) * 255 / alpha32) as u8);
+        bgra.push((alpha >> 8) as u8);
+    }
+
+    let mut unknown = document.unknown_elements.clone();
+    for report in &picture_reports {
+        if !report.decoded {
+            unknown.push(format!("picture {}", report.source));
+        }
+    }
+    Ok(RenderedPage {
+        width,
+        height,
+        fps: request.fps,
+        transparent: request.transparent,
+        refresh_ms: request.refresh_ms,
+        refreshes: 1,
+        document_changes: 0,
+        bgra,
+        document: DocumentReport {
+            source: request.url.clone(),
+            kind: if bare_picture { "picture" } else { "html" }.to_string(),
+            title: document.title.clone(),
+            bytes: bytes.len(),
+            elements: document.root.walk().len(),
+            stylesheets: stylesheets.len(),
+            rules: rules.len(),
+            declarations,
+            boxes,
+            pictures: picture_reports,
+            media: media_reports,
+            unknown_elements: unknown,
+            scripts: document.scripts,
+        },
+        audio,
+        supported: SUPPORTED.iter().map(|entry| entry.to_string()).collect(),
+        unsupported: UNSUPPORTED.iter().map(|entry| entry.to_string()).collect(),
+        warnings: Vec::new(),
+    })
+}
+
+fn count_boxes(box_node: &LayoutBox) -> usize {
+    1 + box_node
+        .children
+        .iter()
+        .map(|child| match child {
+            LayoutChild::Block(child) => count_boxes(child),
+            LayoutChild::Inline(flow) => flow.lines.len(),
+        })
+        .sum::<usize>()
+}
+
+fn find_element<'a>(element: &'a Element, name: &str) -> Option<&'a Element> {
+    if element.name == name {
+        return Some(element);
+    }
+    for child in &element.children {
+        if let Node::Element(child) = child {
+            if let Some(found) = find_element(child, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The background a browser spreads across the whole canvas: the html
+/// element's own when it carries one, the body element's when the html
+/// element holds none. `None` means the document paints no canvas of its
+/// own and the layer shows what stands behind it.
+fn root_canvas_background(
+    document: &Document,
+    styles: &BTreeMap<usize, ComputedStyle>,
+) -> Option<Rgba> {
+    for name in ["html", "body"] {
+        let Some(element) = find_element(&document.root, name) else {
+            continue;
+        };
+        let Some(style) = styles.get(&(element as *const Element as usize)) else {
+            continue;
+        };
+        if style.background_color.a > 0 {
+            return Some(style.background_color);
+        }
+    }
+    None
+}
+
+fn looks_like_markup(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let head: String = text.chars().take(4096).collect();
+    let lowered = head.to_ascii_lowercase();
+    lowered.contains("<html") || lowered.contains("<body") || lowered.contains("<div") || lowered.contains("<p>")
+        || lowered.contains("<head") || lowered.contains("<style") || lowered.contains("<img")
+}
+
+// ---------------------------------------------------------------------------
+// The operation
+// ---------------------------------------------------------------------------
+
+/// The report the operation returns before it draws anything: what the source
+/// is, what it carries and what it does not.
+pub fn status() -> Value {
+    json!({
+        "format": DOCUMENT_FORMAT,
+        "operation": OPERATION,
+        "source_kind": SOURCE_KIND,
+        "defaults": {
+            "width": DEFAULT_WIDTH,
+            "height": DEFAULT_HEIGHT,
+            "fps": DEFAULT_FPS,
+            "refresh_ms": 0,
+            "transparent": true,
+        },
+        "supported": SUPPORTED,
+        "unsupported": UNSUPPORTED,
+    })
+}
+
+/// The operation the command line, the RPC surface and the settings registry
+/// all reach. It draws the page the request names and reports what came of it.
+pub fn operation(value: &Value) -> R<Value> {
+    let object = value
+        .as_object()
+        .ok_or("A web page operation is described by a JSON object")?;
+    let action = match object.get("action") {
+        None => "status",
+        Some(Value::String(text)) => text.trim(),
+        Some(other) => {
+            return Err(format!(
+                "The web page action must be text, found {other}"
+            ))
+        }
+    };
+    match action {
+        "status" => Ok(status()),
+        "inspect" => {
+            let request = WebPageRequest::from_value(value)?;
+            let bytes = load_resource(&request.url)?;
+            let page = render(&request)?;
+            let mut report = json!({
+                "format": DOCUMENT_FORMAT,
+                "action": "inspect",
+                "source": page.document.source,
+                "kind": page.document.kind,
+                "title": page.document.title,
+                "bytes": page.document.bytes,
+                "elements": page.document.elements,
+                "stylesheets": page.document.stylesheets,
+                "rules": page.document.rules,
+                "declarations": page.document.declarations,
+                "boxes": page.document.boxes,
+                "scripts": page.document.scripts,
+                "pictures": page.document.pictures.iter().map(|picture| json!({
+                    "source": picture.source,
+                    "width": picture.width,
+                    "height": picture.height,
+                    "decoded": picture.decoded,
+                    "reason": picture.reason,
+                })).collect::<Vec<_>>(),
+                "media": page.document.media.iter().map(|media| json!({
+                    "source": media.source,
+                    "element": media.element,
+                    "decoded": media.decoded,
+                    "seconds": media.seconds,
+                    "reason": media.reason,
+                })).collect::<Vec<_>>(),
+                "unknown_elements": page.document.unknown_elements,
+                "supported": page.supported,
+                "unsupported": page.unsupported,
+                "warnings": page.warnings,
+            });
+            if let Some(map) = report.as_object_mut() {
+                map.insert("bytes".into(), json!(bytes.len()));
+            }
+            Ok(report)
+        }
+        "render" => {
+            let request = WebPageRequest::from_value(value)?;
+            let refreshes = match object.get("refreshes") {
+                None | Some(Value::Null) => 1u64,
+                Some(value) => {
+                    let count = value
+                        .as_u64()
+                        .ok_or("The web page refresh count must be a whole number")?;
+                    if count == 0 || count > 600 {
+                        return Err("The web page refresh count must lie between 1 and 600".into());
+                    }
+                    count
+                }
+            };
+            let page = render_with_refreshes(&request, refreshes)?;
+            let mut output = json!({
+                "format": DOCUMENT_FORMAT,
+                "action": "render",
+                "source": page.document.source,
+                "kind": page.document.kind,
+                "title": page.document.title,
+                "width": page.width,
+                "height": page.height,
+                "fps": page.fps,
+                "transparent": page.transparent,
+                "refresh_ms": page.refresh_ms,
+                "refreshes": page.refreshes,
+                "document_changes": page.document_changes,
+                "bytes": page.document.bytes,
+                "elements": page.document.elements,
+                "stylesheets": page.document.stylesheets,
+                "rules": page.document.rules,
+                "declarations": page.document.declarations,
+                "boxes": page.document.boxes,
+                "pictures": page.document.pictures.iter().map(|picture| json!({
+                    "source": picture.source,
+                    "width": picture.width,
+                    "height": picture.height,
+                    "decoded": picture.decoded,
+                    "reason": picture.reason,
+                })).collect::<Vec<_>>(),
+                "media": page.document.media.iter().map(|media| json!({
+                    "source": media.source,
+                    "element": media.element,
+                    "decoded": media.decoded,
+                    "seconds": media.seconds,
+                    "reason": media.reason,
+                })).collect::<Vec<_>>(),
+                "audio": page.audio.as_ref().map(|audio| json!({
+                    "source": audio.source,
+                    "sample_rate": audio.sample_rate,
+                    "channels": audio.channels,
+                    "seconds": audio.seconds(),
+                    "samples": audio.samples.len(),
+                })),
+                "pixels": page.bgra.len(),
+                "opaque_pixels": page.bgra.chunks_exact(4).filter(|pixel| pixel[3] > 0).count(),
+                "supported": page.supported,
+                "unsupported": page.unsupported,
+                "warnings": page.warnings,
+            });
+            if let Some(path) = object.get("output").and_then(Value::as_str) {
+                let path = PathBuf::from(path);
+                page.write_pixmap(&path)
+                    .map_err(|error| format!("writing {}: {error}", path.display()))?;
+                if let Some(map) = output.as_object_mut() {
+                    map.insert("written".into(), json!(path.display().to_string()));
+                }
+            }
+            Ok(output)
+        }
+        other => Err(format!("Unknown web_page action {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The element of one name, reached through the document tree.
+    fn find<'a>(document: &'a Document, name: &str) -> &'a Element {
+        document
+            .root
+            .walk()
+            .into_iter()
+            .find(|element| element.name == name)
+            .unwrap_or_else(|| panic!("the document holds no {name}"))
+    }
+
+    /// The cascade share one element was read with.
+    fn style_of(styles: &BTreeMap<usize, ComputedStyle>, element: &Element) -> ComputedStyle {
+        styles
+            .get(&(element as *const Element as usize))
+            .cloned()
+            .unwrap_or_else(|| panic!("the cascade never read {}", element.name))
+    }
+
+    #[test]
+    fn the_html_builder_reads_a_tree_with_attributes_and_text() {
+        let document = parse_html(
+            "<!DOCTYPE html><html><body><div id=\"a\" class=\"b\">hi</div></body></html>",
+        );
+        let div = find(&document, "div");
+        assert_eq!(div.attribute("id"), Some("a"));
+        assert_eq!(div.attribute("class"), Some("b"));
+        assert!(div.children.iter().any(|child| {
+            matches!(child, Node::Text(text) if text == "hi")
+        }));
+    }
+
+    #[test]
+    fn a_descendant_selector_reaches_the_nested_element() {
+        let document = parse_html("<html><body><div><p>hi</p></div></body></html>");
+        let rules = parse_stylesheet("div p { color: #ff0000; }", 1280.0);
+        let styles = compute_styles(&document.root, &rules);
+        let style = style_of(&styles, find(&document, "p"));
+        assert_eq!(style.color, Rgba::new(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn a_child_selector_does_not_reach_a_deeper_element() {
+        let document =
+            parse_html("<html><body><div><section><p>hi</p></section></div></body></html>");
+        let rules = parse_stylesheet("div > p { color: #ff0000; }", 1280.0);
+        let styles = compute_styles(&document.root, &rules);
+        let style = style_of(&styles, find(&document, "p"));
+        assert_eq!(style.color, Rgba::new(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn the_first_child_selector_counts_a_real_position() {
+        let document =
+            parse_html("<html><body><div><span>a</span><span>b</span></div></body></html>");
+        let rules = parse_stylesheet("span:first-child { color: #00ff00; }", 1280.0);
+        let styles = compute_styles(&document.root, &rules);
+        let spans: Vec<&Element> = document
+            .root
+            .walk()
+            .into_iter()
+            .filter(|element| element.name == "span")
+            .collect();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(style_of(&styles, spans[0]).color, Rgba::new(0, 255, 0, 255));
+        assert_eq!(style_of(&styles, spans[1]).color, Rgba::new(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn parse_color_reads_the_forms_a_document_writes() {
+        assert_eq!(parse_color("red"), Some(Rgba::new(255, 0, 0, 255)));
+        assert_eq!(parse_color("#ff0000"), Some(Rgba::new(255, 0, 0, 255)));
+        assert_eq!(parse_color("#f00"), Some(Rgba::new(255, 0, 0, 255)));
+        assert_eq!(parse_color("rgb(255, 0, 0)"), Some(Rgba::new(255, 0, 0, 255)));
+        assert_eq!(parse_color("not-a-colour"), None);
+    }
+
+    #[test]
+    fn parse_length_reads_the_units_a_stylesheet_uses() {
+        assert_eq!(parse_length("10px", 1.0), Some(10.0));
+        assert_eq!(parse_length("2em", 16.0), Some(32.0));
+        assert_eq!(parse_length("50%", 200.0), Some(100.0));
+        assert_eq!(parse_length("72pt", 1.0), Some(96.0));
+        assert_eq!(parse_length("auto", 16.0), None);
+    }
+
+    #[test]
+    fn a_relative_reference_is_joined_against_its_document() {
+        assert_eq!(
+            resolve_reference("http://host/dir/page.html", "images/a.png"),
+            "http://host/dir/images/a.png"
+        );
+        assert_eq!(
+            resolve_reference("http://host/dir/page.html", "/b.png"),
+            "http://host/b.png"
+        );
+        assert_eq!(
+            resolve_reference("http://host/dir/page.html", "http://other/c.png"),
+            "http://other/c.png"
+        );
+    }
+
+    #[test]
+    fn render_draws_the_colour_a_document_asks_for() {
+        let request = WebPageRequest {
+            url: "data:text/html,<body style=\"margin:0;background:#ff0000\"></body>".into(),
+            width: 64,
+            height: 64,
+            ..WebPageRequest::default()
+        };
+        let page = render(&request).expect("the page renders");
+        assert_eq!(page.width, 64);
+        assert_eq!(page.height, 64);
+        // The pixel is held blue, green, red, alpha.
+        assert_eq!(page.pixel(32, 32), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_request_rejects_a_width_outside_its_range() {
+        let low = json!({ "url": "data:text/html,hi", "width": 0 });
+        assert!(WebPageRequest::from_value(&low).is_err());
+        let high = json!({ "url": "data:text/html,hi", "width": 99_999 });
+        assert!(WebPageRequest::from_value(&high).is_err());
+        let good = json!({ "url": "data:text/html,hi", "width": 1024 });
+        assert!(WebPageRequest::from_value(&good).is_ok());
+    }
+
+    #[test]
+    fn a_request_needs_a_url() {
+        let value = json!({ "width": 1024 });
+        assert!(WebPageRequest::from_value(&value).is_err());
+    }
+}

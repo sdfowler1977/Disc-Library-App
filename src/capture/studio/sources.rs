@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver},
     Arc,
 };
@@ -23,10 +23,12 @@ use super::stream::SrtStreamSource;
 use super::encoder::PacketKind;
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
-use std::time::Duration;
+use crate::web_page::{PageAudio, WebPageRequest};
+use std::time::{Duration, Instant};
 
-/// The kinds of input a Studio scene layer can name (full OBS Studio source parity
-/// without browser views, plus broadcast SDI, SRT, Network, and WHEP inputs).
+/// The kinds of input a Studio scene layer can name (full OBS Studio source
+/// parity — browser view included — plus broadcast SDI, SRT, Network, and WHEP
+/// inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// A monitor region grab (Display Capture).
@@ -67,6 +69,9 @@ pub enum SourceKind {
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
     WhepStream,
+    /// A web page, local HTML document or image URL drawn in this process by
+    /// the studio's own document engine.
+    WebPage,
 }
 
 impl SourceKind {
@@ -92,6 +97,7 @@ impl SourceKind {
             SourceKind::Srt => "srt",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
+            SourceKind::WebPage => "web_page",
         }
     }
 
@@ -116,11 +122,12 @@ impl SourceKind {
             "srt" => SourceKind::Srt,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
+            "web_page" | "web-page" | "webpage" | "browser" => SourceKind::WebPage,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 19] = [
+    pub const ALL: [SourceKind; 20] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,
@@ -140,6 +147,7 @@ impl SourceKind {
         SourceKind::Srt,
         SourceKind::NetworkStream,
         SourceKind::WhepStream,
+        SourceKind::WebPage,
     ];
 }
 
@@ -309,6 +317,154 @@ pub struct ColorSource {
 impl FrameSource for ColorSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         Ok(Some(Frame::solid(self.color, self.width, self.height, self.pts_ms)))
+    }
+}
+
+/// Fold one page's sound to the stereo 48 kHz PCM the studio mixer carries:
+/// a page's sound must never stall the mix on a rate the studio does not hold.
+fn stereo_48k_pcm(audio: &PageAudio) -> Vec<i16> {
+    let channels = audio.channels;
+    let frames = audio.samples.len() / channels;
+    if channels == 0 || frames == 0 {
+        return Vec::new();
+    }
+    let mut stereo = vec![0.0f32; frames * 2];
+    for frame in 0..frames {
+        let base = frame * channels;
+        match channels {
+            1 => {
+                stereo[frame * 2] = audio.samples[base];
+                stereo[frame * 2 + 1] = audio.samples[base];
+            }
+            2 => {
+                stereo[frame * 2] = audio.samples[base];
+                stereo[frame * 2 + 1] = audio.samples[base + 1];
+            }
+            _ => {
+                let mut left = 0.0;
+                let mut right = 0.0;
+                for channel in 0..channels {
+                    let value = audio.samples[base + channel];
+                    if channel % 2 == 0 {
+                        left += value;
+                    } else {
+                        right += value;
+                    }
+                }
+                let half = (channels + 1) / 2;
+                stereo[frame * 2] = left / half as f32;
+                stereo[frame * 2 + 1] = right / half as f32;
+            }
+        }
+    }
+    if audio.sample_rate == 48_000 {
+        return stereo
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+            .collect();
+    }
+    let total = stereo.len() / 2 * 48_000 / audio.sample_rate as usize;
+    let mut out = vec![0i16; total * 2];
+    for frame in 0..total {
+        let position = frame as f64 * audio.sample_rate as f64 / 48_000.0;
+        let first = position.floor() as usize;
+        let next = (first + 1).min(frames - 1);
+        let fraction = (position - first as f64) as f32;
+        for channel in 0..2 {
+            let low = stereo[first * 2 + channel];
+            let high = stereo[next * 2 + channel];
+            out[frame * 2 + channel] =
+                ((low + (high - low) * fraction).clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        }
+    }
+    out
+}
+
+/// A web page source: the studio's own document engine draws the page the
+/// layer names inside this process. A page that asks for a refresh interval
+/// is re-read once that interval has passed in real time; a page carrying
+/// sound hands it to the mixer as the stereo 48 kHz PCM the studio carries.
+pub struct WebPageFrameSource {
+    request: WebPageRequest,
+    clock: Arc<AtomicU64>,
+    picture: Frame,
+    rendered_at: Instant,
+    audio: Option<Vec<i16>>,
+    audio_at: u64,
+}
+
+impl WebPageFrameSource {
+    /// Draw the page the request names and take up the frame source.
+    pub fn open(request: WebPageRequest, clock: Arc<AtomicU64>) -> R<Self> {
+        let page = crate::web_page::render(&request)?;
+        let picture = Frame::from_bgra(
+            request.width,
+            request.height,
+            clock.load(Ordering::Relaxed),
+            page.bgra,
+        )?;
+        let audio = page.audio.as_ref().map(stereo_48k_pcm);
+        Ok(Self {
+            request,
+            clock,
+            picture,
+            rendered_at: Instant::now(),
+            audio,
+            audio_at: 0,
+        })
+    }
+
+    fn rerender(&mut self) -> R<()> {
+        let page = crate::web_page::render(&self.request)?;
+        self.picture = Frame::from_bgra(
+            self.request.width,
+            self.request.height,
+            self.clock.load(Ordering::Relaxed),
+            page.bgra,
+        )?;
+        self.rendered_at = Instant::now();
+        let next = page.audio.as_ref().map(stereo_48k_pcm);
+        let restart = match (&self.audio, &next) {
+            (Some(old), Some(new)) => old != new,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        self.audio = next;
+        if restart {
+            self.audio_at = 0;
+        }
+        Ok(())
+    }
+}
+
+impl FrameSource for WebPageFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let pts = self.clock.load(Ordering::Relaxed);
+        if self.request.refresh_ms > 0
+            && self.rendered_at.elapsed().as_millis() >= self.request.refresh_ms as u128
+        {
+            self.rerender()?;
+        }
+        let mut frame = self.picture.clone();
+        frame.pts_ms = pts;
+        Ok(Some(frame))
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        let Some(audio) = self.audio.clone() else {
+            return Ok(None);
+        };
+        if audio.is_empty() || pts_ms <= self.audio_at {
+            return Ok(None);
+        }
+        let start = ((self.audio_at * 48) / 1000 * 2).min(audio.len() as u64) as usize;
+        let end = ((pts_ms * 48) / 1000 * 2).min(audio.len() as u64) as usize;
+        self.audio_at = pts_ms;
+        Ok(Some(super::super::analysis::AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: audio[start..end].to_vec(),
+        }))
     }
 }
 

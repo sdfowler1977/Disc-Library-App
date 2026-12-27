@@ -3677,6 +3677,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "web_page",
+        "A web page, local HTML document or image URL source drawn in this process (action, url, width, height, fps, css, refresh_ms, transparent, refreshes, output)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
@@ -5024,6 +5029,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("web_page.width", "Web page source width", 1280, Unit::Pixels, Rule::Positive),
+        ("web_page.height", "Web page source height", 720, Unit::Pixels, Rule::Positive),
+        ("web_page.fps", "Web page source frame rate", 30, Unit::FramesPerSecond, Rule::Positive),
+        ("web_page.refresh_ms", "Web page source refresh interval", 0, Unit::Milliseconds, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -5108,6 +5117,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
             "",
         ),
+        ("web_page.url", "Web page source document (path, file:// or http(s):// URL)", ""),
+        ("web_page.css", "Web page source custom stylesheet", ""),
     ];
     for &(key, label, default_val) in studio_texts {
         entries.push(descriptor(
@@ -5140,6 +5151,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Boolean,
         BOTH_MODES,
         3,
+    ));
+    entries.push(descriptor(
+        "web_page.transparent",
+        "Draw the web page source over a transparent background",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
@@ -5246,6 +5267,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
+        || key.starts_with("web_page.")
         || key == MODE_KEY
     {
         "broadcast_output"

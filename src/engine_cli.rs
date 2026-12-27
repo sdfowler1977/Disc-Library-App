@@ -1818,6 +1818,36 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "web_page" => {
+            const ALL_FIELDS: &[&str] = &[
+                "action",
+                "url",
+                "width",
+                "height",
+                "fps",
+                "css",
+                "refresh_ms",
+                "transparent",
+                "refreshes",
+                "output",
+            ];
+            for key in fields.keys() {
+                if !ALL_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("Unknown web_page field {key:?}"));
+                }
+            }
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The web page action must be text")?,
+            };
+            if !matches!(action, "status" | "inspect" | "render") {
+                return Err(format!("Unknown web_page action {action}"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4950,6 +4980,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "web_page"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5657,6 +5688,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "web_page"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6305,6 +6337,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "web_page" => crate::web_page::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

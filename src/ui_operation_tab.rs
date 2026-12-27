@@ -875,6 +875,99 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    match action {
+        "status" | "inspect" => {
+            let document = &response["document"];
+            let width = document["width"].as_u64().unwrap_or(0);
+            let height = document["height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Web page document: {width} by {height} pixels"),
+            );
+            for picture in document["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+            for media in document["media"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = media["source"].as_str().unwrap_or("media");
+                let element = media["element"].as_str().unwrap_or("");
+                let decoded = media["decoded"].as_bool().unwrap_or(false);
+                let seconds = media["seconds"].as_f64().unwrap_or(0.0);
+                let state = if decoded {
+                    format!("loaded, {seconds:.1} s")
+                } else {
+                    "not loaded".to_owned()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Media {source} ({element}): {state}"),
+                );
+            }
+            if let Some(audio) = document["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            if let Some(status) = response["status"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(status.to_owned());
+            }
+        }
+        "render" => {
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Rendered {frames} frame(s) at {width} by {height}"),
+            );
+            if response["transparent"].as_bool().unwrap_or(false) {
+                lines.push("Transparency: on".to_owned());
+            }
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(audio) = response["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for picture in response["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -3954,6 +4047,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "web_page" {
+            let lines = format_web_page_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "studio_status" {
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
@@ -4640,6 +4739,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "web_page"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5483,6 +5583,31 @@ impl App {
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
+            }
+            if value == "web_page" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let mut effective = configured["transparent"].as_bool().unwrap_or(true);
+                let mut configured_any =
+                    origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get("transparent").is_some();
+                if let Ok((dotted_val, dotted_origin)) =
+                    settings.get_with_origin("web_page.transparent")
+                {
+                    if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(flag) = dotted_val.as_bool() {
+                            effective = flag;
+                            configured_any = true;
+                        }
+                    }
+                }
+                if configured_any {
+                    self.operation.configured_bools.insert("transparent".into());
+                }
+                self.operation.bool_defaults.insert("transparent".into(), effective);
             }
             if value == "vhs_calibration" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -6389,6 +6514,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("web_page", "inspect") => "Inspect",
+                ("web_page", "render") => "Render",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",

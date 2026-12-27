@@ -247,7 +247,7 @@ pub struct LiveCaptureControl {
 pub fn audio_sources(scenes: &super::scene::SceneSet) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     scenes.active_scene().into_iter().flat_map(|scene| scene.layers.iter())
-        .filter(|layer| layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt))
+        .filter(|layer| layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt | SourceKind::WebPage))
         .filter(|layer| seen.insert(&layer.source.id))
         .map(|layer| layer.source.id.clone()).collect()
 }
@@ -1944,6 +1944,18 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                if let Ok(request) =
+                    crate::web_page::scene_source_request(&id, w, h, registry.as_ref())
+                {
+                    if let Ok(src) =
+                        super::sources::WebPageFrameSource::open(request, clock.clone())
+                    {
+                        session.registry_mut().register(&id, Box::new(src));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2060,6 +2072,18 @@ fn register_scene_sources(
                             .register_whep_url(&id, &url, None, stop.clone())?;
                     }
                 }
+            }
+            SourceKind::WebPage if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request =
+                    crate::web_page::scene_source_request(&id, width, height, registry.as_ref())?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::sources::WebPageFrameSource::open(request, clock.clone())?),
+                );
             }
             _ => {}
         }
