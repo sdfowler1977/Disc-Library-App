@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d2091559baaccfdc63ad590f084215f37e07362ca41642dbf5a80658bbac650b",
+  "content_digest": "sha256:64eed309a3baed472ceb3889c71fea0c55c3d5a009c209ef31a4f4bb97f12219",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path","bitrate_kbps:uint"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference","bitrate_kbps:uint"]},
@@ -152,6 +152,11 @@
       "label": "Audiobooks",
       "actions": ["status", "analyze_chapters", "split", "package_m4b"],
       "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
+    },
+    "motion_tracking_masks": {
+      "label": "Motion tracking masks",
+      "actions": ["status", "track", "save_masks", "load_masks", "apply"],
+      "fields": ["source:path", "output:path", "path:path", "points:list:x.float|y.float", "regions:text", "masks:text", "masks_file:path", "track_file:path", "frame:uint", "report:path", "step:uint", "direction:choice:forward|backward|both", "pyramid_levels:uint", "window:uint", "search_radius:uint", "max_iterations:uint", "confidence_floor:float", "feather:float", "expansion:float", "opacity:float", "blur_radius:uint", "sharpen_amount:float", "workers:uint", "bitrate_kbps:uint"]
     }
   }
 }

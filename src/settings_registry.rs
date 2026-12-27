@@ -4313,6 +4313,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "motion_tracking_masks",
+        "Motion tracking masks: track points and planar regions forward and backward, draw bezier and shape masks with feathering, expansion, inversion and keyframes, and apply the tracked masks to blur, colour correction, sharpening and compositing (status, track, save_masks, load_masks, apply; source, output, points, regions, masks, masks_file, track_file, path, frame, direction, step, pyramid_levels, window, search_radius, max_iterations, confidence_floor, feather, expansion, opacity, blur_radius, sharpen_amount, bitrate_kbps, workers, report)",
+        r#"{"step":1,"direction":"both","pyramid_levels":3,"window":7,"search_radius":48,"max_iterations":24,"confidence_floor":0.05,"feather":0.0,"expansion":0.0,"opacity":1.0,"blur_radius":8,"sharpen_amount":0.75,"workers":0,"bitrate_kbps":8000}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;

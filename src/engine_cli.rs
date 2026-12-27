@@ -1636,6 +1636,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "motion_tracking_masks" => {
+            crate::motion_tracking_masks::validate_request(fields)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -5126,6 +5129,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "disc_mastering"
             | "whep_studio"
             | "broadcast_capture"
+            | "motion_tracking_masks"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5571,6 +5575,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "motion_tracking_masks" {
+        crate::motion_tracking_masks::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5915,6 +5922,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "motion_tracking_masks"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6034,6 +6042,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "motion_tracking_masks"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -6051,6 +6060,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -6060,6 +6070,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "motion_tracking_masks" {
+                crate::motion_tracking_masks::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -6733,6 +6746,7 @@ pub(crate) fn run_operation(
             register_scope_codecs();
             color_scopes::operation(&x)
         }
+        "motion_tracking_masks" => crate::motion_tracking_masks::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.

@@ -1,2 +1,5 @@
 target/
 bloat/
+.base-scratch/
+.lane-target/
+.lane-scratch/
