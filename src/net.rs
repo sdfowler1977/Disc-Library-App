@@ -429,6 +429,29 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
         }
         match name.as_str() {
+            "preview_viewport" => {
+                for key in ["width", "height"] {
+                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+                }
+                props["default_fit_mode"] = props["fit"].clone();
+                props["show_safe_guides"] = json!({"type":"boolean"});
+                props["checkerboard_alpha"] = json!({"type":"boolean"});
+                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
+                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+                props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
+                for key in ["split_ratio", "split_compare_ratio"] {
+                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
+                }
+                for key in ["cache_max_frames", "cache_max_bytes"] {
+                    props[key] = json!({"type":"integer","minimum":0});
+                }
+                props["decode_chunk_bytes"] = json!({
+                    "anyOf": [
+                        {"type":"integer","const":0},
+                        {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
+                    ]
+                });
+            }
             "dvd_remote" => {
                 props["button"]["description"] = json!(format!(
                     "A saved alias, one of {}, or extended buttons {}",
@@ -903,7 +926,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" => &["action"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
-        "audio_input_capture" => &["action"],
+        "audio_input_capture" => &["action", "sample_format"],
         _ => &[],
     };
     for &key in folded {

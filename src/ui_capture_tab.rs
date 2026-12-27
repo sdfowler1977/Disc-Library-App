@@ -1170,7 +1170,7 @@ impl App {
         let cs_mode_full = if cs_mode == crate::capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
-            "Standard"
+            "Standard Mode"
         };
         let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
         let cs_paused = cs_pause
@@ -1270,7 +1270,10 @@ impl App {
                     ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
                     ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
                     ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
-                    ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
+                        | crate::capture_studio_widgets::SceneTransition::Stinger
+                        | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
                 ],
             );
 
@@ -1673,7 +1676,7 @@ impl App {
         let pad_mode_full = if pad_mode == crate::capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
-            "Standard"
+            "Standard Mode"
         };
         let mode_w = 136;
         let mode_x = inner_x + inner_w - mode_w;
@@ -3131,7 +3134,7 @@ impl App {
                 self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;
                 self.hk_rule_param = match self.hk_rule_kind_idx {
                     0 => "VLC".into(),
-                    1 => "obs".into(),
+                    1 => "media_player".into(),
                     2 => "40,10".into(),
                     3 => "5000".into(),
                     _ => "1320,360".into(),

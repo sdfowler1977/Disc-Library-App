@@ -190,6 +190,7 @@ fn parse_wav(path: &Path) -> Wav {
     let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
     let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
     let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
+    let format_tag = u16::from_le_bytes([bytes[20], bytes[21]]);
     let data_bytes = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
     assert_eq!(
         data_bytes + 44,
@@ -197,16 +198,41 @@ fn parse_wav(path: &Path) -> Wav {
         "the data chunk names the bytes the file carries"
     );
     let body = &bytes[44..];
+    let bytes_per_sample = usize::from((bits / 8).max(1));
     let mut peak = 0f32;
-    for chunk in body.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-        peak = peak.max((sample as f32 / 32768.0).abs());
+    match (format_tag, bits) {
+        (1, 16) => {
+            for chunk in body.chunks_exact(2) {
+                let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+                peak = peak.max((sample as f32 / 32768.0).abs());
+            }
+        }
+        (1, 24) => {
+            for chunk in body.chunks_exact(3) {
+                let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let s24 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
+                peak = peak.max((s24 as f64 / 8_388_608.0).abs() as f32);
+            }
+        }
+        (1, 32) => {
+            for chunk in body.chunks_exact(4) {
+                let s32 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                peak = peak.max((s32 as f64 / 2_147_483_648.0).abs() as f32);
+            }
+        }
+        (3, 32) => {
+            for chunk in body.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                peak = peak.max(v.abs());
+            }
+        }
+        _ => panic!("unexpected WAVE format tag {format_tag} / {bits} bits"),
     }
     Wav {
         sample_rate,
         channels,
         bits,
-        frames: data_bytes / 2 / usize::from(channels.max(1)),
+        frames: data_bytes / bytes_per_sample / usize::from(channels.max(1)),
         peak,
     }
 }
@@ -391,8 +417,10 @@ fn the_served_catalog_publishes_the_operation_with_its_fields() {
         "device",
         "sample_rate",
         "channels",
+        "sample_format",
         "gain_db",
         "duration_ms",
+        "frames",
         "output",
         "overwrite",
     ] {
@@ -543,24 +571,26 @@ fn a_capture_writes_a_real_wave_file_from_the_chosen_device() {
         "the report names the file it wrote: {reported}"
     );
     let frames = reported["frames"].as_u64().expect("the report counts frames");
-    assert!(frames > 0, "the capture heard something: {reported}");
+    assert_eq!(frames, 38_400, "the capture delivers exact requested frames: {reported}");
     let duration = reported["duration_ms"].as_u64().expect("the report measures time");
+    assert_eq!(
+        duration, 800,
+        "the capture reports exact duration for the captured frames: {reported}"
+    );
+    let rms_db = reported["rms_db"].as_f64().expect("the report measures rms_db");
     assert!(
-        duration <= 2_400,
-        "the capture stops near the requested length: {reported}"
+        rms_db <= 0.01,
+        "multichannel RMS must never exceed 0 dBFS: {reported}"
     );
 
     let wav = parse_wav(&output);
     assert_eq!(wav.sample_rate, 48_000, "the file carries the rate");
     assert_eq!(wav.bits, 16, "the file carries 16 bit samples");
+    assert_eq!(wav.channels, 2, "the file honors the requested channel count");
     assert_eq!(
         reported["channels"].as_u64(),
         Some(u64::from(wav.channels)),
         "the file carries the channel count the report named: {reported}"
-    );
-    assert!(
-        (1..=8).contains(&wav.channels),
-        "the file carries a usable channel count: {wav:?}"
     );
     assert_eq!(
         wav.frames as u64,
@@ -572,6 +602,25 @@ fn a_capture_writes_a_real_wave_file_from_the_chosen_device() {
         "the file carries samples inside the format: {}",
         wav.peak
     );
+
+    // Verify 24-bit sample format, explicit frame count, and requested mono channel count.
+    let output_24 = scratch.recordings.join("capture-24bit-mono.wav");
+    let rep24 = scratch.operation(json!({
+        "action": "capture",
+        "device": device,
+        "sample_rate": 48_000,
+        "channels": 1,
+        "sample_format": "s24le",
+        "frames": 9_600,
+        "output": output_24.display().to_string(),
+    }));
+    assert_eq!(rep24["sample_format"], json!("s24le"));
+    assert_eq!(rep24["channels"], json!(1));
+    assert_eq!(rep24["frames"], json!(9_600));
+    let wav24 = parse_wav(&output_24);
+    assert_eq!(wav24.bits, 24, "24-bit capture writes 24-bit WAVE");
+    assert_eq!(wav24.channels, 1, "requested mono channel count is honored");
+    assert_eq!(wav24.frames, 9_600, "explicit frame count is honored");
 }
 
 /// The probe action measures the chosen device without writing a file.
@@ -668,12 +717,20 @@ fn malformed_requests_are_refused_before_anything_is_written() {
             "sample rate",
         ),
         (
-            json!({"action": "capture", "channels": 99, "output": path}),
+            json!({"action": "capture", "channels": 0, "output": path}),
             "channel count",
+        ),
+        (
+            json!({"action": "capture", "sample_format": "bogus", "output": path}),
+            "sample format",
         ),
         (
             json!({"action": "capture", "duration_ms": 0, "output": path}),
             "duration",
+        ),
+        (
+            json!({"action": "capture", "frames": 0, "output": path}),
+            "frame count",
         ),
         (
             json!({"action": "capture", "gain_db": "loud", "output": path}),
