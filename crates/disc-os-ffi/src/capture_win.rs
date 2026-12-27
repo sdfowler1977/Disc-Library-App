@@ -892,6 +892,9 @@ fn create_device(adapter: Option<&Com>) -> R<(Com, Com)> {
         Some(a) => a.0,
         None => nil(),
     };
+    // D3D11 requires D3D_DRIVER_TYPE_UNKNOWN (0) when an explicit IDXGIAdapter is provided,
+    // and D3D_DRIVER_TYPE_HARDWARE (1) when adapter_ptr is null.
+    let driver_type = if adapter_ptr.is_null() { 1 } else { 0 };
     // SAFETY: D3D11CreateDevice takes a nullable IDXGIAdapter pointer, scalar driver type
     // and flag arguments (D3D11_CREATE_DEVICE_BGRA_SUPPORT for WGC/Direct2D/MF interop),
     // a null feature-level array, and valid out pointers for the new device and context objects.
@@ -899,7 +902,7 @@ fn create_device(adapter: Option<&Com>) -> R<(Com, Com)> {
         unsafe {
             D3D11CreateDevice(
                 adapter_ptr,
-                1, // D3D_DRIVER_TYPE_HARDWARE
+                driver_type,
                 0,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 std::ptr::null(),

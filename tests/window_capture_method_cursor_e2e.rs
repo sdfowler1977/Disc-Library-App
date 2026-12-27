@@ -316,6 +316,9 @@ mod real_window_windows {
         fn EndPaint(hwnd: H, ps: *const PaintStruct) -> i32;
         fn FillRect(hdc: H, lprc: *const Rect, hbr: H) -> i32;
         fn LoadCursorW(inst: H, name: usize) -> H;
+        fn SetCursor(hcursor: H) -> H;
+        fn ShowCursor(show: i32) -> i32;
+        fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
         fn SetCursorPos(x: i32, y: i32) -> i32;
         fn GetCursorPos(pt: *mut Point) -> i32;
     }
@@ -469,6 +472,13 @@ mod real_window_windows {
             let cx = self.bounds.x + (self.bounds.width as i32) / 2;
             let cy = self.bounds.y + (self.bounds.height as i32) / 2;
             unsafe {
+                let arrow = LoadCursorW(0, IDC_ARROW);
+                let _ = SetCursor(arrow);
+                while ShowCursor(1) < 0 {}
+                let _ = SetCursorPos(cx - 1, cy - 1);
+                // Emit a real 1px relative mouse move so Windows un-hides any
+                // vanished cursor (e.g. SPI_GETMOUSEVANISH) and DWM composites it.
+                mouse_event(0x0001, 1, 1, 0, 0);
                 let _ = SetCursorPos(cx, cy);
                 let _ = InvalidateRect(self.hwnd, null(), 1);
                 let _ = UpdateWindow(self.hwnd);
