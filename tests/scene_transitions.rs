@@ -959,3 +959,61 @@ fn the_module_refuses_scenes_it_cannot_blend() {
     let mut library = PresetLibrary::new();
     assert!(library.define("", Transition::new(TransitionKind::Cut, 0)).is_err());
 }
+
+#[test]
+fn video_time_base_and_manual_retiming_keep_the_last_picture_inside_the_clip() {
+    let green = Picture::from_rgba8(1, 1, &[0, 255, 0, 255]).unwrap();
+    let mut clip = StingerClip::video(vec![green; 30], (30_000, 1001)).unwrap();
+    assert_eq!(clip.duration_ms(), 1001);
+    assert_eq!(clip.frame_index_at(33), 0);
+    assert_eq!(clip.frame_index_at(34), 1);
+    assert_eq!(clip.frame_index_at(500), 14);
+    assert_eq!(clip.frame_index_at(501), 15);
+    assert_eq!(clip.frame_index_at(1000), 29);
+    assert!(clip.set_duration(0).is_err());
+    clip.set_duration(240).unwrap();
+    assert_eq!(clip.frame_index_at(8), 1);
+    assert_eq!(clip.frame_index_at(239), 29);
+    let audio = AudioPlan::Switch { point_ms: 117 };
+    assert_eq!(audio.gains_at(116.999, 240), (FULL_SCALE, 0));
+    assert_eq!(audio.gains_at(117.0, 240), (0, FULL_SCALE));
+    let stinger = StingerSettings::new(clip, 117, 0, 0, audio).unwrap();
+    let change = change_of(TransitionKind::Stinger { stinger }, 300);
+    assert_eq!(pixel(&change.render(239), 3, 1), [0, FULL_SCALE, 0, FULL_SCALE]);
+    assert_eq!(change.render(240), second_scene());
+    assert_eq!(change.render(u64::MAX), second_scene());
+}
+
+#[test]
+fn live_bgra_and_wide_picture_compositors_agree_across_uneven_worker_bands() {
+    let (w, h) = (331, 203);
+    let bgra = |mut rgba: Vec<u8>| {
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        rgba
+    };
+    let a = Picture::from_rgba8(w, h, &[23, 10, 41, 200].repeat((w * h) as usize)).unwrap();
+    let b = Picture::from_rgba8(w, h, &[230, 15, 189, 128].repeat((w * h) as usize)).unwrap();
+    let from = bgra(a.to_rgba8());
+    let to = bgra(b.to_rgba8());
+    let clip = StingerClip::video(vec![Picture::from_rgba8(1, 1, &[1, 2, 3, 174]).unwrap()], (2, 1)).unwrap();
+    let stinger = StingerSettings::new(clip, 250, 175, 150, AudioPlan::Hold).unwrap();
+    for kind in [
+        TransitionKind::CrossFade,
+        TransitionKind::FadeToColor { color: Color::from_rgb8(170, 0, 89) },
+        TransitionKind::Swipe { direction: Direction::Up, softness_px: 37 },
+        TransitionKind::Slide { direction: Direction::Down },
+        TransitionKind::LumaWipe { matte: LumaMatte::Ramp(Direction::Left), softness_px: 42 },
+        TransitionKind::Stinger { stinger },
+    ] {
+        let effect = Transition::new(kind, 500);
+        let change = SceneChange::new(a.clone(), b.clone(), effect.clone()).unwrap();
+        assert!(effect.render_bgra(w, h, &from[4..], &to, 125).is_err());
+        for at in [125, 333, 500] {
+            let live = effect.render_bgra(w, h, &from, &to, at).unwrap();
+            let expected = bgra(change.render(at).to_rgba8());
+            assert!(live == expected, "{} at {at} ms", effect.kind.name());
+        }
+    }
+}

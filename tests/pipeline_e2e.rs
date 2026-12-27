@@ -3522,6 +3522,9 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3590,10 +3593,6 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
-
-#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
 #[cfg(windows)]
@@ -3635,6 +3634,25 @@ use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+mod per_app_audio {
+    #[path = "../../src/per_app_audio/source.rs"]
+    mod source;
+    pub(crate) use source::AppStream;
+    type R<T> = Result<T, String>;
+    fn text<'a>(input: &'a serde_json::Value, key: &str) -> R<Option<&'a str>> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
+                Ok(Some(s.trim()))
+            }
+            Some(serde_json::Value::String(_)) => {
+                Err(format!("The {key} must not be blank or contain NUL."))
+            }
+            _ => Err(format!("The {key} must be text.")),
+        }
+    }
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

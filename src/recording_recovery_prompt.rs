@@ -123,11 +123,21 @@ impl JournalEntry {
     }
 
     fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.len() != 4 {
+            return None;
+        }
+        let session = obj.get("session")?.as_str()?;
+        let path = obj.get("path")?.as_str()?;
+        let container = obj.get("container")?.as_str()?;
+        if session.is_empty() || path.is_empty() || container.is_empty() {
+            return None;
+        }
         Some(Self {
-            session: value.get("session")?.as_str()?.to_owned(),
-            path: value.get("path")?.as_str()?.to_owned(),
-            container: value.get("container")?.as_str()?.to_owned(),
-            started_unix_ms: value.get("started_unix_ms")?.as_u64()?,
+            session: session.to_owned(),
+            path: path.to_owned(),
+            container: container.to_owned(),
+            started_unix_ms: obj.get("started_unix_ms")?.as_u64()?,
         })
     }
 }
@@ -152,10 +162,18 @@ impl ReviewedEntry {
     }
 
     fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.len() != 3 {
+            return None;
+        }
+        let path = obj.get("path")?.as_str()?;
+        if path.is_empty() {
+            return None;
+        }
         Some(Self {
-            path: value.get("path")?.as_str()?.to_owned(),
-            size_bytes: value.get("size_bytes")?.as_u64()?,
-            modified_unix_ms: value.get("modified_unix_ms")?.as_u64()?,
+            path: path.to_owned(),
+            size_bytes: obj.get("size_bytes")?.as_u64()?,
+            modified_unix_ms: obj.get("modified_unix_ms")?.as_u64()?,
         })
     }
 }
@@ -179,17 +197,26 @@ impl MoveEntry {
     }
 
     fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.len() != 3 {
+            return None;
+        }
+        let path = obj.get("path")?.as_str()?;
+        let review_path = obj.get("review_path")?.as_str()?;
+        if path.is_empty() || review_path.is_empty() {
+            return None;
+        }
         Some(Self {
-            path: value.get("path")?.as_str()?.to_owned(),
-            review_path: value.get("review_path")?.as_str()?.to_owned(),
-            moved_unix_ms: value.get("moved_unix_ms")?.as_u64()?,
+            path: path.to_owned(),
+            review_path: review_path.to_owned(),
+            moved_unix_ms: obj.get("moved_unix_ms")?.as_u64()?,
         })
     }
 }
 
 /// Read one of the three state documents. A missing file is an empty list; a
-/// document that no longer parses is refused rather than guessed at, because
-/// the next recording start rebuilds it and the scan never blocks on it.
+/// document that fails to parse or carries an invalid shape is refused and
+/// preserved untouched on disk rather than guessed at or silently overwritten.
 fn read_entries<T>(name: &str, parse: fn(&Value) -> Option<T>) -> Result<Vec<T>, String> {
     let path = state_dir().join(name);
     let text = match fs::read_to_string(&path) {
@@ -199,9 +226,23 @@ fn read_entries<T>(name: &str, parse: fn(&Value) -> Option<T>) -> Result<Vec<T>,
     };
     let document: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let entries = match document.get("entries").and_then(Value::as_array) {
-        Some(entries) => entries,
-        None => return Ok(Vec::new()),
+    let Some(object) = document.as_object() else {
+        return Err(format!(
+            "{}: invalid state document shape (expected a JSON object with an \"entries\" array)",
+            path.display()
+        ));
+    };
+    if object.len() != 1 || !object.contains_key("entries") {
+        return Err(format!(
+            "{}: invalid state document shape (expected only an \"entries\" array)",
+            path.display()
+        ));
+    }
+    let Some(entries) = object.get("entries").and_then(Value::as_array) else {
+        return Err(format!(
+            "{}: invalid state document shape (\"entries\" must be a JSON array)",
+            path.display()
+        ));
     };
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -871,6 +912,9 @@ fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
 /// unknown length names an interrupted recording.
 fn inspect_mkv(path: &Path) -> Result<FileState, String> {
     let head = read_head(path, 8 * 1024 * 1024)?;
+    let file_length = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
     let tracks = mkv_tracks(&head);
     let mut finalized = false;
     let mut pos = 0usize;
@@ -882,7 +926,8 @@ fn inspect_mkv(path: &Path) -> Result<FileState, String> {
             break;
         };
         if id == 0x1853_8067 {
-            finalized = !unknown;
+            let segment_data = (pos + width + size_width) as u64;
+            finalized = !unknown && size > 0 && segment_data.saturating_add(size) <= file_length;
             break;
         }
         pos = if unknown {
@@ -1290,8 +1335,159 @@ pub(crate) fn list() -> Result<Value, String> {
     }))
 }
 
+struct MkvPlayability {
+    duration_ms: u64,
+    video_frames: u64,
+    audio_frames: u64,
+}
+
+/// Verify that a Matroska file holds genuinely playable, decodable media using
+/// the product's own pure-Rust decoders:
+/// - If a video track is declared, at least one video frame must demux and
+///   decode to a non-empty picture.
+/// - Otherwise, if an audio track is declared, at least one audio frame must
+///   demux and decode to non-empty PCM samples.
+/// - Container headers, tracks without samples, unknown codecs, or corrupt
+///   bitstreams are refused.
+fn verify_mkv_playable(path: &Path) -> Result<MkvPlayability, String> {
+    let head = read_head(path, 64)?;
+    if head.len() < 4 || head[..4] != [0x1a, 0x45, 0xdf, 0xa3] {
+        return Err(format!(
+            "{}: the file does not start with an EBML header",
+            path.display()
+        ));
+    }
+    let state = inspect_mkv(path)?;
+    let has_video = state.tracks.iter().any(|t| t.kind == "video");
+    let has_audio = state.tracks.iter().any(|t| t.kind == "audio");
+    if !has_video && !has_audio {
+        return Err(format!(
+            "{}: the Matroska file contains no video or audio tracks",
+            path.display()
+        ));
+    }
+    if has_video {
+        let selector = disc_library::preview_media_io::FrameSelector {
+            frame: Some(0),
+            ..Default::default()
+        };
+        match disc_library::preview_media_io::read_source_frame(path, &selector, 0) {
+            Ok(frame)
+                if frame.width > 0
+                    && frame.height > 0
+                    && !frame.rgba16.is_empty()
+                    && frame.media.frame_count > 0 =>
+            {
+                return Ok(MkvPlayability {
+                    duration_ms: frame.media.duration_ms,
+                    video_frames: frame.media.frame_count,
+                    audio_frames: 0,
+                });
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{}: the Matroska video track decoded to an empty picture",
+                    path.display()
+                ));
+            }
+            Err(video_err) => {
+                // RFC 9043 v3 FFV1 intraframe streams written by `mezzanine_codecs`
+                // carry their own verified pure-Rust decoder.
+                let headroom = {
+                    let policy = disc_library::memory_budget::shared_system_policy();
+                    if policy.mode == disc_library::memory_budget::ResourceMode::Yolo {
+                        None
+                    } else {
+                        Some(policy.system_ceiling().max(64 * 1024 * 1024))
+                    }
+                };
+                if let Ok(Some(track)) =
+                    disc_library::media_pipeline::mkv::index_mkv_video_streaming(path, headroom)
+                {
+                    if track.codec_id == "V_FFV1"
+                        && !track.packets.is_empty()
+                        && !track.codec_private.is_empty()
+                    {
+                        if let Ok(cfg) =
+                            disc_library::mezzanine_codecs::validate_ffv1_config_record(
+                                &track.codec_private,
+                            )
+                        {
+                            if let Ok(mut f) = fs::File::open(path) {
+                                if let Ok(pkt) =
+                                    disc_library::media_pipeline::mkv::read_mkv_video_packet_budgeted(
+                                        &mut f,
+                                        &track,
+                                        0,
+                                        headroom,
+                                    )
+                                {
+                                    if let Ok(dec) =
+                                        disc_library::mezzanine_codecs::decode_ffv1_frame(
+                                            &cfg,
+                                            &pkt,
+                                            track.width as usize,
+                                            track.height as usize,
+                                        )
+                                    {
+                                        if dec.width > 0 && dec.height > 0 && !dec.y.is_empty() {
+                                            let duration_ms = track
+                                                .packets
+                                                .iter()
+                                                .map(|p| {
+                                                    p.timestamp_ms
+                                                        .saturating_add(p.duration_ms.max(1))
+                                                })
+                                                .max()
+                                                .unwrap_or(0);
+                                            return Ok(MkvPlayability {
+                                                duration_ms,
+                                                video_frames: track.packets.len() as u64,
+                                                audio_frames: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(format!(
+                    "{}: the Matroska video track is not playable: {video_err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    // Audio-only Matroska: decode real audio samples in process.
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let decoded = disc_library::audio_track_splitter::stream::decode_input(
+        disc_library::audio_track_splitter::stream::InputFormat::Mkv,
+        &bytes,
+        path,
+    )
+    .map_err(|e| format!("{}: the Matroska audio track is not playable: {e}", path.display()))?;
+    let frames = decoded.frames() as u64;
+    if frames == 0 || decoded.sample_rate == 0 || decoded.channels == 0 {
+        return Err(format!(
+            "{}: the Matroska audio track decoded to zero playable samples",
+            path.display()
+        ));
+    }
+    let duration_ms = frames
+        .saturating_mul(1_000)
+        .checked_div(u64::from(decoded.sample_rate))
+        .unwrap_or(0);
+    Ok(MkvPlayability {
+        duration_ms,
+        video_frames: 0,
+        audio_frames: frames,
+    })
+}
+
 /// Verify that a recovered file carries the magic bytes of its container and
-/// parses as one.
+/// parses as genuinely playable media.
 fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
     // The head must be long enough to hold the whole first box: an ISO base
     // media file opens with an ftyp box that runs to two dozen bytes or more,
@@ -1321,14 +1517,34 @@ fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
             ));
         }
     }
+    if container == "mkv" {
+        let state = inspect_mkv(path)?;
+        if !state.finalized {
+            return Err(format!(
+                "{}: the recovered Matroska file does not have a valid finalized segment size",
+                path.display()
+            ));
+        }
+        verify_mkv_playable(path)?;
+    }
     Ok(())
 }
 
-/// Back-patch the segment length of an interrupted Matroska recording so the
-/// file is a self-terminating MKV of its own real format. The clusters are
-/// already synchronized on disk; only the length the writer left unknown is
-/// patched. Returns whether the file was unfinished and is now finalized.
-fn finalize_mkv(path: &Path) -> Result<bool, String> {
+fn restore_mkv_segment_size(path: &Path, size_pos: u64, original: &[u8]) {
+    use std::io::Seek;
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+        if file.seek(std::io::SeekFrom::Start(size_pos)).is_ok()
+            && file.write_all(original).is_ok()
+        {
+            let _ = file.sync_all();
+        }
+    }
+}
+
+/// Patch the unknown-length Segment size of an interrupted Matroska file and
+/// return the original bytes and offset so the caller can roll back if
+/// post-finalization playability verification fails.
+fn finalize_mkv_with_backup(path: &Path) -> Result<Option<(u64, Vec<u8>)>, String> {
     let head = read_head(path, 64 * 1024)?;
     let mut pos = 0usize;
     loop {
@@ -1346,7 +1562,7 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
         };
         if id == 0x1853_8067 {
             if !unknown {
-                return Ok(false);
+                return Ok(None);
             }
             let file_length = fs::metadata(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
@@ -1366,6 +1582,7 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
                     "The segment length cannot be represented in the existing header".into(),
                 );
             }
+            let original = head[size_pos..size_pos + size_width].to_vec();
             let bytes = (marker | length).to_be_bytes();
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -1378,7 +1595,7 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             file.sync_all()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            return Ok(true);
+            return Ok(Some((size_pos as u64, original)));
         }
         pos = if unknown {
             head.len()
@@ -1386,6 +1603,15 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
             (pos + width + size_width + size as usize).max(pos + 1)
         };
     }
+}
+
+/// Back-patch the segment length of an interrupted Matroska recording so the
+/// file is a self-terminating MKV of its own real format. The clusters are
+/// already synchronized on disk; only the length the writer left unknown is
+/// patched. Returns whether the file was unfinished and is now finalized.
+#[cfg_attr(not(test), allow(dead_code))]
+fn finalize_mkv(path: &Path) -> Result<bool, String> {
+    Ok(finalize_mkv_with_backup(path)?.is_some())
 }
 
 fn finalize_flv(path: &Path) -> Result<bool, String> {
@@ -1515,30 +1741,83 @@ fn recover(path_str: &str) -> Result<Value, String> {
             })
         }
         "mkv" => {
-            // A real MKV keeps its own real format: the clusters are already
-            // on disk, so finalization patches the segment length the writer
-            // left unknown and nothing else.
-            let finalized = finalize_mkv(path)?;
-            let after = inspect_mkv(path)?;
-            if finalized {
-                verify_recovered(path, "mkv")?;
+            // A real MKV keeps its own real format: only patch the unknown
+            // segment length when the container holds genuinely playable,
+            // decodable media, and roll back if post-patch verification fails.
+            match verify_mkv_playable(path) {
+                Err(reason) => {
+                    let after = inspect_mkv(path)?;
+                    json!({
+                        "action": "recover",
+                        "path": path_str,
+                        "recovered": false,
+                        "verified": false,
+                        "container": after.container,
+                        "state": "partial",
+                        "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        "duration_ms": after.duration_ms,
+                        "video_track": after.tracks.iter().any(|track| track.kind == "video"),
+                        "audio_tracks": after.tracks.iter().filter(|track| track.kind == "audio").count(),
+                        "tracks": after.tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
+                        "dropped_bytes": 0,
+                        "container_note": format!("mkv media is not playable: {reason}"),
+                    })
+                }
+                Ok(pre_play) => {
+                    let backup = finalize_mkv_with_backup(path)?;
+                    let (recovered, verified, duration_ms, note) = match backup {
+                        Some((size_pos, original_bytes)) => match verify_recovered(path, "mkv") {
+                            Ok(()) => {
+                                let verified_play = verify_mkv_playable(path).ok();
+                                let dur = verified_play
+                                    .as_ref()
+                                    .map_or(pre_play.duration_ms, |p| p.duration_ms);
+                                (true, true, dur, "mkv keeps its own real format".to_owned())
+                            }
+                            Err(reason) => {
+                                restore_mkv_segment_size(path, size_pos, &original_bytes);
+                                (
+                                    false,
+                                    false,
+                                    0,
+                                    format!("mkv verification failed: {reason}"),
+                                )
+                            }
+                        },
+                        None => (false, false, pre_play.duration_ms, "mkv keeps its own real format".to_owned()),
+                    };
+                    let after = inspect_mkv(path)?;
+                    let verified = recovered && verified && after.finalized;
+                    let mut tracks = after.tracks;
+                    for track in &mut tracks {
+                        if track.kind == "video" && track.samples == 0 && pre_play.video_frames > 0 {
+                            track.samples = pre_play.video_frames;
+                            track.duration_ms = duration_ms;
+                        } else if track.kind == "audio"
+                            && track.samples == 0
+                            && pre_play.audio_frames > 0
+                        {
+                            track.samples = pre_play.audio_frames;
+                            track.duration_ms = duration_ms;
+                        }
+                    }
+                    json!({
+                        "action": "recover",
+                        "path": path_str,
+                        "recovered": recovered,
+                        "verified": verified,
+                        "container": after.container,
+                        "state": if after.finalized { "finalized" } else { "partial" },
+                        "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        "duration_ms": duration_ms,
+                        "video_track": tracks.iter().any(|track| track.kind == "video"),
+                        "audio_tracks": tracks.iter().filter(|track| track.kind == "audio").count(),
+                        "tracks": tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
+                        "dropped_bytes": 0,
+                        "container_note": note,
+                    })
+                }
             }
-            let verified = finalized && after.finalized;
-            json!({
-                "action": "recover",
-                "path": path_str,
-                "recovered": finalized,
-                "verified": verified,
-                "container": after.container,
-                "state": if after.finalized { "finalized" } else { "partial" },
-                "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-                "duration_ms": after.duration_ms,
-                "video_track": after.tracks.iter().any(|track| track.kind == "video"),
-                "audio_tracks": after.tracks.iter().filter(|track| track.kind == "audio").count(),
-                "tracks": after.tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
-                "dropped_bytes": 0,
-                "container_note": "mkv keeps its own real format",
-            })
         }
         "flv" => {
             // A real FLV keeps its own real format: the tag stream is already
@@ -2178,5 +2457,200 @@ mod tests {
         let tracks = crate::media_pipeline::mp4::read_tracks(&default_mp4).unwrap();
         assert!(tracks.iter().any(|t| t.is_video() && t.sizes.len() >= 6));
         assert!(tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+    }
+
+    #[test]
+    fn mkv_recovery_refuses_unplayable_media_retains_journal_and_verifies_real_playable_mkv() {
+        use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mkv-playability-recovery");
+
+        // 1. Header-only MKV (EBML + unknown-size Segment + Tracks, zero clusters/frames).
+        let header_only = data.path.join("header_only.mkv");
+        let mut header_bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+        header_bytes.extend_from_slice(&[
+            0x16, 0x54, 0xae, 0x6b, 0x8c, 0xae, 0x8a, 0x83, 0x81, 1, 0x86, 0x85, b'V', b'_', b'V',
+            b'P', b'8',
+        ]);
+        fs::write(&header_only, &header_bytes).unwrap();
+        let owner = Recording::start(&header_only, "mkv");
+        drop(owner);
+
+        let resp = operation(&json!({"action": "recover", "path": header_only})).unwrap();
+        assert_eq!(resp["recovered"], false, "{resp}");
+        assert_eq!(resp["verified"], false, "{resp}");
+        assert_eq!(resp["journal_cleared"], false, "{resp}");
+        assert_eq!(resp["state"], "partial", "{resp}");
+        assert_eq!(
+            fs::read(&header_only).unwrap(),
+            header_bytes,
+            "unplayable MKV must not be mutated on disk"
+        );
+        assert_eq!(
+            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            1,
+            "journal must retain unplayable header-only MKV"
+        );
+        operation(&json!({"action": "keep_partial", "path": header_only})).unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+
+        // 2. Corrupt MKV with unknown-size Segment, declared track, and garbage SimpleBlock payload.
+        let corrupt = data.path.join("corrupt_block.mkv");
+        let mut corrupt_bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+        corrupt_bytes.extend_from_slice(&[
+            0x16, 0x54, 0xae, 0x6b, 0x8c, 0xae, 0x8a, 0x83, 0x81, 2, 0x22, 0xb5, 0x9c, 0x83, b'e',
+            b'n', b'g',
+        ]);
+        corrupt_bytes.extend_from_slice(&[
+            0x1f, 0x43, 0xb6, 0x75, 0x87, 0xa3, 0x85, 0x81, 0, 0, 0x80, 1,
+        ]);
+        fs::write(&corrupt, &corrupt_bytes).unwrap();
+        let owner = Recording::start(&corrupt, "mkv");
+        drop(owner);
+
+        let corrupt_resp = operation(&json!({"action": "recover", "path": corrupt})).unwrap();
+        assert_eq!(corrupt_resp["recovered"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["verified"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["journal_cleared"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["state"], "partial", "{corrupt_resp}");
+        assert_eq!(
+            fs::read(&corrupt).unwrap(),
+            corrupt_bytes,
+            "corrupt unplayable MKV must keep its original bytes"
+        );
+        assert_eq!(
+            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            1,
+            "journal must retain corrupt unplayable MKV"
+        );
+        operation(&json!({"action": "keep_partial", "path": corrupt})).unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+
+        // 3. Real interrupted playable MKV recording (flushed cluster before abrupt drop) recovers,
+        //    verifies decoded media, and clears journal.
+        let real_mkv = data.path.join("real_interrupted.mkv");
+        {
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Matroska,
+                64,
+                48,
+                (4, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            opts.keyframe_interval_frames = 4;
+            let mut sink = open_container(&real_mkv, opts).unwrap();
+            let pixels = vec![120u8; 64 * 48 * 4];
+            let tone: Vec<f32> = (0..12_000 * 2)
+                .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+                .collect();
+            // 12 frames at 4 fps spans 3 seconds so clusters flush to disk before abrupt drop.
+            for _ in 0..12 {
+                sink.push_bgra(&pixels).unwrap();
+                sink.push_audio(&tone).unwrap();
+            }
+            // Drop without finish() to simulate an abrupt crash leaving unknown Segment size.
+        }
+        assert!(!inspect_mkv(&real_mkv).unwrap().finalized);
+        assert_eq!(list().unwrap()["count"], 1);
+
+        let rec = operation(&json!({"action": "recover", "path": real_mkv})).unwrap();
+        assert_eq!(rec["recovered"], true, "{rec}");
+        assert_eq!(rec["verified"], true, "{rec}");
+        assert_eq!(rec["journal_cleared"], true, "{rec}");
+        assert_eq!(rec["state"], "finalized", "{rec}");
+        assert!(inspect_mkv(&real_mkv).unwrap().finalized);
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert_eq!(list().unwrap()["count"], 0);
+        let decoded = disc_library::preview_media_io::read_source_frame(
+            &real_mkv,
+            &disc_library::preview_media_io::FrameSelector {
+                frame: Some(0),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("recovered MKV must decode a real video frame");
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 48);
+    }
+
+    #[test]
+    fn invalid_journal_and_state_shapes_are_rejected_and_preserved_without_overwriting() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("invalid-journal-shape");
+        let dir = state_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let journal_path = dir.join(JOURNAL_FILE);
+        let clip = data.path.join("sample.ts");
+        let mut packets = vec![0u8; 376];
+        packets[0] = 0x47;
+        packets[188] = 0x47;
+        fs::write(&clip, &packets).unwrap();
+
+        let invalid_shapes = [
+            "{}",
+            "[]",
+            "null",
+            "\"not-an-object\"",
+            r#"{"entries":"not-an-array"}"#,
+            r#"{"entries":null}"#,
+            r#"{"entries":{}}"#,
+            r#"{"entries":[],"unexpected":true}"#,
+            r#"{"entries":[{"session":"","path":"a.mp4","container":"mp4","started_unix_ms":1}]}"#,
+        ];
+
+        for raw in invalid_shapes {
+            fs::write(&journal_path, raw).unwrap();
+            assert!(
+                read_entries(JOURNAL_FILE, JournalEntry::from_json).is_err(),
+                "invalid journal shape must be rejected: {raw}"
+            );
+            let listed = list().unwrap();
+            assert!(
+                !listed["warnings"].as_array().unwrap().is_empty(),
+                "list must report a warning for invalid journal shape {raw}: {listed}"
+            );
+            assert_eq!(
+                fs::read_to_string(&journal_path).unwrap(),
+                raw,
+                "list must preserve invalid journal shape {raw}"
+            );
+            let mut recording = Recording::start(&clip, "ts");
+            assert_eq!(
+                fs::read_to_string(&journal_path).unwrap(),
+                raw,
+                "Recording::start must not silently overwrite invalid journal shape {raw}"
+            );
+            recording.finish();
+            assert_eq!(
+                fs::read_to_string(&journal_path).unwrap(),
+                raw,
+                "Recording::finish must not silently overwrite invalid journal shape {raw}"
+            );
+            assert!(
+                clear_journal(|_| true).is_err(),
+                "clear_journal must reject invalid journal shape {raw}"
+            );
+            assert_eq!(
+                fs::read_to_string(&journal_path).unwrap(),
+                raw,
+                "clear_journal must preserve invalid journal shape {raw}"
+            );
+        }
+
+        // Invalid reviewed.json and moves.json shapes must also be rejected and preserved.
+        fs::write(&journal_path, r#"{"entries":[]}"#).unwrap();
+        let reviewed_path = dir.join(REVIEWED_FILE);
+        fs::write(&reviewed_path, "{}").unwrap();
+        assert!(operation(&json!({"action": "keep_partial", "path": clip})).is_err());
+        assert_eq!(fs::read_to_string(&reviewed_path).unwrap(), "{}");
+
+        let moves_path = dir.join(MOVES_FILE);
+        fs::write(&moves_path, "[]").unwrap();
+        assert!(operation(&json!({"action": "discard", "path": clip})).is_err());
+        assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
+        assert!(operation(&json!({"action": "restore", "path": clip})).is_err());
+        assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
     }
 }

@@ -2305,3 +2305,283 @@ fn settings_rejections_and_the_declaration_hold() {
         "the canonical digest does not cover the declaration"
     );
 }
+
+#[test]
+fn mkv_recovery_rejects_unplayable_media_and_recovers_real_interrupted_mkv_via_cli_and_mcp() {
+    use disc_library::media_pipeline::compute::ComputeTopology;
+    use disc_library::media_pipeline::h264::RealH264Encoder;
+    use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+    use disc_library::media_pipeline::profile::Colour;
+    use disc_library::media_pipeline::types::MemoryPolicy;
+    use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+
+    let dir = scratch("mkv-recovery-playability-e2e");
+    let state_dir = dir.join("recording-recovery");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Unplayable MKV #1: valid EBML + unknown-size Segment + declared video track, zero clusters.
+    let no_clusters = dir.join("empty_tracks.mkv");
+    let mut empty_bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+    empty_bytes.extend_from_slice(&[
+        0x16, 0x54, 0xae, 0x6b, 0x8c, 0xae, 0x8a, 0x83, 0x81, 1, 0x86, 0x85, b'V', b'_', b'V',
+        b'P', b'8',
+    ]);
+    fs::write(&no_clusters, &empty_bytes).unwrap();
+
+    // 2. Unplayable MKV #2: valid EBML + unknown-size Segment + Tracks + Cluster with corrupt H.264 bytes.
+    let corrupt_video = dir.join("corrupt_video.mkv");
+    let mut corrupt_bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+    // Tracks: TrackEntry (TrackNumber=1, TrackType=1 video, CodecID="V_MPEG4/ISO/AVC")
+    corrupt_bytes.extend_from_slice(&[
+        0x16, 0x54, 0xae, 0x6b, 0x99, 0xae, 0x97, 0xd7, 0x81, 0x01, 0x83, 0x81, 0x01, 0x86, 0x8f,
+        b'V', b'_', b'M', b'P', b'E', b'G', b'4', b'/', b'I', b'S', b'O', b'/', b'A', b'V', b'C',
+    ]);
+    // Cluster with a SimpleBlock containing invalid/unplayable payload bytes.
+    corrupt_bytes.extend_from_slice(&[
+        0x1f, 0x43, 0xb6, 0x75, 0x8c, 0xe7, 0x81, 0x00, 0xa3, 0x87, 0x81, 0x00, 0x00, 0x80, 0xde,
+        0xad, 0xbe,
+    ]);
+    fs::write(&corrupt_video, &corrupt_bytes).unwrap();
+
+    // 3. Real playable interrupted MKV: real encoded H.264 frames written by MkvWriter and left
+    //    unfinalized (unknown-size Segment, simulating abrupt process termination mid-recording).
+    let real_mkv = dir.join("real_playable.mkv");
+    {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h, fps) = (64usize, 48usize, 30u32);
+        let mut encoder = RealH264Encoder::new(w, h, fps, 600);
+        let avcc = encoder.avcc_record().to_vec();
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            codec_private: avcc,
+            language: *b"eng",
+            name: "Video".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 1_000_000_000 / u64::from(fps),
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        };
+        let mut writer = MkvWriter::create(&real_mkv, "", &[track]).unwrap();
+        let y = vec![110u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        // Span > 2 s so the first cluster flushes to disk before abrupt drop without finish().
+        for idx in 0..8u64 {
+            let pts_ms = idx * 400;
+            let (sample, _) =
+                encoder.encode_yuv420p(&topology, &y, &u, &v, pts_ms * 1_000, idx == 0);
+            writer
+                .write_block(1, pts_ms, sample.keyframe, &sample.avcc_sample)
+                .unwrap();
+        }
+        // Drop without finish() so the Segment size remains unknown on disk.
+    }
+
+    let journal_path = state_dir.join("journal.json");
+    fs::write(
+        &journal_path,
+        json!({
+            "entries": [
+                {
+                    "session": "cafe00000000000000000001",
+                    "path": no_clusters.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_000_001u64
+                },
+                {
+                    "session": "cafe00000000000000000002",
+                    "path": corrupt_video.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_000_002u64
+                },
+                {
+                    "session": "cafe00000000000000000003",
+                    "path": real_mkv.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_000_003u64
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // CLI recover on header-only MKV must NOT verify and must NOT clear the journal or mutate file.
+    let cli_empty = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": no_clusters}).to_string(),
+        ],
+    );
+    assert_eq!(cli_empty["recovered"], false, "{cli_empty}");
+    assert_eq!(cli_empty["verified"], false, "{cli_empty}");
+    assert_eq!(cli_empty["journal_cleared"], false, "{cli_empty}");
+    assert_eq!(cli_empty["state"], "partial", "{cli_empty}");
+    assert_eq!(fs::read(&no_clusters).unwrap(), empty_bytes);
+    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+
+    // MCP recover on corrupt-payload MKV must NOT verify and must NOT clear the journal or mutate file.
+    let server = Serve::start(&dir);
+    let mcp_corrupt = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": corrupt_video}),
+    );
+    assert_eq!(mcp_corrupt["recovered"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["verified"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["journal_cleared"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["state"], "partial", "{mcp_corrupt}");
+    assert_eq!(fs::read(&corrupt_video).unwrap(), corrupt_bytes);
+    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+
+    // MCP recover on the real playable interrupted MKV succeeds, verifies real decode, and clears ONLY its journal entry.
+    let mcp_real = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": real_mkv}),
+    );
+    assert_eq!(mcp_real["recovered"], true, "{mcp_real}");
+    assert_eq!(mcp_real["verified"], true, "{mcp_real}");
+    assert_eq!(mcp_real["journal_cleared"], true, "{mcp_real}");
+    assert_eq!(mcp_real["state"], "finalized", "{mcp_real}");
+    let remaining_entries = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    assert_eq!(
+        remaining_entries.len(),
+        2,
+        "only the verified playable MKV entry may be cleared: {remaining_entries:?}"
+    );
+    assert!(
+        remaining_entries
+            .iter()
+            .all(|e| e["path"].as_str() != real_mkv.to_str()),
+        "verified playable MKV entry must be removed from journal"
+    );
+    drop(server);
+
+    // Verify the recovered MKV actually decodes a real frame.
+    let frame = read_source_frame(
+        &real_mkv,
+        &FrameSelector {
+            frame: Some(0),
+            ..Default::default()
+        },
+        0,
+    )
+    .expect("recovered MKV must decode frame 0");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert!(frame.media.frame_count >= 5);
+}
+
+#[test]
+fn invalid_journal_shape_is_preserved_across_cli_mcp_and_new_recordings() {
+    let dir = scratch("invalid-journal-shape-e2e");
+    let state_dir = dir.join("recording-recovery");
+    fs::create_dir_all(&state_dir).unwrap();
+    let journal_path = state_dir.join("journal.json");
+
+    let clip = dir.join("orphan.ts");
+    let mut packets = vec![0u8; 376];
+    packets[0] = 0x47;
+    packets[188] = 0x47;
+    fs::write(&clip, &packets).unwrap();
+
+    // Test multiple valid-JSON but invalid-shape journal documents.
+    for raw in [
+        "{}",
+        "[]",
+        r#"{"entries":"corrupt"}"#,
+        r#"{"entries":null}"#,
+        r#"{"entries":[],"extra":1}"#,
+    ] {
+        fs::write(&journal_path, raw).unwrap();
+
+        // CLI list reports a warning and preserves the invalid journal byte-for-byte.
+        let cli_list = prompt_list(&dir);
+        assert_eq!(cli_list["count"], 1, "{cli_list}");
+        assert!(
+            !cli_list["warnings"].as_array().unwrap().is_empty(),
+            "CLI list must warn on invalid journal shape {raw}: {cli_list}"
+        );
+        assert_eq!(
+            fs::read_to_string(&journal_path).unwrap(),
+            raw,
+            "CLI list must preserve invalid journal shape {raw}"
+        );
+
+        // MCP list also reports a warning and preserves the invalid journal byte-for-byte.
+        let server = Serve::start(&dir);
+        let mcp_list = server.structured("recording_recovery_prompt", json!({"action": "list"}));
+        assert_eq!(mcp_list["count"], 1, "{mcp_list}");
+        assert!(
+            !mcp_list["warnings"].as_array().unwrap().is_empty(),
+            "MCP list must warn on invalid journal shape {raw}: {mcp_list}"
+        );
+        drop(server);
+        assert_eq!(
+            fs::read_to_string(&journal_path).unwrap(),
+            raw,
+            "MCP list must preserve invalid journal shape {raw}"
+        );
+    }
+
+    // Starting and completing a real recording must NOT silently overwrite an invalid-shape journal.
+    let preserved_shape = r#"{"entries":"must-not-be-overwritten"}"#;
+    fs::write(&journal_path, preserved_shape).unwrap();
+    let source = generate_source(&dir, "source.mp4", 6);
+    let output = dir.join("completed_with_invalid_journal.mp4");
+    let run = process(&dir)
+        .args([
+            "--pipeline",
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "portable",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "real recording must not be blocked by an invalid-shape journal: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(output.is_file(), "recording output must be created");
+    assert_eq!(
+        fs::read_to_string(&journal_path).unwrap(),
+        preserved_shape,
+        "starting and finishing a real recording must NOT silently overwrite an invalid-shape journal"
+    );
+    // Also exercise direct CLI keep_partial / discard rejection against invalid reviewed/moves shapes.
+    let reviewed_path = state_dir.join("reviewed.json");
+    fs::write(&reviewed_path, "{}").unwrap();
+    let keep_err = cli_fail(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "keep_partial",
+            &json!({"path": clip}).to_string(),
+        ],
+    );
+    assert!(keep_err.contains("invalid state document shape"), "{keep_err}");
+    assert_eq!(fs::read_to_string(&reviewed_path).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(&journal_path).unwrap(), preserved_shape);
+
+    let moves_path = state_dir.join("moves.json");
+    fs::write(&moves_path, "[]").unwrap();
+    let discard_err = cli_fail(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "discard",
+            &json!({"path": clip}).to_string(),
+        ],
+    );
+    assert!(discard_err.contains("invalid state document shape"), "{discard_err}");
+    assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
+    assert_eq!(fs::read_to_string(&journal_path).unwrap(), preserved_shape);
+    assert_eq!(fs::read(&clip).unwrap(), packets);
+}
