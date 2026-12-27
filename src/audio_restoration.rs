@@ -148,6 +148,23 @@ pub fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES] {
     phases
 }
 
+/// Channel weights for PCM in speaker order. The low-frequency effects
+/// channel is excluded from loudness, but remains in true-peak detection.
+pub fn measurement_weights(channels: usize) -> Vec<f64> {
+    let mut weights = vec![1.0; channels];
+    let surround = match channels {
+        4 => 2,
+        5 => 3,
+        6..=8 => {
+            weights[3] = 0.0;
+            4
+        }
+        _ => return weights,
+    };
+    weights[surround..].fill(1.41);
+    weights
+}
+
 /// A sound track held in memory: a sample rate and any number of channels.
 #[derive(Clone, Debug)]
 pub struct AudioProgram {
@@ -1742,13 +1759,13 @@ impl SibilanceControl {
             };
             self.envelope += coefficient * (power - self.envelope);
             let level_db = 10.0 * self.envelope.max(1e-20).log10();
-            let target = if level_db > self.threshold_db {
+            let target = if self.range_db > 0.0 && level_db > self.threshold_db {
                 ((level_db - self.threshold_db) / self.range_db).clamp(0.0, 1.0)
                     * self.max_reduction_db
             } else {
                 0.0
             };
-            let coefficient = if target < self.gain_db {
+            let coefficient = if target > self.gain_db {
                 self.attack
             } else {
                 self.release

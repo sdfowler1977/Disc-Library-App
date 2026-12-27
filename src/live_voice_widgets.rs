@@ -36,7 +36,7 @@ const READOUT_NODE_ID: &str = "status.disc-library.live_voice_chain.readout";
 pub fn live_voice_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        design_widgets::parse(
+        design_widgets::parse_runtime(
             LIVE_VOICE_SOURCE,
             &design_widgets::WIDGET,
             design_widgets::WIDGET_CATALOG,
@@ -110,6 +110,25 @@ impl LiveVoiceSurface {
         }
     }
 
+    /// Resolve panel hints from the same sparse overrides used by execution.
+    pub fn defaults(values: &Value) -> Result<Value, String> {
+        let fields = values.as_object().ok_or("Invalid voice settings")?;
+        let preset = VoiceChainSettings::from_values(fields)?.preset;
+        let mut surface = Self::new(preset);
+        for &field in disc_library::live_voice_chain::FIELD_NAMES {
+            if let Some(value) = fields.get(field) {
+                surface.set_value(field, value.clone())?;
+            }
+        }
+        let mut defaults = surface.settings()?.to_values();
+        for field in ["track", "downmix", "format", "bitrate_kbps"] {
+            if let Some(value) = fields.get(field) {
+                defaults.insert(field.into(), value.clone());
+            }
+        }
+        Ok(Value::Object(defaults))
+    }
+
     /// The declaration the surface reads.
     pub fn declaration(&self) -> &'static Declaration {
         self.declaration
@@ -129,6 +148,7 @@ impl LiveVoiceSurface {
     /// The manual values that came with the old preset are dropped, so the
     /// new preset is shown as it is and nothing of the old one is left over.
     pub fn choose_preset(&mut self, preset: VoicePreset) {
+        self.report = None;
         self.values.clear();
         self.values
             .insert("voice_preset".to_owned(), Value::String(preset.name().to_owned()));
@@ -144,10 +164,14 @@ impl LiveVoiceSurface {
     /// A field the declaration does not name is refused, so the widget and
     /// the engine never disagree about what the chain takes.
     pub fn set_value(&mut self, field: &str, value: Value) -> Result<(), String> {
-        if !declared_fields(self.declaration).iter().any(|held| held == field) {
+        if !disc_library::live_voice_chain::FIELD_NAMES.contains(&field) {
             return Err(format!("The voice chain has no field {field}"));
         }
-        self.values.insert(field.to_owned(), value);
+        let mut proposed = self.values.clone();
+        proposed.insert(field.to_owned(), value);
+        VoiceChainSettings::from_values(&proposed)?;
+        self.values = proposed;
+        self.report = None;
         Ok(())
     }
 
@@ -174,7 +198,8 @@ impl LiveVoiceSurface {
     pub fn run(&mut self, rate: u32, channels: usize, samples: &mut [f64]) -> Result<(), String> {
         let settings = self.settings()?;
         let mut chain = VoiceChain::new(rate, channels, &settings)?;
-        chain.process_programme(samples)?;
+        self.report = None;
+        chain.process_recording(samples)?;
         self.hold_report(chain.report().clone());
         Ok(())
     }

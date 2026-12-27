@@ -52,6 +52,7 @@ const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
 const LOUDNESS_OFFSET: f64 = -0.691;
 
 /// The weight a surround channel carries in a loudness measurement.
+#[cfg(test)]
 const SURROUND_WEIGHT: f64 = 1.41;
 
 /// The absolute gate of the measurement, in loudness units.
@@ -195,34 +196,7 @@ impl KWeighting {
 /// soundtrack carries (ITU-R BS.1770-4 / SMPTE / WAVEFORMATEXTENSIBLE order).
 /// Fronts and centre carry 1.0, surrounds/backs carry 1.41, and LFE carries 0.0.
 fn measurement_weights(channels: usize) -> R<Vec<f64>> {
-    let weights = match channels {
-        1 => vec![1.0],
-        2 => vec![1.0, 1.0],
-        3 => vec![1.0, 1.0, 1.0],
-        4 => vec![1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        5 => vec![1.0, 1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        6 => vec![1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        7 => vec![
-            1.0,
-            1.0,
-            1.0,
-            0.0,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-        ],
-        8 => vec![
-            1.0,
-            1.0,
-            1.0,
-            0.0,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-        ],
-        other => vec![1.0; other],
-    };
+    let weights = disc_library::audio_restoration::measurement_weights(channels);
     Ok(weights)
 }
 

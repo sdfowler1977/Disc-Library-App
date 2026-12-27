@@ -55,7 +55,7 @@
     "voice.sibilance_control",
     "voice.loudness_ride"
   ],
-  "content_digest": "sha256:37bdbb3722ac80024d997c686e6b0750136997c0f1cb3e8e4098043cd30dd7f9",
+  "content_digest": "sha256:1ed3a3cf77b573eb6669f37194f60353ade00d41c0348f6d310b89c73c15238c",
   "data_contracts": [
     "voice.chain_settings",
     "voice.chain_report"
@@ -209,7 +209,8 @@
             "voice_suppression_enabled",
             "voice_suppression_strength",
             "voice_suppression_adaptation",
-            "voice_suppression_quality"
+            "voice_suppression_quality",
+            "voice_suppression_speech_presence"
           ],
           "label": "Room noise",
           "title": "Room noise"
@@ -248,7 +249,13 @@
           "fields": [
             "voice_de_esser_enabled",
             "voice_de_esser_split_hz",
-            "voice_de_esser_amount_db"
+            "voice_de_esser_amount_db",
+            "voice_de_esser_threshold_db",
+            "voice_de_esser_max_reduction_db",
+            "voice_de_esser_quality",
+            "voice_de_esser_attack_ms",
+            "voice_de_esser_release_ms",
+            "voice_de_esser_mix"
           ],
           "label": "Sibilance",
           "title": "Sibilance"
@@ -289,7 +296,11 @@
             "voice_target_lufs",
             "voice_ceiling_dbtp",
             "voice_limiter_release_ms",
-            "voice_limiter_lookahead_ms"
+            "voice_limiter_lookahead_ms",
+            "voice_ride_ms",
+            "voice_max_boost_db",
+            "voice_max_cut_db",
+            "voice_limiter_attack_ms"
           ],
           "label": "Loudness",
           "title": "Loudness"

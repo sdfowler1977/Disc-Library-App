@@ -1602,7 +1602,9 @@ fn run(
     // The frame rate is a runtime value: any positive rate works and the
     // machine and the encoder bound it, never a product ceiling.
     let mut audio_dsp_state = AudioMixDspState::default();
-    let lookahead_frames = audio_dsp.lookahead_frames();
+    let lookahead_frames = audio_dsp.try_lookahead_frames()?;
+    let align_app_voice = applications.is_some() && audio_dsp.voice_chain.is_some();
+    let mut app_delays = Vec::<std::collections::VecDeque<f32>>::new();
     let mut program_aligner = LiveAudioTimelineAligner::new(
         lookahead_frames,
         audio_dsp.sync_offset_ms,
@@ -1770,6 +1772,7 @@ fn run(
             app_frame.as_ref(),
         )?;
         let mix_channels = audio_dsp.channel_count.clamp(1, 8);
+        let raw_samples = mixed.program.as_ref().map_or(0, |audio| audio.samples.len());
         let mut aligned_extra_tracks = std::collections::BTreeMap::new();
         let (
             aligned_program,
@@ -1778,7 +1781,14 @@ fn run(
             chunk,
             stream_bytes,
             vod_replay_bytes,
-        ) = if applications.is_some() {
+        ) = if align_app_voice {
+            let program = mixed.program.and_then(|c| program_aligner.align_chunk(c));
+            let stream = mixed.stream_override.and_then(|c| stream_aligner.align_chunk(c));
+            let chunk = program.as_ref().map(|(_, c)| c.clone());
+            let stream_chunk = stream.as_ref().map(|(_, c)| c.clone());
+            let bytes = stream_chunk.as_ref().map(super::encoder::audio_packet_bytes);
+            (program, stream, stream_chunk, chunk, bytes, None)
+        } else if applications.is_some() {
             let chunk = mixed.program.filter(|_| app_frame.is_some());
             let stream_bytes = mixed
                 .stream_override
@@ -1849,10 +1859,15 @@ fn run(
             (Some(app), Some(signals)) => app.desk.stems(signals),
             _ => Vec::new(),
         };
-        if let Some(vod) = &mixed.vod {
+        let aligned_stems;
+        if align_app_voice && raw_samples > 0 {
+            aligned_stems = aligned_application_stems(&mut app_delays, &stems, mixed.vod.as_deref(),
+                lookahead_frames * mix_channels, raw_samples, chunk.as_ref().map_or(0, |c| c.samples.len()))?;
+            stems = aligned_stems.iter().map(Vec::as_slice).collect();
+        } else if let Some(vod) = &mixed.vod {
             stems.push(vod);
         }
-        let replay_audio_pts = if applications.is_some() {
+        let replay_audio_pts = if applications.is_some() && !align_app_voice {
             pts
         } else {
             aligned_program
@@ -1877,7 +1892,9 @@ fn run(
             Vec::new()
         };
         let step_started = Instant::now();
-        let frame = if applications.is_some() {
+        let frame = if align_app_voice {
+            session.step_with_audio_pts_and_stems(pts, aligned_program.as_ref().map(|(at, c)| (*at, c)), &stems)?
+        } else if applications.is_some() {
             session.step_with_stems(pts, chunk.as_ref(), &stems)?
         } else {
             // Queue the paired isolated-track block BEFORE stepping sinks so that
@@ -1918,14 +1935,14 @@ fn run(
                     let mut app_packets = Vec::with_capacity(1 + stems.len());
                     app_packets.push(ReplayPacket {
                         kind: ReplayKind::Audio,
-                        pts_ms: pts,
+                        pts_ms: replay_audio_pts,
                         bytes: super::encoder::audio_packet_bytes(program),
                     });
                     for (index, samples) in stems.iter().enumerate() {
                         if let Ok(track_idx) = u32::try_from(index + 1) {
                             app_packets.push(ReplayPacket {
                                 kind: ReplayKind::AudioAux(track_idx),
-                                pts_ms: pts,
+                                pts_ms: replay_audio_pts,
                                 bytes: samples
                                     .iter()
                                     .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
@@ -2229,13 +2246,13 @@ fn run(
     // program and stream/VOD/extra-track mixes) before closing sinks so zero
     // audio is lost at stop and A/V timestamps stay aligned end-to-end.
     // Never flush held lookahead audio when stopping while paused or ad-gated.
-    if !gated_at_stop && applications.is_none() {
+    if !gated_at_stop && (applications.is_none() || align_app_voice) {
         if let Some((tail_pts_ms, tail_chunk, tail_stream_override)) = drain_audio_dsp_tail(
             &mut audio_dsp_state,
             &audio_dsp,
             &mut program_aligner,
             &mut stream_aligner,
-        ) {
+        )? {
             let vod_tail_bytes = tail_stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);
@@ -2243,14 +2260,14 @@ fn run(
                 *guard = vod_tail_bytes.clone();
             }
             let mut tail_tracks = std::collections::BTreeMap::new();
-            if extra_track_bus.is_some() || replay_aux.is_some() {
+            if !align_app_voice && (extra_track_bus.is_some() || replay_aux.is_some()) {
                 let ch = audio_dsp.channel_count.clamp(1, 8);
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
                     let is_vod_archive =
                         audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index;
                     let chunk = if is_vod_archive {
                         if audio_dsp.stream_audio_track > 1 {
-                            drain_limiter_tail(&mut audio_dsp_state.vod_limiter, &audio_dsp, ch)
+                            drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)?
                                 .and_then(|c| aligner.align_pre_delayed_tail(c))
                         } else {
                             tail_stream_override.clone()
@@ -2275,10 +2292,33 @@ fn run(
                     }
                 }
             }
-            session.flush_audio(tail_pts_ms, &tail_chunk)?;
+            let mut app_tail = Vec::new();
+            if align_app_voice {
+                let ch = audio_dsp.channel_count;
+                let vod = drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)?
+                    .map(|audio| audio.samples.into_iter().map(|s| f32::from(s) / 32768.0).collect::<Vec<_>>());
+                app_tail = aligned_application_stems(&mut app_delays, &[], vod.as_deref(),
+                    lookahead_frames * ch, lookahead_frames * ch, tail_chunk.samples.len())?;
+                let stems = app_tail.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                session.flush_audio_with_stems(tail_pts_ms, &tail_chunk, &stems)?;
+            } else {
+                session.flush_audio(tail_pts_ms, &tail_chunk)?;
+            }
             if let Some(ref replay_ring) = replay_aux {
                 let mut tail_replay_packets = Vec::new();
-                if let Some(ref vod_bytes) = vod_tail_bytes {
+                if align_app_voice {
+                    tail_replay_packets.push(ReplayPacket {
+                        kind: ReplayKind::Audio, pts_ms: tail_pts_ms,
+                        bytes: super::encoder::audio_packet_bytes(&tail_chunk),
+                    });
+                    for (index, stem) in app_tail.iter().enumerate() {
+                        tail_replay_packets.push(ReplayPacket {
+                            kind: ReplayKind::AudioAux(u32::try_from(index + 1).map_err(|e| e.to_string())?),
+                            pts_ms: tail_pts_ms,
+                            bytes: stem.iter().flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes()).collect(),
+                        });
+                    }
+                } else if let Some(ref vod_bytes) = vod_tail_bytes {
                     tail_replay_packets.push(ReplayPacket {
                         kind: ReplayKind::AudioAux(2),
                         pts_ms: tail_pts_ms,
@@ -3049,7 +3089,12 @@ impl AudioMixDspConfig {
         self.compressor_release_ms.unwrap_or(self.release_ms)
     }
 
+    #[cfg(test)]
     fn lookahead_frames(&self) -> usize {
+        self.try_lookahead_frames().expect("valid mix timing")
+    }
+
+    fn try_lookahead_frames(&self) -> R<usize> {
         let desk = if self.limiter_enabled {
             (self.lookahead_ms.max(0.0) * 48.0).round() as usize
         } else {
@@ -3059,17 +3104,10 @@ impl AudioMixDspConfig {
         // limiter lookahead behind it, so the timeline aligner has to
         // compensate that too or the audio lags the video once the chain
         // runs.
-        let chain = match &self.voice_chain {
-            Some(settings) => disc_library::live_voice_chain::VoiceChain::new(
-                48_000,
-                self.channel_count.clamp(1, 8),
-                settings,
-            )
-            .map(|chain| chain.latency())
-            .unwrap_or(0),
-            None => 0,
-        };
-        desk + chain
+        let chain = self.voice_chain.as_ref()
+            .map(|settings| settings.latency_frames(48_000, self.channel_count))
+            .transpose()?.unwrap_or(0);
+        desk.checked_add(chain).ok_or_else(|| "Audio delay overflow".to_owned())
     }
 
     fn from_registry(reg: Option<&disc_library::settings_registry::SettingsRegistry>) -> Self {
@@ -3210,17 +3248,8 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
-        // The live voice chain is off until the user has chosen a voice
-        // setting, so a mix that never touched the voice settings keeps the
-        // output it has always had. Once a voice setting is chosen the chain
-        // runs with the preset as the base and the chosen values over it,
-        // and a chain whose stages are all switched off stays off.
-        let voice_chosen = disc_library::live_voice_chain::FIELD_NAMES
-            .iter()
-            .any(|name| is_explicit(&format!("audio.{name}")));
-        let voice_chain = voice_chosen
-            .then(|| disc_library::live_voice_chain::VoiceChainSettings::from_registry(r))
-            .filter(|settings| settings.active());
+        let voice = disc_library::live_voice_chain::VoiceChainSettings::from_registry(r);
+        let voice_chain = voice.active().then_some(voice);
         let eq_bands_raw = r.get_text("audio.eq_bands_json").unwrap_or_default();
         let eq_bands: Vec<ParametricEqBand> = if eq_bands_raw.trim().is_empty() {
             let defaults = default_parametric_eq_bands();
@@ -3361,6 +3390,7 @@ struct AudioMixDspState {
     /// The live voice chain of the stream output, built the same way when
     /// the stream is carried separately from the programme.
     voice_stream_chain: Option<disc_library::live_voice_chain::VoiceChain>,
+    voice_vod_chain: Option<disc_library::live_voice_chain::VoiceChain>,
 }
 
 impl Default for AudioMixDspState {
@@ -3389,6 +3419,7 @@ impl Default for AudioMixDspState {
             vod_limiter: LimiterState::default(),
             voice_chain: None,
             voice_stream_chain: None,
+            voice_vod_chain: None,
         }
     }
 }
@@ -4028,12 +4059,14 @@ fn mix_scene_audio(
     let mut vod = app.and_then(|a| a.vod.as_ref()).map(to_mix);
     let mut vod_archive_samples = Vec::<f64>::new();
     let mut isolated_desktop: Option<AudioChunk> = None;
+    let mut voice_mic = None;
     let mut isolated_mic: Option<AudioChunk> = None;
     if let Some(app) = app {
         for (id, block) in &app.channels {
             let pcm = application_audio::pcm(block);
             measured.insert(*id, measure_pcm_meter(&pcm, 1.0, &dsp.meter_type));
             if *id == 2 {
+                if dsp.voice_chain.is_some() { voice_mic = Some(to_mix(block)); }
                 isolated_mic = Some(AudioChunk { sample_rate: 48_000, channels: 2, samples: pcm });
             }
         }
@@ -4138,6 +4171,11 @@ fn mix_scene_audio(
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain, None)?;
+        if dsp.voice_chain.is_some() {
+            let mut mic = Vec::new();
+            add_to(&mut mic, &mic_audio, mic_gain, None)?;
+            voice_mic = Some(mic);
+        }
         if mic_gain > 0.0 {
             let scaled = remap_pcm_chunk_channels(&mic_audio, out_channels, mic_gain);
             track_chunks.insert(2, scaled.clone());
@@ -4278,36 +4316,230 @@ fn mix_scene_audio(
         }
     }
 
-    // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics.
-    apply_live_audio_restoration(&mut samples, out_channels, &dsp.restoration_preset);
-
-    // The live voice chain front takes the room noise out and controls the
-    // sibilance before the dynamics. The chain carries its state from chunk
-    // to chunk, so it keeps working across buffer boundaries, and a chain
-    // that is off leaves the samples untouched.
-    if dsp.voice_chain.is_some() && !samples.is_empty() {
-        if dsp_state.voice_chain.is_none() {
-            if let Some(settings) = dsp.voice_chain.as_ref() {
-                dsp_state.voice_chain =
-                    disc_library::live_voice_chain::VoiceChain::new(48_000, out_channels, settings)
-                        .ok();
-            }
+    // Remove only the microphone contribution, process it, then restore it
+    // over the equally delayed desktop and media. Isolated tracks stay dry.
+    if let Some(settings) = dsp.voice_chain.as_ref() {
+        let mic = voice_mic.as_deref().unwrap_or_default();
+        voice_front(&mut dsp_state.voice_chain, settings, out_channels, &mut samples, mic, master)?;
+        if need_separate_stream {
+            let routed = if app.is_some() {
+                matches!(dsp.stream_audio_track, 1 | 2)
+            } else if dsp.stream_audio_track > 1 {
+                dsp.stream_audio_track == 2
+            } else {
+                !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
+            };
+            voice_front(&mut dsp_state.voice_stream_chain, settings, out_channels,
+                &mut stream_samples, if routed { mic } else { &[] }, master)?;
+            voice_rear(&mut dsp_state.voice_stream_chain, &mut stream_samples)?;
         }
-        if let Some(chain) = dsp_state.voice_chain.as_mut() {
-            let mut floats: Vec<f64> = samples
-                .iter()
-                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
-                .collect();
-            if chain.process_source(0, &mut floats).is_ok() {
-                for (target, value) in samples.iter_mut().zip(floats.iter()) {
-                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
-                }
+        if need_dedicated_vod_archive || vod.is_some() {
+            let archive = if let Some(bus) = vod.as_mut() {
+                bus.resize(samples.len(), 0.0);
+                for v in bus.iter_mut() { *v *= master; }
+                bus
+            } else { &mut vod_archive_samples };
+            voice_front(&mut dsp_state.voice_vod_chain, settings, out_channels, archive,
+                if dsp.vod_track_index != 2 { mic } else { &[] }, master)?;
+            voice_rear(&mut dsp_state.voice_vod_chain, archive)?;
+        }
+    }
+    apply_live_audio_restoration(&mut samples, out_channels, &dsp.restoration_preset);
+    program_dynamics(&mut samples, out_channels, dsp, dsp_state, &track_chunks);
+    voice_rear(&mut dsp_state.voice_chain, &mut samples)?;
+
+    // Stage 6: Lookahead peak limiter (channel-linked across 1..=8 channels).
+    let ceiling = if dsp.limiter_enabled {
+        limit_samples_with_lookahead_channels(
+            &mut samples,
+            out_channels,
+            &mut dsp_state.program_limiter,
+            dsp,
+        );
+        if need_separate_stream {
+            limit_samples_with_lookahead_channels(
+                &mut stream_samples,
+                out_channels,
+                &mut dsp_state.stream_limiter,
+                dsp,
+            );
+        }
+        if let Some(bus) = vod.as_mut().filter(|_| dsp.voice_chain.is_some()) {
+            limit_samples_with_lookahead_channels(bus, out_channels, &mut dsp_state.vod_limiter, dsp);
+        }
+        if need_dedicated_vod_archive {
+            limit_samples_with_lookahead_channels(
+                &mut vod_archive_samples,
+                out_channels,
+                &mut dsp_state.vod_limiter,
+                dsp,
+            );
+        }
+        limiter_ceiling(dsp.ceiling_db)
+    } else {
+        f64::from(i16::MAX)
+    };
+    let out_samples: Vec<i16> = samples
+        .into_iter()
+        .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+        .collect();
+    let stream_out = need_separate_stream.then(|| AudioChunk {
+        sample_rate: 48_000,
+        channels: out_channels as u16,
+        samples: stream_samples
+            .into_iter()
+            .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+            .collect(),
+    });
+    let vod_archive_out = if !dsp.vod_track_enabled {
+        None
+    } else if need_dedicated_vod_archive {
+        Some(AudioChunk {
+            sample_rate: 48_000,
+            channels: out_channels as u16,
+            samples: vod_archive_samples
+                .into_iter()
+                .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+                .collect(),
+        })
+    } else {
+        stream_out.clone()
+    };
+    measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
+    let program_chunk = AudioChunk {
+        sample_rate: 48_000,
+        channels: out_channels as u16,
+        samples: out_samples,
+    };
+
+    // Assemble isolated output buses (Tracks 1..=N; uncapped).
+    let mut recorded_tracks = std::collections::BTreeMap::new();
+    let track_enabled = |id: u64| -> bool {
+        dsp.enabled_tracks
+            .as_ref()
+            .map_or(true, |set| set.contains(&id))
+    };
+    if track_enabled(1) {
+        recorded_tracks.insert(1, program_chunk.clone());
+    }
+    for (tid, ch_chunk) in track_chunks {
+        if tid >= 2 && track_enabled(tid) {
+            recorded_tracks.insert(tid, ch_chunk);
+        }
+    }
+    // Only populate the archive track when `stream.vod_track_enabled` is true,
+    // and always bind it to the true archive/VOD mix (never to an unrelated
+    // `stream.audio_track` override or a flip-flopping source fallback).
+    if dsp.vod_track_enabled {
+        if let Some(vod) = vod_archive_out {
+            if dsp.vod_track_index >= 2 {
+                recorded_tracks.insert(dsp.vod_track_index, vod);
             }
         }
     }
 
+    Ok(MixedSceneAudio {
+        program: Some(program_chunk),
+        stream_override: stream_out,
+        vod: vod.map(|bus| bus.into_iter().map(|v| {
+            let level = if dsp.voice_chain.is_some() { v } else { v * master };
+            (level.clamp(-ceiling, ceiling) / 32768.0) as f32
+        }).collect()),
+        isolated_mic,
+        isolated_desktop,
+        isolated_sources,
+        recorded_tracks,
+        measured,
+    })
+}
+
+/// Isolated application stems are dry f32 PCM. Give them the program delay
+/// without changing their precision. A routed archive already has that delay.
+fn aligned_application_stems(
+    lines: &mut Vec<std::collections::VecDeque<f32>>,
+    dry: &[&[f32]],
+    archive: Option<&[f32]>,
+    delay: usize,
+    input: usize,
+    output: usize,
+) -> R<Vec<Vec<f32>>> {
+    while lines.len() < dry.len() {
+        let mut line = std::collections::VecDeque::new();
+        line.try_reserve_exact(delay).map_err(|e| e.to_string())?;
+        line.resize(delay, 0.0);
+        lines.push(line);
+    }
+    let align = |mut block: Vec<f32>| {
+        if output < input {
+            block.drain(..input - output);
+        } else if output > input {
+            block.resize(output, 0.0);
+            block.rotate_right(output - input);
+        }
+        block
+    };
+    let mut result = Vec::new();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let src = dry.get(index).copied().unwrap_or_default();
+        line.extend(src.iter().copied().take(input));
+        line.resize(delay + input, 0.0);
+        result.push(align(line.drain(..input).collect()));
+    }
+    if let Some(wet) = archive {
+        let mut block = wet.to_vec();
+        block.resize(input, 0.0);
+        result.push(align(block));
+    }
+    Ok(result)
+}
+
+fn voice_front(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    settings: &disc_library::live_voice_chain::VoiceChainSettings,
+    channels: usize,
+    bus: &mut [f64],
+    mic: &[f64],
+    master: f64,
+) -> R<()> {
+    if slot.is_none() {
+        *slot = Some(disc_library::live_voice_chain::VoiceChain::new(48_000, channels, settings)?);
+    }
+    let chain = slot.as_mut().ok_or("Missing voice processor")?;
+    if chain.settings() != settings { chain.apply(settings)?; }
+    let mut voice = vec![0.0; bus.len()];
+    for ((mix, sample), &input) in bus.iter_mut().zip(&mut voice).zip(mic) {
+        *mix -= input * master;
+        *sample = input * master / 32768.0;
+    }
+    chain.process_source(0, &mut voice)?;
+    chain.process_bypass(0, bus)?;
+    for (mix, sample) in bus.iter_mut().zip(voice) {
+        *mix += sample * 32768.0;
+    }
+    Ok(())
+}
+
+fn voice_rear(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    bus: &mut [f64],
+) -> R<()> {
+    if let Some(chain) = slot {
+        for value in bus.iter_mut() { *value /= 32768.0; }
+        chain.process_programme(bus)?;
+        for value in bus.iter_mut() { *value *= 32768.0; }
+    }
+    Ok(())
+}
+
+fn program_dynamics(
+    samples: &mut [f64],
+    out_channels: usize,
+    dsp: &AudioMixDspConfig,
+    dsp_state: &mut AudioMixDspState,
+    track_chunks: &std::collections::BTreeMap<u64, AudioChunk>,
+) {
     // Stage 1: Real-time adaptive noise suppression (`audio.noise_suppression_*`).
-    apply_live_noise_suppression(&mut samples, out_channels, dsp, dsp_state);
+    apply_live_noise_suppression(samples, out_channels, dsp, dsp_state);
 
     // Stage 2: Noise gate with separately tunable attack, hold, and release.
     if dsp.noise_gate_enabled && !samples.is_empty() {
@@ -4391,7 +4623,7 @@ fn mix_scene_audio(
     // across all 1..=8 output channels with per-band type, frequency, gain dB, and Q.
     if dsp.eq_enabled {
         apply_parametric_eq(
-            &mut samples,
+            samples,
             out_channels,
             48_000.0,
             &dsp.eq_bands,
@@ -4441,145 +4673,6 @@ fn mix_scene_audio(
             }
         }
     }
-    // The live voice chain rear rides the programme to its loudness target
-    // and holds it under the true-peak ceiling after the dynamics, so the
-    // output lands at the chosen target without clipping.
-    if dsp.voice_chain.is_some() && !samples.is_empty() {
-        if let Some(chain) = dsp_state.voice_chain.as_mut() {
-            let mut floats: Vec<f64> = samples
-                .iter()
-                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
-                .collect();
-            if chain.process_programme(&mut floats).is_ok() {
-                for (target, value) in samples.iter_mut().zip(floats.iter()) {
-                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
-                }
-            }
-        }
-    }
-
-    // Stage 6: Lookahead peak limiter (channel-linked across 1..=8 channels).
-    let ceiling = if dsp.limiter_enabled {
-        limit_samples_with_lookahead_channels(
-            &mut samples,
-            out_channels,
-            &mut dsp_state.program_limiter,
-            dsp,
-        );
-        if need_separate_stream {
-            limit_samples_with_lookahead_channels(
-                &mut stream_samples,
-                out_channels,
-                &mut dsp_state.stream_limiter,
-                dsp,
-            );
-        }
-        if need_dedicated_vod_archive {
-            limit_samples_with_lookahead_channels(
-                &mut vod_archive_samples,
-                out_channels,
-                &mut dsp_state.vod_limiter,
-                dsp,
-            );
-        }
-        limiter_ceiling(dsp.ceiling_db)
-    } else {
-        f64::from(i16::MAX)
-    };
-    let out_samples: Vec<i16> = samples
-        .into_iter()
-        .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-        .collect();
-    // The stream output carries the same voice chain, with the state of its
-    // own, when it travels separately from the programme.
-    if need_separate_stream && !stream_samples.is_empty() && dsp.voice_chain.is_some() {
-        if dsp_state.voice_stream_chain.is_none() {
-            if let Some(settings) = dsp.voice_chain.as_ref() {
-                dsp_state.voice_stream_chain =
-                    disc_library::live_voice_chain::VoiceChain::new(48_000, out_channels, settings)
-                        .ok();
-            }
-        }
-        if let Some(chain) = dsp_state.voice_stream_chain.as_mut() {
-            let mut floats: Vec<f64> = stream_samples
-                .iter()
-                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
-                .collect();
-            let front = chain.process_source(0, &mut floats).is_ok();
-            if front && chain.process_programme(&mut floats).is_ok() {
-                for (target, value) in stream_samples.iter_mut().zip(floats.iter()) {
-                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
-                }
-            }
-        }
-    }
-    let stream_out = need_separate_stream.then(|| AudioChunk {
-        sample_rate: 48_000,
-        channels: out_channels as u16,
-        samples: stream_samples
-            .into_iter()
-            .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-            .collect(),
-    });
-    let vod_archive_out = if !dsp.vod_track_enabled {
-        None
-    } else if need_dedicated_vod_archive {
-        Some(AudioChunk {
-            sample_rate: 48_000,
-            channels: out_channels as u16,
-            samples: vod_archive_samples
-                .into_iter()
-                .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-                .collect(),
-        })
-    } else {
-        stream_out.clone()
-    };
-    measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
-    let program_chunk = AudioChunk {
-        sample_rate: 48_000,
-        channels: out_channels as u16,
-        samples: out_samples,
-    };
-
-    // Assemble isolated output buses (Tracks 1..=N; uncapped).
-    let mut recorded_tracks = std::collections::BTreeMap::new();
-    let track_enabled = |id: u64| -> bool {
-        dsp.enabled_tracks
-            .as_ref()
-            .map_or(true, |set| set.contains(&id))
-    };
-    if track_enabled(1) {
-        recorded_tracks.insert(1, program_chunk.clone());
-    }
-    for (tid, ch_chunk) in track_chunks {
-        if tid >= 2 && track_enabled(tid) {
-            recorded_tracks.insert(tid, ch_chunk);
-        }
-    }
-    // Only populate the archive track when `stream.vod_track_enabled` is true,
-    // and always bind it to the true archive/VOD mix (never to an unrelated
-    // `stream.audio_track` override or a flip-flopping source fallback).
-    if dsp.vod_track_enabled {
-        if let Some(vod) = vod_archive_out {
-            if dsp.vod_track_index >= 2 {
-                recorded_tracks.insert(dsp.vod_track_index, vod);
-            }
-        }
-    }
-
-    Ok(MixedSceneAudio {
-        program: Some(program_chunk),
-        stream_override: stream_out,
-        vod: vod.map(|bus| bus.into_iter().map(|v| {
-            ((v * master).clamp(-ceiling, ceiling) / 32768.0) as f32
-        }).collect()),
-        isolated_mic,
-        isolated_desktop,
-        isolated_sources,
-        recorded_tracks,
-        measured,
-    })
 }
 
 /// The one-pole smoothing coefficient for one frame at 48 kHz for a time
@@ -4722,21 +4815,70 @@ fn drain_limiter_tail(
     })
 }
 
-/// Drain both the program and separate stream/VOD lookahead limiters at stop
-/// and align them through their respective timeline aligners.
+/// Advance delayed microphone and bypass audio together before draining the
+/// desk limiter. Taking each processor ensures stop can only emit its tail once.
+fn voice_tail(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    ch: usize,
+) -> R<Vec<f64>> {
+    let Some(chain) = slot.as_ref() else { return Ok(Vec::new()) };
+    let settings = chain.settings().clone();
+    let mut tail = Vec::new();
+    let count = chain.latency().checked_mul(ch).ok_or("Voice delay overflow")?;
+    tail.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    tail.resize(count, 0.0);
+    voice_front(slot, &settings, ch, &mut tail, &[], 1.0)?;
+    Ok(tail)
+}
+
+fn finish_audio_bus(
+    mut tail: Vec<f64>,
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    limiter: &mut LimiterState,
+    dsp: &AudioMixDspConfig,
+    ch: usize,
+) -> R<Option<AudioChunk>> {
+    voice_rear(slot, &mut tail)?;
+    *slot = None;
+    if tail.is_empty() {
+        return Ok(drain_limiter_tail(limiter, dsp, ch));
+    }
+    let ceiling = if dsp.limiter_enabled {
+        limit_samples_with_lookahead_channels(&mut tail, ch, limiter, dsp);
+        limiter_ceiling(dsp.ceiling_db)
+    } else { f64::from(i16::MAX) };
+    let mut samples: Vec<i16> = tail.into_iter()
+        .map(|v| v.round().clamp(-ceiling, ceiling) as i16).collect();
+    if let Some(desk) = drain_limiter_tail(limiter, dsp, ch) {
+        samples.extend(desk.samples);
+    }
+    Ok(Some(AudioChunk { sample_rate: 48_000, channels: ch as u16, samples }))
+}
+
+fn drain_archive_tail(state: &mut AudioMixDspState, dsp: &AudioMixDspConfig, ch: usize) -> R<Option<AudioChunk>> {
+    let tail = voice_tail(&mut state.voice_vod_chain, ch)?;
+    finish_audio_bus(tail, &mut state.voice_vod_chain, &mut state.vod_limiter, dsp, ch)
+}
+
 fn drain_audio_dsp_tail(
-    dsp_state: &mut AudioMixDspState,
+    state: &mut AudioMixDspState,
     dsp: &AudioMixDspConfig,
     program_aligner: &mut LiveAudioTimelineAligner,
     stream_aligner: &mut LiveAudioTimelineAligner,
-) -> Option<(u64, AudioChunk, Option<AudioChunk>)> {
+) -> R<Option<(u64, AudioChunk, Option<AudioChunk>)>> {
     let ch = dsp.channel_count.clamp(1, 8);
-    let prog_tail = drain_limiter_tail(&mut dsp_state.program_limiter, dsp, ch)
+    let mut program = voice_tail(&mut state.voice_chain, ch)?;
+    if !program.is_empty() {
+        apply_live_audio_restoration(&mut program, ch, &dsp.restoration_preset);
+        program_dynamics(&mut program, ch, dsp, state, &Default::default());
+    }
+    let prog_tail = finish_audio_bus(program, &mut state.voice_chain, &mut state.program_limiter, dsp, ch)?
         .and_then(|chunk| program_aligner.align_chunk(chunk));
-    let stream_tail = drain_limiter_tail(&mut dsp_state.stream_limiter, dsp, ch)
+    let stream = voice_tail(&mut state.voice_stream_chain, ch)?;
+    let stream_tail = finish_audio_bus(stream, &mut state.voice_stream_chain, &mut state.stream_limiter, dsp, ch)?
         .and_then(|chunk| stream_aligner.align_chunk(chunk))
         .map(|(_, chunk)| chunk);
-    prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail))
+    Ok(prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail)))
 }
 
 /// Record one frame's peak in the limiter's sliding window maximum. A
@@ -8912,6 +9054,54 @@ mod tests {
     }
 
     #[test]
+    fn live_voice_application_stems_follow_program_delay_and_archive() {
+        let mut queues = Vec::new();
+        let first = aligned_application_stems(&mut queues, &[&[0.12, -0.22]], Some(&[0.0; 2]), 4, 2, 0).unwrap();
+        assert!(first.iter().all(Vec::is_empty));
+        let second = aligned_application_stems(&mut queues, &[&[0.3, 0.4, 0.5, 0.6]],
+            Some(&[0.0, 0.0, 0.7, 0.8]), 4, 4, 2).unwrap();
+        assert_eq!(second, [vec![0.12, -0.22], vec![0.7, 0.8]]);
+        let tail = aligned_application_stems(&mut queues, &[], Some(&[1.0; 4]), 4, 4, 4).unwrap();
+        assert_eq!(tail, [vec![0.3, 0.4, 0.5, 0.6], vec![1.0; 4]]);
+    }
+
+    #[test]
+    fn live_voice_chain_drains_short_mixes_once_and_keeps_desktop_dry() {
+        for desk in [false, true] {
+            let mut session = session();
+            let mut dsp = AudioMixDspConfig::from_registry(None);
+            let mut settings = disc_library::live_voice_chain::VoicePreset::Podcast.settings();
+            settings.loudness.max_cut_db = 0.0;
+            settings.loudness.max_boost_db = 0.0;
+            dsp.voice_chain = Some(settings);
+            dsp.limiter_enabled = desk;
+            dsp.lookahead_ms = 4.0;
+            dsp.stream_audio_track = 3;
+            dsp.vod_track_enabled = true;
+            dsp.vod_track_index = 2;
+            let mut state = AudioMixDspState::default();
+            let mut pcm = vec![0; 116];
+            pcm[0] = 1800;
+            pcm[115] = -2500;
+            let desktop = AudioChunk { sample_rate: 48_000, channels: 2, samples: pcm.clone() };
+            let mixed = mix_scene_audio(&mut session, 0, Some(desktop), None,
+                &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+            let aligner = || LiveAudioTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
+            let (mut program, mut stream, mut archive) = (aligner(), aligner(), aligner());
+            assert!(program.align_chunk(mixed.program.unwrap()).is_none());
+            assert!(stream.align_chunk(mixed.stream_override.unwrap()).is_none());
+            assert!(archive.align_chunk(mixed.recorded_tracks[&2].clone()).is_none());
+            let (pts, main, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().unwrap();
+            assert_eq!(pts, 0);
+            assert_eq!(main.samples, pcm);
+            assert_eq!(separate.unwrap().samples, pcm);
+            let vod = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
+            assert_eq!(archive.align_chunk(vod).unwrap().1.samples, pcm);
+            assert!(drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn live_voice_chain_settings_drive_the_live_mix() {
         use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
         let untouched = SettingsRegistry::new();
@@ -9423,7 +9613,7 @@ mod tests {
 
             // Drain buffered tail at stop and verify zero audio loss & zero PTS shift.
             let (tail_pts, tail_chunk, _) =
-                drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner)
+                drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner).unwrap()
                     .expect("lookahead tail must drain on stop");
             first_pts_ms.get_or_insert(tail_pts);
             for pair in tail_chunk.samples.chunks_exact(2) {
@@ -9476,7 +9666,7 @@ mod tests {
         .unwrap();
         assert!(mixed.program.and_then(|c| prog_aligner.align_chunk(c)).is_none());
         let (tail_pts, tail_chunk, _) =
-            drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner)
+            drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner).unwrap()
                 .expect("short capture must emit all frames at drain");
         assert_eq!(tail_pts, 0);
         assert_eq!(tail_chunk.samples.len(), 960 * 2);
@@ -9531,7 +9721,7 @@ mod tests {
             out.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
-            drain_audio_dsp_tail(&mut state, &dsp_pos, &mut aligner, &mut stream_aligner)
+            drain_audio_dsp_tail(&mut state, &dsp_pos, &mut aligner, &mut stream_aligner).unwrap()
         {
             out.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
@@ -9578,7 +9768,7 @@ mod tests {
             out_neg.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
-            drain_audio_dsp_tail(&mut state_neg, &dsp_neg, &mut aligner_neg, &mut stream_neg)
+            drain_audio_dsp_tail(&mut state_neg, &dsp_neg, &mut aligner_neg, &mut stream_neg).unwrap()
         {
             out_neg.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
@@ -10249,7 +10439,7 @@ mod tests {
                 &dsp,
                 &mut program_aligner,
                 &mut stream_aligner,
-            ) {
+            ).unwrap() {
                 let mut tail_extras = std::collections::BTreeMap::new();
                 for (&tid, aligner) in extra_aligners.iter_mut() {
                     if let Some(c) = aligner.drain_tail() {

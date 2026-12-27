@@ -44,10 +44,9 @@ impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+            .join("bloat/tmp")
             .join("live-voice-chain-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
         Scratch(path)
     }
@@ -392,17 +391,23 @@ fn every_preset_rides_the_programme_to_its_own_loudness() {
 }
 
 #[test]
-fn show_the_answer() {
-    let scratch = Scratch::new("show");
-    let (answer, (rate, channels, output)) = run(&scratch, "podcast");
-    println!("{answer}");
-    println!("rate {rate} channels {channels} frames {}", output.len());
-    println!("room in {:.1} out {:.1}", level_db(&programme(), LEAD_IN.0, LEAD_IN.1), level_db(&output, LEAD_IN.0, LEAD_IN.1));
-    println!("voice in {:.1} out {:.1}", level_db(&programme(), SPEECH.0, SPEECH.1), level_db(&output, SPEECH.0, SPEECH.1));
+fn bypass_preserves_the_wave_and_reports_its_actual_peak() {
+    let scratch = Scratch::new("bypass");
+    let (answer, (rate, channels, output)) = run(&scratch, "off");
+    assert_eq!((rate, channels), (RATE, CHANNELS));
+    let input = programme();
+    assert_eq!(output.len(), input.len());
+    for (actual, value) in output.iter().zip(input) {
+        assert!((actual - (value * 32767.0).round() / 32768.0).abs() < 1.0e-6);
+    }
+    let measured = answer["detail"]["tracks"][0]["true_peak_dbtp"].as_f64().unwrap();
+    let sample_peak = output.iter().copied().map(f64::abs).fold(0.0, f64::max);
+    assert!(measured < -1.0 && measured >= 20.0 * sample_peak.log10() - 1e-8);
 }
 
 #[test]
-fn the_chain_refuses_a_field_it_does_not_take() {    let scratch = Scratch::new("refusal");
+fn the_chain_refuses_a_field_it_does_not_take() {
+    let scratch = Scratch::new("refusal");
     let source = scratch.path().join("talk.wav");
     let output = scratch.path().join("talk-refused.wav");
     write_wav(&source, &programme());

@@ -1960,32 +1960,13 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             }
         }
         "live_voice_chain" => {
-            const ALLOWED: &[&str] = &[
-                "source",
-                "output",
-                "format",
-                "track",
-                "downmix",
-                "bitrate_kbps",
-                "voice_preset",
-                "voice_suppression_enabled",
-                "voice_suppression_strength",
-                "voice_suppression_adaptation",
-                "voice_suppression_quality",
-                "voice_de_esser_enabled",
-                "voice_de_esser_split_hz",
-                "voice_de_esser_amount_db",
-                "voice_loudness_enabled",
-                "voice_target_lufs",
-                "voice_ceiling_dbtp",
-                "voice_limiter_release_ms",
-                "voice_limiter_lookahead_ms",
-            ];
+            const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
             for (key, value) in fields {
                 if key == "action" {
                     return Err(format!("Unknown live_voice_chain action {value}"));
                 }
-                if !ALLOWED.contains(&key.as_str()) {
+                if !MEDIA.contains(&key.as_str())
+                    && !disc_library::live_voice_chain::FIELD_NAMES.contains(&key.as_str()) {
                     return Err(format!("Unknown live_voice_chain field {key:?}"));
                 }
             }
@@ -5981,7 +5962,7 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -6363,7 +6344,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -6393,6 +6374,15 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
 }
 
 pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
+    merged_operation_fields(name, request, gui, false)
+}
+
+/// Resolve the same defaults as execution before the operator has selected media.
+pub(crate) fn voice_panel_defaults() -> R<Value> {
+    merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
+}
+
+fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -6497,7 +6487,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.clone(),
         ))?;
     }
-    crate::operation_contract::check(name, request, false)
+    crate::operation_contract::check(name, request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
@@ -6589,7 +6579,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui && !matches!(name, "live_voice_chain" | "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6664,7 +6654,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
@@ -6783,23 +6773,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                         "target_lufs",
                         "ceiling_db",
                     ],
-                    "live_voice_chain" => &[
-                        "format",
-                        "bitrate_kbps",
-                        "voice_preset",
-                        "voice_suppression_enabled",
-                        "voice_suppression_strength",
-                        "voice_suppression_adaptation",
-                        "voice_suppression_quality",
-                        "voice_de_esser_enabled",
-                        "voice_de_esser_split_hz",
-                        "voice_de_esser_amount_db",
-                        "voice_loudness_enabled",
-                        "voice_target_lufs",
-                        "voice_ceiling_dbtp",
-                        "voice_limiter_release_ms",
-                        "voice_limiter_lookahead_ms",
-                    ],
+                    "live_voice_chain" if matches!(field, "format" | "bitrate_kbps") => &["format", "bitrate_kbps"],
+                    "live_voice_chain" => disc_library::live_voice_chain::FIELD_NAMES,
                     _ => &["format", "stem_format", "bitrate_kbps"],
                 };
                 if !consumed.contains(&field) {

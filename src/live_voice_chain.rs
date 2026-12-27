@@ -137,6 +137,8 @@ pub struct LoudnessSettings {
     pub target_lufs: f64,
     /// The ceiling the limiter holds, in decibels relative to true peak.
     pub ceiling_dbtp: f64,
+    /// How quickly the limiter closes on a peak, in milliseconds.
+    pub attack_ms: f64,
     /// How quickly the limiter lets go again, in milliseconds.
     pub release_ms: f64,
     /// How far the limiter looks ahead, in milliseconds.
@@ -155,6 +157,7 @@ impl Default for LoudnessSettings {
             enabled: false,
             target_lufs: -16.0,
             ceiling_dbtp: -1.0,
+            attack_ms: 0.5,
             release_ms: 120.0,
             lookahead_ms: 5.0,
             ride_ms: 1500.0,
@@ -331,9 +334,93 @@ pub const FIELD_NAMES: &[&str] = &[
     "voice_ceiling_dbtp",
     "voice_limiter_release_ms",
     "voice_limiter_lookahead_ms",
+    "voice_suppression_speech_presence",
+    "voice_de_esser_threshold_db",
+    "voice_de_esser_max_reduction_db",
+    "voice_de_esser_quality",
+    "voice_de_esser_attack_ms",
+    "voice_de_esser_release_ms",
+    "voice_de_esser_mix",
+    "voice_ride_ms",
+    "voice_max_boost_db",
+    "voice_max_cut_db",
+    "voice_limiter_attack_ms",
 ];
 
 impl VoiceChainSettings {
+    fn validate(&self) -> R<()> {
+        let de = &self.de_esser;
+        let loud = &self.loudness;
+        for (name, value) in [
+            ("voice_target_lufs", loud.target_lufs),
+            ("voice_ceiling_dbtp", loud.ceiling_dbtp),
+            ("voice_de_esser_threshold_db", de.threshold_db),
+        ] {
+            if !(crate::audio_restoration::ABSOLUTE_GATE..=0.0).contains(&value) {
+                return Err(format!("{name} must be between -70 and 0 dB"));
+            }
+        }
+        for (name, value) in [
+            ("voice_suppression_strength", self.noise.strength),
+            ("voice_suppression_adaptation", self.noise.adaptation),
+            ("voice_de_esser_mix", de.mix),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("{name} must be between zero and one"));
+            }
+        }
+        for (name, value) in [
+            ("voice_de_esser_split_hz", de.split_hz),
+            ("voice_de_esser_attack_ms", de.attack_ms),
+            ("voice_de_esser_release_ms", de.release_ms),
+            ("voice_ride_ms", loud.ride_ms),
+            ("voice_limiter_attack_ms", loud.attack_ms),
+            ("voice_limiter_release_ms", loud.release_ms),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be finite and positive"));
+            }
+        }
+        for (name, value) in [
+            ("voice_limiter_lookahead_ms", loud.lookahead_ms),
+            ("voice_max_boost_db", loud.max_boost_db),
+            ("voice_max_cut_db", loud.max_cut_db),
+            ("voice_de_esser_amount_db", de.range_db),
+            ("voice_de_esser_max_reduction_db", de.max_reduction_db),
+            ("voice_de_esser_quality", de.quality),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} must be finite and non-negative"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute the exact frame delay without constructing a processor.
+    pub fn latency_frames(&self, rate: u32, channels: usize) -> R<usize> {
+        self.validate()?;
+        if rate == 0 || channels == 0 {
+            return Err("The voice chain needs a positive sample rate and channel count".into());
+        }
+        if self.de_esser.enabled && self.de_esser.split_hz >= f64::from(rate) / 2.0 {
+            return Err(format!("voice_de_esser_split_hz must be below half the sample rate ({rate} Hz)"));
+        }
+        let front = if self.noise.enabled { self.noise.quality.frame() } else { 0 };
+        if !self.loudness.enabled {
+            return Ok(front);
+        }
+        let requested = (self.loudness.lookahead_ms / 1000.0 * f64::from(rate)).round() as usize;
+        let delay = requested.max(OVERSAMPLE_HALF).checked_add(OVERSAMPLE_HALF + front)
+            .ok_or("Voice limiter delay exceeds addressable memory")?;
+        // Delay line, sliding peak values and candidates, and the drain buffer.
+        let bytes = delay.checked_mul(channels).and_then(|n| n.checked_mul(4 * size_of::<f64>()))
+            .ok_or("Voice limiter delay exceeds addressable memory")?;
+        if bytes as u64 > crate::memory_budget::shared_system_policy().system_ceiling() {
+            return Err("Voice limiter delay exceeds the selected memory budget".into());
+        }
+        Ok(delay)
+    }
+
     /// The settings of a preset.
     pub fn from_preset(preset: VoicePreset) -> Self {
         preset.settings()
@@ -355,7 +442,7 @@ impl VoiceChainSettings {
             Some(Value::String(name)) => {
                 VoicePreset::from_name(name).ok_or_else(|| format!("Unknown voice preset {name:?}"))?
             }
-            Some(Value::Null) | None => VoicePreset::Off,
+            None => VoicePreset::Off,
             Some(other) => return Err(format!("The voice preset must be a name, it is {other}")),
         };
         let mut settings = preset.settings();
@@ -432,6 +519,40 @@ impl VoiceChainSettings {
                 return Err("The voice limiter look-ahead must not be below zero".into());
             }
         }
+        if let Some(value) = values.get("voice_suppression_speech_presence") {
+            settings.noise.speech_presence = value.as_bool().ok_or("Invalid voice_suppression_speech_presence")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_threshold_db") {
+            settings.de_esser.threshold_db = value.as_f64().ok_or("Invalid voice_de_esser_threshold_db")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_max_reduction_db") {
+            settings.de_esser.max_reduction_db = value.as_f64().ok_or("Invalid voice_de_esser_max_reduction_db")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_quality") {
+            settings.de_esser.quality = value.as_f64().ok_or("Invalid voice_de_esser_quality")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_attack_ms") {
+            settings.de_esser.attack_ms = value.as_f64().ok_or("Invalid voice_de_esser_attack_ms")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_release_ms") {
+            settings.de_esser.release_ms = value.as_f64().ok_or("Invalid voice_de_esser_release_ms")?;
+        }
+        if let Some(value) = values.get("voice_de_esser_mix") {
+            settings.de_esser.mix = value.as_f64().ok_or("Invalid voice_de_esser_mix")?;
+        }
+        if let Some(value) = values.get("voice_ride_ms") {
+            settings.loudness.ride_ms = value.as_f64().ok_or("Invalid voice_ride_ms")?;
+        }
+        if let Some(value) = values.get("voice_max_boost_db") {
+            settings.loudness.max_boost_db = value.as_f64().ok_or("Invalid voice_max_boost_db")?;
+        }
+        if let Some(value) = values.get("voice_max_cut_db") {
+            settings.loudness.max_cut_db = value.as_f64().ok_or("Invalid voice_max_cut_db")?;
+        }
+        if let Some(value) = values.get("voice_limiter_attack_ms") {
+            settings.loudness.attack_ms = value.as_f64().ok_or("Invalid voice_limiter_attack_ms")?;
+        }
+        settings.validate()?;
         Ok(settings)
     }
 
@@ -481,6 +602,17 @@ impl VoiceChainSettings {
             "voice_limiter_lookahead_ms".into(),
             number_value(self.loudness.lookahead_ms),
         );
+        values.insert("voice_suppression_speech_presence".into(), Value::Bool(self.noise.speech_presence));
+        values.insert("voice_de_esser_threshold_db".into(), number_value(self.de_esser.threshold_db));
+        values.insert("voice_de_esser_max_reduction_db".into(), number_value(self.de_esser.max_reduction_db));
+        values.insert("voice_de_esser_quality".into(), number_value(self.de_esser.quality));
+        values.insert("voice_de_esser_attack_ms".into(), number_value(self.de_esser.attack_ms));
+        values.insert("voice_de_esser_release_ms".into(), number_value(self.de_esser.release_ms));
+        values.insert("voice_de_esser_mix".into(), number_value(self.de_esser.mix));
+        values.insert("voice_ride_ms".into(), number_value(self.loudness.ride_ms));
+        values.insert("voice_max_boost_db".into(), number_value(self.loudness.max_boost_db));
+        values.insert("voice_max_cut_db".into(), number_value(self.loudness.max_cut_db));
+        values.insert("voice_limiter_attack_ms".into(), number_value(self.loudness.attack_ms));
         values
     }
 
@@ -573,6 +705,39 @@ impl VoiceChainSettings {
             if let Some(lookahead) = value.as_float() {
                 settings.loudness.lookahead_ms = lookahead;
             }
+        }
+        if let Some(v) = chosen("audio.voice_suppression_speech_presence").and_then(|value| value.as_bool()) {
+            settings.noise.speech_presence = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_threshold_db").and_then(|value| value.as_float()) {
+            settings.de_esser.threshold_db = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_max_reduction_db").and_then(|value| value.as_float()) {
+            settings.de_esser.max_reduction_db = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_quality").and_then(|value| value.as_float()) {
+            settings.de_esser.quality = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_attack_ms").and_then(|value| value.as_float()) {
+            settings.de_esser.attack_ms = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_release_ms").and_then(|value| value.as_float()) {
+            settings.de_esser.release_ms = v;
+        }
+        if let Some(v) = chosen("audio.voice_de_esser_mix").and_then(|value| value.as_float()) {
+            settings.de_esser.mix = v;
+        }
+        if let Some(v) = chosen("audio.voice_ride_ms").and_then(|value| value.as_float()) {
+            settings.loudness.ride_ms = v;
+        }
+        if let Some(v) = chosen("audio.voice_max_boost_db").and_then(|value| value.as_float()) {
+            settings.loudness.max_boost_db = v;
+        }
+        if let Some(v) = chosen("audio.voice_max_cut_db").and_then(|value| value.as_float()) {
+            settings.loudness.max_cut_db = v;
+        }
+        if let Some(v) = chosen("audio.voice_limiter_attack_ms").and_then(|value| value.as_float()) {
+            settings.loudness.attack_ms = v;
         }
         settings
     }
@@ -697,12 +862,12 @@ struct PeakWindow {
 
 impl PeakWindow {
     /// A window that holds the given number of values.
-    fn new(capacity: usize) -> Self {
-        Self {
-            values: VecDeque::with_capacity(capacity.max(1)),
-            candidates: VecDeque::with_capacity(capacity.max(1)),
-            capacity: capacity.max(1),
-        }
+    fn new(capacity: usize) -> R<Self> {
+        let mut values = VecDeque::new();
+        let mut candidates = VecDeque::new();
+        values.try_reserve_exact(capacity + 1).map_err(|e| e.to_string())?;
+        candidates.try_reserve_exact(capacity).map_err(|e| e.to_string())?;
+        Ok(Self { values, candidates, capacity })
     }
 
     /// Add a value and drop the ones that fall out of the window.
@@ -721,7 +886,7 @@ impl PeakWindow {
         while self
             .candidates
             .back()
-            .is_some_and(|back| *back <= value)
+            .is_some_and(|back| *back < value)
         {
             self.candidates.pop_back();
         }
@@ -803,11 +968,6 @@ impl SuppressorChannel {
         }
     }
 
-    /// Hold the content of a finished frame until it is let out.
-    fn push_ready(&mut self, content: &[f64]) {
-        self.ready.extend(content.iter().copied());
-    }
-
     /// Take the content that is ready out.
     fn pop_ready(&mut self) -> f64 {
         self.ready.pop_front().unwrap_or(0.0)
@@ -870,15 +1030,16 @@ impl SuppressorChannel {
         // it only comes up while the band holds nothing but the room: a band
         // that stands above its own floor carries something that came and
         // went, and that is never learned as noise.
-        let adaptation = settings.adaptation.clamp(0.0, 1.0);
-        let follow_down = 0.05 + 0.55 * adaptation;
-        let follow_up = 0.01 + 0.09 * adaptation;
+        let follow_down = 0.60 * settings.adaptation;
+        let follow_up = 0.10 * settings.adaptation;
         for bin in 0..bins {
             let power = self.power[bin];
             let floor = self.floor[bin];
             let above = 10.0 * (power / floor.max(1e-20)).log10();
             let room = above < 6.0;
-            if floor <= 1e-20 {
+            if settings.adaptation == 0.0 {
+                continue;
+            } else if floor <= 1e-20 {
                 // The band has never carried anything, so the floor is where
                 // the band is now.
                 self.floor[bin] = power;
@@ -898,7 +1059,7 @@ impl SuppressorChannel {
         // The gain that takes the noise out of every band.
         let strength = settings.strength.clamp(0.0, 1.0);
         let over = 1.0 + 1.5 * strength;
-        let floor_gain = 10f64.powf(-(3.0 + 21.0 * strength) / 20.0);
+        let floor_gain = 10f64.powf(-24.0 * strength / 20.0);
         for bin in 0..bins {
             let power = self.power[bin];
             let magnitude = self.magnitude[bin] * scale.sqrt();
@@ -931,7 +1092,8 @@ impl SuppressorChannel {
             let coefficient = if target_db < held { 0.5 } else { 0.12 };
             self.gain_db[bin] = held + coefficient * (target_db - held);
         }
-        let smoothed: Vec<f64> = self.gain_db.clone();
+        self.gain.copy_from_slice(&self.gain_db);
+        let smoothed = &self.gain;
         for bin in 0..bins {
             let previous = smoothed[bin.saturating_sub(1)];
             let middle = smoothed[bin];
@@ -976,7 +1138,7 @@ impl SuppressorChannel {
 
     /// Write the analysed frame into the overlap-add tail and take the
     /// samples that are finished out of it.
-    fn collect(&mut self, hop: usize, out: &mut Vec<f64>) {
+    fn collect(&mut self, hop: usize, full: bool) {
         let frame = self.re.len();
         for index in 0..frame {
             let windowed = self.re[index] * self.window[index];
@@ -986,7 +1148,7 @@ impl SuppressorChannel {
         for index in 0..hop {
             let norm = self.overlap_norm[index];
             let value = if norm > 1e-9 { self.overlap[index] / norm } else { 0.0 };
-            out.push(value);
+            if full { self.ready.push_back(value); }
             self.overlap[index] = 0.0;
             self.overlap_norm[index] = 0.0;
         }
@@ -1085,19 +1247,15 @@ impl NoiseSuppressor {
                 // full frame: a frame that is padded with silence says
                 // nothing about the room.
                 let full = self.position >= frame as u64;
-                let skip = (frame as i64 - self.position as i64).max(0) as usize;
                 for channel_index in 0..channels {
                     let channel = &mut self.channels[channel_index];
                     channel.analyse(settings, bins, full);
-                    let mut content = Vec::with_capacity(hop);
-                    channel.collect(hop, &mut content);
-                    let skip = skip.min(content.len());
-                    channel.push_ready(&content[skip..]);
+                    channel.collect(hop, full);
                 }
             }
             // The content that leaves now was heard the length of the frame
             // ago, so the stage holds every source by the same amount.
-            let settled = self.position >= frame as u64;
+            let settled = self.position > frame as u64;
             for channel_index in 0..channels {
                 let value = if settled {
                     self.channels[channel_index].pop_ready()
@@ -1191,9 +1349,7 @@ impl LoudnessMeter {
     /// A meter for a programme of the given rate and channel count.
     fn new(rate: u32, channels: usize) -> Self {
         let (shelf, rumble) = weighting_filters(rate as f64);
-        // The published measurement gives every channel of a pair the same
-        // weight.
-        let weights = vec![1.0; channels.max(1)];
+        let weights = crate::audio_restoration::measurement_weights(channels);
         Self {
             filters: (0..channels.max(1))
                 .map(|_| (shelf, rumble))
@@ -1242,7 +1398,7 @@ impl LoudnessMeter {
     fn block_loudness(&self, count: usize) -> f64 {
         let take = count.min(self.blocks.len());
         if take == 0 {
-            return crate::audio_restoration::ABSOLUTE_GATE;
+            return loudness_of(self.block_energy / self.block_count.max(1) as f64);
         }
         let sum: f64 = self.blocks.iter().rev().take(take).sum();
         loudness_of(sum / take as f64)
@@ -1280,24 +1436,19 @@ struct LoudnessStage {
     true_peak: f64,
     /// The true-peak detectors of the programme as it leaves the chain, one
     /// per channel.
-    output_detectors: Vec<TruePeakChannel>,
+    output_detectors: Vec<TruePeakDetector>,
     /// The loudest true peak of the programme as it leaves the chain.
     output_true_peak: f64,
 }
 
 impl LoudnessStage {
     /// A stage for a programme of the given rate and channel count.
-    fn new(rate: u32, channels: usize, settings: &LoudnessSettings) -> Self {
-        let lookahead = ((settings.lookahead_ms / 1000.0) * rate as f64).round() as usize;
-        // The look-ahead carries the half of the kernel the detector needs to
-        // close a position, so the peak of the sample that is let out now was
-        // already found when the gain for it was worked out.
-        let lookahead = lookahead.max(OVERSAMPLE_HALF);
-        let delay = lookahead + OVERSAMPLE_HALF;
-        let ride_ms = settings.ride_ms.max(1.0);
-        let release_ms = settings.release_ms.max(1.0);
+    fn new(rate: u32, channels: usize, settings: &LoudnessSettings, delay: usize) -> R<Self> {
+        let lookahead = delay - OVERSAMPLE_HALF;
+        let ride_ms = settings.ride_ms;
+        let release_ms = settings.release_ms;
         let ceiling = 10f64.powf(settings.ceiling_dbtp / 20.0);
-        Self {
+        Ok(Self {
             channels,
             input_meter: LoudnessMeter::new(rate, channels),
             output_meter: LoudnessMeter::new(rate, channels),
@@ -1305,19 +1456,17 @@ impl LoudnessStage {
             ride_db: 0.0,
             ride_coefficient: 1.0 - (-1.0 / (ride_ms / 1000.0 * rate as f64)).exp(),
             limiter_gain: 1.0,
-            attack_coefficient: 1.0 - (-1.0 / (0.5 / 1000.0 * rate as f64)).exp(),
+            attack_coefficient: 1.0 - (-1.0 / (settings.attack_ms / 1000.0 * rate as f64)).exp(),
             release_coefficient: 1.0 - (-1.0 / (release_ms / 1000.0 * rate as f64)).exp(),
             guard: ceiling * LIMITER_GUARD,
-            lines: (0..channels).map(|_| LimiterLine::new(delay)).collect(),
+            lines: (0..channels).map(|_| LimiterLine::new(delay)).collect::<R<_>>()?,
             detectors: (0..channels)
                 .map(|_| TruePeakChannel::new(lookahead))
-                .collect(),
+                .collect::<R<_>>()?,
             true_peak: 0.0,
-            output_detectors: (0..channels)
-                .map(|_| TruePeakChannel::new(lookahead))
-                .collect(),
+            output_detectors: (0..channels).map(|_| TruePeakDetector::new()).collect(),
             output_true_peak: 0.0,
-        }
+        })
     }
 
     /// The delay the limiter adds, in samples.
@@ -1339,17 +1488,10 @@ struct LimiterLine {
 
 impl LimiterLine {
     /// A line that holds the given number of samples.
-    fn new(length: usize) -> Self {
-        let mut line = Self {
-            queue: VecDeque::with_capacity(length + 2),
-            length,
-        };
-        // The line starts full of silence so the first pieces come out at
-        // the right time from the first call on.
-        for _ in 0..length {
-            line.queue.push_back(0.0);
-        }
-        line
+    fn new(length: usize) -> R<Self> {
+        let mut queue = VecDeque::new();
+        queue.try_reserve_exact(length + 1).map_err(|e| e.to_string())?;
+        Ok(Self { queue, length })
     }
 
     /// How many samples the line holds.
@@ -1379,7 +1521,8 @@ struct TruePeakDetector {
     /// The eight interpolation phases of the kernel.
     phases: [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES],
     /// The samples the kernel works on, oldest first.
-    history: VecDeque<f64>,
+    history: [f64; OVERSAMPLE_WIDTH],
+    filled: usize,
 }
 
 impl TruePeakDetector {
@@ -1387,7 +1530,8 @@ impl TruePeakDetector {
     fn new() -> Self {
         Self {
             phases: interpolation_phases(),
-            history: VecDeque::with_capacity(OVERSAMPLE_WIDTH),
+            history: [0.0; OVERSAMPLE_WIDTH],
+            filled: OVERSAMPLE_HALF,
         }
     }
 
@@ -1397,15 +1541,13 @@ impl TruePeakDetector {
     /// the position, so the peak of a position is reported once the sample
     /// half a kernel after it has arrived.
     fn push(&mut self, value: f64) -> Option<f64> {
-        self.history.push_back(value);
-        // The kernel only reaches one kernel's worth of samples, so the older
-        // ones are let go. A history that kept them would measure the same
-        // position again and again.
-        if self.history.len() > OVERSAMPLE_WIDTH {
-            self.history.pop_front();
-        }
-        if self.history.len() < OVERSAMPLE_WIDTH {
-            return None;
+        self.history.rotate_left(1);
+        self.history[OVERSAMPLE_WIDTH - 1] = value;
+        if self.filled < OVERSAMPLE_WIDTH {
+            self.filled += 1;
+            if self.filled < OVERSAMPLE_WIDTH {
+                return None;
+            }
         }
         let mut peak = self.history[OVERSAMPLE_HALF].abs();
         for phase in self.phases.iter() {
@@ -1429,11 +1571,11 @@ struct TruePeakChannel {
 
 impl TruePeakChannel {
     /// A detector for one channel.
-    fn new(lookahead: usize) -> Self {
-        Self {
+    fn new(lookahead: usize) -> R<Self> {
+        Ok(Self {
             detector: TruePeakDetector::new(),
-            peaks: PeakWindow::new(lookahead + 1),
-        }
+            peaks: PeakWindow::new(lookahead + 1)?,
+        })
     }
 }
 
@@ -1496,6 +1638,16 @@ impl VoiceChain {
 
     /// Run the chain at other settings.
     pub fn apply(&mut self, settings: &VoiceChainSettings) -> R<()> {
+        let delay = settings.latency_frames(self.rate, self.channels)?;
+        if settings.loudness.enabled {
+            if self.programme.is_none() || self.settings.loudness != settings.loudness {
+                let front = if settings.noise.enabled { settings.noise.quality.frame() } else { 0 };
+                self.programme = Some(LoudnessStage::new(self.rate, self.channels, &settings.loudness, delay - front)?);
+            }
+        } else {
+            self.programme = None;
+        }
+        let reset = self.settings.noise.enabled != settings.noise.enabled;
         self.settings = settings.clone();
         // The sources keep their state when the settings change, so the floor
         // a source has learned survives a change of strength.
@@ -1507,7 +1659,7 @@ impl VoiceChain {
             self.alignment.push(DelayLine::new(0, self.channels));
         }
         for source in &mut self.sources {
-            if source.frame != quality.frame() {
+            if reset || source.frame != quality.frame() {
                 *source = NoiseSuppressor::new(self.channels, quality);
             }
         }
@@ -1539,11 +1691,6 @@ impl VoiceChain {
             }
             self.de_esser_settings = None;
         }
-        self.programme = if settings.loudness.enabled {
-            Some(LoudnessStage::new(self.rate, self.channels, &settings.loudness))
-        } else {
-            None
-        };
         Ok(())
     }
 
@@ -1579,12 +1726,20 @@ impl VoiceChain {
         &self.report
     }
 
+    fn check_samples(&self, samples: &[f64]) -> R<()> {
+        if samples.len() % self.channels != 0 || samples.iter().any(|x| !x.is_finite()) {
+            return Err("The voice chain requires complete frames of finite PCM".into());
+        }
+        Ok(())
+    }
+
     /// Take the noise out of a microphone source and control its sibilance.
     ///
     /// The samples are interleaved and are written back in place. The stage
     /// holds the length of its frame, so a source that is processed is that
     /// much behind the sources that are not.
     pub fn process_source(&mut self, source: usize, samples: &mut [f64]) -> R<()> {
+        self.check_samples(samples)?;
         if samples.is_empty() {
             return Ok(());
         }
@@ -1593,8 +1748,9 @@ impl VoiceChain {
                 let quality = self.settings.noise.quality;
                 self.sources.push(NoiseSuppressor::new(self.channels, quality));
                 self.sibilance.push((0..self.channels).map(|_| None).collect());
-                self.alignment
-                    .push(DelayLine::new(self.source_latency(), self.channels));
+                if self.alignment.len() < self.sources.len() {
+                    self.alignment.push(DelayLine::new(self.source_latency(), self.channels));
+                }
             }
             if self.settings.de_esser.enabled {
                 for source_controls in &mut self.sibilance {
@@ -1617,7 +1773,7 @@ impl VoiceChain {
         // The control works on one channel at a time and every channel holds
         // its own state, so one channel does not read the envelope the other
         // one left behind.
-        let mut plane = vec![0.0f64; frames];
+        let mut plane = if self.settings.de_esser.enabled { vec![0.0f64; frames] } else { Vec::new() };
         for channel_index in 0..channels {
             let Some(control) = self.sibilance[source][channel_index].as_mut() else {
                 continue;
@@ -1642,6 +1798,7 @@ impl VoiceChain {
     ///
     /// The samples are interleaved and are written back in place.
     pub fn process_bypass(&mut self, source: usize, samples: &mut [f64]) -> R<()> {
+        self.check_samples(samples)?;
         let latency = self.source_latency();
         if latency == 0 || samples.is_empty() {
             return Ok(());
@@ -1665,6 +1822,7 @@ impl VoiceChain {
     /// holds the samples for the length of its look-ahead, so the programme
     /// is that much behind the sources it is made of.
     pub fn process_programme(&mut self, samples: &mut [f64]) -> R<()> {
+        self.check_samples(samples)?;
         if samples.is_empty() {
             return Ok(());
         }
@@ -1729,6 +1887,14 @@ impl VoiceChain {
                 stage.release_coefficient
             };
             stage.limiter_gain += coefficient * (required - stage.limiter_gain);
+            // The smoothed attack can still be above the safe gain when a
+            // short lookahead expires. Enforce the linked bound at release.
+            let departing = stage.detectors.iter()
+                .filter_map(|channel| channel.peaks.values.front().copied())
+                .fold(0.0, f64::max);
+            if departing > stage.guard {
+                stage.limiter_gain = stage.limiter_gain.min(stage.guard / departing);
+            }
             let gain = stage.limiter_gain;
             for channel_index in 0..channels {
                 samples[frame_index * channels + channel_index] *= gain;
@@ -1739,15 +1905,11 @@ impl VoiceChain {
             // only the peak the limiter had to work against.
             for channel_index in 0..channels {
                 let value = samples[frame_index * channels + channel_index];
-                if let Some(peak) = stage.output_detectors[channel_index].detector.push(value) {
-                    stage.output_detectors[channel_index].peaks.push(peak);
+                if let Some(peak) = stage.output_detectors[channel_index].push(value) {
+                    stage.output_true_peak = stage.output_true_peak.max(peak);
                 }
+                stage.output_true_peak = stage.output_true_peak.max(value.abs());
             }
-            let mut output_peak = 0.0f64;
-            for channel in &stage.output_detectors {
-                output_peak = output_peak.max(channel.peaks.maximum());
-            }
-            stage.output_true_peak = stage.output_true_peak.max(output_peak);
 
             // The programme as the desk hears it is measured for the report.
             for channel_index in 0..channels {
@@ -1771,27 +1933,79 @@ impl VoiceChain {
     /// front of the recording is taken off and the end is filled to the same
     /// length. The samples are interleaved and are written back in place.
     pub fn process_recording(&mut self, samples: &mut [f64]) -> R<()> {
-        let latency = self.latency();
-        let channels = self.channels;
-        if latency == 0 {
-            self.process_source(0, samples)?;
-            self.process_programme(samples)?;
-            return Ok(());
+        self.check_samples(samples)?;
+        self.recording(samples, false)
+    }
+
+    /// Meter exactly the PCM supplied to the media encoder.
+    pub fn process_recording_pcm(&mut self, samples: &mut [f64]) -> R<()> {
+        self.check_samples(samples)?;
+        self.recording(samples, true)
+    }
+
+    fn recording(&mut self, samples: &mut [f64], pcm: bool) -> R<()> {
+        if samples.is_empty() {
+            return Err("The voice recording contains no samples".into());
         }
-        // The chain holds the programme back by the length of its stages, so
-        // the recording is run through with that much silence after it and
-        // the window that lines up with the picture is taken out of it. The
-        // silence is what lets the tail of the recording come out.
-        let mut padded = Vec::with_capacity(samples.len() + latency * channels);
-        padded.extend_from_slice(samples);
-        padded.resize(padded.len() + latency * channels, 0.0);
-        self.process_source(0, &mut padded)?;
-        self.process_programme(&mut padded)?;
-        // The content that lines up with the recording is the part that was
-        // held back by the length of the stages.
-        let start = latency * channels;
-        samples.copy_from_slice(&padded[start..start + samples.len()]);
+        let channels = self.channels;
+        let delay = self.latency().checked_mul(channels).ok_or("Voice delay overflow")?;
+        // Process the body in place. Only the delayed tail needs extra storage.
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(delay).map_err(|e| e.to_string())?;
+        tail.resize(delay, 0.0);
+        self.process_source(0, samples)?;
+        self.process_programme(samples)?;
+        if delay != 0 {
+            self.process_source(0, &mut tail)?;
+            self.process_programme(&mut tail)?;
+            let n = samples.len();
+            let retained = n.saturating_sub(delay);
+            if retained != 0 {
+                samples.copy_within(delay.., 0);
+            }
+            samples[retained..].copy_from_slice(&tail[delay.saturating_sub(n)..]);
+        }
+        if pcm {
+            for sample in samples.iter_mut() {
+                *sample = f64::from(*sample as f32);
+            }
+        }
+        self.check_samples(samples)?;
+        // Close the interpolation window at both file boundaries, including
+        // recordings shorter than one analysis frame and bypassed programmes.
+        let mut peak = self.recording_peak(samples);
+        if let Some(stage) = &self.programme {
+            let ceiling = 10f64.powf(self.settings.loudness.ceiling_dbtp / 20.0);
+            if peak > ceiling {
+                let correction = stage.guard / peak;
+                for value in samples.iter_mut() {
+                    *value *= correction;
+                    if pcm { *value = f64::from(*value as f32); }
+                }
+                self.report.limiter_db += 20.0 * correction.log10();
+                peak = self.recording_peak(samples);
+            }
+        }
+        let mut meter = LoudnessMeter::new(self.rate, channels);
+        meter.measure(samples, channels);
+        self.report.momentary_lufs = meter.momentary();
+        self.report.short_term_lufs = meter.short_term();
+        self.report.true_peak_dbtp = 20.0 * peak.max(1e-12).log10();
         Ok(())
+    }
+
+    fn recording_peak(&self, samples: &[f64]) -> f64 {
+        let mut peak = 0.0f64;
+        for index in 0..self.channels {
+            let mut detector = TruePeakDetector::new();
+            for value in samples[index..].iter().step_by(self.channels).copied()
+                .chain(std::iter::repeat_n(0.0, OVERSAMPLE_HALF)) {
+                if let Some(measured) = detector.push(value) {
+                    peak = peak.max(measured);
+                }
+            }
+        }
+        peak
     }
 }
 
@@ -2030,11 +2244,79 @@ mod live_voice_chain_tests {
             .map(|(index, value)| (index, *value))
             .expect("a sample");
         assert!(
-            (loudest.0 as i64 - latency as i64).abs() <= 2,
+            loudest.0 == latency,
             "the sound must come out the length of the frame later, it came out at {} and the frame is {latency}",
             loudest.0
         );
         assert!(loudest.1 > 0.1, "the sound must still be there");
+    }
+
+    #[test]
+    fn repeated_peaks_expire_individually() {
+        let mut window = PeakWindow::new(3).unwrap();
+        for v in [1.0, 1.0, 0.3, 0.2] { window.push(v); }
+        assert_eq!(window.maximum(), 1.0);
+        window.push(0.1);
+        assert_eq!(window.maximum(), 0.3);
+    }
+
+    #[test]
+    fn voice_boundaries_are_sample_accurate_at_every_quality() {
+        for preset in VoicePreset::all() {
+            let mut settings = preset.settings();
+            settings.loudness.enabled = false;
+            settings.de_esser.enabled = false;
+            settings.noise.strength = 0.0;
+            let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
+            let mut samples = vec![0.0; 2 * 1357];
+            samples[0] = 0.5;
+            samples[2713] = -0.75;
+            let before = samples.clone();
+            chain.process_recording(&mut samples).unwrap();
+            assert!(samples.iter().zip(before).all(|(a,b)| (a-b).abs() < 1e-10));
+            assert!((chain.report().true_peak_dbtp - 20.0 * 0.75f64.log10()).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn voice_limiter_catches_first_and_last_impulses_at_minimum_delay() {
+        let mut settings = VoicePreset::Off.settings();
+        settings.loudness.enabled = true;
+        settings.loudness.ceiling_dbtp = -12.0;
+        settings.loudness.lookahead_ms = 0.0;
+        settings.loudness.attack_ms = 30.0;
+        let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
+        let mut samples = vec![1.0, 0.25, 0.0, 0.0, -1.0, -0.25];
+        samples.resize(samples.len() + chain.latency() * 2, 0.0);
+        chain.process_programme(&mut samples).unwrap();
+        for index in [chain.latency()*2, samples.len()-2] {
+            let peak = samples[index].abs();
+            assert!(peak > 0.15 && peak <= 10f64.powf(-12.0/20.0), "{peak}");
+            assert_eq!(samples[index + 1], samples[index] * 0.25);
+        }
+    }
+
+    #[test]
+    fn voice_settings_and_invalid_pcm_are_scoped_to_the_request() {
+        let mut settings = VoicePreset::Broadcast.settings();
+        settings.loudness.ride_ms = 685.0;
+        settings.loudness.max_boost_db = 27.0;
+        settings.loudness.lookahead_ms = 310.0;
+        settings.loudness.release_ms = 6100.0;
+        settings.de_esser.mix = 0.72;
+        settings.noise.speech_presence = false;
+        assert_eq!(VoiceChainSettings::from_values(&settings.to_values()).unwrap(), settings);
+        let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
+        assert!(chain.process_source(0, &mut [0.1]).is_err());
+        assert!(chain.process_programme(&mut [f64::NAN, 0.0]).is_err());
+        let mut bad = settings.clone();
+        bad.de_esser.split_hz = 24000.0;
+        assert!(chain.apply(&bad).is_err());
+        bad = settings.clone();
+        bad.loudness.lookahead_ms = f64::MAX;
+        assert!(chain.apply(&bad).is_err());
+        assert_eq!(chain.settings(), &settings);
+        chain.process_source(0, &mut [0.1, 0.1]).unwrap();
     }
 
     #[test]

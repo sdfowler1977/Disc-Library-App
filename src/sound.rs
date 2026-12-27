@@ -252,7 +252,7 @@ pub(crate) fn validate_saved_audio_operation_defaults(
 ) -> Result<(), String> {
     let x = Value::Object(values.clone());
     match name {
-        "audio_loudness" => {
+        "audio_loudness" | "live_voice_chain" => {
             let parsed_fmt = match optional_str(&x, "format")? {
                 Some(raw) => AudioFormat::parse_option(raw)?,
                 None => None,
@@ -267,12 +267,16 @@ pub(crate) fn validate_saved_audio_operation_defaults(
                     ));
                 }
             }
-            let track_opt = optional_usize(&x, "track", "audio_loudness")?;
+            let track_opt = optional_usize(&x, "track", name)?;
             let downmix = optional_bool(&x, "downmix", false)?;
             if track_opt.is_some() && downmix {
                 return Err(
                     "Cannot combine explicit track selection (`track`) with `downmix`".into(),
                 );
+            }
+            if name == "live_voice_chain" {
+                disc_library::live_voice_chain::VoiceChainSettings::from_values(values)?;
+                return Ok(());
             }
             let _ = sound_level(&x, "target_lufs", -23.0)?;
             let _ = sound_level(&x, "ceiling_db", -1.0)?;
@@ -926,26 +930,33 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
         }
     }
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let (results, _receipt) = parallel_map(
         &topology,
         "live_voice_chain",
         &selected_tracks,
         |input| -> Result<(Soundtrack, Value), String> {
             let mut samples: Vec<f64> = input.samples.iter().copied().map(f64::from).collect();
-            let mut chain = VoiceChain::new(input.sample_rate, input.channels, &settings)
-                .map_err(|e| e.to_string())?;
-            chain.process_recording(&mut samples).map_err(|e| e.to_string())?;
+            let mut effective = settings.clone();
+            // Narrowband recordings cannot carry a preset's full sibilance
+            // band. Fit the crossover below Nyquist unless explicitly set.
+            if !values.contains_key("voice_de_esser_split_hz") && effective.de_esser.enabled
+                && effective.de_esser.split_hz >= f64::from(input.sample_rate) / 2.0 {
+                effective.de_esser.split_hz = f64::from(input.sample_rate) * 0.375;
+            }
+            let mut chain = VoiceChain::new(input.sample_rate, input.channels, &effective)?;
+            chain.process_recording_pcm(&mut samples)?;
             let report = chain.report();
             let detail = json!({
-                "noise_floor_db": report.noise_floor_db,
+                "de_esser_split_hz": effective.de_esser.enabled.then_some(effective.de_esser.split_hz),
+                "noise_floor_db": effective.noise.enabled.then_some(report.noise_floor_db),
                 "noise_reduction_db": report.noise_reduction_db,
                 "momentary_lufs": report.momentary_lufs,
                 "short_term_lufs": report.short_term_lufs,
                 "ride_db": report.ride_db,
                 "limiter_db": report.limiter_db,
                 "true_peak_dbtp": report.true_peak_dbtp,
-                "limiter_peak_dbtp": report.limiter_peak_dbtp,
+                "limiter_peak_dbtp": effective.loudness.enabled.then_some(report.limiter_peak_dbtp),
                 "sibilance_db": report.sibilance_db,
                 "latency_samples": chain.latency(),
             });
@@ -981,6 +992,7 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
         &out_program,
         &[],
         json!({
+            "settings": settings.to_values(),
             "voice_preset": settings.preset.name(),
             "suppression_enabled": settings.noise.enabled,
             "suppression_strength": settings.noise.strength,

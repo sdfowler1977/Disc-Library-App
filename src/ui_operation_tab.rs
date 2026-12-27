@@ -6201,30 +6201,24 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
             }
         }
     } else if kind == "live_voice_chain" {
-        let preset = detail["voice_preset"].as_str().unwrap_or("off");
-        push_wrapped(&mut lines, format!("Voice preset: {preset}"));
-        if let Some(tracks) = detail["tracks"].as_array() {
-            for (index, track) in tracks.iter().enumerate() {
-                let floor = track["noise_floor_db"].as_f64().unwrap_or(0.0);
-                let taken = track["noise_reduction_db"].as_f64().unwrap_or(0.0);
-                let lufs = track["short_term_lufs"].as_f64().unwrap_or(0.0);
-                let ride = track["ride_db"].as_f64().unwrap_or(0.0);
-                let peak = track["true_peak_dbtp"].as_f64().unwrap_or(0.0);
-                let held = track["limiter_peak_dbtp"].as_f64().unwrap_or(0.0);
-                push_wrapped(
-                    &mut lines,
-                    format!(
-                        "Track {}: room {floor:.1} dB ({taken:.1} dB taken out)  ·  loudness {lufs:.1} LUFS  ·  ride {ride:+.1} dB",
-                        index + 1
-                    ),
-                );
-                push_wrapped(
-                    &mut lines,
-                    format!(
-                        "Track {}: true peak {peak:.1} dBTP  ·  the limiter held {held:.1} dBTP",
-                        index + 1
-                    ),
-                );
+        if let Some(preset) = detail["voice_preset"].as_str() {
+            push_wrapped(&mut lines, format!("Voice preset ? {preset}"));
+        }
+        for (index, track) in detail["tracks"].as_array().into_iter().flatten().enumerate() {
+            let reading = |field: &str| track[field].as_f64()
+                .map(|value| format!("{value:.1}")).unwrap_or_else(|| "?".into());
+            push_wrapped(&mut lines, format!("Track {} ? {} LUFS ? {} dBTP", index + 1,
+                reading("short_term_lufs"), reading("true_peak_dbtp")));
+            if detail["suppression_enabled"] == true {
+                push_wrapped(&mut lines, format!("Room {} dB ? reduction {} dB",
+                    reading("noise_floor_db"), reading("noise_reduction_db")));
+            }
+            if detail["de_esser_enabled"] == true {
+                push_wrapped(&mut lines, format!("Sibilance reduction {} dB", reading("sibilance_db")));
+            }
+            if detail["loudness_enabled"] == true {
+                push_wrapped(&mut lines, format!("Ride {} dB ? limiter {} dB ? input {} dBTP",
+                    reading("ride_db"), reading("limiter_db"), reading("limiter_peak_dbtp")));
             }
         }
     } else {
@@ -6287,6 +6281,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    voice_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -6355,6 +6350,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            voice_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -6958,20 +6954,30 @@ impl OperationPanel {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
     }
-    /// The stage switches of the voice chain follow the preset in hand, so
-    /// the panel shows what the chain will do before anything is touched. A
-    /// switch the saved settings already hold is left alone.
-    fn seed_voice_switches(&mut self, preset: disc_library::live_voice_chain::VoicePreset) {
-        let preset_settings = preset.settings();
-        for (field, from_preset) in [
-            ("voice_suppression_enabled", preset_settings.noise.enabled),
-            ("voice_de_esser_enabled", preset_settings.de_esser.enabled),
-            ("voice_loudness_enabled", preset_settings.loudness.enabled),
-        ] {
-            if self.configured_bools.contains(field) {
-                continue;
+    fn voice_preset(&mut self, choice: Option<&str>) -> Result<(), String> {
+        let mut configured = crate::engine_cli::voice_panel_defaults()?;
+        if let Some(name) = choice {
+            configured["voice_preset"] = name.into();
+            // A new preset replaces the prior manual edits. Saved overrides
+            // still apply until explicitly changed in this request.
+            self.fields.retain(|key, _| !key.starts_with("voice_"));
+            self.fields.insert("voice_preset".into(), name.into());
+        }
+        self.voice_defaults = crate::live_voice_widgets::LiveVoiceSurface::defaults(&configured)?;
+        for (key, value) in self.voice_defaults.as_object().into_iter().flatten() {
+            if let Some(on) = value.as_bool() {
+                self.bool_defaults.insert(key.clone(), on);
             }
-            self.bool_defaults.insert(field.into(), from_preset);
+        }
+        Ok(())
+    }
+
+    fn display_choice(&self, key: &str) -> &str {
+        let raw = self.field(key);
+        if raw.is_empty() && self.kind == "live_voice_chain" {
+            self.voice_defaults[key].as_str().unwrap_or("")
+        } else {
+            raw
         }
     }
     fn field(&self, key: &str) -> &str {
@@ -8174,54 +8180,7 @@ impl App {
                 }
             }
             if value == "live_voice_chain" {
-                use disc_library::live_voice_chain::VoicePreset;
-                let settings = crate::engine_cli::runtime_settings()?;
-                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                // The preset the operator has in hand decides what the stage
-                // switches show, so the panel and the chain agree before
-                // anything is touched.
-                let preset = settings
-                    .get_with_origin("audio.voice_preset")
-                    .ok()
-                    .filter(|(_, preset_origin)| {
-                        *preset_origin != crate::settings_registry::Origin::BuiltInDefault
-                    })
-                    .and_then(|(value, _)| {
-                        value.as_text().map(str::to_owned).and_then(|name| VoicePreset::from_name(&name))
-                    })
-                    .or_else(|| {
-                        configured["voice_preset"]
-                            .as_str()
-                            .and_then(VoicePreset::from_name)
-                    })
-                    .unwrap_or(VoicePreset::Podcast);
-                self.operation.seed_voice_switches(preset);
-                // A switch the saved settings hold rides over the preset, the
-                // same way it rides over it in the engine.
-                for (field, key) in [
-                    ("voice_suppression_enabled", "audio.voice_suppression_enabled"),
-                    ("voice_de_esser_enabled", "audio.voice_de_esser_enabled"),
-                    ("voice_loudness_enabled", "audio.voice_loudness_enabled"),
-                ] {
-                    let from_blob = if origin != crate::settings_registry::Origin::BuiltInDefault {
-                        configured[field].as_bool()
-                    } else {
-                        None
-                    };
-                    let from_key = settings
-                        .get_with_origin(key)
-                        .ok()
-                        .filter(|(_, key_origin)| {
-                            *key_origin != crate::settings_registry::Origin::BuiltInDefault
-                        })
-                        .and_then(|(value, _)| value.as_bool());
-                    if let Some(flag) = from_blob.or(from_key) {
-                        self.operation.configured_bools.insert(field.into());
-                        self.operation.bool_defaults.insert(field.into(), flag);
-                    }
-                }
+                self.operation.voice_preset(None)?;
             }
             if value == "hw_encoder_tuning" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -8558,9 +8517,7 @@ impl App {
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
             if field == "voice_preset" {
-                if let Some(preset) = disc_library::live_voice_chain::VoicePreset::from_name(choice) {
-                    self.operation.seed_voice_switches(preset);
-                }
+                self.operation.voice_preset(Some(choice))?;
             }
             return Ok(());
         }
@@ -9060,7 +9017,9 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "time_remap" {
+        let hint = if self.operation.kind == "live_voice_chain" && self.operation.voice_defaults[key].is_number() {
+            format!("Default   {}", self.operation.voice_defaults[key])
+        } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
                 "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
@@ -10142,7 +10101,13 @@ impl App {
                     &format!("op:toggle:{key}"),
                     &format!(
                         "{}: {}{}",
-                        key.replace('_', " "),
+                        match key {
+                            "voice_suppression_enabled" => "Noise suppression".to_owned(),
+                            "voice_suppression_speech_presence" => "Speech protection".to_owned(),
+                            "voice_de_esser_enabled" => "De-esser".to_owned(),
+                            "voice_loudness_enabled" => "Loudness ride".to_owned(),
+                            _ => key.replace('_', " "),
+                        },
                         self.operation.effective_bool(key),
                         if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
                     ),
@@ -10172,6 +10137,8 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("live_voice_chain", "voice_preset") => "Voice preset".into(),
+                        ("live_voice_chain", "voice_suppression_quality") => "Analysis quality".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -10225,7 +10192,7 @@ impl App {
                     (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
-                    let current = self.operation.field(key);
+                    let current = self.operation.display_choice(key);
                     let next = choices
                         .iter()
                         .position(|&option| option == current)
@@ -10286,7 +10253,14 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "preview_viewport" {
+                    let choice_label = if self.operation.kind == "live_voice_chain" {
+                        match *choice {
+                            "low_latency" => "Fast",
+                            "balanced" => "Balanced",
+                            "high_quality" => "Detail",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
                             "fill" => "Fill",
@@ -10333,7 +10307,7 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if self.operation.field(key) == *choice
+                        if self.operation.display_choice(key) == *choice
                             || (self.operation.kind == "time_remap"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -10345,7 +10319,23 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "preview_viewport" {
+                let label = if self.operation.kind == "live_voice_chain" {
+                    match key {
+                        "source" => "Source recording",
+                        "output" => "Output file",
+                        "track" => "Track (from zero)",
+                        "bitrate_kbps" => "Bitrate (kbps)",
+                        "voice_suppression_strength" => "Noise reduction (0?1)",
+                        "voice_suppression_adaptation" => "Adaptation (0?1)",
+                        "voice_de_esser_amount_db" => "Sibilance range (dB)",
+                        "voice_de_esser_max_reduction_db" => "Maximum reduction (dB)",
+                        "voice_de_esser_quality" => "Crossover Q (0 for automatic)",
+                        "voice_de_esser_mix" => "De-esser mix (0?1)",
+                        "voice_target_lufs" => "Target (LUFS)",
+                        "voice_ceiling_dbtp" => "Ceiling (dBTP)",
+                        _ => key.trim_start_matches("voice_"),
+                    }.replace('_', " ")
+                } else if self.operation.kind == "preview_viewport" {
                     match key {
                         "source" => "Source media or image",
                         "source_a" => "Before media or image",
@@ -10866,6 +10856,7 @@ impl App {
                                     | "audio_loudness"
                                     | "audio_mastering"
                                     | "audio_route"
+                                    | "live_voice_chain"
                             )
                         {
                             CYAN
@@ -18003,6 +17994,54 @@ mod operation_tests {
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn live_voice_chain_panel_renders_and_processes_real_flac() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("voice-panel");
+        let path = data.path.join("input.flac");
+        let output = data.path.join("result.wav");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: (0..7_200).map(|i| 0.2 * (i as f32 * 1.25).sin()).collect(),
+            language: *b"eng",
+            name: "Speech".into(),
+        };
+        fs::write(&path, disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:live_voice_chain").unwrap();
+        assert_eq!(app.operation.display_choice("voice_preset"), "podcast");
+        app.action("op:choice:voice_preset:streaming").unwrap();
+        assert_eq!(app.operation.display_choice("voice_suppression_quality"), "low_latency");
+        assert!(app.operation.effective_bool("voice_suppression_enabled"));
+        app.action("op:toggle:voice_suppression_enabled").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "voice-controls");
+        for page in 1..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+        }
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(resp["detail"]["voice_preset"], "streaming");
+        assert_eq!(resp["detail"]["suppression_enabled"], false);
+        assert_eq!(resp["detail"]["target_lufs"], -14.0);
+        assert!(resp["detail"]["tracks"][0]["sibilance_db"].as_f64().unwrap() > 0.0);
+        assert_eq!(resp["frames"], 7200);
+        assert!(output.is_file());
+        let (lines, _) = operation_result_lines("live_voice_chain", Some(resp), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("dBTP")), "{lines:?}");
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "voice-results");
     }
 
     #[test]

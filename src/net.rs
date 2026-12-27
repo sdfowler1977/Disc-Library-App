@@ -387,6 +387,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "live_voice_chain"
                 | "premiere_ingest"
                 | "per_app_audio"
         ) {
