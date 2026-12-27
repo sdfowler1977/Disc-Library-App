@@ -1990,6 +1990,26 @@ pub(crate) fn window_is_focused(win: H) -> bool {
     })
 }
 
+pub(crate) fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    let d = state(|s| {
+        if s.d.is_null() || s.hidden {
+            return null_mut();
+        }
+        if let Some(w) = s.wins.iter().find(|x| x.hwnd == win && !x.closed) {
+            if !w.surface.is_null() {
+                wl::marshal(w.surface, 6, null_mut(), 1, 0, null_mut());
+            }
+        }
+        s.d
+    });
+    if !d.is_null() {
+        wl::flush(d);
+    }
+}
+
 
 fn present(win: &mut Win, slot: usize) {
     if !win.configured { return; }

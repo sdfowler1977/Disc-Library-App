@@ -243,6 +243,18 @@ struct App {
     remote_window: Option<crate::dvd_remote_window::RemoteSession>,
     /// Production background scheduler for persisted stream recordings and podcasts.
     stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
+    /// Headless system tray replay controller: tray icon/menu, feed lifecycle,
+    /// overload monitor, and `.dclip` save adapter fed continuously by real
+    /// capture packets through a byte-accounted tap drainer.
+    tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
+    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
+    tray_last_feed: crate::capture_tray_replay::FeedState,
+    tray_last_save_count: u64,
+    tray_last_retention_ms: u64,
+    tray_last_total_packets: u64,
+    tray_reported_error: Option<String>,
+    tray_quit_requested: bool,
+    tray_open_window_count: u64,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -306,6 +318,39 @@ impl App {
         } else {
             None
         };
+        let tray_mode = match product_mode {
+            crate::capture_studio_widgets::ProductMode::Standard => {
+                crate::replay_buffer::CaptureMode::Standard
+            }
+            crate::capture_studio_widgets::ProductMode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let mut tray_replay = crate::capture_tray_replay::TrayReplayController::new(tray_mode);
+        let tray_dir = studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"));
+        tray_replay.set_save_directory(tray_dir);
+        if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
+            if ms > 0 {
+                let _ = tray_replay.set_retention(ms as u64);
+            }
+        }
+        if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
+            if budget > 0 {
+                let bounded = crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    budget as u64,
+                );
+                let _ = tray_replay.set_budget_bytes(bounded);
+            }
+        }
+        let tray_last_retention_ms = tray_replay.retention_ms();
+        let tray_last_feed = tray_replay.feed_state();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -467,6 +512,15 @@ impl App {
             text_cursor: None,
             remote_window: None,
             stream_scheduler,
+            tray_replay: std::sync::Arc::new(std::sync::Mutex::new(tray_replay)),
+            tray_drainer: None,
+            tray_last_feed,
+            tray_last_save_count: 0,
+            tray_last_retention_ms,
+            tray_last_total_packets: 0,
+            tray_reported_error: None,
+            tray_quit_requested: false,
+            tray_open_window_count: 0,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -762,6 +816,233 @@ impl App {
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_tray_replay_settings();
+    }
+
+    fn replay_save_dir(&self) -> PathBuf {
+        self.studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"))
+    }
+
+    fn sync_tray_replay_settings(&mut self) {
+        let mode = match self.studio_settings.mode() {
+            crate::settings_registry::Mode::Standard => crate::replay_buffer::CaptureMode::Standard,
+            crate::settings_registry::Mode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let save_dir = self.replay_save_dir();
+        let configured_dir = self
+            .studio_settings
+            .get_text("output.replay_directory")
+            .unwrap_or_default();
+        let bounded_budget = self
+            .studio_settings
+            .get_int("replay.budget_bytes")
+            .ok()
+            .filter(|&b| b > 0)
+            .map(|b| {
+                crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    b as u64,
+                )
+            });
+        let retention_ms = self
+            .studio_settings
+            .get_int("replay.retention_ms")
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms as u64);
+        let enabled = self
+            .studio_settings
+            .get_bool("output.tray_replay_enabled")
+            .unwrap_or(true);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(mode);
+            if let Some(ms) = retention_ms {
+                let _ = tray.set_retention(ms);
+            }
+            if let Some(bounded) = bounded_budget {
+                let _ = tray.set_budget_bytes(bounded);
+            }
+            if !configured_dir.trim().is_empty() || tray.save_directory().is_none() {
+                tray.set_save_directory(save_dir);
+            }
+            self.tray_last_retention_ms = tray.retention_ms();
+            if self.win != 0 {
+                if enabled && !tray.tray_shown() {
+                    let _ = tray.show_tray();
+                } else if !enabled && tray.tray_shown() {
+                    tray.hide_tray();
+                }
+            }
+        }
+        if let (Some(drainer), Some(bounded)) = (self.tray_drainer.as_ref(), bounded_budget) {
+            drainer.set_budget_bytes(bounded);
+        }
+    }
+
+    fn drain_tray_capture_packets(&mut self) -> bool {
+        if let Some(drainer) = self.tray_drainer.as_ref() {
+            drainer.drain_now();
+        }
+        let total = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounting()
+            .total_packets();
+        if total != self.tray_last_total_packets {
+            self.tray_last_total_packets = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reconcile_tray_replay_state(&mut self) -> bool {
+        use crate::capture_tray_replay::{FeedState, OwnerAction};
+        let mut changed = false;
+
+        // 1. Feed lifecycle toggled from tray menu (`MENU_START_STOP`).
+        let feed_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .feed_state();
+        if feed_now != self.tray_last_feed {
+            changed = true;
+            match feed_now {
+                FeedState::Running => {
+                    if self.capture.is_none() {
+                        if let Err(e) = self.start_real_studio_capture() {
+                            self.tray_replay
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stop_feed();
+                            self.status = format!("Tray capture start failed: {e}");
+                        }
+                    }
+                }
+                FeedState::Stopped => {
+                    if self.capture.is_some() {
+                        self.stop_real_capture();
+                    }
+                }
+            }
+            self.tray_last_feed = self
+                .tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .feed_state();
+        }
+
+        // 2. Retention preset changed from tray menu (`MENU_KEEP_SHORT/MEDIUM/LONG`).
+        let ret_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retention_ms();
+        if ret_now != self.tray_last_retention_ms {
+            changed = true;
+            self.tray_last_retention_ms = ret_now;
+            let secs = (ret_now / 1000).max(1);
+            let _ = self.apply_studio_json_setting("replay.retention_ms", &ret_now.to_string());
+            if let Ok(secs_u32) = u32::try_from(secs) {
+                if self.stream_deck.set_clip_window(secs_u32).is_ok() {
+                    self.pad_clip_window_buf = secs_u32.to_string();
+                    self.persist_capture_studio_widgets();
+                }
+            }
+            self.status = format!("Tray replay retention set to {secs} s.");
+        }
+
+        // 3. Save adapter outcome from tray menu (`MENU_SAVE_REPLAY`).
+        let (saves_now, last_save, last_error_msg, owner_actions) = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                tray.saved_count(),
+                tray.last_save().cloned(),
+                tray.last_error().map(|e| e.to_string()),
+                tray.drain_owner_actions(),
+            )
+        };
+        if saves_now > self.tray_last_save_count {
+            changed = true;
+            self.tray_last_save_count = saves_now;
+            self.tray_reported_error = None;
+            if let Some(saved) = last_save {
+                self.status = format!(
+                    "Tray replay saved ({}, {} packets, {} bytes): {}",
+                    crate::capture_studio_widgets::format_clip_duration_ms(saved.clip.duration_ms),
+                    saved.clip.packet_count,
+                    saved.clip.byte_count,
+                    saved.path.display()
+                );
+            }
+        } else if let Some(msg) = last_error_msg {
+            if self.tray_reported_error.as_deref() != Some(msg.as_str()) {
+                self.tray_reported_error = Some(msg.clone());
+                self.status = format!("Tray replay save failed: {msg}");
+                changed = true;
+            }
+        }
+
+        // 4. Owner actions queued by tray (`OpenWindow`, `Quit`).
+        for action in owner_actions {
+            changed = true;
+            match action {
+                OwnerAction::OpenWindow => {
+                    self.tray_open_window_count += 1;
+                    focus_window(self.win);
+                    self.page = Page::Capture;
+                    self.status = "Disc Library window restored from system tray.".into();
+                }
+                OwnerAction::Quit => {
+                    self.tray_quit_requested = true;
+                    QUIT.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn poll_tray_replay(&mut self) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        let fallback_dir = home().join("replay-clips");
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory() == Some(fallback_dir.as_path()) {
+                let _ = fs::create_dir_all(&fallback_dir);
+            }
+            tray.poll_tray();
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
+    }
+
+    fn dispatch_tray_replay_event(&mut self, event: disc_os_ffi::tray_win::TrayEvent) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if event == disc_os_ffi::tray_win::TrayEvent::Menu(crate::capture_tray_replay::MENU_SAVE_REPLAY) {
+                let fallback_dir = home().join("replay-clips");
+                if tray.save_directory() == Some(fallback_dir.as_path()) {
+                    let _ = fs::create_dir_all(&fallback_dir);
+                }
+                self.tray_reported_error = None;
+            }
+            tray.dispatch_tray_event(event);
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
     }
 
     /// Force an immediate reload of `studio.json` from disk through the shared
@@ -832,6 +1113,10 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // Poll the headless tray replay controller: drain real capture packets
+        // and frame timings into the save adapter, drain OS tray events, and
+        // reconcile feed lifecycle / retention / owner actions.
+        change |= self.poll_tray_replay();
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {
@@ -3999,6 +4284,367 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn tray_replay_controller_runs_in_product_event_loop_with_real_capture_and_preserves_instant_clip() {
+        use crate::capture_tray_replay::{
+            is_compliant_clip_filename, read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS,
+            MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
+        };
+        use disc_os_ffi::tray_win::TrayEvent;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tray-replay-event-loop");
+        let save_dir = data.path.join("tray-clips");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        // Compact 64x64 scene so live H.264 capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        {
+            let mut tray = app.tray_replay.lock().unwrap();
+            tray.set_save_directory(save_dir.clone());
+            assert_eq!(tray.feed_state(), FeedState::Stopped);
+        }
+        assert!(app.capture.is_none());
+
+        // 1. Start real capture through the tray menu (`MENU_START_STOP`).
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
+        assert!(
+            app.capture.is_some(),
+            "tray MENU_START_STOP must start real capture: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+
+        // 2. Verify continuous background draining feeds REAL encoded capture
+        //    packets into TrayReplayController EVEN WITHOUT calling app.poll().
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let ready = {
+                let tray = app.tray_replay.lock().unwrap();
+                let acct = tray.accounting();
+                acct.config_packets >= 1
+                    && acct.key_frames >= 1
+                    && tray.status().window.packet_count >= 2
+            };
+            if ready
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets > 0 && bytes > 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let (acct, retained_before_resize) = {
+            let tray = app.tray_replay.lock().unwrap();
+            (*tray.accounting(), tray.status().window.packet_count)
+        };
+        assert!(
+            acct.config_packets >= 1 && acct.key_frames >= 1 && acct.total_bytes() > 0,
+            "real capture packets must feed TrayReplayController continuously: {acct:?}"
+        );
+        assert!(retained_before_resize >= 2);
+
+        // 3. Tray retention preset updates controller + persisted settings while
+        //    preserving retained packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_KEEP_MEDIUM)));
+        assert_eq!(app.tray_replay.lock().unwrap().retention_ms(), KEEP_MEDIUM_MS);
+        assert_eq!(
+            app.studio_settings.get_int("replay.retention_ms").ok(),
+            Some(KEEP_MEDIUM_MS as i64)
+        );
+        assert!(
+            app.tray_replay.lock().unwrap().status().window.packet_count >= retained_before_resize
+        );
+
+        // 4. Existing Instant clip action (`pad_instant_clip`) remains fully preserved
+        //    and produces a real decodable media file alongside tray replay.
+        app.action("pad_instant_clip").unwrap();
+        let instant_clip_path = app
+            .stream_deck
+            .last_clip()
+            .and_then(|r| r.saved_path.clone())
+            .unwrap_or_else(|| panic!("pad_instant_clip did not save a real file: {}", app.status));
+        let instant_decoded = crate::footage::read(std::path::Path::new(&instant_clip_path))
+            .expect("Instant clip must decode as valid media");
+        assert!(!instant_decoded.frames.is_empty());
+
+        // 5. Tray Save replay (`MENU_SAVE_REPLAY`) writes a compliant unique
+        //    `.dclip` without sequence numbers and round-trips real packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let first_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.last_error().is_none());
+            tray.last_save().expect("tray save produced SavedClip").clone()
+        };
+        let first_name = first_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&first_name),
+            "first tray clip must use compliant unique name: {first_name}"
+        );
+        assert!(first_saved.clip.starts_at_keyframe);
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::Config));
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::KeyFrame));
+        let round_trip = read_clip_file(&first_saved.path).expect("round-trip .dclip");
+        assert_eq!(round_trip, first_saved.clip.packets);
+
+        // 6. Scoped failure isolation: pointing tray save at a missing directory
+        //    reports an honest error, preserves newly captured packets, and leaves
+        //    live capture + Instant clip running.
+        let wait_more = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_more {
+            if app.tray_replay.lock().unwrap().status().window.packet_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let retained_before_fail = app.tray_replay.lock().unwrap().status().window.packet_count;
+        assert!(retained_before_fail >= 1);
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(data.path.join("missing-tray-dir"));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        {
+            let tray = app.tray_replay.lock().unwrap();
+            assert!(tray.last_error().is_some());
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.status().window.packet_count >= retained_before_fail);
+        }
+        assert!(
+            app.status.contains("Tray replay save failed"),
+            "unexpected status: {}",
+            app.status
+        );
+        assert!(app.capture.is_some(), "scoped tray error must not stop capture");
+
+        // 7. Restore save directory and stop real capture through tray menu
+        //    (`MENU_START_STOP`); retained packets survive stop and save under
+        //    a distinct compliant unique name without overwriting the first clip.
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(save_dir.clone());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
+        assert!(app.capture.is_none());
+        assert!(!app.capture_studio.recording());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let second_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 2);
+            tray.last_save().expect("post-stop tray save succeeded").clone()
+        };
+        assert_ne!(second_saved.path, first_saved.path);
+        let second_name = second_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&second_name),
+            "second tray clip must use compliant unique name: {second_name}"
+        );
+        assert_eq!(read_clip_file(&first_saved.path).unwrap(), first_saved.clip.packets);
+        assert_eq!(
+            read_clip_file(&second_saved.path).expect("read second .dclip"),
+            second_saved.clip.packets
+        );
+
+        // 8. Owner actions (`OpenWindow` and `Quit`) drain cleanly into the event loop.
+        app.page = Page::Main;
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_OPEN_WINDOW)));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Activate));
+        assert_eq!(app.tray_open_window_count, 2);
+        assert!(app.page == Page::Capture);
+
+        QUIT.store(false, Ordering::Relaxed);
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_QUIT)));
+        assert!(app.tray_quit_requested);
+        assert!(
+            QUIT.swap(false, Ordering::Relaxed),
+            "MENU_QUIT must signal the product event loop to quit cleanly"
+        );
+    }
+
+    #[test]
+    fn gui_replay_clip_displays_actual_saved_duration_from_duration_ms_on_real_capture() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-replay-actual-duration");
+
+        // Compact 64x64 scene so live H.264 CPU capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+
+        // Request a 60-second replay window while capturing only ~1.5 seconds of real video.
+        app.stream_deck.set_clip_window(60).unwrap();
+        app.pad_clip_window_buf = "60".to_owned();
+
+        // Start real studio capture through the GUI capture action on the Color source.
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(
+            app.capture.is_some(),
+            "live capture must start: {}",
+            app.status
+        );
+
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(8);
+        let mut saw_packets = false;
+        while Instant::now() < deadline {
+            app.poll();
+            if started_at.elapsed() >= Duration::from_millis(1_300)
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets >= 15 && bytes > 0)
+            {
+                saw_packets = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_packets, "live capture did not populate replay ring packets");
+
+        // Trigger Instant clip from the Macro Pad requesting 60 seconds.
+        app.action("pad_instant_clip").unwrap();
+        let pad_receipt = app
+            .stream_deck
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("pad_instant_clip did not record a clip: {}", app.status));
+        assert_eq!(pad_receipt.requested_seconds, 60);
+        let pad_duration_ms = pad_receipt
+            .duration_ms
+            .expect("live replay clip receipt must populate measured duration_ms");
+        assert!(
+            pad_duration_ms > 0 && pad_duration_ms < 20_000,
+            "actual saved duration must reflect short real capture, not 60s window: {pad_duration_ms} ms"
+        );
+        let pad_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(pad_duration_ms);
+        let pad_note = app.macro_pad_clip_note();
+        assert!(
+            pad_note.starts_with(&format!("Saved {pad_expected_span} (req 60 s,")),
+            "Macro Pad note must display actual saved duration and distinguish requested window: {pad_note:?}"
+        );
+        assert!(
+            !pad_note.starts_with("Saved 60 s"),
+            "Macro Pad note must never misreport requested 60 s as saved duration: {pad_note:?}"
+        );
+        let studio_note = app.capture_studio_clip_note();
+        assert!(
+            studio_note.starts_with(&format!("last clip {pad_expected_span} (req 60 s,")),
+            "Capture Studio note must display actual saved duration and distinguish requested window: {studio_note:?}"
+        );
+        assert!(
+            !studio_note.starts_with("last clip 60 s"),
+            "Capture Studio note must never misreport requested 60 s as saved duration: {studio_note:?}"
+        );
+        assert!(
+            app.status.contains(&pad_expected_span) && app.status.contains("req 60 s"),
+            "GUI status must report actual saved duration and requested window: {}",
+            app.status
+        );
+        let pad_path = pad_receipt
+            .saved_path
+            .as_deref()
+            .expect("saved MP4 path must be recorded");
+        let pad_decoded = crate::footage::read(std::path::Path::new(pad_path))
+            .expect("saved replay clip must decode as real video");
+        assert!(!pad_decoded.frames.is_empty());
+
+        // Trigger Save clip from Capture Studio as well and verify the same contract.
+        app.action("cs_clip").unwrap();
+        let cs_receipt = app
+            .capture_studio
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("cs_clip did not record a clip: {}", app.status));
+        assert_eq!(cs_receipt.requested_seconds, 60);
+        let cs_duration_ms = cs_receipt
+            .duration_ms
+            .expect("cs_clip receipt must carry measured duration_ms");
+        assert!(
+            cs_duration_ms > 0 && cs_duration_ms < 20_000,
+            "cs_clip duration_ms must reflect actual captured span: {cs_duration_ms} ms"
+        );
+        let cs_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(cs_duration_ms);
+        assert!(
+            app.capture_studio_clip_note()
+                .starts_with(&format!("last clip {cs_expected_span} (req 60 s,")),
+            "Capture Studio footer mismatch: {}",
+            app.capture_studio_clip_note()
+        );
+        assert!(
+            app.macro_pad_clip_note()
+                .starts_with(&format!("Saved {cs_expected_span} (req 60 s,")),
+            "Macro Pad footer mismatch: {}",
+            app.macro_pad_clip_note()
+        );
+
+        // Render the real Capture page (both Standard capture workspace with
+        // Capture Studio + Macro Pad and Professional Macros layout) at
+        // 1200x750 and 1920x1080 without panic or clipping.
+        app.action("capmode:standard").unwrap();
+        let mut canvas_std = Canvas::new(1200, 750);
+        app.draw(&mut canvas_std);
+        let mut canvas_hd = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_hd);
+        if let Ok(png_path) = std::env::var("DISC_TEST_REPLAY_GUI_PNG") {
+            canvas_hd.save_snapshot(&png_path, "capture-replay-duration");
+        }
+        app.action("capmode:professional").unwrap();
+        app.action("pro:layout:macros").unwrap();
+        let mut canvas_pro = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_pro);
+
+        // Scoped local refusal: saving a 0-second window fails locally without
+        // disturbing live capture or overwriting the last valid clip receipt.
+        app.save_real_replay_clip(0);
+        assert!(
+            app.status.contains("Replay save failed"),
+            "zero-second request must report scoped failure: {}",
+            app.status
+        );
+        assert!(app.capture.is_some(), "scoped refusal must not stop live capture");
+        assert_eq!(
+            app.stream_deck.last_clip().and_then(|r| r.duration_ms),
+            Some(cs_duration_ms),
+            "scoped refusal must preserve previous measured clip receipt"
+        );
+
+        // Stop real capture cleanly.
+        app.action("cs_record").unwrap();
+        assert!(app.capture.is_none());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {

@@ -3004,6 +3004,41 @@ impl App {
                 let window = self.stream_deck.clip_window_seconds();
                 self.save_real_replay_clip(window);
             }
+            "tray_replay_toggle_feed" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_START_STOP,
+                ));
+            }
+            "tray_replay_save" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_SAVE_REPLAY,
+                ));
+            }
+            "tray_replay_keep_short" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_SHORT,
+                ));
+            }
+            "tray_replay_keep_medium" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_MEDIUM,
+                ));
+            }
+            "tray_replay_keep_long" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_KEEP_LONG,
+                ));
+            }
+            "tray_replay_open_window" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_OPEN_WINDOW,
+                ));
+            }
+            "tray_replay_quit" => {
+                self.dispatch_tray_replay_event(disc_os_ffi::tray_win::TrayEvent::Menu(
+                    crate::capture_tray_replay::MENU_QUIT,
+                ));
+            }
             k if k.starts_with("pad_key:") => {
                 match k["pad_key:".len()..].parse::<usize>() {
                     Ok(index) => {
@@ -3640,14 +3675,42 @@ impl App {
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
         let (replay, control) = self.mcp.capture_bindings()?;
-        let handle = crate::screen_capture::engine::start_capture_with_replay(
+        let tap_budget = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory().is_none() {
+                let dir = self.replay_save_dir();
+                let _ = fs::create_dir_all(&dir);
+                tray.set_save_directory(dir);
+            }
+            tray.start_feed();
+            self.tray_last_feed = tray.feed_state();
+            tray.status().window.budget_bytes
+        };
+        let (drainer, tap) = crate::capture_tray_replay::ReplayTapDrainer::start(
+            self.tray_replay.clone(),
+            tap_budget,
+        )?;
+        if let Ok(mut ctrl) = control.lock() {
+            ctrl.replay_taps.push(tap);
+        }
+        let handle = match crate::screen_capture::engine::start_capture_with_replay(
             engine_mode,
             &settings,
             &out_dir,
             &base_name,
             Some(replay),
             Some(control),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drainer.stop();
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+                return Err(err);
+            }
+        };
+        self.tray_drainer = Some(drainer);
         self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
@@ -3693,6 +3756,14 @@ impl App {
                         .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
+            if let Some(drainer) = self.tray_drainer.take() {
+                drainer.stop();
+            }
+            {
+                let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+                tray.stop_feed();
+                self.tray_last_feed = tray.feed_state();
+            }
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -3841,11 +3912,17 @@ impl App {
         match self.mcp.replay_save(u64::from(window_seconds), None) {
             Ok(val) => {
                 let saved = val["saved"].as_str().map(str::to_owned);
+                let requested_seconds = val["requested_duration_seconds"]
+                    .as_u64()
+                    .and_then(|s| u32::try_from(s).ok())
+                    .unwrap_or(window_seconds);
+                let duration_ms = val["duration_ms"].as_u64();
                 let packet_count = val["packet_count"].as_u64().unwrap_or(0);
                 let byte_count = val["byte_count"].as_u64().unwrap_or(0);
                 let retention_grown = val["retention_grown"].as_bool().unwrap_or(false);
                 let receipt = crate::capture_studio_widgets::ClipReceipt {
-                    requested_seconds: window_seconds,
+                    requested_seconds,
+                    duration_ms,
                     retention_grown,
                     packet_count,
                     byte_count,
@@ -3854,12 +3931,23 @@ impl App {
                 };
                 self.capture_studio.record_clip(receipt.clone());
                 self.stream_deck.record_clip(receipt);
-                self.status = format!(
-                    "Replay clip saved: {} ({} packets, {} bytes).",
-                    saved.as_deref().unwrap_or("replay clip"),
-                    packet_count,
-                    byte_count
-                );
+                self.status = match duration_ms {
+                    Some(ms) => format!(
+                        "Replay clip saved ({}, req {} s, {} packets, {} bytes): {}",
+                        crate::capture_studio_widgets::format_clip_duration_ms(ms),
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                    None => format!(
+                        "Replay clip saved (req {} s, {} packets, {} bytes): {}",
+                        requested_seconds,
+                        packet_count,
+                        byte_count,
+                        saved.as_deref().unwrap_or("replay clip")
+                    ),
+                };
             }
             Err(e) => {
                 self.status = format!("Replay save failed: {e}");

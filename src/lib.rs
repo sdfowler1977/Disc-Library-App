@@ -1,6 +1,8 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
 extern crate self as disc_library;
 pub mod capture_playbooks;
+pub mod replay_buffer;
+pub mod capture_tray_replay;
 pub mod recording_pause;
 pub mod transport_srt;
 pub mod stream;
@@ -48,6 +50,7 @@ pub mod audio_track_splitter;
 pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod captions_engine;
+pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
