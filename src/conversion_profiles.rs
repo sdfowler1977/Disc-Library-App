@@ -256,7 +256,11 @@ impl Profile {
             self.target_kbps,
             None,
         );
-        o.video_codec = RecordingVideoCodec::parse(&self.codec)?;
+        o.video_codec = if self.codec == "dnxhr_hq" {
+            RecordingVideoCodec::DnxHrHq
+        } else {
+            RecordingVideoCodec::parse(&self.codec)?
+        };
         o.rate_control = self.rate_control.clone();
         o.max_bitrate_kbps =
             (!matches!(self.rate_control.as_str(), "cqp" | "intra")).then_some(self.max_kbps);

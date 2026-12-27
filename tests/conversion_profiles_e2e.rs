@@ -1181,3 +1181,149 @@ fn conversion_profiles_handles_case_insensitive_and_unicode_batch_collisions() {
     );
     assert_eq!(fs::read(&existing_upper).unwrap(), sentinel);
 }
+
+#[test]
+fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_material() {
+    let d = Scratch::new("rational-xml-timebase");
+    let src = d.0.join("source.mp4");
+    movie(&src);
+
+    // 1. Convert real video at rational cfr [25, 2] (12.5 fps) with start_frame and range marker.
+    let half_rate_mov = d.0.join("half_rate.mov");
+    let r = d.action(json!({
+        "action": "apply",
+        "profile": "edit",
+        "source": src,
+        "output": half_rate_mov,
+        "start_frame": 5,
+        "markers": [
+            {"kind": "cut", "frame": 1, "end_frame": 3, "label": "Exact Half-Rate"}
+        ],
+        "overrides": {
+            "cfr": [25, 2],
+            "sidecars": true,
+            "detect_scenes": false
+        }
+    }));
+    assert_eq!(r["rate"], json!([25, 2]), "{r}");
+    assert_eq!(r["frames"], 4, "{r}");
+
+    // Verify the actual encoded MOV track carries exact 25/2 cadence (timescale 25, delta 2).
+    let tracks = mp4::read_tracks(&half_rate_mov).unwrap();
+    assert_eq!(
+        (tracks[0].timescale, tracks[0].sample_delta, tracks[0].sizes.len()),
+        (25, 2, 4)
+    );
+
+    // Verify FCP 7 XML preserves exact 12.5 fps timing via timebase=25, ntsc=FALSE, 2 edit units/frame
+    // instead of silently rounding to 13 fps.
+    let xml = fs::read_to_string(half_rate_mov.with_extension("xml")).unwrap();
+    assert!(
+        xml.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"),
+        "expected exact timebase 25 for 25/2 fps, got: {xml}"
+    );
+    assert!(
+        !xml.contains("<timebase>13</timebase>"),
+        "must not silently round 25/2 fps to 13 fps: {xml}"
+    );
+    assert!(xml.contains("<duration>8</duration>"), "{xml}");
+    assert!(xml.contains("<start>0</start><end>8</end><in>0</in><out>8</out>"), "{xml}");
+    assert!(xml.contains("<frame>10</frame>"), "{xml}");
+    assert!(xml.contains("<string>00:00:00:10</string>"), "{xml}");
+    assert!(
+        xml.contains("<marker><name>Exact Half-Rate</name><comment>Cut</comment><in>2</in><out>6</out></marker>"),
+        "{xml}"
+    );
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(half_rate_mov.with_extension("ingest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["rate"], json!([25, 2]));
+    assert_eq!(manifest["timebase"], 25);
+    assert_eq!(manifest["ntsc"], false);
+    assert_eq!(manifest["edit_units_per_frame"], 2);
+    assert_eq!(manifest["duration_frames"], 4);
+    assert_eq!(manifest["duration_edit_units"], 8);
+    assert_eq!(manifest["start_frame"], 5);
+    assert_eq!(manifest["start_edit_unit"], 10);
+    assert_eq!(manifest["start_timecode"], "00:00:00:10");
+    let cut_marker = manifest["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["label"] == "Exact Half-Rate")
+        .expect("cut marker present");
+    assert_eq!(cut_marker["frame"], 1);
+    assert_eq!(cut_marker["end_frame"], 3);
+    assert_eq!(cut_marker["edit_unit_in"], 2);
+    assert_eq!(cut_marker["edit_unit_out"], 6);
+    assert_eq!(cut_marker["timecode"], "00:00:00:12");
+
+    // 2. Sidecar-only export reading back the real 25/2 MOV infers (25, 2) and preserves exact XML timing.
+    let reexport_xml = d.0.join("half_rate_reexport.xml");
+    let r_exp = d.action(json!({
+        "action": "export",
+        "source": half_rate_mov,
+        "output": reexport_xml,
+        "markers": [{"kind": "chapter", "frame": 2, "label": "Midpoint"}]
+    }));
+    assert_eq!(r_exp["rate"], json!([25, 2]), "{r_exp}");
+    let exp_xml = fs::read_to_string(&reexport_xml).unwrap();
+    assert!(exp_xml.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"), "{exp_xml}");
+    assert!(exp_xml.contains("<duration>8</duration>"), "{exp_xml}");
+    assert!(exp_xml.contains("<name>Midpoint</name><comment>&lt;CHAPTER&gt;</comment><in>4</in>"), "{exp_xml}");
+
+    // 3. Exact NTSC pull-down cadences preserve 1 edit unit/frame, including 59.94/119.88 DF
+    //    and reduced NTSC fractions such as 7000/1001 (= 1000/143).
+    for (tag, rate, expected_tb, expected_df) in [
+        ("ntsc_5994", [60000u32, 1001u32], 60u32, "DF"),
+        ("ntsc_11988", [120000, 1001], 120, "DF"),
+        ("ntsc_7000", [7000, 1001], 7, "NDF"),
+    ] {
+        let out_mov = d.0.join(format!("{tag}.mov"));
+        d.action(json!({
+            "action": "apply",
+            "profile": "edit",
+            "source": src,
+            "output": out_mov,
+            "overrides": {"cfr": rate, "sidecars": true, "detect_scenes": false}
+        }));
+        let x = fs::read_to_string(out_mov.with_extension("xml")).unwrap();
+        assert!(
+            x.contains(&format!("<rate><timebase>{expected_tb}</timebase><ntsc>TRUE</ntsc></rate>")),
+            "{tag}: {x}"
+        );
+        assert!(
+            x.contains(&format!("<displayformat>{expected_df}</displayformat>")),
+            "{tag}: {x}"
+        );
+        let m: Value = serde_json::from_slice(&fs::read(out_mov.with_extension("ingest.json")).unwrap()).unwrap();
+        assert_eq!(m["edit_units_per_frame"], 1, "{tag}: {m}");
+        assert_eq!(m["ntsc"], true, "{tag}: {m}");
+    }
+
+    // 4. Overflowing the 32-bit XML edit-unit range under a scaled rational rate is refused cleanly.
+    let overflow_mov = d.0.join("overflow.mov");
+    let overflow_cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "apply",
+                "profile": "edit",
+                "source": src,
+                "output": overflow_mov,
+                "start_frame": 2_500_000_000u64,
+                "overrides": {"cfr": [25, 2], "sidecars": true, "detect_scenes": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !overflow_cmd.status.success(),
+        "scaled start_frame exceeding u32::MAX XML edit units must be rejected"
+    );
+    assert!(!overflow_mov.exists());
+    assert!(!overflow_mov.with_extension("xml").exists());
+}

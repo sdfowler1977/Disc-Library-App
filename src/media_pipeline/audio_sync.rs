@@ -1,4 +1,4 @@
-//! Pure-Rust Premiere-grade lossless audio resynchronization & GCC-PHAT
+//! Pure-Rust broadcast-grade lossless audio resynchronization & GCC-PHAT
 //! waveform cross-correlation auto-sync engine.
 //!
 //! Capabilities (100% pure Rust, zero third-party binaries or crates):
@@ -12,7 +12,7 @@
 //!      losslessly via high-precision 120,000 Hz `stts` video duration scaling.
 //!    - Preserves H.264 video bit-for-bit, chapters, playback title, and VobSub
 //!      subtitles with atomic crash-safe replacement.
-//! 2. **Premiere-style waveform auto-sync (`estimate_sync_against_reference` &
+//! 2. **Waveform cross-correlation auto-sync (`estimate_sync_against_reference` &
 //!    `auto_resync_mp4_from_reference`)**:
 //!    - Decodes short mono 2,000 Hz analysis windows from both target and
 //!      reference (`.mp4`, `.mpg`/`.vob`, `.ac3`, `.wav`) at multiple timeline
@@ -1160,7 +1160,7 @@ fn decode_wav_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
     Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec))
 }
 
-/// Measure Premiere-style GCC-PHAT waveform cross-correlation offset and linear
+/// Measure GCC-PHAT waveform cross-correlation offset and linear
 /// drift between `target` and `reference` across up to 3 timeline checkpoints.
 pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<AutoSyncEstimate> {
     let (_, tgt_dur) = decode_corr_window(target, 0.0, 1.0)?;
@@ -1280,7 +1280,7 @@ pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<Aut
     })
 }
 
-/// Premiere-style 1-click auto-resync: estimate exact offset & drift against a
+/// One-click auto-resync: estimate exact offset & drift against a
 /// reference via GCC-PHAT cross-correlation, then optionally apply losslessly.
 pub fn auto_resync_mp4_from_reference(
     target: &Path,

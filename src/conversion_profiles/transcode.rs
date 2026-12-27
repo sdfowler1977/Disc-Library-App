@@ -2132,9 +2132,9 @@ fn audio_stream(
             }
             if block.len() == 4096 * t.channels || j + 1 == end {
                 if i == 0 {
-                    sink.push_audio(&block)?;
+                    sink.push_audio_exact(&block)?;
                 } else {
-                    sink.push_extra_audio(i - 1, &block)?;
+                    sink.push_extra_audio_exact(i - 1, &block)?;
                 }
                 block.clear();
             }
@@ -2249,6 +2249,15 @@ pub(super) fn run(
     {
         return Err("Timeline exceeds XML frame range".into());
     }
+    if sidecars {
+        let end = req
+            .start_frame
+            .checked_add(frames)
+            .ok_or("Timeline exceeds XML frame range")?;
+        clock.xml_units(frames)?;
+        clock.xml_units(req.start_frame)?;
+        clock.xml_units(end)?;
+    }
     let markers = ingest::markers(
         src,
         &crate::file_convert::read_source_chapters(src),
@@ -2296,6 +2305,7 @@ pub(super) fn run(
                     language: lang,
                     sample_rate: track.sample_rate,
                     channels: track.channels,
+                    source: Default::default(),
                 });
             }
         }
@@ -2482,6 +2492,15 @@ fn run_audio_only(
     {
         return Err("Timeline exceeds XML frame range".into());
     }
+    if sidecars {
+        let end = req
+            .start_frame
+            .checked_add(frames)
+            .ok_or("Timeline exceeds XML frame range")?;
+        clock.xml_units(frames)?;
+        clock.xml_units(req.start_frame)?;
+        clock.xml_units(end)?;
+    }
     let markers = ingest::markers(
         src,
         &crate::file_convert::read_source_chapters(src),
@@ -2516,6 +2535,7 @@ fn run_audio_only(
                     language: lang,
                     sample_rate: track.sample_rate,
                     channels: track.channels,
+                    source: Default::default(),
                 });
             }
         }
@@ -2554,9 +2574,9 @@ fn run_audio_only(
                 if block.len() == 4096 * t.channels || j + 1 == end_frames {
                     let chunk_frames = block.len() / t.channels.max(1);
                     if i == 0 {
-                        sink.push_audio(&block)?;
+                        sink.push_audio_exact(&block)?;
                     } else {
-                        sink.push_extra_audio(i - 1, &block)?;
+                        sink.push_extra_audio_exact(i - 1, &block)?;
                     }
                     block.clear();
                     done_work = done_work.saturating_add(chunk_frames);

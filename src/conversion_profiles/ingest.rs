@@ -68,10 +68,23 @@ pub(super) fn source_rate(scale: u32, durations: &[u32]) -> R<(u32, u32)> {
     Ok(Clock::new((rn, rd), None)?.fps)
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Clock {
     pub fps: (u32, u32),
-    nominal: u32,
+    /// Exact XML `<timebase>` edit units per second (or per 1.001 s when `ntsc` is true).
+    pub timebase: u32,
+    /// Exact XML `<ntsc>` flag (`TRUE` iff XML edit-unit rate is `timebase * 1000 / 1001`).
+    pub ntsc: bool,
+    /// Exact XML edit units per video frame (`1` for integer and `1000*k/1001` cadences;
+    /// positive integer multiplier for other positive rationals such as `25/2`).
+    pub unit_scale: u32,
     drop: bool,
 }
 impl Clock {
@@ -79,17 +92,34 @@ impl Clock {
         if n == 0 || d == 0 {
             return Err("A positive frame rate is required".into());
         }
-        let (mut a, mut b) = (n, d);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        let fps = (n / a, d / a);
-        let nominal = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1))
-            .max(1)
-            .min(u64::from(u32::MAX)) as u32;
+        let g = gcd_u64(u64::from(n), u64::from(d)) as u32;
+        let fps = (n / g, d / g);
+        // Represent `fps = (n, d)` exactly in FCP 7 XML `<rate><timebase>T</timebase><ntsc>B</ntsc></rate>`:
+        // - Integer rates `(n, 1)`: `timebase = n, ntsc = false, unit_scale = 1`.
+        // - NTSC pull-down rates where `d | 1001` and scaling reduces `timebase < n`:
+        //   `(T * 1000 / 1001) / unit_scale == n / d`.
+        //   Covers exact 24000/1001, 25000/1001, 30000/1001, 60000/1001, 120000/1001,
+        //   501000/1001, reduced forms like 7000/1001 (= 1000/143), and sub-multiples like 12500/1001.
+        // - Arbitrary positive rationals `(n, d)` (e.g. `25/2`):
+        //   `timebase = n, ntsc = false, unit_scale = d`, so each frame spans `d` edit units of `1/n` s.
+        let (timebase, ntsc, unit_scale) = if fps.1 == 1 {
+            (fps.0, false, 1u32)
+        } else if 1001 % fps.1 == 0 {
+            let m = u64::from(fps.0) * u64::from(1001 / fps.1);
+            let g1000 = gcd_u64(m, 1000);
+            let tb = m / g1000;
+            let scale = (1000 / g1000) as u32;
+            if tb < u64::from(fps.0) && tb <= u64::from(u32::MAX) {
+                (tb as u32, true, scale)
+            } else {
+                (fps.0, false, fps.1)
+            }
+        } else {
+            (fps.0, false, fps.1)
+        };
         // SMPTE drop-frame timecode is defined for 30000*k / 1001 cadences
         // (29.97, 59.94, 119.88, ...), skipping 2*k frame labels per non-10th minute.
-        let can_drop = fps.1 == 1001 && fps.0 % 30000 == 0;
+        let can_drop = ntsc && unit_scale == 1 && timebase % 30 == 0;
         if drop == Some(true) && !can_drop {
             return Err(
                 "Drop-frame timecode requires a 30000*k/1001 cadence (e.g. 30000/1001 or 60000/1001)"
@@ -98,9 +128,20 @@ impl Clock {
         }
         Ok(Self {
             fps,
-            nominal,
+            timebase,
+            ntsc,
+            unit_scale,
             drop: drop.unwrap_or(can_drop),
         })
+    }
+    pub fn xml_units(self, frame: u64) -> R<u64> {
+        let units = frame
+            .checked_mul(u64::from(self.unit_scale))
+            .ok_or("Timeline exceeds XML frame range")?;
+        if units > u64::from(u32::MAX) {
+            return Err("Timeline exceeds XML frame range".into());
+        }
+        Ok(units)
     }
     pub fn frame(self, ticks: u64, scale: u32) -> R<u64> {
         let divisor = u128::from(scale) * u128::from(self.fps.1);
@@ -116,11 +157,12 @@ impl Clock {
             / u128::from(self.fps.0)) as u64
     }
     fn tc(self, frame: u64) -> String {
-        let rate = u128::from(self.nominal.max(1));
+        let rate = u128::from(self.timebase.max(1));
         let skip = if self.drop { rate / 15 } else { 0 };
         let minute = rate * 60 - skip;
         let ten = minute * 10 + skip;
-        let count = u128::from(frame) % (ten * 144);
+        let units = u128::from(frame) * u128::from(self.unit_scale);
+        let count = units % (ten * 144);
         let label =
             count + 9 * skip * (count / ten) + skip * ((count % ten).saturating_sub(skip) / minute);
         let sep = if self.drop { ';' } else { ':' };
@@ -289,6 +331,13 @@ impl Sequence {
     pub fn render(&self, media: &Path, receipt: &Value) -> R<(String, String)> {
         let clock = self.clock;
         let frames = self.frames;
+        let xml_frames = clock.xml_units(frames)?;
+        let xml_start = clock.xml_units(self.start)?;
+        let _xml_end = clock.xml_units(
+            self.start
+                .checked_add(frames)
+                .ok_or("Timeline exceeds XML frame range")?,
+        )?;
         let name = media
             .file_name()
             .and_then(|s| s.to_str())
@@ -297,14 +346,20 @@ impl Sequence {
         let url = file_url(media)?;
         let name = xml(name);
         let display = if clock.drop { "DF" } else { "NDF" };
-        let ntsc = if clock.fps.1 == 1001 { "TRUE" } else { "FALSE" };
+        let ntsc = if clock.ntsc { "TRUE" } else { "FALSE" };
         let rate = format!(
             "<rate><timebase>{}</timebase><ntsc>{ntsc}</ntsc></rate>",
-            clock.nominal
+            clock.timebase
         );
-        let tc=format!("<timecode>{rate}<string>{}</string><frame>{}</frame><displayformat>{display}</displayformat></timecode>",clock.tc(self.start),self.start);
+        let tc = format!(
+            "<timecode>{rate}<string>{}</string><frame>{xml_start}</frame><displayformat>{display}</displayformat></timecode>",
+            clock.tc(self.start)
+        );
         let audio_only = self.width == 0 || self.height == 0;
-        let picture=format!("<samplecharacteristics>{rate}<width>{}</width><height>{}</height><fielddominance>none</fielddominance></samplecharacteristics>",self.width,self.height);
+        let picture = format!(
+            "<samplecharacteristics>{rate}<width>{}</width><height>{}</height><fielddominance>none</fielddominance></samplecharacteristics>",
+            self.width, self.height
+        );
         let mut audio = String::new();
         for track in &self.tracks {
             write!(audio,"<audio><samplecharacteristics><samplerate>{}</samplerate></samplecharacteristics><channelcount>{}</channelcount></audio>",track.sample_rate,track.channels).unwrap();
@@ -316,27 +371,27 @@ impl Sequence {
             for _ in 0..track.channels {
                 index += 1;
                 let file_ref = if audio_only && index == 1 {
-                    format!(r#"<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{frames}</duration><media>{audio}</media></file>"#)
+                    format!(r#"<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{xml_frames}</duration><media>{audio}</media></file>"#)
                 } else {
                     r#"<file id="media"/>"#.to_owned()
                 };
-                write!(tracks,r#"<track><clipitem id="audio-{index}"><name>{label}</name>{rate}<duration>{frames}</duration><start>0</start><end>{frames}</end><in>0</in><out>{frames}</out>{file_ref}<sourcetrack><mediatype>audio</mediatype><trackindex>{index}</trackindex></sourcetrack></clipitem></track>"#).unwrap();
+                write!(tracks,r#"<track><clipitem id="audio-{index}"><name>{label}</name>{rate}<duration>{xml_frames}</duration><start>0</start><end>{xml_frames}</end><in>0</in><out>{xml_frames}</out>{file_ref}<sourcetrack><mediatype>audio</mediatype><trackindex>{index}</trackindex></sourcetrack></clipitem></track>"#).unwrap();
             }
         }
         let mut doc = if audio_only {
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE xmeml>
-<xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{frames}</duration>{rate}{tc}
+<xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{xml_frames}</duration>{rate}{tc}
 <media>"#
             )
         } else {
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE xmeml>
-<xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{frames}</duration>{rate}{tc}
-<media><video><format>{picture}</format><track><clipitem id="video"><name>{name}</name><duration>{frames}</duration>{rate}<start>0</start><end>{frames}</end><in>0</in><out>{frames}</out>
-<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{frames}</duration><media><video>{picture}</video>{audio}</media></file></clipitem></track></video>"#
+<xmeml version="5"><sequence id="sequence"><name>{name}</name><duration>{xml_frames}</duration>{rate}{tc}
+<media><video><format>{picture}</format><track><clipitem id="video"><name>{name}</name><duration>{xml_frames}</duration>{rate}<start>0</start><end>{xml_frames}</end><in>0</in><out>{xml_frames}</out>
+<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{xml_frames}</duration><media><video>{picture}</video>{audio}</media></file></clipitem></track></video>"#
             )
         };
         if !tracks.is_empty() {
@@ -345,26 +400,36 @@ impl Sequence {
         doc.push_str("</media>\n");
         let mut entries = vec![];
         for m in &self.markers {
+            let xml_in = clock.xml_units(m.frame)?;
+            let xml_out_opt = m.end_frame.map(|f| clock.xml_units(f)).transpose()?;
             let mut entry = json!(m);
             entry["timecode"] = json!(clock.tc(self.start + m.frame));
+            if clock.unit_scale > 1 {
+                entry["edit_unit_in"] = json!(xml_in);
+                if let Some(xml_out) = xml_out_opt {
+                    entry["edit_unit_out"] = json!(xml_out);
+                }
+            }
             entries.push(entry);
             let comment = match m.kind {
                 Kind::Chapter => "&lt;CHAPTER&gt;",
                 Kind::Cut => "Cut",
                 Kind::Scene => "Scene",
             };
-            let out = m.end_frame.map_or_else(|| "-1".into(), |f| f.to_string());
-            writeln!(doc,"<marker><name>{}</name><comment>{comment}</comment><in>{}</in><out>{out}</out></marker>",xml(&m.label),m.frame).unwrap();
+            let out = xml_out_opt.map_or_else(|| "-1".into(), |u| u.to_string());
+            writeln!(doc,"<marker><name>{}</name><comment>{comment}</comment><in>{xml_in}</in><out>{out}</out></marker>",xml(&m.label)).unwrap();
         }
         doc.push_str("</sequence></xmeml>\n");
         let manifest = if audio_only {
-            json!({"media":media,"media_kind":"audio","rate":clock.fps,"timebase":clock.nominal,"ntsc":clock.fps.1==1001,
-                "display_format":display,"start_frame":self.start,"start_timecode":clock.tc(self.start),
-                "duration_frames":frames,"size":Value::Null,"markers":entries,"stems":self.tracks,"delivery":receipt})
+            json!({"media":media,"media_kind":"audio","rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
+                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
+                "start_edit_unit":xml_start,"start_timecode":clock.tc(self.start),"duration_frames":frames,
+                "duration_edit_units":xml_frames,"size":Value::Null,"markers":entries,"stems":self.tracks,"delivery":receipt})
         } else {
-            json!({"media":media,"rate":clock.fps,"timebase":clock.nominal,"ntsc":clock.fps.1==1001,
-                "display_format":display,"start_frame":self.start,"start_timecode":clock.tc(self.start),
-                "duration_frames":frames,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt})
+            json!({"media":media,"rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
+                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
+                "start_edit_unit":xml_start,"start_timecode":clock.tc(self.start),"duration_frames":frames,
+                "duration_edit_units":xml_frames,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt})
         };
         Ok((
             doc,
@@ -412,5 +477,98 @@ mod tests {
         let hfr_ntsc = Clock::new((120000, 1001), None).unwrap();
         assert_eq!(hfr_ntsc.fps, (120000, 1001));
         assert!(hfr_ntsc.drop);
+        assert_eq!((hfr_ntsc.timebase, hfr_ntsc.ntsc, hfr_ntsc.unit_scale), (120, true, 1));
+    }
+
+    #[test]
+    fn xml_timebase_preserves_exact_timing_for_arbitrary_rational_rates() {
+        // Every accepted rational rate must satisfy:
+        //   effective XML frame rate == fps.0 / fps.1 (zero rounding drift).
+        let cases = [
+            ((24, 1), (24, false, 1)),
+            ((30, 1), (30, false, 1)),
+            ((240, 1), (240, false, 1)),
+            ((24000, 1001), (24, true, 1)),
+            ((25000, 1001), (25, true, 1)),
+            ((30000, 1001), (30, true, 1)),
+            ((60000, 1001), (60, true, 1)),
+            ((120000, 1001), (120, true, 1)),
+            ((501000, 1001), (501, true, 1)),
+            ((7000, 1001), (7, true, 1)),
+            ((12500, 1001), (25, true, 2)),
+            ((25, 2), (25, false, 2)),
+            ((1, 2), (1, false, 2)),
+            ((100, 3), (100, false, 3)),
+            ((2997, 100), (2997, false, 100)),
+            ((30001, 1001), (30001, false, 1001)),
+        ];
+        for (input, expected) in cases {
+            let c = Clock::new(input, None).unwrap();
+            assert_eq!(
+                (c.timebase, c.ntsc, c.unit_scale),
+                expected,
+                "input rate {input:?}"
+            );
+            let (xml_num, xml_den) = if c.ntsc {
+                (u128::from(c.timebase) * 1000, 1001u128 * u128::from(c.unit_scale))
+            } else {
+                (u128::from(c.timebase), u128::from(c.unit_scale))
+            };
+            assert_eq!(
+                xml_num * u128::from(c.fps.1),
+                u128::from(c.fps.0) * xml_den,
+                "exact rational timing mismatch for {input:?}"
+            );
+        }
+
+        // Verify cfr [25, 2] renders timebase 25 (NOT rounded 13) with scaled edit units.
+        let c = Clock::new((25, 2), None).unwrap();
+        assert_eq!(c.tc(25), "00:00:02:00");
+        assert_eq!(c.tc(13), "00:00:01:01");
+        let seq = Sequence {
+            clock: c,
+            frames: 10,
+            start: 5,
+            width: 64,
+            height: 48,
+            tracks: vec![],
+            markers: vec![Marker {
+                kind: Kind::Cut,
+                label: "Halfway".into(),
+                frame: 5,
+                end_frame: Some(8),
+            }],
+        };
+        let (doc, manifest_str) = seq.render(Path::new("clip.mov"), &json!({})).unwrap();
+        assert!(doc.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"), "{doc}");
+        assert!(!doc.contains("<timebase>13</timebase>"), "{doc}");
+        assert!(doc.contains("<duration>20</duration>"), "{doc}");
+        assert!(doc.contains("<frame>10</frame>"), "{doc}");
+        assert!(doc.contains("<string>00:00:00:10</string>"), "{doc}");
+        assert!(doc.contains("<in>10</in><out>16</out>"), "{doc}");
+        let manifest: Value = serde_json::from_str(&manifest_str).unwrap();
+        assert_eq!(manifest["rate"], json!([25, 2]));
+        assert_eq!(manifest["timebase"], 25);
+        assert_eq!(manifest["ntsc"], false);
+        assert_eq!(manifest["edit_units_per_frame"], 2);
+        assert_eq!(manifest["duration_frames"], 10);
+        assert_eq!(manifest["duration_edit_units"], 20);
+        assert_eq!(manifest["start_frame"], 5);
+        assert_eq!(manifest["start_edit_unit"], 10);
+        assert_eq!(manifest["markers"][0]["edit_unit_in"], 10);
+        assert_eq!(manifest["markers"][0]["edit_unit_out"], 16);
+        assert_eq!(manifest["markers"][0]["timecode"], "00:00:00:20");
+
+        // Overflowing the 32-bit XML edit-unit range is rejected cleanly instead of truncating.
+        let huge = Sequence {
+            clock: Clock::new((30001, 1001), None).unwrap(),
+            frames: 5_000_000,
+            start: 0,
+            width: 64,
+            height: 48,
+            tracks: vec![],
+            markers: vec![],
+        };
+        assert!(huge.render(Path::new("clip.mov"), &json!({})).is_err());
     }
 }

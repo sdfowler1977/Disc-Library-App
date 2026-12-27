@@ -2535,7 +2535,7 @@ impl App {
                 x,
                 t + 19,
                 span - 120,
-                "Lossless Audio Resync (Premiere-Style)",
+                "Lossless Audio Resync",
                 24,
                 true,
                 WHITE,

@@ -13,12 +13,12 @@ use crate::vsr_engine::{VsrArchitecture, VsrConfig, VsrSession};
 use std::sync::Arc;
 
 /// Stateful live-capture VSR upscaler shared identically by BOTH Basic Mode
-/// (automated capture) and Professional Studio Mode (OBS-grade live streaming).
+/// (automated capture) and Professional Studio Mode (live streaming & compositing).
 ///
 /// Runs the exact same unified pure-Rust multi-architecture `VsrSession`
 /// (`RecurrentMultiFrame`, `DeformableMamba`, `StreamingDiffusion`, `SrvggCompact`)
 /// in strictly causal 0-lookahead mode with real-time latency-budget protection
-/// so live OBS streams never drop frames while matching Disc/File SOTA quality.
+/// so live streams never drop frames while matching Disc/File upscaling quality.
 pub struct LiveVsrUpscaler {
     model: Option<Arc<SrModel>>,
     session: VsrSession,
