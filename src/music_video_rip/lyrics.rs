@@ -16,9 +16,11 @@
 //! and hundredths, which is the other form of the same notation.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use super::R;
+use crate::memory_budget::BudgetPolicy;
 
 /// The words of a song and where they were read from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,19 +150,20 @@ impl Lyrics {
         let mut sorted = self.lines.clone();
         sorted.sort_by_key(|line| line.time_ms);
 
-        let has_line_at_start = sorted
-            .iter()
-            .any(|line| line.time_ms == start_ms && !line.text.trim().is_empty());
+        // Any timestamped entry at the clip start — whether a new lyric or an
+        // empty clear marker — terminates the preceding lyric and prevents
+        // carry-in into the new clip.
+        let has_event_at_start = sorted.iter().any(|line| line.time_ms == start_ms);
 
-        if !has_line_at_start {
+        if !has_event_at_start {
             if let Some(prev) = sorted.iter().rev().find(|line| line.time_ms < start_ms) {
                 let text_present = !prev.text.trim().is_empty();
                 let ended_by_silence = silence_runs.iter().any(|&(sil_start, sil_dur)| {
                     if sil_dur == 0 {
                         return false;
                     }
-                    let s = sil_start as i64;
-                    let e = sil_start.saturating_add(sil_dur) as i64;
+                    let s = i64::try_from(sil_start).unwrap_or(i64::MAX);
+                    let e = i64::try_from(sil_start.saturating_add(sil_dur)).unwrap_or(i64::MAX);
                     e > prev.time_ms && s < start_ms && (s >= prev.time_ms || e >= start_ms)
                 });
                 if text_present && !ended_by_silence {
@@ -183,14 +186,14 @@ impl Lyrics {
                     .is_some_and(|last| !last.text.trim().is_empty())
                 {
                     out.lines.push(TimedLine {
-                        time_ms: line.time_ms - start_ms,
+                        time_ms: line.time_ms.saturating_sub(start_ms),
                         text: String::new(),
                     });
                 }
                 continue;
             }
             out.lines.push(TimedLine {
-                time_ms: line.time_ms - start_ms,
+                time_ms: line.time_ms.saturating_sub(start_ms),
                 text: line.text,
             });
         }
@@ -252,7 +255,10 @@ fn split_tags(line: &str) -> (Vec<i64>, String, Vec<(String, String)>) {
             None => match tag.split_once(':') {
                 Some((key, value)) => {
                     let key = key.trim().to_ascii_lowercase();
-                    if key.is_empty() || key.contains(char::is_whitespace) {
+                    if key.is_empty()
+                        || key.contains(char::is_whitespace)
+                        || key.chars().all(|c| c.is_ascii_digit())
+                    {
                         break;
                     }
                     metadata.push((key, value.trim().to_owned()));
@@ -271,6 +277,8 @@ fn split_tags(line: &str) -> (Vec<i64>, String, Vec<(String, String)>) {
 /// Read one time stamp, without its brackets.
 ///
 /// The forms read are `mm:ss`, `mm:ss.xx`, `mm:ss:xx` and `hh:mm:ss`.
+/// Unrepresentable timestamps that would overflow `i64` milliseconds are
+/// rejected cleanly.
 fn parse_timestamp(tag: &str) -> Option<i64> {
     let tag = tag.trim();
     if tag.is_empty() {
@@ -281,42 +289,55 @@ fn parse_timestamp(tag: &str) -> Option<i64> {
         None => (tag, None),
     };
     let parts: Vec<&str> = main.split(':').collect();
-    let mut values = Vec::new();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
     for part in &parts {
-        values.push(part.trim().parse::<i64>().ok()?);
-    }
-    if values.is_empty() || values.len() > 3 {
-        return None;
-    }
-    if values.iter().any(|value| *value < 0) {
-        return None;
+        let value = part.trim().parse::<i64>().ok()?;
+        if value < 0 {
+            return None;
+        }
+        values.push(value);
     }
     let mut millis = match values.len() {
-        1 => values[0] * 1000,
-        2 => (values[0] * 60 + values[1]) * 1000,
+        1 => values[0].checked_mul(1000)?,
+        2 => values[0]
+            .checked_mul(60)?
+            .checked_add(values[1])?
+            .checked_mul(1000)?,
         _ => {
             // Three parts are hours, minutes and seconds, unless the last
             // part is above fifty-nine, which no clock carries and which
             // therefore reads as hundredths of a second.
             if values[2] > 59 {
-                (values[0] * 60 + values[1]) * 1000 + values[2] * 10
+                let sec_ms = values[0]
+                    .checked_mul(60)?
+                    .checked_add(values[1])?
+                    .checked_mul(1000)?;
+                let frac_ms = values[2].checked_mul(10)?;
+                sec_ms.checked_add(frac_ms)?
             } else {
-                (values[0] * 3600 + values[1] * 60 + values[2]) * 1000
+                values[0]
+                    .checked_mul(3600)?
+                    .checked_add(values[1].checked_mul(60)?)?
+                    .checked_add(values[2])?
+                    .checked_mul(1000)?
             }
         }
     };
     if let Some(fraction) = fraction {
         let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
         let scale = match digits.len() {
-            1 => 100,
+            1 => 100i64,
             2 => 10,
             3 => 1,
             _ => 0,
         };
         if scale > 0 {
-            if let Ok(value) = digits.parse::<i64>() {
-                millis += value * scale;
-            }
+            let value = digits.parse::<i64>().ok()?;
+            let frac_ms = value.checked_mul(scale)?;
+            millis = millis.checked_add(frac_ms)?;
         }
     }
     Some(millis)
@@ -337,7 +358,10 @@ pub fn parse_metadata(text: &str) -> BTreeMap<String, String> {
         let tag = &line[1..end];
         let Some((key, value)) = tag.split_once(':') else { continue };
         let key = key.trim().to_ascii_lowercase();
-        if key.is_empty() || key.contains(char::is_whitespace) {
+        if key.is_empty()
+            || key.contains(char::is_whitespace)
+            || key.chars().all(|c| c.is_ascii_digit())
+        {
             continue;
         }
         metadata.insert(key, value.trim().to_owned());
@@ -389,19 +413,29 @@ pub const SIDECAR_EXTENSIONS: [&str; 3] = ["lrc", "txt", "lyrics"];
 /// beside the recording, and `none` reads nothing at all. A place that
 /// holds no words is reported as holding none; nothing is invented.
 pub fn read_for(path: &Path, source: &str) -> R<Found> {
+    let policy = crate::memory_budget::shared_system_policy();
+    read_for_with_policy(path, source, &policy)
+}
+
+/// Read the words of a song under an explicit R16 [`BudgetPolicy`].
+pub(crate) fn read_for_with_policy(
+    path: &Path,
+    source: &str,
+    policy: &BudgetPolicy,
+) -> R<Found> {
     match source {
         "none" => Ok(Found {
             lyrics: Lyrics::default(),
             source: "none",
         }),
         "embedded" => read_embedded(path),
-        "sidecar" => read_sidecar(path),
+        "sidecar" => read_sidecar(path, policy),
         "auto" => {
             let embedded = read_embedded(path)?;
             if !embedded.lyrics.is_empty() {
                 return Ok(embedded);
             }
-            read_sidecar(path)
+            read_sidecar(path, policy)
         }
         other => Err(format!(
             "music_video_rip: unknown lyrics_source {other:?}; expected auto, embedded, sidecar or none"
@@ -508,8 +542,18 @@ fn read_head(path: &Path) -> R<Vec<u8>> {
     Ok(head)
 }
 
-/// The words the file beside the recording carries.
-fn read_sidecar(path: &Path) -> R<Found> {
+/// Streaming read buffer sizing and incremental budget growth granularity for
+/// sidecar lyrics files. These bound only the per-chunk I/O scratch buffer;
+/// there is no artificial file-size cap and YOLO mode remains uncapped.
+const SIDECAR_MIN_BUF_BYTES: usize = 512;
+const SIDECAR_READ_BUF_BYTES: usize = 8 * 1024;
+const SIDECAR_BUDGET_STEP_BYTES: u64 = 8 * 1024;
+const SIDECAR_META_OVERHEAD_BYTES: u64 = 64;
+
+/// The words the file beside the recording carries, streamed line by line
+/// under the active R16 shared memory budget without preloading the entire
+/// file into memory.
+fn read_sidecar(path: &Path, policy: &BudgetPolicy) -> R<Found> {
     let empty = || Found {
         lyrics: Lyrics::default(),
         source: "sidecar",
@@ -517,14 +561,172 @@ fn read_sidecar(path: &Path) -> R<Found> {
     let Some(sidecar) = sidecar_path(path) else {
         return Ok(empty());
     };
-    let Ok(text) = std::fs::read_to_string(&sidecar) else {
+    let Ok(file) = std::fs::File::open(&sidecar) else {
         return Ok(empty());
     };
-    if text.trim().is_empty() {
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_buf_cap = if file_len == 0 {
+        SIDECAR_MIN_BUF_BYTES
+    } else {
+        file_len.clamp(SIDECAR_MIN_BUF_BYTES as u64, SIDECAR_READ_BUF_BYTES as u64) as usize
+    };
+
+    // Reserve the streaming I/O buffer against the shared memory budget
+    // BEFORE allocating the BufReader.
+    let mut lease = super::acquire_budget(policy, "sidecar_lyrics", read_buf_cap as u64)?;
+    let mut reader = BufReader::with_capacity(read_buf_cap, file);
+    let mut line_bytes: Vec<u8> = Vec::new();
+    let mut lyrics = Lyrics::default();
+    let mut lyrics_bytes: u64 = 0;
+
+    let ingest_line = |raw_bytes: &[u8],
+                           line_buf_bytes: u64,
+                           lease: &mut super::BudgetLease,
+                           lyrics: &mut Lyrics,
+                           lyrics_bytes: &mut u64|
+     -> R<bool> {
+        let Ok(raw) = std::str::from_utf8(raw_bytes) else {
+            return Ok(false);
+        };
+        let line = raw.trim();
+        if line.is_empty() {
+            return Ok(true);
+        }
+        let (times, rest, metadata) = split_tags(line);
+        for (key, value) in metadata {
+            if !lyrics.metadata.contains_key(&key) {
+                let entry_bytes = (key.len() as u64)
+                    .saturating_add(value.len() as u64)
+                    .saturating_add((std::mem::size_of::<String>() * 2) as u64)
+                    .saturating_add(SIDECAR_META_OVERHEAD_BYTES);
+                let next_lyrics = lyrics_bytes.saturating_add(entry_bytes);
+                let needed = (read_buf_cap as u64)
+                    .saturating_add(line_buf_bytes)
+                    .saturating_add(next_lyrics);
+                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                lyrics.metadata.insert(key, value);
+                *lyrics_bytes = next_lyrics;
+            }
+        }
+        if times.is_empty() {
+            if !rest.is_empty() {
+                let entry_bytes = (std::mem::size_of::<String>() as u64)
+                    .saturating_mul(2)
+                    .saturating_add(rest.len() as u64);
+                let next_lyrics = lyrics_bytes.saturating_add(entry_bytes);
+                let needed = (read_buf_cap as u64)
+                    .saturating_add(line_buf_bytes)
+                    .saturating_add(next_lyrics);
+                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                lyrics
+                    .plain
+                    .try_reserve(1)
+                    .map_err(|_| "music_video_rip: unable to allocate sidecar lyrics line".to_owned())?;
+                lyrics.plain.push(rest);
+                *lyrics_bytes = next_lyrics;
+            }
+            return Ok(true);
+        }
+        let added_count = times.len();
+        let per_line_bytes = (std::mem::size_of::<TimedLine>() as u64)
+            .saturating_mul(2)
+            .saturating_add(rest.len() as u64);
+        let entry_bytes = per_line_bytes.saturating_mul(added_count as u64);
+        let next_lyrics = lyrics_bytes.saturating_add(entry_bytes);
+        let needed = (read_buf_cap as u64)
+            .saturating_add(line_buf_bytes)
+            .saturating_add(next_lyrics);
+        lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+        lyrics
+            .lines
+            .try_reserve(added_count)
+            .map_err(|_| "music_video_rip: unable to allocate sidecar timed lyrics".to_owned())?;
+        for time in times {
+            lyrics.lines.push(TimedLine {
+                time_ms: time,
+                text: rest.clone(),
+            });
+        }
+        *lyrics_bytes = next_lyrics;
+        Ok(true)
+    };
+
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(_) => return Ok(empty()),
+        };
+        if chunk.is_empty() {
+            if !line_bytes.is_empty() {
+                let line_buf_bytes = line_bytes.capacity() as u64;
+                if !ingest_line(&line_bytes, line_buf_bytes, &mut lease, &mut lyrics, &mut lyrics_bytes)? {
+                    return Ok(empty());
+                }
+                line_bytes.clear();
+            }
+            break;
+        }
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            if line_bytes.is_empty() {
+                let piece = &chunk[..nl_pos];
+                if !ingest_line(
+                    piece,
+                    line_bytes.capacity() as u64,
+                    &mut lease,
+                    &mut lyrics,
+                    &mut lyrics_bytes,
+                )? {
+                    return Ok(empty());
+                }
+            } else {
+                let add = nl_pos;
+                let next_len = line_bytes.len().saturating_add(add);
+                let next_cap = if next_len > line_bytes.capacity() {
+                    next_len.max(line_bytes.capacity().saturating_mul(2))
+                } else {
+                    line_bytes.capacity()
+                };
+                let needed = (read_buf_cap as u64)
+                    .saturating_add(next_cap as u64)
+                    .saturating_add(lyrics_bytes);
+                lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+                line_bytes
+                    .try_reserve(add)
+                    .map_err(|_| "music_video_rip: unable to allocate sidecar line buffer".to_owned())?;
+                line_bytes.extend_from_slice(&chunk[..nl_pos]);
+                let line_buf_bytes = line_bytes.capacity() as u64;
+                if !ingest_line(&line_bytes, line_buf_bytes, &mut lease, &mut lyrics, &mut lyrics_bytes)? {
+                    return Ok(empty());
+                }
+                line_bytes.clear();
+            }
+            reader.consume(nl_pos + 1);
+        } else {
+            let add = chunk.len();
+            let next_len = line_bytes.len().saturating_add(add);
+            let next_cap = if next_len > line_bytes.capacity() {
+                next_len.max(line_bytes.capacity().saturating_mul(2))
+            } else {
+                line_bytes.capacity()
+            };
+            let needed = (read_buf_cap as u64)
+                .saturating_add(next_cap as u64)
+                .saturating_add(lyrics_bytes);
+            lease.ensure(policy, "sidecar_lyrics", needed, SIDECAR_BUDGET_STEP_BYTES)?;
+            line_bytes
+                .try_reserve(add)
+                .map_err(|_| "music_video_rip: unable to allocate sidecar line buffer".to_owned())?;
+            line_bytes.extend_from_slice(chunk);
+            reader.consume(add);
+        }
+    }
+
+    lyrics.lines.sort_by_key(|line| line.time_ms);
+    if lyrics.is_empty() && lyrics.metadata.is_empty() {
         return Ok(empty());
     }
     Ok(Found {
-        lyrics: parse(&text),
+        lyrics,
         source: "sidecar",
     })
 }
@@ -696,5 +898,141 @@ mod tests {
         let lyrics = parse("[ar:The Artist]\n[00:01.00]Words\n");
         let metadata = parse_metadata(&format_lrc(&lyrics));
         assert_eq!(metadata.get("ar").map(String::as_str), Some("The Artist"));
+    }
+
+    #[test]
+    fn clear_marker_at_clip_start_prevents_carry_in() {
+        let lyrics = parse(
+            "[00:03.00]Ended line\n\
+             [00:05.00]\n\
+             [00:07.00]New clip line\n",
+        );
+        let clip = lyrics.for_clip(5_000, 10_000);
+        assert_eq!(clip.lines.len(), 1, "clear marker at boundary must prevent carry-in: {:?}", clip.lines);
+        assert_eq!(clip.lines[0].time_ms, 2_000);
+        assert_eq!(clip.lines[0].text, "New clip line");
+
+        // Clear marker at boundary with no subsequent lines yields empty clip lyrics.
+        let only_ended = parse("[00:03.00]Ended line\n[00:05.00]\n");
+        assert!(
+            only_ended.for_clip(5_000, 10_000).lines.is_empty(),
+            "ended lyric must not carry into clip starting at its clear marker"
+        );
+
+        // Whitespace-only clear marker followed by a new line at the boundary.
+        let clear_then_new = parse("[00:03.00]Ended line\n[00:05.00]   \n[00:05.00]Start line\n");
+        let clip_new = clear_then_new.for_clip(5_000, 10_000);
+        assert_eq!(clip_new.lines.len(), 1);
+        assert_eq!(clip_new.lines[0].time_ms, 0);
+        assert_eq!(clip_new.lines[0].text, "Start line");
+    }
+
+    #[test]
+    fn overflowing_timestamps_are_rejected_without_panic() {
+        assert_eq!(parse_timestamp("153722867280912931:00"), None);
+        assert_eq!(parse_timestamp("153722867280912930:00"), None);
+        assert_eq!(parse_timestamp("9223372036854775807"), None);
+        assert_eq!(parse_timestamp("2562047788015216:00:00"), None);
+        assert_eq!(parse_timestamp("00:00:922337203685477581"), None);
+        // Exact i64::MAX ms is representable; +1 ms overflows and is rejected.
+        assert_eq!(parse_timestamp("153722867280912:55.807"), Some(i64::MAX));
+        assert_eq!(parse_timestamp("153722867280912:55.808"), None);
+
+        let doc = parse("[153722867280912931:00]overflow text\n[00:02.00]Valid line\n");
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].time_ms, 2_000);
+        assert_eq!(doc.lines[0].text, "Valid line");
+        assert!(
+            !doc.metadata.contains_key("153722867280912931"),
+            "overflowing numeric timestamp must not pollute metadata: {:?}",
+            doc.metadata
+        );
+    }
+
+    #[test]
+    fn sidecar_lyrics_respect_shared_memory_budget_and_keep_yolo_uncapped() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+        let saved = memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let dir = std::env::temp_dir().join(format!(
+            "dl_mvr_lyrics_budget_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("song.mp4");
+        let sidecar = dir.join("song.lrc");
+        std::fs::write(&media, b"").unwrap();
+
+        // Write a real multi-line LRC sidecar (~64 KiB).
+        let mut content = String::new();
+        for i in 0..1_600usize {
+            let secs = i as u64;
+            content.push_str(&format!(
+                "[{:02}:{:02}.00]Line number {:04} with lyrics text\n",
+                secs / 60,
+                secs % 60,
+                i
+            ));
+        }
+        std::fs::write(&sidecar, &content).unwrap();
+
+        // Tight Standard ceiling refuses BEFORE growing past the budget.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16_384),
+            ..saved
+        });
+        let err = read_for(&media, "sidecar")
+            .expect_err("large sidecar must be refused under 16 KiB Standard ceiling");
+        assert!(err.contains("memory budget ceiling"), "unexpected error: {err}");
+        assert!(
+            !memory_budget::shared_status()
+                .modules
+                .iter()
+                .any(|m| m.name.starts_with("music_video_rip.sidecar_lyrics")),
+            "failed sidecar read must release its budget lease"
+        );
+
+        // Single huge line without newlines must also be refused before growing.
+        let single_line_media = dir.join("single.mp4");
+        let single_line_txt = dir.join("single.txt");
+        std::fs::write(&single_line_media, b"").unwrap();
+        std::fs::write(&single_line_txt, "a".repeat(48 * 1024)).unwrap();
+        let err_single = read_for(&single_line_media, "sidecar")
+            .expect_err("unbroken long line must be refused before growing past ceiling");
+        assert!(err_single.contains("memory budget ceiling"), "{err_single}");
+
+        // YOLO mode lifts software caps and reads both sidecars without any artificial cap.
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(16_384),
+            ..saved
+        });
+        let found = read_for(&media, "sidecar").expect("YOLO reads multi-line sidecar uncapped");
+        assert_eq!(found.source, "sidecar");
+        assert_eq!(found.lyrics.lines.len(), 1_600);
+
+        let found_single =
+            read_for(&single_line_media, "sidecar").expect("YOLO reads single long line uncapped");
+        assert_eq!(found_single.lyrics.plain.len(), 1);
+        assert_eq!(found_single.lyrics.plain[0].len(), 48 * 1024);
+        assert!(
+            !memory_budget::shared_status()
+                .modules
+                .iter()
+                .any(|m| m.name.starts_with("music_video_rip.sidecar_lyrics")),
+            "completed sidecar read must release its budget lease"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

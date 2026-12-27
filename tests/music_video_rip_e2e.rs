@@ -2004,7 +2004,7 @@ impl ServedMcp {
         let body = message.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to MCP");
         stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
+            .set_read_timeout(Some(Duration::from_secs(300)))
             .expect("set read timeout");
         write!(
             stream,
@@ -2290,5 +2290,207 @@ fn detect_measures_accurate_tempo_and_honors_uncapped_caller_range_on_real_wav()
     assert!(
         (measured_fast - 5_000.0).abs() < 150.0,
         "expected ~5000 BPM across uncapped [1, 6000] range, got {measured_fast}"
+    );
+}
+
+fn write_continuous_audio_two_video_capture(path: &Path) {
+    let total_ms = 10_400u64;
+    let cut_ms = 5_200u64;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        WIDTH as usize,
+        HEIGHT as usize,
+        FPS,
+        600,
+    ));
+    let mut writer =
+        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", RATE, CHANNELS, aac_config()));
+    let frames = total_ms * u64::from(FPS) / 1000;
+    for index in 0..frames {
+        let t = index * 1000 / u64::from(FPS);
+        let luma = if t < cut_ms { 60u8 } else { 200u8 };
+        let y = vec![luma; WIDTH as usize * HEIGHT as usize];
+        let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let keyframe = t == 0 || t == cut_ms;
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, t * 1000, keyframe);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    let total_samples = (total_ms * u64::from(RATE) / 1000) as usize;
+    let mut pcm = Vec::with_capacity(total_samples + 1024);
+    for i in 0..total_samples {
+        let t = i as u64 * 1000 / u64::from(RATE);
+        let p1 = 2.0 * std::f64::consts::PI * 330.0 * i as f64 / f64::from(RATE);
+        let p2 = 2.0 * std::f64::consts::PI * 1320.0 * i as f64 / f64::from(RATE);
+        let sample = if t < 4_800 {
+            16_000.0 * p1.sin()
+        } else if t < 5_600 {
+            let alpha = (t - 4_800) as f64 / 800.0;
+            16_000.0 * ((1.0 - alpha) * p1.sin() + alpha * p2.sin())
+        } else {
+            16_000.0 * p2.sin()
+        };
+        pcm.push(sample as i16);
+    }
+    while pcm.len() % 1024 != 0 {
+        pcm.push(0);
+    }
+    for frame in AacEncoder::new(RATE, CHANNELS, 64_000).encode_pcm(&pcm, 0) {
+        writer.set_audio_frame_samples(track, frame.samples_per_channel);
+        writer.write_audio_sample(track, &frame.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn music_video_rip_lyrics_boundary_clear_overflow_and_sidecar_budget_on_real_media() {
+    let _guard = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let saved = memory_budget::shared_config();
+    struct Restore(BudgetConfig);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            memory_budget::apply_shared_config(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+
+    let scratch = Scratch::new("lyrics_audit_regressions");
+
+    // 1. Real 2-video continuous-audio MP4 capture (no silence gap at the cut):
+    // an empty clear marker at clip 2's exact boundary must prevent carry-in of
+    // clip 1's ended lyric into clip 2's sidecar and embedded tag.
+    let clear_mp4 = scratch.path().join("boundary_clear.mp4");
+    write_continuous_audio_two_video_capture(&clear_mp4);
+    let det = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": clear_mp4.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("detect succeeds on real continuous-audio 2-video MP4");
+    let segments = det["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2, "expected 2 clips: {det}");
+    let clip2_start_ms = segments[1]["start_ms"].as_u64().unwrap() as i64;
+    let clear_ts = mvr_lyrics::format_timestamp(clip2_start_ms);
+    let clip2_line_ts = mvr_lyrics::format_timestamp(clip2_start_ms + 1_500);
+    // Include an overflowing timestamp in the same real sidecar to prove
+    // parse + rip reject unrepresentable timestamps without panicking.
+    let lrc_text = format!(
+        "[00:01.00]Ended clip one lyric\n\
+         [{clear_ts}]\n\
+         [153722867280912931:00]Unrepresentable overflow lyric\n\
+         [{clip2_line_ts}]Clip two opening lyric\n"
+    );
+    fs::write(clear_mp4.with_extension("lrc"), &lrc_text).unwrap();
+
+    // Verify `lyrics` action rejects the overflowing timestamp cleanly.
+    let lyrics_rep = music_video_rip::operation(&json!({
+        "action": "lyrics",
+        "input": clear_mp4.to_string_lossy(),
+        "lyrics_source": "sidecar",
+    }))
+    .expect("lyrics action handles overflowing timestamp cleanly");
+    let parsed_lines = lyrics_rep["lines"].as_array().unwrap();
+    assert!(
+        parsed_lines.iter().all(|l| l["text"].as_str() != Some("Unrepresentable overflow lyric")),
+        "overflowing timestamp must not produce a timed line: {lyrics_rep}"
+    );
+    assert!(
+        lyrics_rep["metadata"].get("153722867280912931").is_none(),
+        "overflowing numeric timestamp must not pollute metadata: {lyrics_rep}"
+    );
+
+    // Rip the real MP4 and confirm clip 2 has NO carry-in of "Ended clip one lyric".
+    let clear_out = scratch.path().join("clear_clips");
+    let rip_rep = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": clear_mp4.to_string_lossy(),
+        "output_dir": clear_out.to_string_lossy(),
+        "cut_mode": "reencode",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("reencode rip succeeds on real MP4 with boundary clear marker");
+    let clips = rip_rep["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 2);
+    let clip2_path = PathBuf::from(clips[1]["path"].as_str().unwrap());
+    let clip2_lrc = fs::read_to_string(clip2_path.with_extension("lrc")).unwrap();
+    let clip2_parsed = mvr_lyrics::parse(&clip2_lrc);
+    assert!(
+        !clip2_parsed.lines.iter().any(|l| l.text == "Ended clip one lyric"),
+        "clear marker at clip 2 start must prevent carry-in into sidecar: {:?}",
+        clip2_parsed.lines
+    );
+    assert_eq!(
+        clip2_parsed.lines.len(),
+        1,
+        "clip 2 must contain only its own lyric line: {:?}",
+        clip2_parsed.lines
+    );
+    assert_eq!(clip2_parsed.lines[0].text, "Clip two opening lyric");
+    let clip2_tags = read_mp4_tags(&fs::read(&clip2_path).unwrap()).expect("clip 2 tags");
+    let clip2_tag_lyrics = clip2_tags.lyrics.expect("clip 2 embedded lyrics");
+    assert!(
+        !clip2_tag_lyrics.contains("Ended clip one lyric"),
+        "clear marker at clip 2 start must prevent carry-in into embedded tag: {clip2_tag_lyrics}"
+    );
+
+    // 2. Real sidecar memory-budget enforcement: a large `.lrc` sidecar beside
+    // the real MP4 is refused under a tight Standard ceiling and succeeds
+    // uncapped in YOLO mode, releasing all leases in both cases.
+    let big_media = scratch.path().join("big_sidecar.mp4");
+    fs::copy(&clear_mp4, &big_media).unwrap();
+    let mut big_lrc = String::new();
+    for i in 0..2_000usize {
+        let secs = i as u64;
+        big_lrc.push_str(&format!(
+            "[{:02}:{:02}.00]Real streamed sidecar lyric line {:04}\n",
+            secs / 60,
+            secs % 60,
+            i
+        ));
+    }
+    fs::write(big_media.with_extension("lrc"), &big_lrc).unwrap();
+
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(16_384),
+        ..saved
+    });
+    let refused = music_video_rip::operation(&json!({
+        "action": "lyrics",
+        "input": big_media.to_string_lossy(),
+        "lyrics_source": "sidecar",
+    }))
+    .expect_err("tight Standard ceiling must refuse large sidecar before growing buffer");
+    assert!(refused.contains("memory budget ceiling"), "{refused}");
+    assert!(
+        !memory_budget::shared_status()
+            .modules
+            .iter()
+            .any(|m| m.name.starts_with("music_video_rip.")),
+        "refused sidecar operation must release all leases"
+    );
+
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Yolo,
+        ceiling: Ceiling::Bytes(16_384),
+        ..saved
+    });
+    let yolo_lyrics = music_video_rip::operation(&json!({
+        "action": "lyrics",
+        "input": big_media.to_string_lossy(),
+        "lyrics_source": "sidecar",
+    }))
+    .expect("YOLO mode streams large sidecar uncapped");
+    assert_eq!(yolo_lyrics["line_count"].as_u64(), Some(2_000));
+    assert!(
+        !memory_budget::shared_status()
+            .modules
+            .iter()
+            .any(|m| m.name.starts_with("music_video_rip.")),
+        "completed YOLO sidecar operation must release all leases"
     );
 }

@@ -44,6 +44,64 @@ static RESOURCE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// process-wide R16 [`crate::memory_budget`] residency ledger.
 pub(crate) struct BudgetLease {
     name: String,
+    bytes: u64,
+}
+
+impl BudgetLease {
+    /// Ensure this active reservation covers at least `needed_total` bytes
+    /// against the shared R16 memory budget before allocating additional
+    /// buffer space. Grows in `step`-byte increments when headroom permits and
+    /// retries with exact `needed_total` near a tight ceiling.
+    pub(crate) fn ensure(
+        &mut self,
+        policy: &BudgetPolicy,
+        phase: &str,
+        needed_total: u64,
+        step: u64,
+    ) -> R<()> {
+        if needed_total <= self.bytes {
+            return Ok(());
+        }
+        let stepped = needed_total.max(self.bytes.saturating_add(step));
+        if stepped > needed_total && self.grow(policy, phase, stepped).is_ok() {
+            return Ok(());
+        }
+        self.grow(policy, phase, needed_total)
+    }
+
+    /// Grow this active reservation to `new_total_bytes` against the shared
+    /// R16 memory budget before allocating additional buffer space.
+    pub(crate) fn grow(
+        &mut self,
+        policy: &BudgetPolicy,
+        phase: &str,
+        new_total_bytes: u64,
+    ) -> R<()> {
+        if new_total_bytes <= self.bytes {
+            return Ok(());
+        }
+        if !policy.mode.is_yolo() && new_total_bytes > policy.system_ceiling() {
+            let status = crate::memory_budget::shared_status();
+            return Err(format!(
+                "music_video_rip: {phase} requires {new_total_bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
+                policy.mode.label(),
+                policy.system_ceiling(),
+                status.resident_system,
+            ));
+        }
+        match crate::memory_budget::load_shared(&self.name, new_total_bytes, 0) {
+            Ok(_) => {
+                self.bytes = new_total_bytes;
+                Ok(())
+            }
+            Err(failure) => Err(format!(
+                "music_video_rip: {phase} requires {new_total_bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
+                policy.mode.label(),
+                failure.ceiling,
+                failure.resident,
+            )),
+        }
+    }
 }
 
 impl Drop for BudgetLease {
@@ -57,10 +115,19 @@ impl Drop for BudgetLease {
 /// refusal occurs; in Standard and Performance modes an over-budget request
 /// returns a truthful allocation-failure recovery error.
 pub(crate) fn acquire_budget(policy: &BudgetPolicy, phase: &str, bytes: u64) -> R<BudgetLease> {
+    if !policy.mode.is_yolo() && bytes > policy.system_ceiling() {
+        let status = crate::memory_budget::shared_status();
+        return Err(format!(
+            "music_video_rip: {phase} requires {bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
+            policy.mode.label(),
+            policy.system_ceiling(),
+            status.resident_system,
+        ));
+    }
     let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!("music_video_rip.{phase}.{seq}");
     match crate::memory_budget::load_shared(&name, bytes, 0) {
-        Ok(_) => Ok(BudgetLease { name }),
+        Ok(_) => Ok(BudgetLease { name, bytes }),
         Err(failure) => Err(format!(
             "music_video_rip: {phase} requires {bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
             policy.mode.label(),
@@ -813,7 +880,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     } else {
         None
     };
-    let words = lyrics::read_for(&input, lyrics_source)?;
+    let words = lyrics::read_for_with_policy(&input, lyrics_source, &policy)?;
 
     let artist = identity.artist.clone().unwrap_or_default();
     let album = identity.album.clone().unwrap_or_default();

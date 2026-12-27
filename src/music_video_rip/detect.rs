@@ -336,23 +336,32 @@ struct TempoTracker {
     max_bin: i64,
     bins: BTreeMap<i64, TempoBin>,
     step_best: BTreeMap<i64, (f64, u64)>,
+    step_best_reserved: usize,
     recent: VecDeque<u64>,
     total_changes: usize,
 }
 
 impl TempoTracker {
     const RECENT_CAP: usize = 64;
+    const INITIAL_BIN_RESERVE: usize = 64;
+    const INITIAL_STEP_RESERVE: usize = 64;
     /// Log-period bin width (~0.5% per bin; exact period is recovered from the
     /// closeness-weighted mean of observed intervals inside the winning bin).
     const LOG_STEP: f64 = 0.005;
     /// Estimated heap bytes per sparse histogram entry (key + value + BTree node overhead).
     const BIN_ENTRY_BYTES: u64 =
         (std::mem::size_of::<i64>() + std::mem::size_of::<TempoBin>() + 32) as u64;
+    /// Estimated heap bytes per per-step scratch map entry (key + value + BTree node overhead).
+    const STEP_ENTRY_BYTES: u64 =
+        (std::mem::size_of::<i64>() + std::mem::size_of::<(f64, u64)>() + 32) as u64;
 
     fn estimate_bytes() -> u64 {
         (Self::RECENT_CAP as u64)
             .saturating_mul(std::mem::size_of::<u64>() as u64)
-            .saturating_add(Self::BIN_ENTRY_BYTES.saturating_mul(64))
+            .saturating_add(Self::BIN_ENTRY_BYTES.saturating_mul(Self::INITIAL_BIN_RESERVE as u64))
+            .saturating_add(
+                Self::STEP_ENTRY_BYTES.saturating_mul(Self::INITIAL_STEP_RESERVE as u64),
+            )
     }
 
     fn period_to_bin_floor(period_ms: f64) -> i64 {
@@ -392,6 +401,7 @@ impl TempoTracker {
             max_bin,
             bins: BTreeMap::new(),
             step_best: BTreeMap::new(),
+            step_best_reserved: 0,
             recent: VecDeque::with_capacity(Self::RECENT_CAP),
             total_changes: 0,
         }
@@ -401,7 +411,6 @@ impl TempoTracker {
     where
         F: FnMut(u64) -> R<()>,
     {
-        self.total_changes += 1;
         self.step_best.clear();
         let hop = self.hop_ms as f64;
         let step_mult = Self::LOG_STEP.exp();
@@ -441,14 +450,24 @@ impl TempoTracker {
                     } else {
                         1.0
                     };
-                    self.step_best
-                        .entry(bin)
-                        .and_modify(|best| {
-                            if weight > best.0 {
-                                *best = (weight, delta);
+                    if let Some(best) = self.step_best.get_mut(&bin) {
+                        if weight > best.0 {
+                            *best = (weight, delta);
+                        }
+                    } else {
+                        let next_len = self.step_best.len() + 1;
+                        if next_len > self.step_best_reserved {
+                            let add = (next_len - self.step_best_reserved) as u64;
+                            if let Err(err) =
+                                reserve(add.saturating_mul(Self::STEP_ENTRY_BYTES))
+                            {
+                                self.step_best.clear();
+                                return Err(err);
                             }
-                        })
-                        .or_insert((weight, delta));
+                            self.step_best_reserved = next_len;
+                        }
+                        self.step_best.insert(bin, (weight, delta));
+                    }
                 }
                 p *= step_mult;
             }
@@ -460,7 +479,10 @@ impl TempoTracker {
             .filter(|k| !self.bins.contains_key(k))
             .count() as u64;
         if new_bins > 0 {
-            reserve(new_bins.saturating_mul(Self::BIN_ENTRY_BYTES))?;
+            if let Err(err) = reserve(new_bins.saturating_mul(Self::BIN_ENTRY_BYTES)) {
+                self.step_best.clear();
+                return Err(err);
+            }
         }
         for (&bin, &(weight, delta)) in &self.step_best {
             let entry = self.bins.entry(bin).or_default();
@@ -468,6 +490,8 @@ impl TempoTracker {
             entry.weighted_support += weight;
             entry.weighted_period_ms += weight * (delta as f64);
         }
+        self.step_best.clear();
+        self.total_changes += 1;
 
         if self.recent.len() >= Self::RECENT_CAP {
             self.recent.pop_front();
@@ -526,8 +550,8 @@ impl TempoTracker {
 /// the active R16 [`BudgetPolicy`] before allocation.
 struct SoundStreamAnalyzer<'a> {
     policy: &'a BudgetPolicy,
-    _leases: Vec<super::BudgetLease>,
-    output_reserved_bytes: u64,
+    lease: super::BudgetLease,
+    base_bytes: u64,
     output_used_bytes: u64,
     sample_rate: u32,
     channels: usize,
@@ -625,12 +649,12 @@ impl<'a> SoundStreamAnalyzer<'a> {
             .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>() as u64);
         let tempo_bytes = TempoTracker::estimate_bytes();
-        let working_bytes = rms_bytes
+        let base_bytes = rms_bytes
             .saturating_add(mono_bytes)
             .saturating_add(fft_bytes)
             .saturating_add(repeat_bytes)
-            .saturating_add(tempo_bytes)
-            .saturating_add(EVENT_BUDGET_CHUNK_BYTES);
+            .saturating_add(tempo_bytes);
+        let working_bytes = base_bytes.saturating_add(EVENT_BUDGET_CHUNK_BYTES);
 
         let initial_lease = super::acquire_budget(policy, "detect_audio_analyzer", working_bytes)?;
 
@@ -664,8 +688,8 @@ impl<'a> SoundStreamAnalyzer<'a> {
 
         Ok(Self {
             policy,
-            _leases: vec![initial_lease],
-            output_reserved_bytes: EVENT_BUDGET_CHUNK_BYTES,
+            lease: initial_lease,
+            base_bytes,
             output_used_bytes: 0,
             sample_rate: sample_rate.max(1),
             channels,
@@ -715,17 +739,13 @@ impl<'a> SoundStreamAnalyzer<'a> {
     /// budget BEFORE growing any event vector past the reserved block.
     fn reserve_event_bytes(&mut self, bytes: u64) -> R<()> {
         let next = self.output_used_bytes.saturating_add(bytes);
-        while next > self.output_reserved_bytes {
-            let lease = super::acquire_budget(
-                self.policy,
-                "detect_audio_events",
-                EVENT_BUDGET_CHUNK_BYTES,
-            )?;
-            self._leases.push(lease);
-            self.output_reserved_bytes = self
-                .output_reserved_bytes
-                .saturating_add(EVENT_BUDGET_CHUNK_BYTES);
-        }
+        let needed_total = self.base_bytes.saturating_add(next);
+        self.lease.ensure(
+            self.policy,
+            "detect_audio_events",
+            needed_total,
+            EVENT_BUDGET_CHUNK_BYTES,
+        )?;
         self.output_used_bytes = next;
         Ok(())
     }
@@ -756,20 +776,18 @@ impl<'a> SoundStreamAnalyzer<'a> {
 
     fn push_tempo(&mut self, time_ms: u64) -> R<()> {
         let policy = self.policy;
-        let leases = &mut self._leases;
-        let reserved = &mut self.output_reserved_bytes;
+        let lease = &mut self.lease;
+        let base_bytes = self.base_bytes;
         let used = &mut self.output_used_bytes;
         self.tempo.try_push(time_ms, |bytes| {
             let next = used.saturating_add(bytes);
-            while next > *reserved {
-                let lease = super::acquire_budget(
-                    policy,
-                    "detect_audio_events",
-                    EVENT_BUDGET_CHUNK_BYTES,
-                )?;
-                leases.push(lease);
-                *reserved = reserved.saturating_add(EVENT_BUDGET_CHUNK_BYTES);
-            }
+            let needed_total = base_bytes.saturating_add(next);
+            lease.ensure(
+                policy,
+                "detect_audio_events",
+                needed_total,
+                EVENT_BUDGET_CHUNK_BYTES,
+            )?;
             *used = next;
             Ok(())
         })
@@ -2959,5 +2977,63 @@ mod tests {
         let json = serde_json::to_string(&DetectSettings::default()).expect("settings as json");
         let read: DetectSettings = serde_json::from_str(&json).expect("settings from json");
         assert_eq!(read, DetectSettings::default());
+    }
+
+    #[test]
+    fn tempo_tracker_accounts_for_scratch_map_before_allocating() {
+        let recent_and_bins_only = (TempoTracker::RECENT_CAP as u64)
+            .saturating_mul(std::mem::size_of::<u64>() as u64)
+            .saturating_add(TempoTracker::BIN_ENTRY_BYTES.saturating_mul(64));
+        assert!(
+            TempoTracker::estimate_bytes() > recent_and_bins_only,
+            "TempoTracker::estimate_bytes ({}) must account for step_best scratch map beyond recent+bins ({})",
+            TempoTracker::estimate_bytes(),
+            recent_and_bins_only
+        );
+
+        let mut tracker = TempoTracker::new(10, 60.0, 180.0);
+        tracker
+            .try_push(0, |_| Ok(()))
+            .expect("first timestamp has no delta");
+        let mut reserve_calls = 0usize;
+        let err = tracker
+            .try_push(500, |_| {
+                reserve_calls += 1;
+                Err("budget exhausted".to_owned())
+            })
+            .expect_err("zero-budget reserve must reject before populating scratch map");
+        assert!(err.contains("budget exhausted"), "{err}");
+        assert!(reserve_calls >= 1, "reserve callback must be invoked");
+        assert!(
+            tracker.step_best.is_empty(),
+            "step_best must not retain or allocate unreserved entries on refusal, len={}",
+            tracker.step_best.len()
+        );
+        assert!(
+            tracker.bins.is_empty(),
+            "bins must remain empty when reservation fails"
+        );
+
+        // Partial budget: allow only 3 step_best entries, then refuse BEFORE the 4th.
+        let mut partial = TempoTracker::new(10, 60.0, 180.0);
+        partial.try_push(0, |_| Ok(())).unwrap();
+        let mut reserved_bytes = 0u64;
+        let limit_bytes = TempoTracker::STEP_ENTRY_BYTES * 3;
+        let err_partial = partial
+            .try_push(500, |bytes| {
+                if reserved_bytes + bytes > limit_bytes {
+                    Err("partial budget exhausted".to_owned())
+                } else {
+                    reserved_bytes += bytes;
+                    Ok(())
+                }
+            })
+            .expect_err("partial budget must reject before inserting 4th scratch entry");
+        assert!(err_partial.contains("partial budget exhausted"), "{err_partial}");
+        assert_eq!(reserved_bytes, limit_bytes);
+        assert_eq!(partial.step_best_reserved, 3);
+        assert!(partial.step_best.is_empty());
+        assert!(partial.bins.is_empty());
+        assert_eq!(partial.total_changes, 1);
     }
 }
