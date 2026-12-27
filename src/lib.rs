@@ -66,6 +66,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dv.rs"]
+    pub mod dv;
     #[path = "ffv1.rs"]
     pub mod ffv1;
     #[path = "h264.rs"]
@@ -156,6 +158,15 @@ pub fn dispatch_shortcut(
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
+    } else if input["profile"].is_object() {
+        Engine::new(Profile::from_json(&input["profile"])?)?
+    } else if input["bindings"].is_array() {
+        let mut document = Profile::default().to_json();
+        document["bindings"] = input["bindings"].clone();
+        if let Some(macros) = input.get("macros") {
+            document["macros"] = macros.clone();
+        }
+        Engine::new(Profile::from_json(&document)?)?
     } else {
         let mut profile = Profile::default();
         for (key, operation) in input["bindings"].as_object().ok_or("Provide bindings or a profile")? {

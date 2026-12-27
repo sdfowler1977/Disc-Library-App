@@ -17,7 +17,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -26,8 +26,10 @@ use super::aac::AacEncoder;
 use super::aac_lc;
 use super::ac3;
 use super::compute::ComputeTopology;
+use super::dv;
 use super::ffv1::{self, Ffv1Encoder};
 use super::h264::{self, BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+use super::hevc;
 use super::mp2;
 use super::mpeg2;
 use super::prores::{self, ProResColorInfo, ProResEncoder, ProResProfile};
@@ -2819,6 +2821,13 @@ impl MxfWriter {
             {
                 cleaned_storage = clean_h264_annexb_for_mxf(v_bytes);
                 &cleaned_storage
+            } else if v_spec.codec == MxfVideoCodec::Hevc {
+                if looks_like_annexb(v_bytes) {
+                    cleaned_storage = clean_hevc_annexb_for_mxf(v_bytes);
+                } else {
+                    cleaned_storage = hevc::hvcc_to_annexb_clean(v_bytes, None, false);
+                }
+                &cleaned_storage
             } else {
                 v_bytes
             };
@@ -2840,8 +2849,15 @@ impl MxfWriter {
             .enumerate()
         {
             deltas.push(cp_bytes as u32);
+            let cleaned_audio;
+            let a_payload: &[u8] = if a_spec.codec == MxfAudioCodec::Aac && !a_bytes.is_empty() {
+                cleaned_audio = aac_lc::strip_aac_non_playback_fill(a_bytes);
+                &cleaned_audio
+            } else {
+                a_bytes
+            };
             let key = sound_element_key(a_spec.codec, total_audio, i);
-            let n = write_klv(&mut self.file, key, a_bytes)?;
+            let n = write_klv(&mut self.file, key, a_payload)?;
             self.pos += n;
             cp_bytes += n;
             let fill = write_kag_fill(&mut self.file, self.pos, kag)?;
@@ -3300,21 +3316,23 @@ impl MxfReader {
             return Err("First MXF partition is not a Header Partition".into());
         }
         if rip.is_empty() && header_pp.footer_partition > 0 {
+            // Walk the Footer -> PreviousPartition chain without an artificial
+            // iteration cap, using a visited-offset set plus strict monotonic
+            // backward progress (`next < cur`) to prevent cycles or corruption.
+            let mut visited: HashSet<u64> = partition_offsets.iter().copied().collect();
             let mut cur = run_in_bytes.saturating_add(header_pp.footer_partition);
-            let mut guard = 0usize;
-            while cur > run_in_bytes && cur < file_len && guard < 100_000 {
-                guard += 1;
-                if !partition_offsets.contains(&cur) {
-                    partition_offsets.push(cur);
-                }
+            while cur > run_in_bytes && cur < file_len && visited.insert(cur) {
+                partition_offsets.push(cur);
                 match Self::read_partition_at(&mut reader, file_len, cur) {
                     Ok(pp) => {
-                        if pp.previous_partition == 0
-                            || run_in_bytes.saturating_add(pp.previous_partition) >= cur
-                        {
+                        if pp.previous_partition == 0 {
                             break;
                         }
-                        cur = run_in_bytes.saturating_add(pp.previous_partition);
+                        let prev = run_in_bytes.saturating_add(pp.previous_partition);
+                        if prev >= cur || prev < run_in_bytes {
+                            break;
+                        }
+                        cur = prev;
                     }
                     Err(_) => break,
                 }
@@ -3480,7 +3498,7 @@ impl MxfReader {
             return Vec::new();
         }
         let rip_total = u64::from(u32::from_be_bytes(len_buf));
-        if rip_total < 24 || rip_total > file_len || rip_total > 16 * 1024 * 1024 {
+        if rip_total < 24 || rip_total > file_len {
             return Vec::new();
         }
         let rip_start = file_len - rip_total;
@@ -3493,11 +3511,43 @@ impl MxfReader {
         if !klv.key.matches_ignoring_version(&KEY_RANDOM_INDEX_PACK) {
             return Vec::new();
         }
-        let mut val = vec![0u8; klv.value_len as usize];
-        if reader.read_exact(&mut val).is_err() {
+        // Structural integrity check without artificial size caps:
+        // KLV must end cleanly at EOF and contain N * 12-byte entries + 4-byte OverallLength.
+        if klv.next_offset() != file_len || klv.value_len < 4 || (klv.value_len - 4) % 12 != 0 {
             return Vec::new();
         }
-        decode_rip(&val).unwrap_or_default()
+        let entry_count = ((klv.value_len - 4) / 12) as usize;
+        // Stream-read RIP entries in bounded 64 KiB chunks so large RIPs do not
+        // require an unbounded raw byte buffer.
+        const CHUNK_ENTRIES: usize = 5120; // 61,440 bytes per chunk
+        let mut entries = Vec::with_capacity(entry_count.min(65_536));
+        let mut seen_offsets = HashSet::new();
+        let mut chunk = vec![0u8; CHUNK_ENTRIES * 12];
+        let mut remaining = entry_count;
+        while remaining > 0 {
+            let take = remaining.min(CHUNK_ENTRIES);
+            let bytes = &mut chunk[..take * 12];
+            if reader.read_exact(bytes).is_err() {
+                return Vec::new();
+            }
+            for rec in bytes.chunks_exact(12) {
+                let body_sid = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
+                let byte_offset = u64::from_be_bytes([
+                    rec[4], rec[5], rec[6], rec[7], rec[8], rec[9], rec[10], rec[11],
+                ]);
+                if byte_offset >= file_len {
+                    return Vec::new();
+                }
+                if seen_offsets.insert(byte_offset) {
+                    entries.push(RipEntry {
+                        body_sid,
+                        byte_offset,
+                    });
+                }
+            }
+            remaining -= take;
+        }
+        entries
     }
 
     fn read_partition_at(
@@ -4471,6 +4521,32 @@ impl MxfReader {
                 findings.push(err);
             }
         }
+        self.finish_validation_report(has_header, has_footer, is_op1a, findings)
+    }
+
+    /// Validate structural SMPTE ST 377-1 / ST 378 OP1a compliance AND scan the
+    /// entire file in bounded (~1 MiB) streaming chunks for forbidden metadata
+    /// or encoder strings, without ever loading the whole file into memory.
+    pub fn validate_streaming(&mut self) -> MxfValidationReport {
+        let mut report = self.validate(None);
+        if self.reader.seek(SeekFrom::Start(0)).is_ok() {
+            if let Err(err) =
+                super::metadata::verify_no_forbidden_strings_streaming(&mut self.reader)
+            {
+                report.findings.push(err);
+                report.clean_metadata = false;
+            }
+        }
+        report
+    }
+
+    fn finish_validation_report(
+        &self,
+        has_header: bool,
+        has_footer: bool,
+        is_op1a: bool,
+        findings: Vec<String>,
+    ) -> MxfValidationReport {
         let indexed_edit_units: u64 = self
             .index_segments
             .iter()
@@ -4578,6 +4654,24 @@ pub fn clean_h264_annexb_for_mxf(frame: &[u8]) -> Vec<u8> {
     avcc_to_annexb_clean(&avcc, None, false)
 }
 
+/// Strip non-playback SEI NALUs (such as encoder `user_data_unregistered`) from
+/// an Annex-B HEVC access unit while preserving VPS/SPS/PPS/VCL/HDR SEI NALUs.
+pub fn clean_hevc_annexb_for_mxf(frame: &[u8]) -> Vec<u8> {
+    let nals = split_annexb_nals(frame);
+    if nals.is_empty() {
+        return frame.to_vec();
+    }
+    let mut hvcc = Vec::with_capacity(frame.len() + nals.len() * 4);
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        hvcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        hvcc.extend_from_slice(nal);
+    }
+    hevc::hvcc_to_annexb_clean(&hvcc, None, false)
+}
+
 fn looks_like_annexb(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0, 0, 0, 1]) || bytes.starts_with(&[0, 0, 1])
 }
@@ -4672,15 +4766,258 @@ fn build_avcc_record(sps_list: &[&[u8]], pps_list: &[&[u8]]) -> Vec<u8> {
 // Direct In-House Video & Audio Codec Integration
 // ---------------------------------------------------------------------------
 
-/// Decoded 8-bit planar YUV420p frame returned by `MxfReader::decode_video_frame`.
+/// Native bit-depth and chroma representation of a decoded or input video frame,
+/// preserving 10-bit precision and 4:2:2 chroma end-to-end without premature
+/// truncation to 8-bit YUV420p.
+#[derive(Clone, Debug)]
+pub enum MxfNativeVideoFrame {
+    Yuv420p8 {
+        width: usize,
+        height: usize,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    },
+    Yuv422p8 {
+        width: usize,
+        height: usize,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    },
+    Yuv420p10 {
+        width: usize,
+        height: usize,
+        y10: Vec<u16>,
+        u10: Vec<u16>,
+        v10: Vec<u16>,
+    },
+    Yuv422p10 {
+        width: usize,
+        height: usize,
+        y10: Vec<u16>,
+        u10: Vec<u16>,
+        v10: Vec<u16>,
+    },
+}
+
+impl MxfNativeVideoFrame {
+    pub fn width(&self) -> usize {
+        match self {
+            Self::Yuv420p8 { width, .. }
+            | Self::Yuv422p8 { width, .. }
+            | Self::Yuv420p10 { width, .. }
+            | Self::Yuv422p10 { width, .. } => *width,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        match self {
+            Self::Yuv420p8 { height, .. }
+            | Self::Yuv422p8 { height, .. }
+            | Self::Yuv420p10 { height, .. }
+            | Self::Yuv422p10 { height, .. } => *height,
+        }
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Yuv420p8 { .. } | Self::Yuv422p8 { .. } => 8,
+            Self::Yuv420p10 { .. } | Self::Yuv422p10 { .. } => 10,
+        }
+    }
+
+    pub fn is_422(&self) -> bool {
+        matches!(self, Self::Yuv422p8 { .. } | Self::Yuv422p10 { .. })
+    }
+
+    /// Convert to 8-bit YUV420p when required by an 8-bit 4:2:0 target or preview.
+    pub fn to_yuv420p8(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        match self {
+            Self::Yuv420p8 { y, u, v, .. } => (y.clone(), u.clone(), v.clone()),
+            Self::Yuv422p8 { width, height, y, u, v } => {
+                let cw = width / 2;
+                let ch = height / 2;
+                let mut u420 = Vec::with_capacity(cw * ch);
+                let mut v420 = Vec::with_capacity(cw * ch);
+                for row in 0..ch {
+                    let r0 = row * 2;
+                    let r1 = (r0 + 1).min(height.saturating_sub(1));
+                    for x in 0..cw {
+                        u420.push(((u16::from(u[r0 * cw + x]) + u16::from(u[r1 * cw + x]) + 1) / 2) as u8);
+                        v420.push(((u16::from(v[r0 * cw + x]) + u16::from(v[r1 * cw + x]) + 1) / 2) as u8);
+                    }
+                }
+                (y.clone(), u420, v420)
+            }
+            Self::Yuv420p10 { y10, u10, v10, .. } => (
+                y10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+                u10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+                v10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+            ),
+            Self::Yuv422p10 { width, height, y10, u10, v10 } => {
+                let y = y10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect();
+                let cw = width / 2;
+                let ch = height / 2;
+                let mut u = Vec::with_capacity(cw * ch);
+                let mut v = Vec::with_capacity(cw * ch);
+                for row in 0..ch {
+                    let r0 = row * 2;
+                    let r1 = (r0 + 1).min(height.saturating_sub(1));
+                    for x in 0..cw {
+                        let cu = (u32::from(u10[r0 * cw + x]) + u32::from(u10[r1 * cw + x]) + 4) >> 3;
+                        let cv = (u32::from(v10[r0 * cw + x]) + u32::from(v10[r1 * cw + x]) + 4) >> 3;
+                        u.push(cu.min(255) as u8);
+                        v.push(cv.min(255) as u8);
+                    }
+                }
+                (y, u, v)
+            }
+        }
+    }
+
+    /// Convert to 10-bit 4:2:2 planes preserving native 10-bit / 4:2:2 detail whenever available.
+    pub fn to_yuv422p10(&self) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        match self {
+            Self::Yuv422p10 { y10, u10, v10, .. } => (y10.clone(), u10.clone(), v10.clone()),
+            Self::Yuv422p8 { y, u, v, .. } => (
+                y.iter().map(|&b| u16::from(b) << 2).collect(),
+                u.iter().map(|&b| u16::from(b) << 2).collect(),
+                v.iter().map(|&b| u16::from(b) << 2).collect(),
+            ),
+            Self::Yuv420p10 { width, height, y10, u10, v10 } => {
+                let cw = width / 2;
+                let ch420 = (height / 2).max(1);
+                let mut cb = vec![512u16; cw * height];
+                let mut cr = vec![512u16; cw * height];
+                for row in 0..*height {
+                    let r0 = (row / 2).min(ch420 - 1);
+                    let r1 = (r0 + 1).min(ch420 - 1);
+                    let odd = (row & 1) == 1;
+                    for x in 0..cw {
+                        let u0 = u10[r0 * cw + x];
+                        let u1 = u10[r1 * cw + x];
+                        let v0 = v10[r0 * cw + x];
+                        let v1 = v10[r1 * cw + x];
+                        cb[row * cw + x] = if odd { (u0 + 3 * u1 + 2) / 4 } else { (3 * u0 + u1 + 2) / 4 };
+                        cr[row * cw + x] = if odd { (v0 + 3 * v1 + 2) / 4 } else { (3 * v0 + v1 + 2) / 4 };
+                    }
+                }
+                (y10.clone(), cb, cr)
+            }
+            Self::Yuv420p8 { width, height, y, u, v } => {
+                let y10: Vec<u16> = y.iter().map(|&b| u16::from(b) << 2).collect();
+                let cw = width / 2;
+                let ch420 = (height / 2).max(1);
+                let mut cb = vec![512u16; cw * height];
+                let mut cr = vec![512u16; cw * height];
+                for row in 0..*height {
+                    let r0 = (row / 2).min(ch420 - 1);
+                    let r1 = (r0 + 1).min(ch420 - 1);
+                    let odd = (row & 1) == 1;
+                    for x in 0..cw {
+                        let u0 = u16::from(u[r0 * cw + x]) << 2;
+                        let u1 = u16::from(u[r1 * cw + x]) << 2;
+                        let v0 = u16::from(v[r0 * cw + x]) << 2;
+                        let v1 = u16::from(v[r1 * cw + x]) << 2;
+                        cb[row * cw + x] = if odd { (u0 + 3 * u1 + 2) / 4 } else { (3 * u0 + u1 + 2) / 4 };
+                        cr[row * cw + x] = if odd { (v0 + 3 * v1 + 2) / 4 } else { (3 * v0 + v1 + 2) / 4 };
+                    }
+                }
+                (y10, cb, cr)
+            }
+        }
+    }
+
+    /// Convert to 10-bit 4:2:0 planes preserving 10-bit luma/chroma precision.
+    pub fn to_yuv420p10(&self) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        match self {
+            Self::Yuv420p10 { y10, u10, v10, .. } => (y10.clone(), u10.clone(), v10.clone()),
+            Self::Yuv422p10 { width, height, y10, u10, v10 } => {
+                let cw = width / 2;
+                let ch = height / 2;
+                let mut u = Vec::with_capacity(cw * ch);
+                let mut v = Vec::with_capacity(cw * ch);
+                for row in 0..ch {
+                    let r0 = row * 2;
+                    let r1 = (r0 + 1).min(height.saturating_sub(1));
+                    for x in 0..cw {
+                        u.push(((u32::from(u10[r0 * cw + x]) + u32::from(u10[r1 * cw + x]) + 1) / 2) as u16);
+                        v.push(((u32::from(v10[r0 * cw + x]) + u32::from(v10[r1 * cw + x]) + 1) / 2) as u16);
+                    }
+                }
+                (y10.clone(), u, v)
+            }
+            Self::Yuv420p8 { y, u, v, .. } => (
+                y.iter().map(|&b| u16::from(b) << 2).collect(),
+                u.iter().map(|&b| u16::from(b) << 2).collect(),
+                v.iter().map(|&b| u16::from(b) << 2).collect(),
+            ),
+            Self::Yuv422p8 { .. } => {
+                let (y8, u8p, v8p) = self.to_yuv420p8();
+                (
+                    y8.into_iter().map(|b| u16::from(b) << 2).collect(),
+                    u8p.into_iter().map(|b| u16::from(b) << 2).collect(),
+                    v8p.into_iter().map(|b| u16::from(b) << 2).collect(),
+                )
+            }
+        }
+    }
+
+    /// Convert to 8-bit 4:2:2 planes preserving full vertical 4:2:2 chroma whenever available.
+    pub fn to_yuv422p8(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        match self {
+            Self::Yuv422p8 { y, u, v, .. } => (y.clone(), u.clone(), v.clone()),
+            Self::Yuv422p10 { y10, u10, v10, .. } => (
+                y10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+                u10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+                v10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect(),
+            ),
+            Self::Yuv420p8 { width, height, y, u, v } => {
+                let cw = width / 2;
+                let ch420 = (height / 2).max(1);
+                let mut u422 = Vec::with_capacity(cw * height);
+                let mut v422 = Vec::with_capacity(cw * height);
+                for row in 0..*height {
+                    let crow = (row / 2).min(ch420 - 1);
+                    u422.extend_from_slice(&u[crow * cw..(crow + 1) * cw]);
+                    v422.extend_from_slice(&v[crow * cw..(crow + 1) * cw]);
+                }
+                (y.clone(), u422, v422)
+            }
+            Self::Yuv420p10 { width, height, y10, u10, v10 } => {
+                let y: Vec<u8> = y10.iter().map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8).collect();
+                let cw = width / 2;
+                let ch420 = (height / 2).max(1);
+                let mut u422 = Vec::with_capacity(cw * height);
+                let mut v422 = Vec::with_capacity(cw * height);
+                for row in 0..*height {
+                    let crow = (row / 2).min(ch420 - 1);
+                    for x in 0..cw {
+                        u422.push(((u10[crow * cw + x].min(1023) + 2) >> 2).min(255) as u8);
+                        v422.push(((v10[crow * cw + x].min(1023) + 2) >> 2).min(255) as u8);
+                    }
+                }
+                (y, u422, v422)
+            }
+        }
+    }
+}
+
+/// Decoded MXF video frame returned by `MxfReader::decode_video_frame`,
+/// carrying both 8-bit preview planes (`y`, `u`, `v`) and native bit-depth /
+/// chroma planes (`native`) without loss.
 #[derive(Clone, Debug)]
 pub struct DecodedMxfVideoFrame {
     pub edit_unit: u64,
     pub width: usize,
     pub height: usize,
+    pub bit_depth: u8,
+    pub chroma_422: bool,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    pub native: MxfNativeVideoFrame,
     pub timecode: SmpteTimecode,
 }
 
@@ -4694,17 +5031,21 @@ pub struct DecodedMxfAudio {
     pub bits_per_sample: u32,
     /// Interleaved signed 16-bit PCM samples (`frames * channels`).
     pub pcm_i16: Vec<i16>,
-    /// Interleaved signed 24-bit-in-i32 PCM samples (`frames * channels`) preserving full precision.
+    /// Interleaved signed 24-bit-in-i32 PCM samples (`-8_388_608..=8_388_607`).
     pub pcm_i32: Vec<i32>,
+    /// Interleaved full-scale signed 32-bit PCM samples (`i32::MIN..=i32::MAX`)
+    /// preserving full 16/24/32-bit and floating-point source precision.
+    pub pcm_full_i32: Vec<i32>,
 }
 
-/// Encode interleaved 16-bit or 32-bit PCM samples into MXF sound essence bytes.
-pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8>> {
+/// Encode interleaved full-scale signed 32-bit PCM (`i32::MIN..=i32::MAX`) into
+/// MXF sound essence bytes (16/24/32-bit LE/BE) with zero precision loss.
+pub fn encode_pcm_samples_full_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8>> {
     match codec {
         MxfAudioCodec::Pcm16Le => {
             let mut out = Vec::with_capacity(samples.len() * 2);
             for &s in samples {
-                let v = (s >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let v = (s >> 16) as i16;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             Ok(out)
@@ -4712,7 +5053,7 @@ pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8
         MxfAudioCodec::Pcm16Be => {
             let mut out = Vec::with_capacity(samples.len() * 2);
             for &s in samples {
-                let v = (s >> 8).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let v = (s >> 16) as i16;
                 out.extend_from_slice(&v.to_be_bytes());
             }
             Ok(out)
@@ -4720,7 +5061,7 @@ pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8
         MxfAudioCodec::Pcm24Le => {
             let mut out = Vec::with_capacity(samples.len() * 3);
             for &s in samples {
-                let v = s.clamp(-8_388_608, 8_388_607);
+                let v = s >> 8;
                 let b = v.to_le_bytes();
                 out.extend_from_slice(&b[0..3]);
             }
@@ -4729,7 +5070,7 @@ pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8
         MxfAudioCodec::Pcm24Be => {
             let mut out = Vec::with_capacity(samples.len() * 3);
             for &s in samples {
-                let v = s.clamp(-8_388_608, 8_388_607);
+                let v = s >> 8;
                 let b = v.to_be_bytes();
                 out.extend_from_slice(&b[1..4]);
             }
@@ -4737,125 +5078,166 @@ pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8
         }
         MxfAudioCodec::Pcm32Le => {
             let mut out = Vec::with_capacity(samples.len() * 4);
-            for &s in samples {
-                let v = s.saturating_mul(256);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        other => Err(format!("Codec {:?} is not uncompressed PCM", other)),
-    }
-}
-
-/// Encode interleaved 16-bit PCM into MXF sound essence bytes (16/24/32-bit LE/BE).
-pub fn encode_pcm_samples_i16(codec: MxfAudioCodec, samples: &[i16]) -> R<Vec<u8>> {
-    match codec {
-        MxfAudioCodec::Pcm16Le => {
-            let mut out = Vec::with_capacity(samples.len() * 2);
             for &s in samples {
                 out.extend_from_slice(&s.to_le_bytes());
             }
             Ok(out)
         }
-        MxfAudioCodec::Pcm16Be => {
-            let mut out = Vec::with_capacity(samples.len() * 2);
-            for &s in samples {
-                out.extend_from_slice(&s.to_be_bytes());
+        other => Err(format!("Codec {:?} is not uncompressed PCM", other)),
+    }
+}
+
+/// Encode interleaved 24-bit-in-i32 PCM samples into MXF sound essence bytes.
+pub fn encode_pcm_samples_i32(codec: MxfAudioCodec, samples: &[i32]) -> R<Vec<u8>> {
+    let full: Vec<i32> = samples
+        .iter()
+        .map(|&s| s.clamp(-8_388_608, 8_388_607) << 8)
+        .collect();
+    encode_pcm_samples_full_i32(codec, &full)
+}
+
+/// Encode interleaved 16-bit PCM into MXF sound essence bytes (16/24/32-bit LE/BE).
+pub fn encode_pcm_samples_i16(codec: MxfAudioCodec, samples: &[i16]) -> R<Vec<u8>> {
+    let full: Vec<i32> = samples.iter().map(|&s| i32::from(s) << 16).collect();
+    encode_pcm_samples_full_i32(codec, &full)
+}
+
+/// Decode uncompressed MXF PCM sound essence bytes into `(i16, i24_in_i32, full_i32)`.
+pub fn decode_pcm_bytes_full(codec: MxfAudioCodec, bytes: &[u8]) -> R<(Vec<i16>, Vec<i32>, Vec<i32>)> {
+    match codec {
+        MxfAudioCodec::Pcm16Le => {
+            let n = bytes.len() / 2;
+            let mut out16 = Vec::with_capacity(n);
+            let mut out24 = Vec::with_capacity(n);
+            let mut out32 = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]);
+                out16.push(v);
+                out24.push(i32::from(v) << 8);
+                out32.push(i32::from(v) << 16);
             }
-            Ok(out)
+            Ok((out16, out24, out32))
+        }
+        MxfAudioCodec::Pcm16Be => {
+            let n = bytes.len() / 2;
+            let mut out16 = Vec::with_capacity(n);
+            let mut out24 = Vec::with_capacity(n);
+            let mut out32 = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(2) {
+                let v = i16::from_be_bytes([c[0], c[1]]);
+                out16.push(v);
+                out24.push(i32::from(v) << 8);
+                out32.push(i32::from(v) << 16);
+            }
+            Ok((out16, out24, out32))
         }
         MxfAudioCodec::Pcm24Le => {
-            let mut out = Vec::with_capacity(samples.len() * 3);
-            for &s in samples {
-                let v = i32::from(s) << 8;
-                let b = v.to_le_bytes();
-                out.extend_from_slice(&b[0..3]);
+            let n = bytes.len() / 3;
+            let mut out16 = Vec::with_capacity(n);
+            let mut out24 = Vec::with_capacity(n);
+            let mut out32 = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(3) {
+                let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let v24 = i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                out24.push(v24);
+                out32.push(v24 << 8);
+                out16.push((v24 >> 8) as i16);
             }
-            Ok(out)
+            Ok((out16, out24, out32))
         }
         MxfAudioCodec::Pcm24Be => {
-            let mut out = Vec::with_capacity(samples.len() * 3);
-            for &s in samples {
-                let v = i32::from(s) << 8;
-                let b = v.to_be_bytes();
-                out.extend_from_slice(&b[1..4]);
+            let n = bytes.len() / 3;
+            let mut out16 = Vec::with_capacity(n);
+            let mut out24 = Vec::with_capacity(n);
+            let mut out32 = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(3) {
+                let sign = if (c[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let v24 = i32::from_be_bytes([sign, c[0], c[1], c[2]]);
+                out24.push(v24);
+                out32.push(v24 << 8);
+                out16.push((v24 >> 8) as i16);
             }
-            Ok(out)
+            Ok((out16, out24, out32))
         }
         MxfAudioCodec::Pcm32Le => {
-            let mut out = Vec::with_capacity(samples.len() * 4);
-            for &s in samples {
-                let v = i32::from(s) << 16;
-                out.extend_from_slice(&v.to_le_bytes());
+            let n = bytes.len() / 4;
+            let mut out16 = Vec::with_capacity(n);
+            let mut out24 = Vec::with_capacity(n);
+            let mut out32 = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(4) {
+                let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                out32.push(v);
+                out24.push(v >> 8);
+                out16.push((v >> 16) as i16);
             }
-            Ok(out)
+            Ok((out16, out24, out32))
         }
         other => Err(format!("Codec {:?} is not uncompressed PCM", other)),
     }
 }
 
-/// Decode uncompressed MXF PCM sound essence bytes into both 24-bit-scaled `i32` and `i16`.
+/// Decode uncompressed MXF PCM sound essence bytes into `(i16, i24_in_i32)`.
 pub fn decode_pcm_bytes(codec: MxfAudioCodec, bytes: &[u8]) -> R<(Vec<i16>, Vec<i32>)> {
-    match codec {
-        MxfAudioCodec::Pcm16Le => {
-            let n = bytes.len() / 2;
-            let mut out16 = Vec::with_capacity(n);
-            let mut out32 = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(2) {
-                let v = i16::from_le_bytes([c[0], c[1]]);
-                out16.push(v);
-                out32.push(i32::from(v) << 8);
-            }
-            Ok((out16, out32))
-        }
-        MxfAudioCodec::Pcm16Be => {
-            let n = bytes.len() / 2;
-            let mut out16 = Vec::with_capacity(n);
-            let mut out32 = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(2) {
-                let v = i16::from_be_bytes([c[0], c[1]]);
-                out16.push(v);
-                out32.push(i32::from(v) << 8);
-            }
-            Ok((out16, out32))
-        }
-        MxfAudioCodec::Pcm24Le => {
-            let n = bytes.len() / 3;
-            let mut out16 = Vec::with_capacity(n);
-            let mut out32 = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(3) {
-                let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                let v = i32::from_le_bytes([c[0], c[1], c[2], sign]);
-                out32.push(v);
-                out16.push((v >> 8) as i16);
-            }
-            Ok((out16, out32))
-        }
-        MxfAudioCodec::Pcm24Be => {
-            let n = bytes.len() / 3;
-            let mut out16 = Vec::with_capacity(n);
-            let mut out32 = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(3) {
-                let sign = if (c[0] & 0x80) != 0 { 0xFF } else { 0x00 };
-                let v = i32::from_be_bytes([sign, c[0], c[1], c[2]]);
-                out32.push(v);
-                out16.push((v >> 8) as i16);
-            }
-            Ok((out16, out32))
-        }
-        MxfAudioCodec::Pcm32Le => {
-            let n = bytes.len() / 4;
-            let mut out16 = Vec::with_capacity(n);
-            let mut out32 = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(4) {
-                let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                out32.push(v >> 8);
-                out16.push((v >> 16) as i16);
-            }
-            Ok((out16, out32))
-        }
-        other => Err(format!("Codec {:?} is not uncompressed PCM", other)),
+    let (i16s, i24s, _) = decode_pcm_bytes_full(codec, bytes)?;
+    Ok((i16s, i24s))
+}
+
+/// Pack 8-bit planar YUV422p into SMPTE ST 384 UYVY 4:2:2 uncompressed picture bytes
+/// preserving full vertical chroma resolution.
+pub fn encode_uncompressed_uyvy_422(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: usize,
+    height: usize,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err("Uncompressed YUV422 requires even dimensions >= 2x2".into());
     }
+    let cw = width / 2;
+    if y.len() < width * height || u.len() < cw * height || v.len() < cw * height {
+        return Err("Uncompressed YUV422p input planes truncated".into());
+    }
+    let mut out = Vec::with_capacity(width * height * 2);
+    for row in 0..height {
+        for pair in 0..cw {
+            let cb = u[row * cw + pair];
+            let cr = v[row * cw + pair];
+            let y0 = y[row * width + pair * 2];
+            let y1 = y[row * width + pair * 2 + 1];
+            out.extend_from_slice(&[cb, y0, cr, y1]);
+        }
+    }
+    Ok(out)
+}
+
+/// Unpack SMPTE ST 384 UYVY 4:2:2 uncompressed picture bytes into native 8-bit planar YUV422p.
+pub fn decode_uncompressed_uyvy_422(
+    uyvy: &[u8],
+    width: usize,
+    height: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let expected = width * height * 2;
+    if uyvy.len() < expected {
+        return Err(format!(
+            "Uncompressed UYVY frame truncated ({} < {expected})",
+            uyvy.len()
+        ));
+    }
+    let cw = width / 2;
+    let mut y = vec![0u8; width * height];
+    let mut u = vec![128u8; cw * height];
+    let mut v = vec![128u8; cw * height];
+    for row in 0..height {
+        for pair in 0..cw {
+            let off = (row * cw + pair) * 4;
+            u[row * cw + pair] = uyvy[off];
+            y[row * width + pair * 2] = uyvy[off + 1];
+            v[row * cw + pair] = uyvy[off + 2];
+            y[row * width + pair * 2 + 1] = uyvy[off + 3];
+        }
+    }
+    Ok((y, u, v))
 }
 
 /// Pack 8-bit planar YUV420p into SMPTE ST 384 UYVY 4:2:2 uncompressed picture bytes.
@@ -4888,47 +5270,23 @@ pub fn decode_uncompressed_uyvy(
     width: usize,
     height: usize,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let expected = width * height * 2;
-    if uyvy.len() < expected {
-        return Err(format!(
-            "Uncompressed UYVY frame truncated ({} < {expected})",
-            uyvy.len()
-        ));
-    }
-    let cw = width / 2;
-    let ch = height / 2;
-    let mut y = vec![0u8; width * height];
-    let mut u = vec![128u8; cw * ch];
-    let mut v = vec![128u8; cw * ch];
-    for row in 0..height {
-        for pair in 0..cw {
-            let off = (row * cw + pair) * 4;
-            y[row * width + pair * 2] = uyvy[off + 1];
-            y[row * width + pair * 2 + 1] = uyvy[off + 3];
-        }
-    }
-    for crow in 0..ch {
-        let r0 = crow * 2;
-        let r1 = (r0 + 1).min(height - 1);
-        for pair in 0..cw {
-            let o0 = (r0 * cw + pair) * 4;
-            let o1 = (r1 * cw + pair) * 4;
-            u[crow * cw + pair] = ((u16::from(uyvy[o0]) + u16::from(uyvy[o1]) + 1) / 2) as u8;
-            v[crow * cw + pair] =
-                ((u16::from(uyvy[o0 + 2]) + u16::from(uyvy[o1 + 2]) + 1) / 2) as u8;
-        }
-    }
-    Ok((y, u, v))
+    let (y, u422, v422) = decode_uncompressed_uyvy_422(uyvy, width, height)?;
+    let native = MxfNativeVideoFrame::Yuv422p8 {
+        width,
+        height,
+        y,
+        u: u422,
+        v: v422,
+    };
+    Ok(native.to_yuv420p8())
 }
 
 impl MxfReader {
-    /// Seek to `edit_unit` and decode the video frame to 8-bit planar YUV420p
-    /// using the integrated in-house video codec (H.264/AVC-Intra, ProRes,
-    /// MPEG-2, FFV1, or Uncompressed YUV 4:2:2).
-    ///
-    /// For inter-frame codecs (H.264, MPEG-2), automatically seeks to the
-    /// preceding random-access keyframe via the MXF Index Table and prerolls
-    /// forward to `edit_unit` for exact frame accuracy!
+    /// Seek to `edit_unit` and decode the video frame using the integrated
+    /// in-house video codec (H.264/AVC-Intra, ProRes 10-bit 4:2:2, MPEG-2,
+    /// HEVC 8/10-bit, DV25, FFV1, or Uncompressed YUV 4:2:2), preserving
+    /// native bit depth and chroma subsampling in `frame.native` alongside
+    /// 8-bit preview planes.
     pub fn decode_video_frame(&mut self, edit_unit: u64) -> R<DecodedMxfVideoFrame> {
         let vid = self
             .metadata
@@ -4951,13 +5309,25 @@ impl MxfReader {
                     .ok_or_else(|| format!("No video payload at edit unit {edit_unit}"))?;
                 let decoded = prores::decode_prores_frame(&raw)?;
                 let (y, u, v) = decoded.to_yuv420p_8bit();
+                let w = decoded.width;
+                let h = decoded.height;
+                let native = MxfNativeVideoFrame::Yuv422p10 {
+                    width: w,
+                    height: h,
+                    y10: decoded.y10,
+                    u10: decoded.cb10,
+                    v10: decoded.cr10,
+                };
                 Ok(DecodedMxfVideoFrame {
                     edit_unit,
-                    width: decoded.width,
-                    height: decoded.height,
+                    width: w,
+                    height: h,
+                    bit_depth: 10,
+                    chroma_422: true,
                     y,
                     u,
                     v,
+                    native,
                     timecode: cp.timecode.unwrap_or(target_loc.timecode),
                 })
             }
@@ -4978,13 +5348,25 @@ impl MxfReader {
                     vid.width as usize,
                     vid.height as usize,
                 )?;
+                let w = vid.width as usize;
+                let h = vid.height as usize;
+                let native = MxfNativeVideoFrame::Yuv420p8 {
+                    width: w,
+                    height: h,
+                    y: y.clone(),
+                    u: u.clone(),
+                    v: v.clone(),
+                };
                 Ok(DecodedMxfVideoFrame {
                     edit_unit,
-                    width: vid.width as usize,
-                    height: vid.height as usize,
+                    width: w,
+                    height: h,
+                    bit_depth: 8,
+                    chroma_422: false,
                     y,
                     u,
                     v,
+                    native,
                     timecode: cp.timecode.unwrap_or(target_loc.timecode),
                 })
             }
@@ -4993,15 +5375,110 @@ impl MxfReader {
                 let raw = cp
                     .video
                     .ok_or_else(|| format!("No video payload at edit unit {edit_unit}"))?;
-                let (y, u, v) =
-                    decode_uncompressed_uyvy(&raw, vid.width as usize, vid.height as usize)?;
+                let w = vid.width as usize;
+                let h = vid.height as usize;
+                let (y422, u422, v422) = decode_uncompressed_uyvy_422(&raw, w, h)?;
+                let native = MxfNativeVideoFrame::Yuv422p8 {
+                    width: w,
+                    height: h,
+                    y: y422,
+                    u: u422,
+                    v: v422,
+                };
+                let (y, u, v) = native.to_yuv420p8();
                 Ok(DecodedMxfVideoFrame {
                     edit_unit,
-                    width: vid.width as usize,
-                    height: vid.height as usize,
+                    width: w,
+                    height: h,
+                    bit_depth: 8,
+                    chroma_422: true,
                     y,
                     u,
                     v,
+                    native,
+                    timecode: cp.timecode.unwrap_or(target_loc.timecode),
+                })
+            }
+            MxfVideoCodec::Hevc => {
+                let start_eu = target_loc.keyframe_edit_unit.min(edit_unit);
+                let mut stream = Vec::new();
+                let mut last_tc = target_loc.timecode;
+                for eu in start_eu..=edit_unit {
+                    let cp = self.read_content_package(eu)?;
+                    if let Some(raw) = cp.video {
+                        if looks_like_annexb(&raw) {
+                            stream.extend_from_slice(&raw);
+                        } else {
+                            let converted = hevc::hvcc_to_annexb_clean(
+                                &raw,
+                                (!vid.codec_private.is_empty()).then_some(vid.codec_private.as_slice()),
+                                eu == start_eu,
+                            );
+                            stream.extend_from_slice(&converted);
+                        }
+                    }
+                    last_tc = cp.timecode.unwrap_or(target_loc.timecode);
+                }
+                let (_, _, _, frames) = hevc::dec::decode_annexb_native(&stream)?;
+                let idx = (edit_unit - start_eu) as usize;
+                let pic = frames
+                    .get(idx)
+                    .or_else(|| frames.last())
+                    .ok_or_else(|| "HEVC MXF GOP produced no decoded picture".to_owned())?;
+                let native = if pic.depth > 8 {
+                    MxfNativeVideoFrame::Yuv420p10 {
+                        width: pic.width,
+                        height: pic.height,
+                        y10: pic.y.clone(),
+                        u10: pic.u.clone(),
+                        v10: pic.v.clone(),
+                    }
+                } else {
+                    MxfNativeVideoFrame::Yuv420p8 {
+                        width: pic.width,
+                        height: pic.height,
+                        y: pic.y.iter().map(|&v| v.min(255) as u8).collect(),
+                        u: pic.u.iter().map(|&v| v.min(255) as u8).collect(),
+                        v: pic.v.iter().map(|&v| v.min(255) as u8).collect(),
+                    }
+                };
+                let (y, u, v) = native.to_yuv420p8();
+                Ok(DecodedMxfVideoFrame {
+                    edit_unit,
+                    width: pic.width,
+                    height: pic.height,
+                    bit_depth: pic.depth,
+                    chroma_422: false,
+                    y,
+                    u,
+                    v,
+                    native,
+                    timecode: last_tc,
+                })
+            }
+            MxfVideoCodec::Dv => {
+                let cp = self.read_content_package(edit_unit)?;
+                let raw = cp
+                    .video
+                    .ok_or_else(|| format!("No DV payload at edit unit {edit_unit}"))?;
+                let dec = dv::decode_dv_frame(&raw)?;
+                let native = MxfNativeVideoFrame::Yuv420p8 {
+                    width: dec.width,
+                    height: dec.height,
+                    y: dec.y.clone(),
+                    u: dec.u.clone(),
+                    v: dec.v.clone(),
+                };
+                Ok(DecodedMxfVideoFrame {
+                    edit_unit,
+                    width: dec.width,
+                    height: dec.height,
+                    bit_depth: 8,
+                    chroma_422: false,
+                    y: dec.y,
+                    u: dec.u,
+                    v: dec.v,
+                    native,
                     timecode: cp.timecode.unwrap_or(target_loc.timecode),
                 })
             }
@@ -5035,13 +5512,23 @@ impl MxfReader {
                     last_frame = dec.decode_avcc_sample(&sample)?;
                     last_tc = cp.timecode.unwrap_or(target_loc.timecode);
                 }
+                let native = MxfNativeVideoFrame::Yuv420p8 {
+                    width: last_frame.width,
+                    height: last_frame.height,
+                    y: last_frame.y.clone(),
+                    u: last_frame.u.clone(),
+                    v: last_frame.v.clone(),
+                };
                 Ok(DecodedMxfVideoFrame {
                     edit_unit,
                     width: last_frame.width,
                     height: last_frame.height,
+                    bit_depth: 8,
+                    chroma_422: false,
                     y: last_frame.y,
                     u: last_frame.u,
                     v: last_frame.v,
+                    native,
                     timecode: last_tc,
                 })
             }
@@ -5063,25 +5550,32 @@ impl MxfReader {
                     .get(idx)
                     .or_else(|| frames.last())
                     .ok_or_else(|| "MPEG-2 MXF GOP produced no decoded picture".to_owned())?;
-                Ok(DecodedMxfVideoFrame {
-                    edit_unit,
+                let native = MxfNativeVideoFrame::Yuv420p8 {
                     width: pic.width,
                     height: pic.height,
                     y: pic.y.clone(),
                     u: pic.cb.clone(),
                     v: pic.cr.clone(),
+                };
+                Ok(DecodedMxfVideoFrame {
+                    edit_unit,
+                    width: pic.width,
+                    height: pic.height,
+                    bit_depth: 8,
+                    chroma_422: false,
+                    y: pic.y.clone(),
+                    u: pic.cb.clone(),
+                    v: pic.cr.clone(),
+                    native,
                     timecode: last_tc,
                 })
             }
-            other => Err(format!(
-                "Direct in-process video frame decode for MXF codec {:?} is not implemented; use raw essence extraction",
-                other
-            )),
         }
     }
 
     /// Decode an entire audio track (or edit unit range) using the integrated
-    /// in-house audio codecs (PCM 16/24/32 LE/BE, AC-3, AAC-LC, MP2, FLAC).
+    /// in-house audio codecs (PCM 16/24/32 LE/BE, AC-3, AAC-LC, MP2, FLAC),
+    /// preserving full 24-bit and 32-bit sample precision in `pcm_full_i32`.
     pub fn decode_audio_track(
         &mut self,
         track_index: usize,
@@ -5116,26 +5610,28 @@ impl MxfReader {
             }
         }
 
-        let (pcm_i16, pcm_i32) = match track.codec {
+        let (pcm_i16, pcm_i32, pcm_full_i32) = match track.codec {
             MxfAudioCodec::Pcm16Le
             | MxfAudioCodec::Pcm24Le
             | MxfAudioCodec::Pcm32Le
             | MxfAudioCodec::Pcm16Be
-            | MxfAudioCodec::Pcm24Be => decode_pcm_bytes(track.codec, &concat)?,
+            | MxfAudioCodec::Pcm24Be => decode_pcm_bytes_full(track.codec, &concat)?,
             MxfAudioCodec::Ac3 => {
                 let decoded = ac3::decode_pcm(&concat)?;
                 let frames = decoded.planes.first().map(|p| p.len()).unwrap_or(0);
                 let ch = decoded.planes.len();
                 let mut i16_out = Vec::with_capacity(frames * ch);
+                let mut i24_out = Vec::with_capacity(frames * ch);
                 let mut i32_out = Vec::with_capacity(frames * ch);
                 for f in 0..frames {
                     for plane in &decoded.planes {
                         let v16 = plane.get(f).copied().unwrap_or(0i16);
                         i16_out.push(v16);
-                        i32_out.push(i32::from(v16) << 8);
+                        i24_out.push(i32::from(v16) << 8);
+                        i32_out.push(i32::from(v16) << 16);
                     }
                 }
-                (i16_out, i32_out)
+                (i16_out, i24_out, i32_out)
             }
             MxfAudioCodec::Aac => {
                 let floats = aac_lc::decode_audio_with_rate(
@@ -5143,36 +5639,15 @@ impl MxfReader {
                     track.channels as usize,
                     track.sample_rate,
                 )?;
-                let mut i16_out = Vec::with_capacity(floats.len());
-                let mut i32_out = Vec::with_capacity(floats.len());
-                for s in floats {
-                    let clamped = s.clamp(-1.0, 1.0);
-                    i16_out.push((clamped * 32767.0).round() as i16);
-                    i32_out.push((clamped * 8_388_607.0).round() as i32);
-                }
-                (i16_out, i32_out)
+                floats_to_pcm_triple(floats)
             }
             MxfAudioCodec::Mp2 => {
                 let decoded = mp2::decode_pcm(&concat)?;
-                let mut i16_out = Vec::with_capacity(decoded.samples.len());
-                let mut i32_out = Vec::with_capacity(decoded.samples.len());
-                for s in decoded.samples {
-                    let clamped = s.clamp(-1.0, 1.0);
-                    i16_out.push((clamped * 32767.0).round() as i16);
-                    i32_out.push((clamped * 8_388_607.0).round() as i32);
-                }
-                (i16_out, i32_out)
+                floats_to_pcm_triple(decoded.samples)
             }
             MxfAudioCodec::Flac => {
                 let decoded = crate::audio_codecs::flac::decode_flac(&concat)?;
-                let mut i16_out = Vec::with_capacity(decoded.samples.len());
-                let mut i32_out = Vec::with_capacity(decoded.samples.len());
-                for s in decoded.samples {
-                    let clamped = s.clamp(-1.0, 1.0);
-                    i16_out.push((clamped * 32767.0).round() as i16);
-                    i32_out.push((clamped * 8_388_607.0).round() as i32);
-                }
-                (i16_out, i32_out)
+                floats_to_pcm_triple(decoded.samples)
             }
         };
 
@@ -5184,14 +5659,542 @@ impl MxfReader {
             bits_per_sample: track.bits_per_sample,
             pcm_i16,
             pcm_i32,
+            pcm_full_i32,
         })
     }
 }
 
-// ---------------------------------------------------------------------------
-// High-Level In-House Codec Muxing Helper
-// ---------------------------------------------------------------------------
+fn floats_to_pcm_triple(floats: Vec<f32>) -> (Vec<i16>, Vec<i32>, Vec<i32>) {
+    let mut i16_out = Vec::with_capacity(floats.len());
+    let mut i24_out = Vec::with_capacity(floats.len());
+    let mut i32_out = Vec::with_capacity(floats.len());
+    for s in floats {
+        let clamped = f64::from(s.clamp(-1.0, 1.0));
+        i16_out.push((clamped * 32767.0).round() as i16);
+        i24_out.push((clamped * 8_388_607.0).round() as i32);
+        i32_out.push((clamped * 2_147_483_647.0).round() as i32);
+    }
+    (i16_out, i24_out, i32_out)
+}
 
+fn mxf_color_to_itu_codes(cs: MxfColorSpace) -> (u8, u8, u8) {
+    match cs {
+        MxfColorSpace::Bt709 => (1, 1, 1),
+        MxfColorSpace::Bt601 => (6, 6, 6),
+        MxfColorSpace::PqBt2020 => (9, 16, 9),
+        MxfColorSpace::HlgBt2020 => (9, 18, 9),
+        MxfColorSpace::Bt2020Sdr => (9, 14, 9),
+    }
+}
+
+fn mxf_color_to_prores(cs: MxfColorSpace) -> ProResColorInfo {
+    let (primaries, transfer, matrix) = mxf_color_to_itu_codes(cs);
+    ProResColorInfo {
+        primaries,
+        transfer,
+        matrix,
+        interlace_mode: 0,
+    }
+}
+
+/// High-precision audio input buffer (16-bit, full 32-bit, or f32) so
+/// transcoding never truncates 24-bit/32-bit/float sources to 16-bit.
+#[derive(Clone, Copy)]
+pub enum MxfAudioSamples<'a> {
+    I16(&'a [i16]),
+    FullI32(&'a [i32]),
+    F32(&'a [f32]),
+}
+
+impl<'a> MxfAudioSamples<'a> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::I16(s) => s.len(),
+            Self::FullI32(s) => s.len(),
+            Self::F32(s) => s.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn to_full_i32_range(&self, start: usize, end: usize) -> Vec<i32> {
+        let end = end.min(self.len());
+        if start >= end {
+            return Vec::new();
+        }
+        match self {
+            Self::I16(s) => s[start..end].iter().map(|&v| i32::from(v) << 16).collect(),
+            Self::FullI32(s) => s[start..end].to_vec(),
+            Self::F32(s) => s[start..end]
+                .iter()
+                .map(|&v| (f64::from(v.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
+                .collect(),
+        }
+    }
+
+    pub fn to_f32_all(&self) -> Vec<f32> {
+        match self {
+            Self::I16(s) => s.iter().map(|&v| f32::from(v) / 32768.0).collect(),
+            Self::FullI32(s) => s.iter().map(|&v| (v as f64 / 2_147_483_648.0) as f32).collect(),
+            Self::F32(s) => s.to_vec(),
+        }
+    }
+
+    pub fn to_i16_all(&self) -> Vec<i16> {
+        match self {
+            Self::I16(s) => s.to_vec(),
+            Self::FullI32(s) => s.iter().map(|&v| (v >> 16) as i16).collect(),
+            Self::F32(s) => s
+                .iter()
+                .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                .collect(),
+        }
+    }
+}
+
+/// High-precision audio track descriptor for streaming MXF encoding.
+pub struct MxfHighPrecisionAudioTrack<'a> {
+    pub track_name: String,
+    pub codec: MxfAudioCodec,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub samples: MxfAudioSamples<'a>,
+}
+
+/// Compute codec-private header bytes and effective output dimensions for a
+/// video track BEFORE streaming frames into `MxfWriter::create`.
+pub fn prepare_mxf_video_track_spec(
+    video_codec: MxfVideoCodec,
+    width: u32,
+    height: u32,
+    edit_rate: Rational,
+    bitrate_kbps: u32,
+    color_space: MxfColorSpace,
+    input_bit_depth: u8,
+) -> R<MxfVideoTrackSpec> {
+    let fps_int = edit_rate.rounded_timecode_base().max(1) as u32;
+    let (eff_w, eff_h) = if video_codec == MxfVideoCodec::Dv {
+        let (_, dw, dh) = dv::dv_standard_geometry(
+            edit_rate.num.max(1) as u32,
+            edit_rate.den.max(1) as u32,
+            height,
+        );
+        (dw, dh)
+    } else {
+        (width, height)
+    };
+    let mut vspec = MxfVideoTrackSpec::new(video_codec, eff_w, eff_h, edit_rate);
+    vspec.color_space = color_space;
+    match video_codec {
+        MxfVideoCodec::H264 | MxfVideoCodec::AvcIntra => {
+            let mut hcfg = H264EncoderConfig::new(
+                eff_w as usize,
+                eff_h as usize,
+                fps_int,
+                bitrate_kbps.max(250),
+            );
+            if video_codec == MxfVideoCodec::AvcIntra {
+                hcfg.keyframe_interval = 1;
+            }
+            let enc = RealH264Encoder::with_config(hcfg);
+            vspec.codec_private = enc.avcc_record();
+        }
+        MxfVideoCodec::Ffv1 => {
+            let enc = Ffv1Encoder::new(eff_w as usize, eff_h as usize);
+            vspec.codec_private = enc.codec_private;
+        }
+        MxfVideoCodec::Hevc => {
+            let depth = if input_bit_depth > 8 { 10 } else { 8 };
+            vspec.component_depth = u32::from(depth);
+            let (p, t, m) = mxf_color_to_itu_codes(color_space);
+            vspec.codec_private = hevc::build_hevc_hvcc(
+                eff_w as usize,
+                eff_h as usize,
+                depth,
+                edit_rate.num.max(1) as u32,
+                edit_rate.den.max(1) as u32,
+                p,
+                t,
+                m,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(vspec)
+}
+
+/// Encode a bounded batch of native-precision frames in parallel across CPU
+/// cores (per R4/R16), returning `(payload, is_keyframe)` in deterministic order.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_native_frame_batch_parallel(
+    frames: &[MxfNativeVideoFrame],
+    start_edit_unit: usize,
+    video_codec: MxfVideoCodec,
+    edit_rate: Rational,
+    bitrate_kbps: u32,
+    color_space: MxfColorSpace,
+    avcc_record: &[u8],
+    workers: usize,
+) -> R<Vec<(Vec<u8>, bool)>> {
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
+    let eff_workers = workers.max(1).min(frames.len());
+    let fps_num = edit_rate.num.max(1) as u32;
+    let fps_den = edit_rate.den.max(1) as u32;
+    let fps_int = edit_rate.rounded_timecode_base().max(1) as u32;
+    let (primaries, transfer, matrix) = mxf_color_to_itu_codes(color_space);
+
+    // Inter-frame H.264 encodes independent GOPs of `gop_size` frames in parallel
+    // across CPU cores so multi-GOP streams parallelize cleanly without
+    // fragmenting short clips into artificial 1-3 frame GOPs.
+    if video_codec == MxfVideoCodec::H264 {
+        let w = frames[0].width();
+        let h = frames[0].height();
+        let frame_us = if edit_rate.num > 0 && edit_rate.den > 0 {
+            (u64::from(fps_den) * 1_000_000) / u64::from(fps_num)
+        } else {
+            40_000
+        };
+        let gop_size = fps_int.max(12) as usize;
+        let chunk_size = frames.len().div_ceil(eff_workers).max(gop_size);
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut results: Vec<R<Vec<(Vec<u8>, bool)>>> = vec![Ok(Vec::new()); frames.chunks(chunk_size).len()];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (c_idx, chunk) in frames.chunks(chunk_size).enumerate() {
+                let base_eu = start_edit_unit + c_idx * chunk_size;
+                let topo_ref = &topo;
+                handles.push(scope.spawn(move || -> R<Vec<(Vec<u8>, bool)>> {
+                    let hcfg = H264EncoderConfig::new(w, h, fps_int, bitrate_kbps.max(250));
+                    let mut enc = RealH264Encoder::with_config(hcfg);
+                    let rec = if avcc_record.is_empty() {
+                        enc.avcc_record()
+                    } else {
+                        avcc_record.to_vec()
+                    };
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (local_i, frame) in chunk.iter().enumerate() {
+                        let eu = base_eu + local_i;
+                        let force_idr = local_i == 0;
+                        let (y, u, v) = frame.to_yuv420p8();
+                        let (cf, _) = enc.try_encode_yuv420p(
+                            topo_ref,
+                            &y,
+                            &u,
+                            &v,
+                            (eu as u64).saturating_mul(frame_us),
+                            force_idr,
+                        )?;
+                        let annexb = avcc_to_annexb_clean(&cf.avcc_sample, Some(&rec), cf.keyframe);
+                        out.push((annexb, cf.keyframe));
+                    }
+                    Ok(out)
+                }));
+            }
+            for (slot, h) in results.iter_mut().zip(handles) {
+                *slot = match h.join() {
+                    Ok(res) => res,
+                    Err(_) => Err("H.264 worker thread panicked".to_owned()),
+                };
+            }
+        });
+        let mut flat = Vec::with_capacity(frames.len());
+        for part in results {
+            flat.extend(part?);
+        }
+        return Ok(flat);
+    }
+
+    // All-intra codecs (AVC-Intra, ProRes, MPEG-2, HEVC, DV, FFV1, Uncompressed):
+    // every frame is 100% independent — encode in parallel across CPU cores!
+    let encode_one = |idx: usize, frame: &MxfNativeVideoFrame| -> R<(Vec<u8>, bool)> {
+        let w = frame.width();
+        let h = frame.height();
+        let eu = start_edit_unit + idx;
+        match video_codec {
+            MxfVideoCodec::AvcIntra => {
+                let mut hcfg = H264EncoderConfig::new(w, h, fps_int, bitrate_kbps.max(250));
+                hcfg.keyframe_interval = 1;
+                let mut enc = RealH264Encoder::with_config(hcfg);
+                let rec = if avcc_record.is_empty() {
+                    enc.avcc_record()
+                } else {
+                    avcc_record.to_vec()
+                };
+                let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+                let (y, u, v) = frame.to_yuv420p8();
+                let frame_us = (u64::from(fps_den) * 1_000_000) / u64::from(fps_num.max(1));
+                let (cf, _) = enc.try_encode_yuv420p(
+                    &topo,
+                    &y,
+                    &u,
+                    &v,
+                    (eu as u64).saturating_mul(frame_us),
+                    true,
+                )?;
+                let annexb = avcc_to_annexb_clean(&cf.avcc_sample, Some(&rec), true);
+                Ok((annexb, true))
+            }
+            MxfVideoCodec::ProResProxy
+            | MxfVideoCodec::ProResLt
+            | MxfVideoCodec::ProRes422
+            | MxfVideoCodec::ProRes422Hq => {
+                let profile = video_codec.prores_profile().unwrap_or(ProResProfile::Standard);
+                let enc = ProResEncoder::new(w, h, profile)
+                    .with_fps(edit_rate.to_u32_pair())
+                    .with_color(mxf_color_to_prores(color_space));
+                let data = match frame {
+                    MxfNativeVideoFrame::Yuv422p10 { y10, u10, v10, .. } => {
+                        enc.encode_yuv422p10(y10, u10, v10)?
+                    }
+                    MxfNativeVideoFrame::Yuv422p8 { .. } | MxfNativeVideoFrame::Yuv420p10 { .. } => {
+                        let (y10, cb10, cr10) = frame.to_yuv422p10();
+                        enc.encode_yuv422p10(&y10, &cb10, &cr10)?
+                    }
+                    MxfNativeVideoFrame::Yuv420p8 { y, u, v, .. } => {
+                        enc.encode_yuv420p_checked(y, u, v)?
+                    }
+                };
+                Ok((data, true))
+            }
+            MxfVideoCodec::Ffv1 => {
+                let mut enc = Ffv1Encoder::new(w, h);
+                let (y, u, v) = frame.to_yuv420p8();
+                Ok((enc.encode_yuv420p(&y, &u, &v), true))
+            }
+            MxfVideoCodec::UncompressedYuv422 => {
+                let (y, u, v) = frame.to_yuv422p8();
+                let data = encode_uncompressed_uyvy_422(&y, &u, &v, w, h)?;
+                Ok((data, true))
+            }
+            MxfVideoCodec::Mpeg2 => {
+                let (y, u, v) = frame.to_yuv420p8();
+                let es = mpeg2::encode_mpeg2_intra_frame(
+                    &y,
+                    &u,
+                    &v,
+                    w,
+                    h,
+                    fps_num,
+                    fps_den,
+                    bitrate_kbps,
+                    eu as u32,
+                )?;
+                Ok((es, true))
+            }
+            MxfVideoCodec::Hevc => {
+                let data = if frame.bit_depth() > 8 {
+                    let (y10, u10, v10) = frame.to_yuv420p10();
+                    hevc::encode_annexb_idr_yuv420p10(
+                        &y10, &u10, &v10, w, h, fps_num, fps_den, primaries, transfer, matrix,
+                    )?
+                } else {
+                    let (y, u, v) = frame.to_yuv420p8();
+                    hevc::encode_annexb_idr_yuv420p(
+                        &y, &u, &v, w, h, fps_num, fps_den, primaries, transfer, matrix,
+                    )?
+                };
+                Ok((data, true))
+            }
+            MxfVideoCodec::Dv => {
+                let (y, u, v) = frame.to_yuv420p8();
+                let (dif, _, _) = dv::encode_dv_frame_yuv420p(&y, &u, &v, w, h, fps_num, fps_den)?;
+                Ok((dif, true))
+            }
+            MxfVideoCodec::H264 => unreachable!(),
+        }
+    };
+
+    if eff_workers <= 1 {
+        return frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| encode_one(i, f))
+            .collect();
+    }
+
+    let mut out: Vec<R<(Vec<u8>, bool)>> = (0..frames.len()).map(|_| Ok((Vec::new(), true))).collect();
+    let chunk_size = frames.len().div_ceil(eff_workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (c_idx, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
+            let base = c_idx * chunk_size;
+            let in_chunk = &frames[base..base + out_chunk.len()];
+            let encode_ref = &encode_one;
+            handles.push(scope.spawn(move || {
+                for (local_i, (dst, frame)) in out_chunk.iter_mut().zip(in_chunk.iter()).enumerate() {
+                    *dst = encode_ref(base + local_i, frame);
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+    out.into_iter().collect()
+}
+
+/// Prepare one MXF audio track spec and per-edit-unit encoded packets from
+/// high-precision PCM samples (preserving 16/24/32-bit/f32 precision and
+/// supporting PCM 16/24/32 LE/BE, AC-3, AAC, MP2, and FLAC).
+pub fn prepare_mxf_audio_track_packets(
+    inp: &MxfHighPrecisionAudioTrack<'_>,
+    total_edit_units: usize,
+    edit_rate: Rational,
+) -> R<(MxfAudioTrackSpec, Vec<Vec<u8>>)> {
+    let mut spec = MxfAudioTrackSpec::new(
+        inp.track_name.clone(),
+        inp.codec,
+        inp.sample_rate,
+        inp.channels,
+    );
+    let ch = inp.channels.max(1) as usize;
+    let mut track_pkts = vec![Vec::new(); total_edit_units.max(1)];
+
+    if inp.codec.is_pcm() {
+        let mut cursor_frames = 0usize;
+        let avail_frames = inp.samples.len() / ch;
+        for (eu, slot) in track_pkts.iter_mut().enumerate() {
+            let need = audio_samples_for_edit_unit(inp.sample_rate, edit_rate, eu as u64);
+            let mut slice_buf = vec![0i32; need * ch];
+            if cursor_frames < avail_frames {
+                let take = need.min(avail_frames - cursor_frames);
+                let chunk = inp
+                    .samples
+                    .to_full_i32_range(cursor_frames * ch, (cursor_frames + take) * ch);
+                slice_buf[..chunk.len()].copy_from_slice(&chunk);
+            }
+            cursor_frames += need;
+            *slot = encode_pcm_samples_full_i32(inp.codec, &slice_buf)?;
+        }
+    } else if inp.codec == MxfAudioCodec::Ac3 {
+        let pcm_f32 = inp.samples.to_f32_all();
+        let ac3_stream = ac3::encode_pcm(&pcm_f32, ch, inp.sample_rate, 192)?;
+        let split = ac3::split_syncframes(&ac3_stream);
+        let total_ac3 = split.frames.len();
+        for (i, af) in split.frames.into_iter().enumerate() {
+            let eu = ((i * track_pkts.len()) / total_ac3.max(1)).min(track_pkts.len() - 1);
+            track_pkts[eu].extend_from_slice(&af);
+        }
+    } else if inp.codec == MxfAudioCodec::Aac {
+        let aac_enc = AacEncoder::new(inp.sample_rate, inp.channels as u16, 192);
+        spec.codec_private = aac_enc.audio_specific_config().to_vec();
+        let mut padded = inp.samples.to_i16_all();
+        let frame_samples = 1024 * ch;
+        if padded.len() % frame_samples != 0 {
+            padded.resize(padded.len().div_ceil(frame_samples) * frame_samples, 0);
+        }
+        let aac_frames: Vec<Vec<u8>> = aac_enc
+            .encode_pcm(&padded, 0)
+            .into_iter()
+            .map(|f| f.data)
+            .collect();
+        let total_aac = aac_frames.len();
+        for (i, af) in aac_frames.into_iter().enumerate() {
+            let eu = ((i * track_pkts.len()) / total_aac.max(1)).min(track_pkts.len() - 1);
+            track_pkts[eu].extend_from_slice(&af);
+        }
+    } else if inp.codec == MxfAudioCodec::Mp2 {
+        let pcm_f32 = inp.samples.to_f32_all();
+        let mp2_br = if ch == 1 { 128 } else { 256 };
+        let mp2_stream = mp2::encode_pcm(&pcm_f32, ch, inp.sample_rate, mp2_br)?;
+        let split = mp2::split_syncframes(&mp2_stream);
+        let total_mp2 = split.frames.len();
+        for (i, af) in split.frames.into_iter().enumerate() {
+            let eu = ((i * track_pkts.len()) / total_mp2.max(1)).min(track_pkts.len() - 1);
+            track_pkts[eu].extend_from_slice(&af);
+        }
+    } else if inp.codec == MxfAudioCodec::Flac {
+        let pcm_f32 = inp.samples.to_f32_all();
+        let pcm_track = crate::audio_codecs::PcmTrack::new(inp.sample_rate, ch, pcm_f32);
+        let flac_bytes = crate::audio_codecs::flac::encode_flac(&pcm_track)?;
+        if let Some(first) = track_pkts.first_mut() {
+            *first = flac_bytes;
+        }
+    }
+    Ok((spec, track_pkts))
+}
+
+/// Streaming per-edit-unit PCM/compressed audio track feeder so production MXF
+/// transcoding never retains all encoded audio packets across the full movie
+/// in memory at once.
+pub enum MxfStreamingAudioTrack {
+    Pcm {
+        codec: MxfAudioCodec,
+        sample_rate: u32,
+        channels: usize,
+        samples_full_i32: Vec<i32>,
+        cursor_frames: usize,
+    },
+    PreEncoded {
+        packets: Vec<Vec<u8>>,
+    },
+}
+
+impl MxfStreamingAudioTrack {
+    pub fn from_high_precision(
+        inp: MxfHighPrecisionAudioTrack<'_>,
+        total_edit_units: usize,
+        edit_rate: Rational,
+    ) -> R<(MxfAudioTrackSpec, Self)> {
+        if inp.codec.is_pcm() {
+            let spec = MxfAudioTrackSpec::new(
+                inp.track_name,
+                inp.codec,
+                inp.sample_rate,
+                inp.channels,
+            );
+            let samples_full_i32 = inp.samples.to_full_i32_range(0, inp.samples.len());
+            Ok((
+                spec,
+                Self::Pcm {
+                    codec: inp.codec,
+                    sample_rate: inp.sample_rate,
+                    channels: inp.channels.max(1) as usize,
+                    samples_full_i32,
+                    cursor_frames: 0,
+                },
+            ))
+        } else {
+            let (spec, packets) = prepare_mxf_audio_track_packets(&inp, total_edit_units, edit_rate)?;
+            Ok((spec, Self::PreEncoded { packets }))
+        }
+    }
+
+    pub fn next_edit_unit_bytes(&mut self, edit_unit: u64, edit_rate: Rational) -> R<Vec<u8>> {
+        match self {
+            Self::Pcm {
+                codec,
+                sample_rate,
+                channels,
+                samples_full_i32,
+                cursor_frames,
+            } => {
+                let ch = *channels;
+                let need = audio_samples_for_edit_unit(*sample_rate, edit_rate, edit_unit);
+                let mut slice_buf = vec![0i32; need * ch];
+                let avail_frames = samples_full_i32.len() / ch;
+                if *cursor_frames < avail_frames {
+                    let take = need.min(avail_frames - *cursor_frames);
+                    slice_buf[..take * ch].copy_from_slice(
+                        &samples_full_i32[*cursor_frames * ch..(*cursor_frames + take) * ch],
+                    );
+                }
+                *cursor_frames += need;
+                encode_pcm_samples_full_i32(*codec, &slice_buf)
+            }
+            Self::PreEncoded { packets } => Ok(packets
+                .get_mut(edit_unit as usize)
+                .map(std::mem::take)
+                .unwrap_or_default()),
+        }
+    }
+}
+
+/// High-Level In-House Codec Muxing Helper
 /// Input frame for high-level MXF OP1a encoding with in-house codecs.
 pub struct MxfYuv420pFrame<'a> {
     pub y: &'a [u8],
@@ -5210,7 +6213,10 @@ pub struct MxfPcmTrackInput<'a> {
 }
 
 /// Encode planar YUV420p frames and 0..N PCM audio tracks directly into a
-/// compliant MXF OP1a file using Disc Library's in-house Rust codecs.
+/// compliant MXF OP1a file using Disc Library's in-house Rust codecs,
+/// streaming bounded batches across CPU cores without retaining all encoded
+/// video frames in memory.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_yuv420p_to_mxf(
     output: &Path,
     width: u32,
@@ -5232,195 +6238,97 @@ pub fn encode_yuv420p_to_mxf(
     if frames.is_empty() {
         return Err("At least one video frame is required to encode MXF OP1a".into());
     }
-    let w = width as usize;
-    let h = height as usize;
-    let fps_int = edit_rate.rounded_timecode_base().max(1) as u32;
+    let hp_audio: Vec<MxfHighPrecisionAudioTrack<'_>> = audio_inputs
+        .iter()
+        .map(|inp| MxfHighPrecisionAudioTrack {
+            track_name: inp.track_name.clone(),
+            codec: inp.codec,
+            sample_rate: inp.sample_rate,
+            channels: inp.channels,
+            samples: MxfAudioSamples::I16(inp.pcm_i16),
+        })
+        .collect();
+    encode_native_frames_to_mxf(
+        output,
+        width,
+        height,
+        edit_rate,
+        video_codec,
+        bitrate_kbps,
+        color_space,
+        start_timecode,
+        kag_size,
+        index_mode,
+        body_partition_interval_frames,
+        include_system_item,
+        write_rip,
+        title,
+        frames.len(),
+        8,
+        |start, count| {
+            Ok((start..start + count)
+                .map(|i| MxfNativeVideoFrame::Yuv420p8 {
+                    width: width as usize,
+                    height: height as usize,
+                    y: frames[i].y.to_vec(),
+                    u: frames[i].u.to_vec(),
+                    v: frames[i].v.to_vec(),
+                })
+                .collect())
+        },
+        hp_audio,
+    )
+}
 
-    // Pre-encode video frames using the requested in-house codec
-    let mut encoded_video: Vec<(Vec<u8>, bool)> = Vec::with_capacity(frames.len());
-    let mut video_codec_private: Vec<u8> = Vec::new();
-
-    match video_codec {
-        MxfVideoCodec::H264 | MxfVideoCodec::AvcIntra => {
-            let mut hcfg = H264EncoderConfig::new(w, h, fps_int, bitrate_kbps.max(250));
-            if video_codec == MxfVideoCodec::AvcIntra {
-                hcfg.keyframe_interval = 1;
-            }
-            let mut enc = RealH264Encoder::with_config(hcfg);
-            let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
-            video_codec_private = enc.avcc_record();
-            let frame_us = if edit_rate.num > 0 && edit_rate.den > 0 {
-                (u64::from(edit_rate.den as u32) * 1_000_000) / u64::from(edit_rate.num as u32)
-            } else {
-                40_000
-            };
-            for (idx, frame) in frames.iter().enumerate() {
-                let force_idr = idx == 0 || video_codec == MxfVideoCodec::AvcIntra;
-                let (cf, _) = enc.try_encode_yuv420p(
-                    &topo,
-                    frame.y,
-                    frame.u,
-                    frame.v,
-                    (idx as u64).saturating_mul(frame_us),
-                    force_idr,
-                )?;
-                let annexb = avcc_to_annexb_clean(
-                    &cf.avcc_sample,
-                    Some(&video_codec_private),
-                    cf.keyframe,
-                );
-                encoded_video.push((annexb, cf.keyframe));
-            }
-        }
-        MxfVideoCodec::ProResProxy
-        | MxfVideoCodec::ProResLt
-        | MxfVideoCodec::ProRes422
-        | MxfVideoCodec::ProRes422Hq => {
-            let profile = video_codec.prores_profile().unwrap_or(ProResProfile::Standard);
-            let enc = ProResEncoder::new(w, h, profile)
-                .with_fps(edit_rate.to_u32_pair())
-                .with_color(ProResColorInfo::default());
-            for frame in frames {
-                let data = enc.encode_yuv420p_checked(frame.y, frame.u, frame.v)?;
-                encoded_video.push((data, true));
-            }
-        }
-        MxfVideoCodec::Ffv1 => {
-            let mut enc = Ffv1Encoder::new(w, h);
-            video_codec_private = enc.codec_private.clone();
-            for frame in frames {
-                let data = enc.encode_yuv420p(frame.y, frame.u, frame.v);
-                encoded_video.push((data, true));
-            }
-        }
-        MxfVideoCodec::UncompressedYuv422 => {
-            for frame in frames {
-                let data = encode_uncompressed_uyvy(frame.y, frame.u, frame.v, w, h)?;
-                encoded_video.push((data, true));
-            }
-        }
-        MxfVideoCodec::Mpeg2 => {
-            // Generate clean MPEG-2 intra pictures per frame using our in-house MPEG-2 encoder
-            for frame in frames {
-                let mean_y = if frame.y.is_empty() {
-                    16u8
-                } else {
-                    (frame.y.iter().map(|&b| u64::from(b)).sum::<u64>() / frame.y.len() as u64)
-                        .clamp(16, 235) as u8
-                };
-                let es = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
-                    width: w as u16,
-                    height: h as u16,
-                    frame_count: 1,
-                    aspect: if width * 9 >= height * 15 {
-                        mpeg2::VideoAspect::Ratio16x9
-                    } else {
-                        mpeg2::VideoAspect::Ratio4x3
-                    },
-                    telecined: false,
-                    letterboxed: false,
-                    luma_level: mean_y,
-                });
-                encoded_video.push((es, true));
-            }
-        }
-        other => {
-            return Err(format!(
-                "Direct YUV420p encoding to MXF codec {:?} is not supported; pass pre-encoded elementary frames via MxfWriter",
-                other
-            ));
-        }
+/// Streaming, multicore MXF OP1a encoder consuming bounded batches of native
+/// video frames (8-bit/10-bit, 4:2:0/4:2:2) and high-precision audio tracks.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_native_frames_to_mxf<F>(
+    output: &Path,
+    width: u32,
+    height: u32,
+    edit_rate: Rational,
+    video_codec: MxfVideoCodec,
+    bitrate_kbps: u32,
+    color_space: MxfColorSpace,
+    start_timecode: SmpteTimecode,
+    kag_size: u32,
+    index_mode: IndexMode,
+    body_partition_interval_frames: u32,
+    include_system_item: bool,
+    write_rip: bool,
+    title: &str,
+    total_frames: usize,
+    input_bit_depth: u8,
+    mut fetch_batch: F,
+    audio_inputs: Vec<MxfHighPrecisionAudioTrack<'_>>,
+) -> R<MxfWriteSummary>
+where
+    F: FnMut(usize, usize) -> R<Vec<MxfNativeVideoFrame>>,
+{
+    if total_frames == 0 {
+        return Err("At least one video frame is required to encode MXF OP1a".into());
     }
 
-    // Prepare audio specs and per-frame audio packets for every track
+    let vspec = prepare_mxf_video_track_spec(
+        video_codec,
+        width,
+        height,
+        edit_rate,
+        bitrate_kbps,
+        color_space,
+        input_bit_depth,
+    )?;
+    let avcc_record = vspec.codec_private.clone();
+
     let mut audio_specs = Vec::with_capacity(audio_inputs.len());
-    let mut per_track_packets: Vec<Vec<Vec<u8>>> = Vec::with_capacity(audio_inputs.len());
-
+    let mut audio_streams = Vec::with_capacity(audio_inputs.len());
     for inp in audio_inputs {
-        let mut spec = MxfAudioTrackSpec::new(
-            inp.track_name.clone(),
-            inp.codec,
-            inp.sample_rate,
-            inp.channels,
-        );
-        let ch = inp.channels.max(1) as usize;
-        let mut track_pkts = vec![Vec::new(); frames.len()];
-
-        if inp.codec.is_pcm() {
-            let mut cursor_frames = 0usize;
-            for (eu, slot) in track_pkts.iter_mut().enumerate() {
-                let need = audio_samples_for_edit_unit(inp.sample_rate, edit_rate, eu as u64);
-                let mut slice_buf = vec![0i16; need * ch];
-                let avail_frames = inp.pcm_i16.len() / ch;
-                if cursor_frames < avail_frames {
-                    let take = need.min(avail_frames - cursor_frames);
-                    slice_buf[..take * ch].copy_from_slice(
-                        &inp.pcm_i16[cursor_frames * ch..(cursor_frames + take) * ch],
-                    );
-                }
-                cursor_frames += need;
-                *slot = encode_pcm_samples_i16(inp.codec, &slice_buf)?;
-            }
-        } else if inp.codec == MxfAudioCodec::Ac3 {
-            let pcm_f32: Vec<f32> = inp
-                .pcm_i16
-                .iter()
-                .map(|&s| f32::from(s) / 32768.0)
-                .collect();
-            let ac3_stream = ac3::encode_pcm(&pcm_f32, inp.channels as usize, inp.sample_rate, 192)?;
-            let split = ac3::split_syncframes(&ac3_stream);
-            let total_ac3 = split.frames.len();
-            for (i, af) in split.frames.into_iter().enumerate() {
-                let eu = ((i * frames.len()) / total_ac3.max(1)).min(frames.len() - 1);
-                track_pkts[eu].extend_from_slice(&af);
-            }
-        } else if inp.codec == MxfAudioCodec::Aac {
-            let aac_enc = AacEncoder::new(inp.sample_rate, inp.channels as u16, 192);
-            spec.codec_private = aac_enc.audio_specific_config().to_vec();
-            let mut padded = inp.pcm_i16.to_vec();
-            let frame_samples = 1024 * ch;
-            if padded.len() % frame_samples != 0 {
-                padded.resize(padded.len().div_ceil(frame_samples) * frame_samples, 0);
-            }
-            let aac_frames: Vec<Vec<u8>> = aac_enc
-                .encode_pcm(&padded, 0)
-                .into_iter()
-                .map(|f| f.data)
-                .collect();
-            let total_aac = aac_frames.len();
-            for (i, af) in aac_frames.into_iter().enumerate() {
-                let eu = ((i * frames.len()) / total_aac.max(1)).min(frames.len() - 1);
-                track_pkts[eu].extend_from_slice(&af);
-            }
-        } else if inp.codec == MxfAudioCodec::Flac {
-            let pcm_f32: Vec<f32> = inp
-                .pcm_i16
-                .iter()
-                .map(|&s| f32::from(s) / 32768.0)
-                .collect();
-            let pcm_track = crate::audio_codecs::PcmTrack::new(
-                inp.sample_rate,
-                inp.channels as usize,
-                pcm_f32,
-            );
-            let flac_bytes = crate::audio_codecs::flac::encode_flac(&pcm_track)?;
-            if let Some(first) = track_pkts.first_mut() {
-                *first = flac_bytes;
-            }
-        } else {
-            return Err(format!(
-                "Encoding raw PCM to MXF audio codec {:?} is not supported; pass pre-encoded packets via MxfWriter",
-                inp.codec
-            ));
-        }
-
+        let (spec, stream) =
+            MxfStreamingAudioTrack::from_high_precision(inp, total_frames, edit_rate)?;
         audio_specs.push(spec);
-        per_track_packets.push(track_pkts);
+        audio_streams.push(stream);
     }
-
-    let mut vspec = MxfVideoTrackSpec::new(video_codec, width, height, edit_rate);
-    vspec.color_space = color_space;
-    vspec.codec_private = video_codec_private;
 
     let mut writer = MxfWriter::create(
         output,
@@ -5437,12 +6345,47 @@ pub fn encode_yuv420p_to_mxf(
         },
     )?;
 
-    for (eu, (vbytes, is_kf)) in encoded_video.iter().enumerate() {
-        let ap_refs: Vec<&[u8]> = per_track_packets
-            .iter()
-            .map(|tp| tp[eu].as_slice())
-            .collect();
-        writer.write_content_package(Some(vbytes.as_slice()), &ap_refs, *is_kf)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .max(1);
+    let bytes_per_frame = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(if input_bit_depth > 8 { 4 } else { 2 })
+        .max(1);
+    // Keep bounded batch memory under ~64 MiB while saturating CPU cores.
+    let mem_capped_batch = (64 * 1024 * 1024 / bytes_per_frame).max(workers).min(64);
+    let batch_size = mem_capped_batch.max(1);
+
+    let mut cursor = 0usize;
+    while cursor < total_frames {
+        let count = batch_size.min(total_frames - cursor);
+        let batch_frames = fetch_batch(cursor, count)?;
+        if batch_frames.is_empty() {
+            break;
+        }
+        let encoded = encode_native_frame_batch_parallel(
+            &batch_frames,
+            cursor,
+            video_codec,
+            edit_rate,
+            bitrate_kbps,
+            color_space,
+            &avcc_record,
+            workers,
+        )?;
+        // Drop decoded raw batch immediately before writing
+        drop(batch_frames);
+
+        for (local_i, (vbytes, is_kf)) in encoded.into_iter().enumerate() {
+            let eu = (cursor + local_i) as u64;
+            let mut ap_owned = Vec::with_capacity(audio_streams.len());
+            for st in &mut audio_streams {
+                ap_owned.push(st.next_edit_unit_bytes(eu, edit_rate)?);
+            }
+            let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
+            writer.write_content_package(Some(&vbytes), &ap_refs, is_kf)?;
+        }
+        cursor += count;
     }
 
     writer.finish()
@@ -5623,6 +6566,20 @@ mod tests {
         assert!(cbr_seek.via_index_table);
         let cbr_frame = cbr_reader.decode_video_frame(3).expect("decode cbr 3");
         assert_eq!(cbr_frame.y, frames_data[3].0);
+
+        // Verify corrupt/cyclic footer partition link and invalid RIP trailer terminate cleanly
+        let mut corrupt_bytes = std::fs::read(&path_vbr).expect("read vbr");
+        // Corrupt the 4-byte RIP OverallLength trailer to exceed file_len (must fall back safely)
+        let n = corrupt_bytes.len();
+        corrupt_bytes[n - 4..n].copy_from_slice(&(u32::MAX).to_be_bytes());
+        let corrupt_rip_path = dir.join("corrupt_rip.mxf");
+        std::fs::write(&corrupt_rip_path, &corrupt_bytes).expect("write corrupt rip");
+        let mut corrupt_reader = MxfReader::open(&corrupt_rip_path).expect("open via footer chain");
+        assert!(corrupt_reader.rip().is_empty());
+        assert!(corrupt_reader.partitions().len() >= 3);
+        let s_corrupt = corrupt_reader.seek_frame(5).expect("seek without rip");
+        assert_eq!(s_corrupt.resolved_edit_unit, 5);
+        assert!(corrupt_reader.validate_streaming().clean_metadata);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -527,6 +527,92 @@ fn write_aac_fill_to_target(bw: &mut AacBitWriter, target_frame_bytes: usize) {
     }
 }
 
+/// Strip leading non-playback `ID_FIL` (fill elements carrying encoder strings
+/// such as `Lavc...`, excluding SBR/PS `0xD`/`0xE`) and `ID_DSE` (data stream
+/// elements) from a raw ISO/IEC 14496-3 AAC-LC `raw_data_block`, shifting the
+/// remaining audio bitstream cleanly to bit 0 without re-encoding.
+pub fn strip_aac_non_playback_fill(packet: &[u8]) -> Vec<u8> {
+    if packet.is_empty() {
+        return Vec::new();
+    }
+    let total_bits = packet.len() * 8;
+    let mut bits = AudioBits {
+        bytes: packet,
+        bit: 0,
+    };
+    let mut start_bit = 0usize;
+    loop {
+        if bits.bit + 3 > total_bits {
+            break;
+        }
+        let Ok(id) = bits.take(3) else {
+            break;
+        };
+        match id {
+            6 => {
+                // ID_FIL: skip unless it is implicit SBR/PS (0x0D / 0x0E)
+                let Ok(mut count) = bits.take(4).map(|v| v as usize) else {
+                    break;
+                };
+                if count == 15 {
+                    let Ok(extra) = bits.take(8).map(|v| v as usize) else {
+                        break;
+                    };
+                    let Some(adj) = count.checked_add(extra).and_then(|v| v.checked_sub(1)) else {
+                        break;
+                    };
+                    count = adj;
+                }
+                if count > 0 {
+                    let Ok(first) = bits.take(8) else {
+                        break;
+                    };
+                    let ext_type = first >> 4;
+                    if ext_type == 0x0D || ext_type == 0x0E {
+                        break;
+                    }
+                    let rem_bits = (count - 1) * 8;
+                    if bits.bit + rem_bits > total_bits {
+                        break;
+                    }
+                    bits.bit += rem_bits;
+                }
+                start_bit = bits.bit;
+            }
+            4 => {
+                // ID_DSE: non-playback data stream element
+                if bits.skip_dse().is_err() {
+                    break;
+                }
+                start_bit = bits.bit;
+            }
+            _ => {
+                break;
+            }
+        }
+    }
+    if start_bit == 0 || start_bit >= total_bits {
+        return packet.to_vec();
+    }
+    let rem_bits = total_bits - start_bit;
+    let out_len = rem_bits.div_ceil(8);
+    let mut out = vec![0u8; out_len];
+    let byte_shift = start_bit / 8;
+    let bit_shift = start_bit % 8;
+    if bit_shift == 0 {
+        out[..packet.len() - byte_shift].copy_from_slice(&packet[byte_shift..]);
+    } else {
+        let inv = 8 - bit_shift;
+        for i in 0..out_len {
+            let s0 = byte_shift + i;
+            let hi = packet.get(s0).copied().unwrap_or(0) << bit_shift;
+            let lo = packet.get(s0 + 1).copied().unwrap_or(0) >> inv;
+            out[i] = hi | lo;
+        }
+    }
+    out
+}
+
 /// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state `prev_pcm`.
 pub(crate) fn encode_aac_lc_frame(
     chunk: &[i16],

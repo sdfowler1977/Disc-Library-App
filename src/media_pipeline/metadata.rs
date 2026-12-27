@@ -288,6 +288,53 @@ pub fn verify_clean_metadata(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Stream-scan any `Read` source in bounded chunks (~1 MiB) for `FORBIDDEN_STRINGS`
+/// without loading the entire file into memory.
+pub fn verify_no_forbidden_strings_streaming<R: std::io::Read>(
+    mut reader: R,
+) -> Result<(), String> {
+    let max_needle = FORBIDDEN_STRINGS
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(1);
+    let overlap = max_needle.saturating_sub(1);
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    let mut buf = vec![0u8; overlap + CHUNK_BYTES];
+    let mut carry = 0usize;
+    loop {
+        let n = reader
+            .read(&mut buf[carry..carry + CHUNK_BYTES])
+            .map_err(|e| format!("Stream scan metadata: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let valid_len = carry + n;
+        let valid = &buf[..valid_len];
+        for needle in FORBIDDEN_STRINGS {
+            if valid.windows(needle.len()).any(|w| w == *needle) {
+                return Err(format!(
+                    "forbidden metadata/encoder string found: {}",
+                    String::from_utf8_lossy(needle)
+                ));
+            }
+        }
+        if overlap > 0 {
+            let keep = valid_len.min(overlap);
+            buf.copy_within(valid_len - keep..valid_len, 0);
+            carry = keep;
+        }
+    }
+    Ok(())
+}
+
+/// Stream-scan a file on disk for `FORBIDDEN_STRINGS` using constant (~1 MiB) RAM.
+pub fn verify_no_forbidden_strings_file(path: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Open {} for metadata scan: {e}", path.display()))?;
+    verify_no_forbidden_strings_streaming(file)
+}
+
 /// Slice the exact payload of a Matroska/WebM `Info` element when its EBML
 /// size field is well-formed, falling back to a bounded prefix otherwise.
 fn matroska_info_slice(bytes: &[u8], info_pos: usize) -> &[u8] {

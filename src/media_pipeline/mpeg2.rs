@@ -333,6 +333,360 @@ pub fn generate_mpeg2_clip(spec: &Mpeg2ClipSpec) -> Vec<u8> {
     bw.finish()
 }
 
+fn mpeg2_frame_rate_code(fps_num: u32, fps_den: u32) -> u32 {
+    if fps_den == 0 || fps_num == 0 {
+        return 3; // 25 fps fallback
+    }
+    let fps = f64::from(fps_num) / f64::from(fps_den);
+    const RATES: [(u32, f64); 8] = [
+        (1, 24000.0 / 1001.0),
+        (2, 24.0),
+        (3, 25.0),
+        (4, 30000.0 / 1001.0),
+        (5, 30.0),
+        (6, 50.0),
+        (7, 60000.0 / 1001.0),
+        (8, 60.0),
+    ];
+    let mut best_code = 3u32;
+    let mut best_err = f64::MAX;
+    for (code, rate) in RATES {
+        let err = (fps - rate).abs();
+        if err < best_err {
+            best_err = err;
+            best_code = code;
+        }
+    }
+    best_code
+}
+
+fn dct_basis_table() -> &'static [[f64; 8]; 8] {
+    static BASIS: std::sync::OnceLock<[[f64; 8]; 8]> = std::sync::OnceLock::new();
+    BASIS.get_or_init(|| {
+        std::array::from_fn(|x| {
+            std::array::from_fn(|u| {
+                let scale = if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                scale * (((2 * x + 1) * u) as f64 * std::f64::consts::PI / 16.0).cos() / 2.0
+            })
+        })
+    })
+}
+
+fn forward_dct_8x8(block: &[f64; 64]) -> [f64; 64] {
+    let basis = dct_basis_table();
+    let mut tmp = [[0.0f64; 8]; 8];
+    for y in 0..8 {
+        let row = &block[y * 8..y * 8 + 8];
+        for u in 0..8 {
+            let mut sum = 0.0f64;
+            for x in 0..8 {
+                sum += row[x] * basis[x][u];
+            }
+            tmp[y][u] = sum;
+        }
+    }
+    let mut out = [0.0f64; 64];
+    for v in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0f64;
+            for y in 0..8 {
+                sum += tmp[y][u] * basis[y][v];
+            }
+            out[v * 8 + u] = sum;
+        }
+    }
+    out
+}
+
+fn b14_encode_lookup(run: usize, abs_level: u32) -> Option<(u32, u8)> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<(u8, u8), (u32, u8)>> =
+        std::sync::OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let mut m = std::collections::HashMap::with_capacity(DCT_B14.len());
+        for &(code, bits, r, l) in DCT_B14 {
+            m.insert((r, l), (code, bits));
+        }
+        m
+    });
+    if run <= 26 && abs_level <= 26 {
+        map.get(&(run as u8, abs_level as u8)).copied()
+    } else {
+        None
+    }
+}
+
+fn write_ac_b14(bw: &mut BitWriter, run: usize, level: i32) {
+    let abs_level = level.unsigned_abs();
+    let sign = u32::from(level < 0);
+    if let Some((code, bits)) = b14_encode_lookup(run, abs_level) {
+        bw.write_bits(code, bits);
+        bw.write_bits(sign, 1);
+    } else {
+        // ISO/IEC 13818-2 Table B-14 Escape: 6-bit '000001' + 6-bit run + 12-bit signed level
+        bw.write_bits(0b000001, 6);
+        bw.write_bits((run as u32) & 0x3F, 6);
+        let clamped = level.clamp(-2047, 2047);
+        let enc = (clamped & 0x0FFF) as u32;
+        bw.write_bits(enc, 12);
+    }
+}
+
+fn encode_intra_block_8x8(
+    bw: &mut BitWriter,
+    samples: &[f64; 64],
+    luma: bool,
+    dc_pred: &mut i32,
+    dc_precision: u32,
+    qscale: i32,
+) {
+    let dct = forward_dct_8x8(samples);
+    let dc_shift = 3 - dc_precision; // 1 for 10-bit DC precision (mult=2), 3 for 8-bit (mult=8)
+    let dc_mult = (1 << dc_shift) as f64;
+    let dc_max = (2047 >> dc_shift) as i32;
+    let dc_q = (dct[0] / dc_mult).round().clamp(0.0, dc_max as f64) as i32;
+    let diff = (dc_q - *dc_pred).clamp(-2047, 2047);
+    write_dc(bw, diff, luma);
+    *dc_pred += diff;
+
+    let mut run = 0usize;
+    for &idx in &ZIGZAG[1..] {
+        let denom = f64::from(DEFAULT_INTRA_MATRIX[idx] * qscale);
+        let q = (dct[idx] * 16.0 / denom).round().clamp(-2047.0, 2047.0) as i32;
+        if q == 0 {
+            run += 1;
+        } else {
+            write_ac_b14(bw, run, q);
+            run = 0;
+        }
+    }
+    bw.write_bits(0b10, 2); // EOB (Table B-14)
+}
+
+fn extract_8x8_block(plane: &[u8], stride: usize, plane_h: usize, x0: usize, y0: usize) -> [f64; 64] {
+    let mut blk = [0.0f64; 64];
+    let max_x = stride.saturating_sub(1);
+    let max_y = plane_h.saturating_sub(1);
+    for r in 0..8 {
+        let sy = (y0 + r).min(max_y);
+        let row_off = sy * stride;
+        for c in 0..8 {
+            let sx = (x0 + c).min(max_x);
+            blk[r * 8 + c] = f64::from(plane[row_off + sx]);
+        }
+    }
+    blk
+}
+
+fn encode_mpeg2_slice_row(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    mb_row: usize,
+    mb_cols: usize,
+    dc_precision: u32,
+    qscale_code: u32,
+) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    let tall = height > 2800;
+    bw.write_start_code(if tall {
+        ((mb_row & 127) + 1) as u8
+    } else {
+        (mb_row + 1) as u8
+    });
+    if tall {
+        bw.write_bits((mb_row >> 7) as u32, 3);
+    }
+    bw.write_bits(qscale_code.clamp(1, 31), 5);
+    bw.write_bits(0, 1); // extra_bit_slice
+
+    let qscale = (qscale_code.clamp(1, 31) * 2) as i32;
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let mut dc_pred = [128 << dc_precision; 3];
+
+    for mb_col in 0..mb_cols {
+        bw.write_bits(1, 1); // macroblock_address_increment = 1
+        bw.write_bits(1, 1); // macroblock_type = Intra (Table B-2)
+
+        let px = mb_col * 16;
+        let py = mb_row * 16;
+        for blk_idx in 0..4usize {
+            let bx = px + (blk_idx & 1) * 8;
+            let by = py + (blk_idx >> 1) * 8;
+            let samples = extract_8x8_block(y, width, height, bx, by);
+            encode_intra_block_8x8(&mut bw, &samples, true, &mut dc_pred[0], dc_precision, qscale);
+        }
+        let cx = mb_col * 8;
+        let cy = mb_row * 8;
+        let cb_samples = extract_8x8_block(cb, cw, ch, cx, cy);
+        encode_intra_block_8x8(&mut bw, &cb_samples, false, &mut dc_pred[1], dc_precision, qscale);
+        let cr_samples = extract_8x8_block(cr, cw, ch, cx, cy);
+        encode_intra_block_8x8(&mut bw, &cr_samples, false, &mut dc_pred[2], dc_precision, qscale);
+    }
+    bw.finish()
+}
+
+/// Encode one spatial planar 8-bit YUV420p frame into a real ISO/IEC 13818-2
+/// MPEG-2 I-picture elementary stream (Sequence Header + Sequence Extension +
+/// GOP Header + Picture Header + Picture Coding Extension + 8x8 DCT Slices).
+pub fn encode_mpeg2_intra_frame(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    fps_num: u32,
+    fps_den: u32,
+    bitrate_kbps: u32,
+    frame_index: u32,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(format!("Unsupported MPEG-2 dimensions {width}x{height}"));
+    }
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    if y.len() < width * height || cb.len() < cw * ch || cr.len() < cw * ch {
+        return Err("MPEG-2 input YUV420p planes truncated".into());
+    }
+
+    let dc_precision = 2u32; // 10-bit intra DC precision (ISO/IEC 13818-2 Table 7-4)
+    let qscale_code: u32 = if bitrate_kbps == 0 || bitrate_kbps >= 35_000 {
+        2 // qscale = 4 (broadcast mezzanine quality)
+    } else if bitrate_kbps >= 18_000 {
+        3 // qscale = 6
+    } else if bitrate_kbps >= 8_000 {
+        4 // qscale = 8
+    } else {
+        6 // qscale = 12
+    };
+
+    let mut bw = BitWriter::new();
+    // Sequence Header (0x000001B3)
+    bw.write_start_code(0xB3);
+    bw.write_bits((width as u32) & 0x0FFF, 12);
+    bw.write_bits((height as u32) & 0x0FFF, 12);
+    let aspect_code = if width * 9 >= height * 15 { 3 } else { 2 };
+    bw.write_bits(aspect_code, 4);
+    bw.write_bits(mpeg2_frame_rate_code(fps_num, fps_den), 4);
+    let br_400 = (bitrate_kbps.max(1000) * 1000 / 400).clamp(1, 0x3FFFF);
+    bw.write_bits(br_400, 18);
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(112, 10); // vbv_buffer_size_value
+    bw.write_bits(0, 1); // constrained_parameters_flag
+    bw.write_bits(0, 1); // load_intra_quantiser_matrix (use default)
+    bw.write_bits(0, 1); // load_non_intra_quantiser_matrix
+    bw.align_byte();
+
+    // Sequence Extension (0x000001B5, id=1)
+    bw.write_start_code(0xB5);
+    bw.write_bits(1, 4); // extension_start_code_identifier = 1
+    let profile_level = if width > 720 || height > 576 { 0x44 } else { 0x48 }; // MP@HL or MP@ML
+    bw.write_bits(profile_level, 8);
+    bw.write_bits(1, 1); // progressive_sequence = 1
+    bw.write_bits(1, 2); // chroma_format = 4:2:0
+    bw.write_bits((width as u32) >> 12, 2);
+    bw.write_bits((height as u32) >> 12, 2);
+    bw.write_bits(0, 12); // bit_rate_extension
+    bw.write_bits(1, 1); // marker
+    bw.write_bits(0, 8); // vbv_buffer_size_extension
+    bw.write_bits(0, 1); // low_delay
+    bw.write_bits(0, 2); // frame_rate_extension_n
+    bw.write_bits(0, 5); // frame_rate_extension_d
+    bw.align_byte();
+
+    // GOP Header (0x000001B8)
+    write_gop_header(&mut bw, frame_index);
+
+    // Picture Header (0x00000100, I-picture)
+    bw.write_start_code(0x00);
+    bw.write_bits(0, 10); // temporal_reference
+    bw.write_bits(1, 3); // picture_coding_type = I
+    bw.write_bits(0xFFFF, 16); // vbv_delay
+    bw.write_bits(0, 1); // extra_bit_picture
+    bw.align_byte();
+
+    // Picture Coding Extension (0x000001B5, id=8)
+    bw.write_start_code(0xB5);
+    bw.write_bits(8, 4); // extension_start_code_identifier = 8
+    bw.write_bits(0xFF, 8); // f_code[0][0..1]
+    bw.write_bits(0xFF, 8); // f_code[1][0..1]
+    bw.write_bits(dc_precision, 2); // intra_dc_precision = 10-bit
+    bw.write_bits(3, 2); // picture_structure = Frame picture
+    bw.write_bits(0, 1); // top_field_first
+    bw.write_bits(1, 1); // frame_pred_frame_dct = 1
+    bw.write_bits(0, 1); // concealment_motion_vectors
+    bw.write_bits(0, 1); // q_scale_type = linear
+    bw.write_bits(0, 1); // intra_vlc_format = Table B-14
+    bw.write_bits(0, 1); // alternate_scan = zigzag
+    bw.write_bits(0, 1); // repeat_first_field
+    bw.write_bits(1, 1); // chroma_420_type
+    bw.write_bits(1, 1); // progressive_frame = 1
+    bw.write_bits(0, 1); // composite_display_flag
+    bw.align_byte();
+
+    let mb_rows = height.div_ceil(16);
+    let mb_cols = width.div_ceil(16);
+    let mut out = bw.finish();
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(mb_rows.max(1));
+    if workers > 1 && mb_rows >= 8 {
+        let mut slices = vec![Vec::new(); mb_rows];
+        let chunk_rows = mb_rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (chunk_idx, slice_chunk) in slices.chunks_mut(chunk_rows).enumerate() {
+                let row_start = chunk_idx * chunk_rows;
+                handles.push(scope.spawn(move || {
+                    for (local_i, slot) in slice_chunk.iter_mut().enumerate() {
+                        *slot = encode_mpeg2_slice_row(
+                            y,
+                            cb,
+                            cr,
+                            width,
+                            height,
+                            row_start + local_i,
+                            mb_cols,
+                            dc_precision,
+                            qscale_code,
+                        );
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        for sl in slices {
+            out.extend_from_slice(&sl);
+        }
+    } else {
+        for mb_row in 0..mb_rows {
+            let sl = encode_mpeg2_slice_row(
+                y,
+                cb,
+                cr,
+                width,
+                height,
+                mb_row,
+                mb_cols,
+                dc_precision,
+                qscale_code,
+            );
+            out.extend_from_slice(&sl);
+        }
+    }
+
+    Ok(out)
+}
+
 // ---------------- decoder ----------------
 
 struct BitReader<'a> {
@@ -3806,5 +4160,58 @@ mod tests {
                 assert_eq!(values, [40, 110, 180]);
             }
         }
+    }
+
+    #[test]
+    fn mpeg2_spatial_intra_encode_decode_preserves_image_detail() {
+        let w = 96usize;
+        let h = 64usize;
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut y = vec![0u8; w * h];
+        let mut cb = vec![128u8; cw * ch];
+        let mut cr = vec![128u8; cw * ch];
+        for r in 0..h {
+            for c in 0..w {
+                let checker = if ((c / 16) + (r / 16)) % 2 == 0 { 45 } else { -45 };
+                let grad = 64 + ((c * 100) / w) as i32 + ((r * 40) / h) as i32 + checker;
+                y[r * w + c] = grad.clamp(16, 235) as u8;
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                cb[r * cw + c] = (70 + (c * 110) / cw) as u8;
+                cr[r * cw + c] = (185 - (r * 110) / ch) as u8;
+            }
+        }
+
+        let es = encode_mpeg2_intra_frame(&y, &cb, &cr, w, h, 24000, 1001, 50_000, 0)
+            .expect("encode spatial mpeg2");
+        let frames = decode_mpeg2(&es).expect("decode spatial mpeg2");
+        assert_eq!(frames.len(), 1);
+        let dec = &frames[0];
+        assert_eq!((dec.width, dec.height), (w, h));
+        let mse_y: f64 = y
+            .iter()
+            .zip(dec.y.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / y.len() as f64;
+        let psnr_y = 10.0 * (255.0 * 255.0 / mse_y.max(1e-9)).log10();
+        let mse_cb: f64 = cb
+            .iter()
+            .zip(dec.cb.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / cb.len() as f64;
+        let psnr_cb = 10.0 * (255.0 * 255.0 / mse_cb.max(1e-9)).log10();
+        assert!(psnr_y > 38.0, "MPEG-2 Y PSNR too low: {psnr_y:.2} dB");
+        assert!(psnr_cb > 38.0, "MPEG-2 Cb PSNR too low: {psnr_cb:.2} dB");
     }
 }

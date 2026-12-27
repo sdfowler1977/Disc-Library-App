@@ -36,6 +36,7 @@ pub mod mpeg2;
 pub mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
+pub use disc_library::media_pipeline::mxf;
 #[path = "../src/media_pipeline/source.rs"]
 pub mod source;
 #[path = "../src/media_pipeline/containers.rs"]

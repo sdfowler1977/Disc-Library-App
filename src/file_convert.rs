@@ -501,8 +501,8 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
             let audio_tracks: Vec<&mp4::Mp4Track> =
                 tracks.iter().filter(|t| t.is_audio()).collect();
             let mut audio_specs = Vec::with_capacity(audio_tracks.len());
+            let mut audio_cursors = vec![0usize; audio_tracks.len()];
             let mut file = File::open(&req.source).map_err(|e| format!("Open MP4: {e}"))?;
-            let mut per_track_samples: Vec<Vec<Vec<u8>>> = Vec::with_capacity(audio_tracks.len());
             let total_v = video.sizes.len().max(1);
             for (idx, at) in audio_tracks.iter().enumerate() {
                 let acodec = if at.is_ac3 {
@@ -517,21 +517,13 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
                 let mut aspec = mxf::MxfAudioTrackSpec::new(
                     format!("Sound {}", idx + 1),
                     acodec,
-                    at.sample_rate.max(48_000),
+                    at.sample_rate.max(8_000),
                     u32::from(at.channels.max(1)),
                 );
                 if acodec == mxf::MxfAudioCodec::Aac {
                     aspec.codec_private = at.audio_specific_config.to_vec();
                 }
                 audio_specs.push(aspec);
-                let mut buckets = vec![Vec::new(); total_v];
-                let total_a = at.sizes.len();
-                for ai in 0..total_a {
-                    let s = mp4::read_sample(&mut file, at, ai)?;
-                    let eu = ((ai * total_v) / total_a.max(1)).min(total_v - 1);
-                    buckets[eu].extend_from_slice(&s);
-                }
-                per_track_samples.push(buckets);
             }
 
             let mut writer = mxf::MxfWriter::create(
@@ -555,13 +547,38 @@ fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) 
                 let payload = if matches!(vcodec, mxf::MxfVideoCodec::H264 | mxf::MxfVideoCodec::AvcIntra)
                 {
                     mxf::avcc_to_annexb_clean(&raw, Some(&video.avcc_record), kf)
+                } else if vcodec == mxf::MxfVideoCodec::Hevc {
+                    crate::media_pipeline::hevc::hvcc_to_annexb_clean(
+                        &raw,
+                        Some(&video.avcc_record),
+                        kf,
+                    )
                 } else {
                     raw
                 };
-                let ap_refs: Vec<&[u8]> = per_track_samples
-                    .iter()
-                    .map(|b| b[vi].as_slice())
-                    .collect();
+                let mut ap_owned = Vec::with_capacity(audio_tracks.len());
+                for (ti, at) in audio_tracks.iter().enumerate() {
+                    let total_a = at.sizes.len();
+                    let mut pkt = Vec::new();
+                    while audio_cursors[ti] < total_a {
+                        let ai = audio_cursors[ti];
+                        let target_eu = ((ai * total_v) / total_a.max(1)).min(total_v - 1);
+                        if target_eu > vi {
+                            break;
+                        }
+                        let s = mp4::read_sample(&mut file, at, ai)?;
+                        if at.codec == "mp4a" {
+                            pkt.extend_from_slice(
+                                &crate::media_pipeline::aac_lc::strip_aac_non_playback_fill(&s),
+                            );
+                        } else {
+                            pkt.extend_from_slice(&s);
+                        }
+                        audio_cursors[ti] += 1;
+                    }
+                    ap_owned.push(pkt);
+                }
+                let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
                 writer.write_content_package(Some(&payload), &ap_refs, kf)?;
                 if vi % 10 == 0 {
                     progress((vi as f32 / total_v as f32).clamp(0.0, 0.95))?;

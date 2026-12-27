@@ -1118,6 +1118,800 @@ pub fn decode_annexb_timed(data: &[u8]) -> R<(usize, usize, u32, u32, Vec<Vec<u8
     Ok((width, height, frame_rate.0, frame_rate.1, pictures))
 }
 
+// ---------------------------------------------------------------------------
+// ITU-T H.265 / HEVC Main & Main 10 Intra (I_PCM) Encoder & SEI Cleaner
+// ---------------------------------------------------------------------------
+
+struct HevcBitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+}
+
+impl HevcBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn bit(&mut self, b: bool) {
+        if self.bit_pos & 7 == 0 {
+            self.bytes.push(0);
+        }
+        if b {
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= 1 << (7 - (self.bit_pos & 7));
+        }
+        self.bit_pos += 1;
+    }
+
+    #[inline]
+    fn bits(&mut self, count: usize, value: u64) {
+        for shift in (0..count).rev() {
+            self.bit(((value >> shift) & 1) != 0);
+        }
+    }
+
+    fn zeroes(&mut self, count: usize) {
+        for _ in 0..count {
+            self.bit(false);
+        }
+    }
+
+    fn ue(&mut self, value: u32) {
+        let code = u64::from(value) + 1;
+        let width = 64 - code.leading_zeros() as usize;
+        for _ in 1..width {
+            self.bit(false);
+        }
+        self.bits(width, code);
+    }
+
+    fn se(&mut self, value: i32) {
+        let code = if value <= 0 {
+            (-i64::from(value) * 2) as u32
+        } else {
+            (i64::from(value) * 2 - 1) as u32
+        };
+        self.ue(code);
+    }
+
+    fn byte_align_one(&mut self) {
+        self.bit(true);
+        while self.bit_pos & 7 != 0 {
+            self.bit(false);
+        }
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.byte_align_one();
+        self.bytes
+    }
+}
+
+/// ITU-T H.265 Clause 9.3 CABAC arithmetic encoder matching `dec::CabacDecoder`.
+struct HevcCabacEncoder {
+    out: Vec<u8>,
+    cur_byte: u8,
+    cur_bits: u8,
+    low: u32,
+    range: u16,
+    outstanding: usize,
+    first_bit: bool,
+    ctxs: [(u8, u8); tables::HEVC_CONTEXT_COUNT], // (state, mps)
+}
+
+impl HevcCabacEncoder {
+    fn new(slice_qp_y: i32) -> Self {
+        let qp = slice_qp_y.clamp(0, 51);
+        let init_table = &tables::CABAC_INIT_VALUES[0]; // I-slice init_type = 0
+        let mut ctxs = [(0u8, 0u8); tables::HEVC_CONTEXT_COUNT];
+        for i in 0..tables::HEVC_CONTEXT_COUNT {
+            let init_val = init_table[i];
+            let slope = i32::from(init_val >> 4) * 5 - 45;
+            let offset = (i32::from(init_val & 15) << 3) - 16;
+            let pre = (((slope * qp) >> 4) + offset).clamp(1, 126);
+            if pre <= 63 {
+                ctxs[i] = ((63 - pre) as u8, 0);
+            } else {
+                ctxs[i] = ((pre - 64) as u8, 1);
+            }
+        }
+        Self {
+            out: Vec::new(),
+            cur_byte: 0,
+            cur_bits: 0,
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            first_bit: true,
+            ctxs,
+        }
+    }
+
+    fn reinit_arithmetic(&mut self) {
+        self.low = 0;
+        self.range = 510;
+        self.outstanding = 0;
+        self.first_bit = true;
+    }
+
+    #[inline]
+    fn write_raw_bit(&mut self, bit: u8) {
+        self.cur_byte = (self.cur_byte << 1) | (bit & 1);
+        self.cur_bits += 1;
+        if self.cur_bits == 8 {
+            self.out.push(self.cur_byte);
+            self.cur_byte = 0;
+            self.cur_bits = 0;
+        }
+    }
+
+    #[inline]
+    fn put_bit(&mut self, bit: u8) {
+        if self.first_bit {
+            self.first_bit = false;
+        } else {
+            self.write_raw_bit(bit);
+        }
+        let inv = bit ^ 1;
+        while self.outstanding > 0 {
+            self.write_raw_bit(inv);
+            self.outstanding -= 1;
+        }
+    }
+
+    #[inline]
+    fn renorm(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put_bit(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put_bit(1);
+            } else {
+                self.low -= 256;
+                self.outstanding += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    #[inline]
+    fn encode_bin(&mut self, ctx_idx: usize, bin: u8) {
+        let q = usize::from((self.range >> 6) & 3);
+        let (state, mps) = self.ctxs[ctx_idx];
+        let r_lps = tables::RANGE_TAB_LPS[usize::from(state)][q];
+        self.range -= r_lps;
+        if bin != mps {
+            self.low += u32::from(self.range);
+            self.range = r_lps;
+            let next_mps = if state == 0 { mps ^ 1 } else { mps };
+            let next_state = tables::TRANS_IDX_LPS[usize::from(state)];
+            self.ctxs[ctx_idx] = (next_state, next_mps);
+        } else {
+            let next_state = tables::TRANS_IDX_MPS[usize::from(state)];
+            self.ctxs[ctx_idx] = (next_state, mps);
+        }
+        self.renorm();
+    }
+
+    fn encode_terminate(&mut self, bin: u8) {
+        self.range -= 2;
+        if bin != 0 {
+            self.low += u32::from(self.range);
+            self.range = 2;
+            self.renorm();
+            // ITU-T H.265 §9.3.4.3.5 EncodeFlush: emit top 2 bits of ivlLow + stop bit '1' + zero align
+            self.put_bit(((self.low >> 9) & 1) as u8);
+            self.write_raw_bit(((self.low >> 8) & 1) as u8);
+            self.write_raw_bit(1);
+            while self.cur_bits != 0 {
+                self.write_raw_bit(0);
+            }
+        } else {
+            self.renorm();
+        }
+    }
+
+    fn append_pcm_samples_8(&mut self, y: &[u8], u: &[u8], v: &[u8]) {
+        debug_assert_eq!(self.cur_bits, 0);
+        self.out.extend_from_slice(y);
+        self.out.extend_from_slice(u);
+        self.out.extend_from_slice(v);
+    }
+
+    fn append_pcm_samples_10(&mut self, y10: &[u16], u10: &[u16], v10: &[u16]) {
+        debug_assert_eq!(self.cur_bits, 0);
+        for &s in y10.iter().chain(u10.iter()).chain(v10.iter()) {
+            let clamped = s.min(1023);
+            for shift in (0..10).rev() {
+                self.write_raw_bit(((clamped >> shift) & 1) as u8);
+            }
+        }
+        while self.cur_bits != 0 {
+            self.write_raw_bit(0);
+        }
+    }
+}
+
+fn wrap_hevc_nal(unit_type: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut nal = vec![unit_type << 1, 1];
+    nal.extend_from_slice(&crate::hevc_av1::insert_emulation_prevention(rbsp));
+    nal
+}
+
+fn build_hevc_vps(profile_idc: u8, level_idc: u8) -> Vec<u8> {
+    let mut bw = HevcBitWriter::new();
+    bw.bits(4, 0); // vps_video_parameter_set_id
+    bw.bit(true); // vps_base_layer_internal_flag
+    bw.bit(true); // vps_base_layer_available_flag
+    bw.bits(6, 0); // vps_max_layers_minus1
+    bw.bits(3, 0); // vps_max_sub_layers_minus1
+    bw.bit(true); // vps_temporal_id_nesting_flag
+    bw.bits(16, 0xFFFF); // vps_reserved_0xffff_16bits
+    // profile_tier_level(1, 0)
+    bw.bits(2, 0); // general_profile_space
+    bw.bit(false); // general_tier_flag
+    bw.bits(5, u64::from(profile_idc));
+    bw.bits(32, 1u64 << (31 - profile_idc.min(31))); // general_profile_compatibility_flag
+    bw.bit(true); // general_progressive_source_flag
+    bw.bit(false); // general_interlaced_source_flag
+    bw.bit(false); // general_non_packed_constraint_flag
+    bw.bit(true); // general_frame_only_constraint_flag
+    bw.zeroes(44); // reserved_zero_44bits
+    bw.bits(8, u64::from(level_idc));
+    bw.bit(true); // vps_sub_layer_ordering_info_present_flag
+    bw.ue(1); // vps_max_dec_pic_buffering_minus1
+    bw.ue(0); // vps_max_num_reorder_pics
+    bw.ue(0); // vps_max_latency_increase_plus1
+    bw.bits(6, 0); // vps_max_layer_id
+    bw.ue(0); // vps_num_layer_sets_minus1
+    bw.bit(false); // vps_timing_info_present_flag
+    bw.bit(false); // vps_extension_flag
+    wrap_hevc_nal(VIDEO_PARAMETER_SET, &bw.finish_rbsp())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hevc_sps(
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    fps_num: u32,
+    fps_den: u32,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> (Vec<u8>, u8, u8) {
+    let profile_idc: u8 = if bit_depth > 8 { 2 } else { 1 }; // Main 10 or Main
+    let level_idc: u8 = if width > 1920 || height > 1080 {
+        153 // Level 5.1
+    } else if width > 1280 || height > 720 {
+        123 // Level 4.1
+    } else {
+        93 // Level 3.1
+    };
+    let coded_w = width.next_multiple_of(8);
+    let coded_h = height.next_multiple_of(8);
+    let crop_right = (coded_w - width) / 2;
+    let crop_bottom = (coded_h - height) / 2;
+    let has_crop = crop_right > 0 || crop_bottom > 0;
+    let bd_minus8 = u32::from(bit_depth.saturating_sub(8));
+
+    let mut bw = HevcBitWriter::new();
+    bw.bits(4, 0); // sps_video_parameter_set_id
+    bw.bits(3, 0); // sps_max_sub_layers_minus1
+    bw.bit(true); // sps_temporal_id_nesting_flag
+    // profile_tier_level(1, 0)
+    bw.bits(2, 0);
+    bw.bit(false);
+    bw.bits(5, u64::from(profile_idc));
+    bw.bits(32, 1u64 << (31 - profile_idc.min(31)));
+    bw.bit(true);
+    bw.bit(false);
+    bw.bit(false);
+    bw.bit(true);
+    bw.zeroes(44);
+    bw.bits(8, u64::from(level_idc));
+
+    bw.ue(0); // sps_seq_parameter_set_id
+    bw.ue(1); // chroma_format_idc = 1 (4:2:0)
+    bw.ue(coded_w as u32);
+    bw.ue(coded_h as u32);
+    bw.bit(has_crop);
+    if has_crop {
+        bw.ue(0); // conf_win_left_offset
+        bw.ue(crop_right as u32);
+        bw.ue(0); // conf_win_top_offset
+        bw.ue(crop_bottom as u32);
+    }
+    bw.ue(bd_minus8); // bit_depth_luma_minus8
+    bw.ue(bd_minus8); // bit_depth_chroma_minus8
+    bw.ue(4); // log2_max_pic_order_cnt_lsb_minus4 (8-bit POC LSB)
+    bw.bit(true); // sps_sub_layer_ordering_info_present_flag
+    bw.ue(1); // sps_max_dec_pic_buffering_minus1
+    bw.ue(0); // sps_max_num_reorder_pics
+    bw.ue(0); // sps_max_latency_increase_plus1
+    bw.ue(0); // log2_min_luma_coding_block_size_minus3 = 0 -> 8x8
+    bw.ue(1); // log2_diff_max_min_luma_coding_block_size = 1 -> 16x16 CTU (Main/Main10 compliant)
+    bw.ue(0); // log2_min_luma_transform_block_size_minus2 = 0 -> 4x4
+    bw.ue(2); // log2_diff_max_min_luma_transform_block_size = 2 -> 16x16
+    bw.ue(0); // max_transform_hierarchy_depth_inter
+    bw.ue(0); // max_transform_hierarchy_depth_intra
+    bw.bit(false); // scaling_list_enabled_flag
+    bw.bit(false); // amp_enabled_flag
+    bw.bit(false); // sample_adaptive_offset_enabled_flag
+    bw.bit(true); // pcm_enabled_flag
+    bw.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_luma_minus1
+    bw.bits(4, u64::from(bit_depth - 1)); // pcm_sample_bit_depth_chroma_minus1
+    bw.ue(0); // log2_min_pcm_luma_coding_block_size_minus3 = 0 -> 8x8
+    bw.ue(1); // log2_diff_max_min_pcm_luma_coding_block_size = 1 -> 16x16
+    bw.bit(true); // pcm_loop_filter_disabled_flag
+    bw.ue(0); // num_short_term_ref_pic_sets
+    bw.bit(false); // long_term_ref_pics_present_flag
+    bw.bit(false); // sps_temporal_mvp_enabled_flag
+    bw.bit(false); // strong_intra_smoothing_enabled_flag
+
+    // VUI parameters: colour description + timing info
+    bw.bit(true); // vui_parameters_present_flag
+    bw.bit(false); // aspect_ratio_info_present_flag
+    bw.bit(false); // overscan_info_present_flag
+    bw.bit(true); // video_signal_type_present_flag
+    bw.bits(3, 5); // video_format = unspecified
+    bw.bit(false); // video_full_range_flag = limited
+    bw.bit(true); // colour_description_present_flag
+    bw.bits(8, u64::from(colour_primaries));
+    bw.bits(8, u64::from(transfer_characteristics));
+    bw.bits(8, u64::from(matrix_coeffs));
+    bw.bit(false); // chroma_loc_info_present_flag
+    bw.bit(false); // neutral_chroma_indication_flag
+    bw.bit(false); // field_seq_flag
+    bw.bit(false); // frame_field_info_present_flag
+    bw.bit(false); // default_display_window_flag
+    let has_timing = fps_num > 0 && fps_den > 0;
+    bw.bit(has_timing); // vui_timing_info_present_flag
+    if has_timing {
+        bw.bits(32, u64::from(fps_den)); // vui_num_units_in_tick
+        bw.bits(32, u64::from(fps_num)); // vui_time_scale
+        bw.bit(false); // vui_poc_proportional_to_timing_flag
+        bw.bit(false); // vui_hrd_parameters_present_flag
+    }
+    bw.bit(false); // bitstream_restriction_flag
+    bw.bit(false); // sps_extension_present_flag
+
+    (
+        wrap_hevc_nal(SEQUENCE_PARAMETER_SET, &bw.finish_rbsp()),
+        profile_idc,
+        level_idc,
+    )
+}
+
+fn build_hevc_pps() -> Vec<u8> {
+    let mut bw = HevcBitWriter::new();
+    bw.ue(0); // pps_pic_parameter_set_id
+    bw.ue(0); // pps_seq_parameter_set_id
+    bw.bit(false); // dependent_slice_segments_enabled_flag
+    bw.bit(false); // output_flag_present_flag
+    bw.bits(3, 0); // num_extra_slice_header_bits
+    bw.bit(false); // sign_data_hiding_enabled_flag
+    bw.bit(false); // cabac_init_present_flag
+    bw.ue(0); // num_ref_idx_l0_default_active_minus1
+    bw.ue(0); // num_ref_idx_l1_default_active_minus1
+    bw.se(0); // init_qp_minus26 (QP = 26)
+    bw.bit(false); // constrained_intra_pred_flag
+    bw.bit(false); // transform_skip_enabled_flag
+    bw.bit(false); // cu_qp_delta_enabled_flag
+    bw.se(0); // pps_cb_qp_offset
+    bw.se(0); // pps_cr_qp_offset
+    bw.bit(false); // pps_slice_chroma_qp_offsets_present_flag
+    bw.bit(false); // weighted_pred_flag
+    bw.bit(false); // weighted_bipred_flag
+    bw.bit(false); // transquant_bypass_enabled_flag
+    bw.bit(false); // tiles_enabled_flag
+    bw.bit(false); // entropy_coding_sync_enabled_flag
+    bw.bit(true); // pps_loop_filter_across_slices_enabled_flag
+    bw.bit(true); // deblocking_filter_control_present_flag
+    bw.bit(false); // deblocking_filter_override_enabled_flag
+    bw.bit(true); // pps_deblocking_filter_disabled_flag
+    bw.bit(false); // pps_scaling_list_data_present_flag
+    bw.bit(false); // lists_modification_present_flag
+    bw.ue(0); // log2_parallel_merge_level_minus2
+    bw.bit(false); // slice_segment_header_extension_present_flag
+    bw.bit(false); // pps_extension_present_flag
+    wrap_hevc_nal(PICTURE_PARAMETER_SET, &bw.finish_rbsp())
+}
+
+/// Build an ISO/IEC 14496-15 `hvcC` configuration record for the encoded HEVC stream.
+pub fn build_hevc_hvcc(
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    fps_num: u32,
+    fps_den: u32,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> R<Vec<u8>> {
+    let (sps, profile_idc, level_idc) = build_hevc_sps(
+        width,
+        height,
+        bit_depth,
+        fps_num,
+        fps_den,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    );
+    let vps = build_hevc_vps(profile_idc, level_idc);
+    let pps = build_hevc_pps();
+    crate::hevc_av1::build_hvcc_from_parameter_sets(&vps, &sps, &pps, 4)
+}
+
+fn encode_hevc_idr_slice_8bit(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let coded_w = width.next_multiple_of(8);
+    let coded_h = height.next_multiple_of(8);
+    let cw = width / 2;
+    let ch = height / 2;
+
+    // Slice segment header (IDR_W_RADL, NAL type 19)
+    let mut hdr = HevcBitWriter::new();
+    hdr.bit(true); // first_slice_segment_in_pic_flag
+    hdr.bit(false); // no_output_of_prior_pics_flag
+    hdr.ue(0); // slice_pic_parameter_set_id
+    hdr.ue(2); // slice_type = I (2)
+    hdr.se(0); // slice_qp_delta = 0 (QP = 26)
+    hdr.byte_align_one();
+
+    let mut cabac = HevcCabacEncoder::new(26);
+    let ctb_cols = coded_w.div_ceil(16);
+    let ctb_rows = coded_h.div_ceil(16);
+    let total_ctbs = ctb_cols * ctb_rows;
+
+    let mut y_buf = Vec::with_capacity(256);
+    let mut u_buf = Vec::with_capacity(64);
+    let mut v_buf = Vec::with_capacity(64);
+
+    let emit_pcm_block = |cabac: &mut HevcCabacEncoder,
+                          y_buf: &mut Vec<u8>,
+                          u_buf: &mut Vec<u8>,
+                          v_buf: &mut Vec<u8>,
+                          bx: usize,
+                          by: usize,
+                          size: usize| {
+        cabac.encode_terminate(1); // pcm_flag = 1
+        y_buf.clear();
+        for r in 0..size {
+            let sy = (by + r).min(height - 1);
+            let row_off = sy * width;
+            for c in 0..size {
+                let sx = (bx + c).min(width - 1);
+                y_buf.push(y[row_off + sx]);
+            }
+        }
+        let half = size / 2;
+        u_buf.clear();
+        v_buf.clear();
+        for r in 0..half {
+            let sy = (by / 2 + r).min(ch - 1);
+            let row_off = sy * cw;
+            for c in 0..half {
+                let sx = (bx / 2 + c).min(cw - 1);
+                u_buf.push(u[row_off + sx]);
+                v_buf.push(v[row_off + sx]);
+            }
+        }
+        cabac.append_pcm_samples_8(y_buf, u_buf, v_buf);
+        cabac.reinit_arithmetic();
+    };
+
+    for cy in 0..ctb_rows {
+        for cx in 0..ctb_cols {
+            let x0 = cx * 16;
+            let y0 = cy * 16;
+            let ctb_idx = cy * ctb_cols + cx;
+            if x0 + 16 <= coded_w && y0 + 16 <= coded_h {
+                // Interior 16x16 CTU: split_cu_flag = 0 (depth 0 neighbors => ctx inc 0)
+                cabac.encode_bin(tables::ctx::SPLIT_CU_FLAG, 0);
+                emit_pcm_block(&mut cabac, &mut y_buf, &mut u_buf, &mut v_buf, x0, y0, 16);
+            } else {
+                // Edge CTU: split_cu_flag inferred 1; encode in-bounds 8x8 quadrants
+                for &(qx, qy) in &[(x0, y0), (x0 + 8, y0), (x0, y0 + 8), (x0 + 8, y0 + 8)] {
+                    if qx < coded_w && qy < coded_h {
+                        // log2_cb == min_cb_log2 (3): part_mode = Part2Nx2N (1)
+                        cabac.encode_bin(tables::ctx::PART_MODE, 1);
+                        emit_pcm_block(&mut cabac, &mut y_buf, &mut u_buf, &mut v_buf, qx, qy, 8);
+                    }
+                }
+            }
+            let is_last = ctb_idx + 1 == total_ctbs;
+            cabac.encode_terminate(u8::from(is_last)); // end_of_slice_segment_flag
+        }
+    }
+
+    let mut rbsp = hdr.bytes;
+    rbsp.extend_from_slice(&cabac.out);
+    wrap_hevc_nal(19, &rbsp)
+}
+
+fn encode_hevc_idr_slice_10bit(
+    y10: &[u16],
+    u10: &[u16],
+    v10: &[u16],
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let coded_w = width.next_multiple_of(8);
+    let coded_h = height.next_multiple_of(8);
+    let cw = width / 2;
+    let ch = height / 2;
+
+    let mut hdr = HevcBitWriter::new();
+    hdr.bit(true); // first_slice_segment_in_pic_flag
+    hdr.bit(false); // no_output_of_prior_pics_flag
+    hdr.ue(0); // slice_pic_parameter_set_id
+    hdr.ue(2); // slice_type = I
+    hdr.se(0); // slice_qp_delta
+    hdr.byte_align_one();
+
+    let mut cabac = HevcCabacEncoder::new(26);
+    let ctb_cols = coded_w.div_ceil(16);
+    let ctb_rows = coded_h.div_ceil(16);
+    let total_ctbs = ctb_cols * ctb_rows;
+
+    let mut y_buf = Vec::with_capacity(256);
+    let mut u_buf = Vec::with_capacity(64);
+    let mut v_buf = Vec::with_capacity(64);
+
+    let emit_pcm_block = |cabac: &mut HevcCabacEncoder,
+                          y_buf: &mut Vec<u16>,
+                          u_buf: &mut Vec<u16>,
+                          v_buf: &mut Vec<u16>,
+                          bx: usize,
+                          by: usize,
+                          size: usize| {
+        cabac.encode_terminate(1);
+        y_buf.clear();
+        for r in 0..size {
+            let sy = (by + r).min(height - 1);
+            let row_off = sy * width;
+            for c in 0..size {
+                let sx = (bx + c).min(width - 1);
+                y_buf.push(y10[row_off + sx].min(1023));
+            }
+        }
+        let half = size / 2;
+        u_buf.clear();
+        v_buf.clear();
+        for r in 0..half {
+            let sy = (by / 2 + r).min(ch - 1);
+            let row_off = sy * cw;
+            for c in 0..half {
+                let sx = (bx / 2 + c).min(cw - 1);
+                u_buf.push(u10[row_off + sx].min(1023));
+                v_buf.push(v10[row_off + sx].min(1023));
+            }
+        }
+        cabac.append_pcm_samples_10(y_buf, u_buf, v_buf);
+        cabac.reinit_arithmetic();
+    };
+
+    for cy in 0..ctb_rows {
+        for cx in 0..ctb_cols {
+            let x0 = cx * 16;
+            let y0 = cy * 16;
+            let ctb_idx = cy * ctb_cols + cx;
+            if x0 + 16 <= coded_w && y0 + 16 <= coded_h {
+                cabac.encode_bin(tables::ctx::SPLIT_CU_FLAG, 0);
+                emit_pcm_block(&mut cabac, &mut y_buf, &mut u_buf, &mut v_buf, x0, y0, 16);
+            } else {
+                for &(qx, qy) in &[(x0, y0), (x0 + 8, y0), (x0, y0 + 8), (x0 + 8, y0 + 8)] {
+                    if qx < coded_w && qy < coded_h {
+                        cabac.encode_bin(tables::ctx::PART_MODE, 1);
+                        emit_pcm_block(&mut cabac, &mut y_buf, &mut u_buf, &mut v_buf, qx, qy, 8);
+                    }
+                }
+            }
+            let is_last = ctb_idx + 1 == total_ctbs;
+            cabac.encode_terminate(u8::from(is_last));
+        }
+    }
+
+    let mut rbsp = hdr.bytes;
+    rbsp.extend_from_slice(&cabac.out);
+    wrap_hevc_nal(19, &rbsp)
+}
+
+/// Encode one 8-bit YUV420p frame into a spec-compliant ITU-T H.265 Main
+/// profile Annex-B IDR access unit (`VPS` + `SPS` + `PPS` + `IDR_W_RADL`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_annexb_idr_yuv420p(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: usize,
+    height: usize,
+    fps_num: u32,
+    fps_den: u32,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("HEVC requires even dimensions >= 2x2 (got {width}x{height})"));
+    }
+    let cw = width / 2;
+    let ch = height / 2;
+    if y.len() < width * height || u.len() < cw * ch || v.len() < cw * ch {
+        return Err("HEVC 8-bit YUV420p input planes truncated".into());
+    }
+    let (sps, profile_idc, level_idc) = build_hevc_sps(
+        width,
+        height,
+        8,
+        fps_num,
+        fps_den,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    );
+    let vps = build_hevc_vps(profile_idc, level_idc);
+    let pps = build_hevc_pps();
+    let slice = encode_hevc_idr_slice_8bit(y, u, v, width, height);
+
+    let mut out = Vec::with_capacity(vps.len() + sps.len() + pps.len() + slice.len() + 16);
+    for nal in [vps, sps, pps, slice] {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&nal);
+    }
+    Ok(out)
+}
+
+/// Encode one 10-bit YUV420p10 frame into a spec-compliant ITU-T H.265 Main 10
+/// profile Annex-B IDR access unit (`VPS` + `SPS` + `PPS` + `IDR_W_RADL`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_annexb_idr_yuv420p10(
+    y10: &[u16],
+    u10: &[u16],
+    v10: &[u16],
+    width: usize,
+    height: usize,
+    fps_num: u32,
+    fps_den: u32,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("HEVC 10-bit requires even dimensions >= 2x2 (got {width}x{height})"));
+    }
+    let cw = width / 2;
+    let ch = height / 2;
+    if y10.len() < width * height || u10.len() < cw * ch || v10.len() < cw * ch {
+        return Err("HEVC 10-bit YUV420p10 input planes truncated".into());
+    }
+    let (sps, profile_idc, level_idc) = build_hevc_sps(
+        width,
+        height,
+        10,
+        fps_num,
+        fps_den,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    );
+    let vps = build_hevc_vps(profile_idc, level_idc);
+    let pps = build_hevc_pps();
+    let slice = encode_hevc_idr_slice_10bit(y10, u10, v10, width, height);
+
+    let mut out = Vec::with_capacity(vps.len() + sps.len() + pps.len() + slice.len() + 16);
+    for nal in [vps, sps, pps, slice] {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&nal);
+    }
+    Ok(out)
+}
+
+/// Check if an HEVC SEI NAL unit (type 39 or 40) carries only playback-essential
+/// HDR/mastering/content-light payloads (137, 144, 147), rejecting `user_data_unregistered` (5).
+fn hevc_sei_is_playback_only(nal: &[u8]) -> bool {
+    if nal.len() < 3 {
+        return false;
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut pos = 0usize;
+    let mut saw_payload = false;
+    while pos < rbsp.len() {
+        if rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let mut ptype = 0u32;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            ptype = ptype.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            return false;
+        }
+        ptype = ptype.saturating_add(u32::from(rbsp[pos]));
+        pos += 1;
+        let mut psize = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            psize = psize.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            return false;
+        }
+        psize = psize.saturating_add(usize::from(rbsp[pos]));
+        pos += 1;
+        if pos + psize > rbsp.len() {
+            return false;
+        }
+        saw_payload = true;
+        // Allow only HDR playback SEI: mastering_display (137), content_light_level (144),
+        // alternative_transfer_characteristics (147), recovery_point (6), buffering/pic_timing (0, 1).
+        if !matches!(ptype, 0 | 1 | 6 | 137 | 144 | 147) {
+            return false;
+        }
+        pos += psize;
+    }
+    saw_payload
+}
+
+/// Convert length-prefixed `hvcC` sample to Annex-B, prepending VPS/SPS/PPS on keyframes
+/// and stripping non-playback SEI NALUs (such as encoder `user_data_unregistered`).
+pub fn hvcc_to_annexb_clean(sample: &[u8], hvcc_config: Option<&[u8]>, prepend_params: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len() + 128);
+    let mut nal_len_size = 4usize;
+    if let Some(cfg_bytes) = hvcc_config {
+        if let Ok(cfg) = parse_hvcc(cfg_bytes) {
+            nal_len_size = usize::from(cfg.nal_length_size.clamp(1, 4));
+            if prepend_params {
+                for arr in &cfg.arrays {
+                    if matches!(
+                        arr.unit_type,
+                        VIDEO_PARAMETER_SET | SEQUENCE_PARAMETER_SET | PICTURE_PARAMETER_SET
+                    ) {
+                        for unit in &arr.units {
+                            out.extend_from_slice(&[0, 0, 0, 1]);
+                            out.extend_from_slice(unit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut pos = 0usize;
+    while pos + nal_len_size <= sample.len() {
+        let mut len = 0usize;
+        for b in &sample[pos..pos + nal_len_size] {
+            len = (len << 8) | usize::from(*b);
+        }
+        pos += nal_len_size;
+        if len == 0 || pos + len > sample.len() {
+            break;
+        }
+        let nal = &sample[pos..pos + len];
+        pos += len;
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        if (nal_type == 39 || nal_type == 40) && !hevc_sei_is_playback_only(nal) {
+            continue;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,5 +2309,49 @@ mod tests {
             decode_annexb_timed(&elementary).expect("VUI-timed picture");
         assert_eq!((width, height, fps_num, fps_den), (16, 16, 30000, 1001));
         assert_eq!(pictures.len(), 1);
+    }
+
+    #[test]
+    fn hevc_8bit_and_10bit_idr_round_trip_with_conformance_crop_and_exact_pixels() {
+        // Test non-multiple-of-16 dimensions (40x24 -> 8x8 edge split, and 36x22 -> conformance crop)
+        for &(w, h) in &[(32usize, 32usize), (40, 24), (36, 22)] {
+            let mut y = vec![0u8; w * h];
+            let mut u = vec![128u8; (w / 2) * (h / 2)];
+            let mut v = vec![128u8; (w / 2) * (h / 2)];
+            for r in 0..h {
+                for c in 0..w {
+                    y[r * w + c] = (16 + ((c * 7 + r * 5) % 210)) as u8;
+                }
+            }
+            for r in 0..(h / 2) {
+                for c in 0..(w / 2) {
+                    u[r * (w / 2) + c] = (64 + ((c * 9 + r * 3) % 128)) as u8;
+                    v[r * (w / 2) + c] = (192 - ((c * 3 + r * 7) % 128)) as u8;
+                }
+            }
+            let annexb = encode_annexb_idr_yuv420p(&y, &u, &v, w, h, 24000, 1001, 1, 1, 1)
+                .expect("encode hevc 8-bit");
+            let parsed = crate::hevc_av1::parse_hevc_stream(&annexb).expect("parse_hevc_stream");
+            assert!(parsed.sequence_parameter_set.is_some());
+            let (dw, dh, _, frames) = dec::decode_annexb_yuv420p(&annexb).expect("decode hevc 8-bit");
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(frames[0].y, y);
+            assert_eq!(frames[0].u, u);
+            assert_eq!(frames[0].v, v);
+
+            // 10-bit Main 10 exact round-trip (preserving lower 2 bits!)
+            let y10: Vec<u16> = y.iter().enumerate().map(|(i, &b)| (u16::from(b) << 2) | (i as u16 & 3)).collect();
+            let u10: Vec<u16> = u.iter().enumerate().map(|(i, &b)| (u16::from(b) << 2) | (i as u16 & 3)).collect();
+            let v10: Vec<u16> = v.iter().enumerate().map(|(i, &b)| (u16::from(b) << 2) | ((i as u16 + 1) & 3)).collect();
+            let annexb10 = encode_annexb_idr_yuv420p10(&y10, &u10, &v10, w, h, 25, 1, 1, 1, 1)
+                .expect("encode hevc 10-bit");
+            let (dw10, dh10, _, frames10) =
+                dec::decode_annexb_native(&annexb10).expect("decode hevc 10-bit");
+            assert_eq!((dw10, dh10), (w, h));
+            assert_eq!(frames10[0].depth, 10);
+            assert_eq!(frames10[0].y, y10);
+            assert_eq!(frames10[0].u, u10);
+            assert_eq!(frames10[0].v, v10);
+        }
     }
 }

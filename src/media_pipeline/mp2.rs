@@ -716,6 +716,511 @@ pub fn decode_pcm(stream: &[u8]) -> Result<DecodedMp2Pcm, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// ISO/IEC 11172-3 / ISO/IEC 13818-3 MPEG Audio Layer II Encoder
+// ---------------------------------------------------------------------------
+
+struct AnalysisTables {
+    window_c: [f64; 512],
+    cos_mat: [[f64; 64]; 32],
+}
+
+fn analysis_tables() -> &'static AnalysisTables {
+    static TABLES: OnceLock<AnalysisTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let synth = synth_tables();
+        // ISO/IEC 11172-3 Table 3-B.3: analysis window C[i] carries the same
+        // alternating 64-sample block signs as synthesis window D[i] = 32 * C[i].
+        let mut window_c = [0.0f64; 512];
+        for i in 0..512 {
+            window_c[i] = synth.window_d[i] / 32.0;
+        }
+        let mut cos_mat = [[0.0f64; 64]; 32];
+        for (k, row) in cos_mat.iter_mut().enumerate() {
+            for (i, slot) in row.iter_mut().enumerate() {
+                *slot = ((2 * k + 1) as f64 * (i as f64 - 16.0) * PI / 64.0).cos();
+            }
+        }
+        AnalysisTables { window_c, cos_mat }
+    })
+}
+
+fn mp2_header_params(
+    sample_rate: u32,
+    channels: usize,
+    bitrate_kbps: u32,
+) -> Result<(u8, u8, u8, bool, u32, usize), String> {
+    if !(1..=2).contains(&channels) {
+        return Err(format!(
+            "MPEG Layer II encoder supports 1 or 2 channels (got {channels})"
+        ));
+    }
+    let (version_id, lsf, sr_idx) = match sample_rate {
+        44_100 => (3u8, false, 0u8),
+        48_000 => (3u8, false, 1u8),
+        32_000 => (3u8, false, 2u8),
+        22_050 => (2u8, true, 0u8),
+        24_000 => (2u8, true, 1u8),
+        16_000 => (2u8, true, 2u8),
+        11_025 => (0u8, true, 0u8),
+        12_000 => (0u8, true, 1u8),
+        8_000 => (0u8, true, 2u8),
+        other => {
+            return Err(format!(
+                "Unsupported MPEG Layer II sample rate {other} Hz (expected 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, or 8000)"
+            ))
+        }
+    };
+    let table = if lsf {
+        &BITRATES_LSF_L2
+    } else {
+        &BITRATES_MPEG1_L2
+    };
+    // Pick nearest valid Layer II bitrate >= requested (or max available),
+    // ensuring stereo MPEG-1 uses >= 128 kbps when possible for clean 27-subband coding.
+    let target = if bitrate_kbps == 0 {
+        if channels == 2 {
+            if lsf { 128 } else { 256 }
+        } else if lsf {
+            64
+        } else {
+            128
+        }
+    } else {
+        bitrate_kbps
+    };
+    let mut best_idx = 1usize;
+    let mut best_diff = u32::MAX;
+    for (idx, &br) in table.iter().enumerate().skip(1) {
+        if br == 0 {
+            continue;
+        }
+        // ISO/IEC 11172-3 forbids certain low-bitrate stereo / high-bitrate mono combos
+        if !lsf && channels == 2 && br < 64 {
+            continue;
+        }
+        if !lsf && channels == 1 && br > 192 {
+            continue;
+        }
+        let diff = br.abs_diff(target);
+        if diff < best_diff || (diff == best_diff && br >= target) {
+            best_diff = diff;
+            best_idx = idx;
+        }
+    }
+    let chosen_br = table[best_idx];
+    let frame_bytes = (144 * chosen_br as usize * 1000) / sample_rate as usize;
+    Ok((version_id, best_idx as u8, sr_idx, lsf, chosen_br, frame_bytes))
+}
+
+fn bits_per_triplet(nl: u32) -> usize {
+    match nl {
+        0 => 0,
+        3 => 5,
+        5 => 7,
+        9 => 10,
+        _ => {
+            let nbits = (32 - (nl + 1).leading_zeros() - 1) as usize;
+            nbits * 3
+        }
+    }
+}
+
+fn choose_scalefactor_index(peak: f64, scalefactors: &[f64; 64]) -> usize {
+    if peak <= 1e-12 {
+        return 62;
+    }
+    // Find largest index (smallest scalefactor) >= peak
+    let mut best = 0usize;
+    for (idx, &sf) in scalefactors.iter().enumerate().take(63) {
+        if sf >= peak {
+            best = idx;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+fn quantize_sample_to_level(val: f64, sf: f64, nl: u32) -> u32 {
+    if sf <= 1e-15 || nl == 0 {
+        return nl / 2;
+    }
+    let norm = (val / sf).clamp(-1.0, 1.0);
+    // Inverse of decoder: (2*q - (nl-1)) / nl == norm  =>  q = (norm*nl + (nl-1)) / 2
+    let q = ((norm * f64::from(nl) + f64::from(nl - 1)) * 0.5).round();
+    q.clamp(0.0, f64::from(nl - 1)) as u32
+}
+
+struct Mp2BitWriter {
+    buf: Vec<u8>,
+    bit_pos: usize,
+}
+
+impl Mp2BitWriter {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            buf: vec![0u8; frame_bytes],
+            bit_pos: 0,
+        }
+    }
+
+    fn put(&mut self, val: u32, width: u8) {
+        for shift in (0..width).rev() {
+            let b = ((val >> shift) & 1) as u8;
+            let byte_idx = self.bit_pos >> 3;
+            if byte_idx < self.buf.len() {
+                self.buf[byte_idx] |= b << (7 - (self.bit_pos & 7));
+            }
+            self.bit_pos += 1;
+        }
+    }
+}
+
+/// Stateful MPEG-1/2 Audio Layer II encoder using the exact ISO/IEC 11172-3
+/// 32-subband polyphase analysis filterbank.
+pub struct Mp2Encoder {
+    sample_rate: u32,
+    channels: usize,
+    version_id: u8,
+    bitrate_idx: u8,
+    sr_idx: u8,
+    lsf: bool,
+    bitrate_kbps: u32,
+    frame_bytes: usize,
+    fifo: [[f64; 512]; 2],
+}
+
+impl Mp2Encoder {
+    pub fn new(sample_rate: u32, channels: usize, bitrate_kbps: u32) -> Result<Self, String> {
+        let (version_id, bitrate_idx, sr_idx, lsf, chosen_br, frame_bytes) =
+            mp2_header_params(sample_rate, channels, bitrate_kbps)?;
+        Ok(Self {
+            sample_rate,
+            channels,
+            version_id,
+            bitrate_idx,
+            sr_idx,
+            lsf,
+            bitrate_kbps: chosen_br,
+            frame_bytes,
+            fifo: [[0.0; 512]; 2],
+        })
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    fn analyze_32(&mut self, ch: usize, pcm32: &[f64; 32]) -> [f64; 32] {
+        let tab = analysis_tables();
+        let x = &mut self.fifo[ch];
+        x.copy_within(0..480, 32);
+        for (j, &s) in pcm32.iter().enumerate() {
+            x[31 - j] = s;
+        }
+        let mut y = [0.0f64; 64];
+        for i in 0..64 {
+            let mut acc = 0.0f64;
+            for j in 0..8 {
+                let idx = i + 64 * j;
+                acc += x[idx] * tab.window_c[idx];
+            }
+            y[i] = acc;
+        }
+        let mut sb = [0.0f64; 32];
+        for k in 0..32 {
+            let mut acc = 0.0f64;
+            let row = &tab.cos_mat[k];
+            for i in 0..64 {
+                acc += row[i] * y[i];
+            }
+            sb[k] = acc;
+        }
+        sb
+    }
+
+    /// Encode one 1152-sample/channel block of interleaved `f32` PCM (`1152 * channels`)
+    /// into one exact ISO/IEC 11172-3 Layer II syncframe.
+    pub fn encode_frame(&mut self, interleaved_f32: &[f32]) -> Vec<u8> {
+        let ch = self.channels;
+        let synth = synth_tables();
+        let mut subbands = [[[0.0f64; 36]; 32]; 2];
+
+        for t in 0..36usize {
+            for c_i in 0..ch {
+                let mut block = [0.0f64; 32];
+                for s in 0..32usize {
+                    let frame_idx = t * 32 + s;
+                    let idx = frame_idx * ch + c_i;
+                    block[s] = f64::from(interleaved_f32.get(idx).copied().unwrap_or(0.0));
+                }
+                let analyzed = self.analyze_32(c_i, &block);
+                for sb in 0..32 {
+                    subbands[c_i][sb][t] = analyzed[sb];
+                }
+            }
+        }
+
+        let br_per_ch = if ch == 1 {
+            self.bitrate_kbps
+        } else {
+            self.bitrate_kbps / 2
+        };
+        let (sblimit, alloc_tbl) = layer2_alloc_table(self.lsf, self.sample_rate, br_per_ch);
+
+        // Compute per-part (3 parts of 12 samples) scalefactor index and peak energy
+        let mut sf_idx = [[[62usize; 3]; 32]; 2];
+        let mut scfsi = [[2u8; 32]; 2];
+        let mut sb_peak = [[0.0f64; 32]; 2];
+        for sb in 0..sblimit {
+            for c_i in 0..ch {
+                let mut max_all = 0.0f64;
+                for part in 0..3 {
+                    let mut peak = 0.0f64;
+                    for t in (part * 12)..((part + 1) * 12) {
+                        let a = subbands[c_i][sb][t].abs();
+                        if a > peak {
+                            peak = a;
+                        }
+                    }
+                    if peak > max_all {
+                        max_all = peak;
+                    }
+                    sf_idx[c_i][sb][part] = choose_scalefactor_index(peak, &synth.scalefactors);
+                }
+                sb_peak[c_i][sb] = max_all;
+                let s0 = sf_idx[c_i][sb][0];
+                let s1 = sf_idx[c_i][sb][1];
+                let s2 = sf_idx[c_i][sb][2];
+                if s0 == s1 && s1 == s2 {
+                    scfsi[c_i][sb] = 2; // 1 scalefactor (6 bits)
+                } else if s0 == s1 {
+                    scfsi[c_i][sb] = 1; // 2 scalefactors (12 bits)
+                } else if s1 == s2 {
+                    scfsi[c_i][sb] = 3; // 2 scalefactors (12 bits)
+                } else {
+                    scfsi[c_i][sb] = 0; // 3 scalefactors (18 bits)
+                }
+            }
+        }
+
+        // Fixed header + bit allocation table bits
+        let alloc_header_bits: usize = (0..sblimit)
+            .map(|sb| usize::from(alloc_tbl[sb].0) * ch)
+            .sum();
+        let total_bits = self.frame_bytes * 8;
+        let mut avail_bits = total_bits.saturating_sub(32 + alloc_header_bits);
+
+        let sf_bits_for = |c_i: usize, sb: usize| -> usize {
+            let n_sf = match scfsi[c_i][sb] {
+                2 => 1,
+                1 | 3 => 2,
+                _ => 3,
+            };
+            2 + n_sf * 6 // 2-bit scfsi + 6-bit scalefactors
+        };
+
+        // Greedy psychoacoustic/SNR bit allocation across subbands
+        let mut alloc_idx = [[0usize; 32]; 2];
+        let mut cur_snr_db = [[0.0f64; 32]; 2];
+        for sb in 0..sblimit {
+            for c_i in 0..ch {
+                let p = sb_peak[c_i][sb];
+                cur_snr_db[c_i][sb] = if p > 1e-9 { 20.0 * p.log10() } else { -120.0 };
+            }
+        }
+
+        loop {
+            let mut best: Option<(usize, usize, usize, usize, f64)> = None;
+            for sb in 0..sblimit {
+                let (nbal, row_idx) = alloc_tbl[sb];
+                let max_idx = (1usize << nbal) - 1;
+                let row = &QUANT_ROWS[row_idx];
+                // Subtle perceptual weighting favoring voice/music bands 0..18
+                let weight_db = if sb < 12 {
+                    6.0
+                } else if sb < 20 {
+                    2.0
+                } else {
+                    -3.0
+                };
+                for c_i in 0..ch {
+                    let cur = alloc_idx[c_i][sb];
+                    let next = cur + 1;
+                    if next > max_idx || row[next] == 0 {
+                        continue;
+                    }
+                    let old_nl = row[cur];
+                    let new_nl = row[next];
+                    let old_sample_bits = 12 * bits_per_triplet(old_nl);
+                    let new_sample_bits = 12 * bits_per_triplet(new_nl);
+                    let extra_sf = if cur == 0 { sf_bits_for(c_i, sb) } else { 0 };
+                    let cost = (new_sample_bits - old_sample_bits) + extra_sf;
+                    if cost > avail_bits {
+                        continue;
+                    }
+                    let quant_snr_db = if old_nl == 0 {
+                        0.0
+                    } else {
+                        20.0 * f64::from(old_nl).log10()
+                    };
+                    let need_db = cur_snr_db[c_i][sb] + weight_db - quant_snr_db;
+                    if sb_peak[c_i][sb] <= 1e-7 && cur > 0 {
+                        continue;
+                    }
+                    if best.is_none_or(|b| need_db > b.4) {
+                        best = Some((c_i, sb, next, cost, need_db));
+                    }
+                }
+            }
+            let Some((c_i, sb, next_idx, cost, need_db)) = best else {
+                break;
+            };
+            if need_db < -90.0 && alloc_idx[c_i][sb] > 0 {
+                break;
+            }
+            alloc_idx[c_i][sb] = next_idx;
+            avail_bits -= cost;
+        }
+
+        // Assemble ISO/IEC 11172-3 Layer II syncframe
+        let mut bw = Mp2BitWriter::new(self.frame_bytes);
+        bw.put(0x7FF, 11); // syncword
+        bw.put(u32::from(self.version_id), 2);
+        bw.put(2, 2); // Layer II
+        bw.put(1, 1); // no CRC
+        bw.put(u32::from(self.bitrate_idx), 4);
+        bw.put(u32::from(self.sr_idx), 2);
+        bw.put(0, 1); // padding = 0
+        bw.put(0, 1); // private = 0
+        let mode = if ch == 1 { 3u32 } else { 0u32 }; // Mono or Stereo
+        bw.put(mode, 2);
+        bw.put(0, 2); // mode_extension
+        bw.put(0, 1); // copyright
+        bw.put(1, 1); // original
+        bw.put(0, 2); // emphasis
+
+        // Bit allocation table
+        for sb in 0..sblimit {
+            let (nbal, _) = alloc_tbl[sb];
+            for c_i in 0..ch {
+                bw.put(alloc_idx[c_i][sb] as u32, nbal);
+            }
+        }
+        // SCFSI
+        for sb in 0..sblimit {
+            for c_i in 0..ch {
+                if alloc_idx[c_i][sb] != 0 {
+                    bw.put(u32::from(scfsi[c_i][sb]), 2);
+                }
+            }
+        }
+        // Scalefactors
+        for sb in 0..sblimit {
+            for c_i in 0..ch {
+                if alloc_idx[c_i][sb] != 0 {
+                    match scfsi[c_i][sb] {
+                        0 => {
+                            bw.put(sf_idx[c_i][sb][0] as u32, 6);
+                            bw.put(sf_idx[c_i][sb][1] as u32, 6);
+                            bw.put(sf_idx[c_i][sb][2] as u32, 6);
+                        }
+                        1 => {
+                            bw.put(sf_idx[c_i][sb][0] as u32, 6);
+                            bw.put(sf_idx[c_i][sb][2] as u32, 6);
+                        }
+                        2 => {
+                            bw.put(sf_idx[c_i][sb][0] as u32, 6);
+                        }
+                        _ => {
+                            bw.put(sf_idx[c_i][sb][0] as u32, 6);
+                            bw.put(sf_idx[c_i][sb][1] as u32, 6);
+                        }
+                    }
+                }
+            }
+        }
+        // 12 granules of 3 samples per subband
+        for gr in 0..12usize {
+            let part = gr / 4;
+            for sb in 0..sblimit {
+                let (_, row_idx) = alloc_tbl[sb];
+                for c_i in 0..ch {
+                    let aidx = alloc_idx[c_i][sb];
+                    if aidx == 0 {
+                        continue;
+                    }
+                    let nl = QUANT_ROWS[row_idx][aidx];
+                    let sf_val = match scfsi[c_i][sb] {
+                        0 => synth.scalefactors[sf_idx[c_i][sb][part]],
+                        1 => synth.scalefactors[if part < 2 {
+                            sf_idx[c_i][sb][0]
+                        } else {
+                            sf_idx[c_i][sb][2]
+                        }],
+                        2 => synth.scalefactors[sf_idx[c_i][sb][0]],
+                        _ => synth.scalefactors[if part == 0 {
+                            sf_idx[c_i][sb][0]
+                        } else {
+                            sf_idx[c_i][sb][1]
+                        }],
+                    };
+                    let mut q = [0u32; 3];
+                    for t in 0..3 {
+                        q[t] = quantize_sample_to_level(
+                            subbands[c_i][sb][gr * 3 + t],
+                            sf_val,
+                            nl,
+                        );
+                    }
+                    match nl {
+                        3 => bw.put(q[0] + 3 * q[1] + 9 * q[2], 5),
+                        5 => bw.put(q[0] + 5 * q[1] + 25 * q[2], 7),
+                        9 => bw.put(q[0] + 9 * q[1] + 81 * q[2], 10),
+                        _ => {
+                            let nbits = (32 - (nl + 1).leading_zeros() - 1) as u8;
+                            bw.put(q[0], nbits);
+                            bw.put(q[1], nbits);
+                            bw.put(q[2], nbits);
+                        }
+                    }
+                }
+            }
+        }
+        bw.buf
+    }
+}
+
+/// Encode interleaved floating-point PCM (`[-1.0, 1.0]`) into an ISO/IEC 11172-3
+/// MPEG Audio Layer II elementary stream (1152 samples/channel per syncframe).
+pub fn encode_pcm(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+) -> Result<Vec<u8>, String> {
+    let mut enc = Mp2Encoder::new(sample_rate, channels, bitrate_kbps)?;
+    let frame_samples = 1152 * channels;
+    let total_frames = samples.len().div_ceil(frame_samples).max(1);
+    let mut out = Vec::with_capacity(total_frames * enc.frame_bytes());
+    let mut chunk = vec![0.0f32; frame_samples];
+    for f in 0..total_frames {
+        let start = f * frame_samples;
+        let end = (start + frame_samples).min(samples.len());
+        chunk.fill(0.0);
+        if start < end {
+            chunk[..end - start].copy_from_slice(&samples[start..end]);
+        }
+        out.extend_from_slice(&enc.encode_frame(&chunk));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +1305,50 @@ mod tests {
         let adts = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x3F, 0xFC, 0xDE, 0x04, 0x00];
         assert!(parse_frame_header(&adts).is_none());
         assert!(!looks_like_mpeg_audio(&adts));
+    }
+
+    #[test]
+    fn mp2_encode_decode_round_trip_preserves_stereo_tone() {
+        let sr = 48_000u32;
+        let frames = 4 * 1152usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sr);
+            let l = (2.0 * PI * 440.0 * t).sin() as f32 * 0.5;
+            let r = (2.0 * PI * 880.0 * t).sin() as f32 * 0.4;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        let encoded = encode_pcm(&pcm, 2, sr, 256).expect("encode mp2");
+        assert!(looks_like_mpeg_audio(&encoded));
+        let decoded = decode_pcm(&encoded).expect("decode mp2");
+        assert_eq!(decoded.sample_rate, sr);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.samples.len(), pcm.len());
+        // Measure energy in steady-state region (skipping initial polyphase filter delay ~480 samples)
+        let steady = &decoded.samples[1024 * 2..];
+        let rms: f64 = (steady.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+            / steady.len() as f64)
+            .sqrt();
+        assert!(rms > 0.25 && rms < 0.45, "unexpected decoded MP2 RMS: {rms:.4}");
+        // Verify best-lag correlation with source tone > 0.90
+        let mut best_corr = 0.0f64;
+        for lag in 440..540usize {
+            let mut dot = 0.0f64;
+            let mut e_src = 0.0f64;
+            let mut e_dec = 0.0f64;
+            for i in 1200..(frames - 600) {
+                let s = f64::from(pcm[i * 2]);
+                let d = f64::from(decoded.samples[(i + lag) * 2]);
+                dot += s * d;
+                e_src += s * s;
+                e_dec += d * d;
+            }
+            let corr = dot / (e_src * e_dec).sqrt().max(1e-12);
+            if corr > best_corr {
+                best_corr = corr;
+            }
+        }
+        assert!(best_corr > 0.90, "MP2 round-trip correlation too low: {best_corr:.4}");
     }
 }

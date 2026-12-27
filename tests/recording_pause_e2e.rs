@@ -64,6 +64,7 @@ pub mod media_pipeline {
     pub mod mp4;
     #[path = "../../src/media_pipeline/mpeg2.rs"]
     pub mod mpeg2;
+    pub use disc_library::media_pipeline::mxf;
     #[path = "../../src/media_pipeline/picture_clock.rs"]
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
@@ -375,6 +376,9 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
             }
         }
         RecordingContainer::Flv => assert_eq!(&bytes[..3], b"FLV", "{} is FLV", path.display()),
+        RecordingContainer::Mxf => {
+            assert!(media_pipeline::mxf::is_mxf_bytes(&bytes), "{} is MXF", path.display());
+        }
     }
 }
 

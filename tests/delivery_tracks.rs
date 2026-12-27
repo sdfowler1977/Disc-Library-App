@@ -12,6 +12,7 @@
 #[path = "../src/media_pipeline/picture_clock.rs"] mod picture_clock;
 #[path = "../src/media_pipeline/legacy.rs"] mod legacy;
 #[path = "../src/media_pipeline/transport.rs"] mod transport;
+pub use disc_library::media_pipeline::mxf;
 #[path = "../src/media_pipeline/source.rs"] mod source;
 #[path = "../src/media_pipeline/profile.rs"] mod profile;
 #[path = "../src/media_pipeline/containers.rs"] mod containers;

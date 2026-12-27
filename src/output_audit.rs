@@ -119,16 +119,32 @@ pub fn receipt_digest(receipt: &AuditReceipt) -> String {
 
 /// Reads one file and produces its audit receipt.
 pub fn audit_file(path: &Path) -> R<AuditReceipt> {
-    let bytes = fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
-    let container = detect_container(&bytes);
+    let file_len = fs::metadata(path)
+        .map_err(|e| format!("Cannot stat the file: {e}"))?
+        .len();
+    // Peek up to 65552 bytes (covers SMPTE ST 377-1 MXF Run-In up to 65536 bytes + 16-byte key)
+    // so MXF files are audited via bounded streaming without loading multi-gigabyte media into RAM.
+    let mut head = vec![0u8; (file_len as usize).min(65536 + 16)];
+    if !head.is_empty() {
+        use std::io::Read;
+        let mut f = fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+        let n = f
+            .read(&mut head)
+            .map_err(|e| format!("Cannot read the file: {e}"))?;
+        head.truncate(n);
+    }
+    let container = detect_container(&head);
     let mut findings: Vec<String> = Vec::new();
-    if bytes.is_empty() {
+    if file_len == 0 {
         findings.push("the file is empty".to_string());
+    } else if container == ContainerKind::Mxf {
+        audit_mxf_streaming(path, &mut findings);
     } else {
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
         match container {
             ContainerKind::Mp4 => audit_mp4(path, &bytes, &mut findings),
             ContainerKind::Matroska => audit_matroska(path, &bytes, &mut findings),
-            ContainerKind::Mxf => audit_mxf(path, &bytes, &mut findings),
+            ContainerKind::Mxf => audit_mxf_streaming(path, &mut findings),
             ContainerKind::ProgramStream => audit_program_stream(path, &bytes, &mut findings),
             ContainerKind::TransportStream => audit_transport_stream(&bytes, &mut findings),
             ContainerKind::Flv => audit_flv(&bytes, &mut findings),
@@ -142,7 +158,7 @@ pub fn audit_file(path: &Path) -> R<AuditReceipt> {
     let clean = findings.is_empty();
     let receipt = AuditReceipt {
         path: path.display().to_string(),
-        bytes: bytes.len() as u64,
+        bytes: file_len,
         container: container.as_str().to_string(),
         findings,
         clean,
@@ -159,14 +175,16 @@ pub fn audit_file(path: &Path) -> R<AuditReceipt> {
 // The MXF OP1a container file (SMPTE ST 377-1 / ST 378)
 // ---------------------------------------------------------------------------
 
-fn audit_mxf(path: &Path, bytes: &[u8], findings: &mut Vec<String>) {
-    if let Err(fault) = metadata::verify_clean_metadata(bytes) {
-        findings.push(fault);
-    }
+fn audit_mxf_streaming(path: &Path, findings: &mut Vec<String>) {
     match mxf::MxfReader::open(path) {
-        Err(e) => findings.push(format!("the MXF container could not be parsed: {e}")),
+        Err(e) => {
+            if let Err(fault) = metadata::verify_no_forbidden_strings_file(path) {
+                findings.push(fault);
+            }
+            findings.push(format!("the MXF container could not be parsed: {e}"));
+        }
         Ok(mut reader) => {
-            let report = reader.validate(Some(bytes));
+            let report = reader.validate_streaming();
             findings.extend(report.findings);
             if reader.edit_unit_count() == 0 {
                 findings.push("the MXF container carries no duration".to_string());

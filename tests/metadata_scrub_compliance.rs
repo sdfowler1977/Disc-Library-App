@@ -59,6 +59,7 @@ mod ac3;
 #[path = "../src/media_pipeline/legacy.rs"]
 mod legacy;
 #[path = "../src/media_pipeline/transport.rs"] mod transport;
+pub use disc_library::media_pipeline::mxf;
 #[path = "../src/media_pipeline/source.rs"]
 mod source;
 #[path = "../src/media_pipeline/profile.rs"]
@@ -87,6 +88,7 @@ mod media_pipeline {
     pub(crate) use crate::compute;
     pub(crate) use crate::h264;
     pub(crate) use crate::mp4;
+    pub(crate) use crate::mxf;
     pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
     pub(crate) use crate::analysis;

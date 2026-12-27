@@ -275,8 +275,9 @@ fn mxf_op1a_all_inhouse_video_and_multitrack_audio_codecs_roundtrip() {
     let pcm_b = make_sine_pcm16(48_000, 2, 48_000, 880.0, 0.3);
     let pcm_c = make_sine_pcm16(48_000, 2, 48_000, 660.0, 0.25);
     let pcm_d = make_sine_pcm16(48_000, 2, 48_000, 330.0, 0.35);
+    let pcm_e = make_sine_pcm16(48_000, 2, 48_000, 520.0, 0.35);
 
-    // 4 simultaneous distinct audio tracks (24-bit BWF PCM + 16-bit AES3 PCM BE + AC-3 + AAC-LC)
+    // 5 simultaneous distinct audio tracks (24-bit BWF PCM + 16-bit AES3 PCM BE + AC-3 + AAC-LC + MP2)
     let multi_audio = vec![
         MxfPcmTrackInput {
             track_name: "Mix 24-bit".into(),
@@ -306,22 +307,34 @@ fn mxf_op1a_all_inhouse_video_and_multitrack_audio_codecs_roundtrip() {
             channels: 2,
             pcm_i16: &pcm_d,
         },
+        MxfPcmTrackInput {
+            track_name: "MPEG Layer II".into(),
+            codec: MxfAudioCodec::Mp2,
+            sample_rate: 48_000,
+            channels: 2,
+            pcm_i16: &pcm_e,
+        },
     ];
 
-    // Test every integrated in-house video codec!
+    // Test EVERY advertised in-house video codec (including HEVC, DV, spatial MPEG-2)!
     let codecs = [
         (MxfVideoCodec::H264, MxfColorSpace::Bt709, IndexMode::Vbr, 4u32),
         (MxfVideoCodec::AvcIntra, MxfColorSpace::Bt709, IndexMode::Vbr, 0u32),
         (MxfVideoCodec::ProRes422, MxfColorSpace::PqBt2020, IndexMode::Vbr, 4u32),
         (MxfVideoCodec::ProRes422Hq, MxfColorSpace::HlgBt2020, IndexMode::Vbr, 0u32),
+        (MxfVideoCodec::Hevc, MxfColorSpace::Bt709, IndexMode::Vbr, 0u32),
         (MxfVideoCodec::Ffv1, MxfColorSpace::Bt709, IndexMode::Vbr, 0u32),
         (MxfVideoCodec::Mpeg2, MxfColorSpace::Bt601, IndexMode::Vbr, 0u32),
+        (MxfVideoCodec::Dv, MxfColorSpace::Bt601, IndexMode::Cbr, 0u32),
         (MxfVideoCodec::UncompressedYuv422, MxfColorSpace::Bt709, IndexMode::Cbr, 0u32),
     ];
 
     for (vcodec, colour, idx_mode, body_interval) in codecs {
         let path = dir.join(format!("codec_{}.mxf", vcodec.key()));
-        let tracks_for_file = if vcodec == MxfVideoCodec::UncompressedYuv422 {
+        let tracks_for_file = if matches!(
+            vcodec,
+            MxfVideoCodec::UncompressedYuv422 | MxfVideoCodec::Dv
+        ) {
             // CBR requires constant-size audio packets per frame (PCM)
             &multi_audio[..2]
         } else {
@@ -352,23 +365,27 @@ fn mxf_op1a_all_inhouse_video_and_multitrack_audio_codecs_roundtrip() {
             assert!(summary.index_cbr, "expected CBR index for {}", vcodec.key());
         }
 
+        let (exp_w, exp_h) = if vcodec == MxfVideoCodec::Dv {
+            (720usize, 576usize)
+        } else {
+            (w, h)
+        };
+
         // Verify source::detect, source::probe, and profile::profile
         assert_eq!(source::detect(&path).unwrap(), source::SourceKind::Mxf);
         let probed = source::probe(&path).unwrap();
-        assert_eq!(probed.size, (w as u32, h as u32));
+        assert_eq!(probed.size, (exp_w as u32, exp_h as u32));
         let prof = profile::profile(&path).unwrap();
-        assert_eq!(prof.width, w as u32);
-        assert_eq!(prof.height, h as u32);
+        assert_eq!(prof.width, exp_w as u32);
+        assert_eq!(prof.height, exp_h as u32);
         assert_eq!(prof.audio_tracks, tracks_for_file.len() as u64);
         if matches!(colour, MxfColorSpace::PqBt2020 | MxfColorSpace::HlgBt2020) {
             assert!(prof.colour.hdr(), "HDR colour must survive MXF round-trip for {:?}", colour);
         }
 
-        // Verify clean metadata & SMPTE ST 377-1 / ST 378 validation
-        let raw = fs::read(&path).unwrap();
-        metadata::verify_clean_metadata(&raw).unwrap();
+        // Verify clean metadata & SMPTE ST 377-1 / ST 378 streaming validation
         let mut reader = MxfReader::open(&path).unwrap();
-        let report = reader.validate(Some(&raw));
+        let report = reader.validate_streaming();
         assert!(report.is_valid(), "{} validation findings: {:?}", vcodec.key(), report.findings);
         assert!(report.has_header_partition && report.has_footer_partition && report.has_rip && report.has_index_table);
 
@@ -379,13 +396,37 @@ fn mxf_op1a_all_inhouse_video_and_multitrack_audio_codecs_roundtrip() {
         assert_eq!(seek.resolved_edit_unit, 6);
         assert!(seek.via_index_table);
         let decoded = reader.decode_video_frame(6).unwrap();
-        assert_eq!(decoded.width, w);
-        assert_eq!(decoded.height, h);
+        assert_eq!(decoded.width, exp_w);
+        assert_eq!(decoded.height, exp_h);
         assert_eq!(decoded.timecode.format(), "10:00:00:06");
 
-        // FFV1 and Uncompressed must be bit-exact on Y plane!
-        if matches!(vcodec, MxfVideoCodec::Ffv1 | MxfVideoCodec::UncompressedYuv422) {
+        // FFV1, HEVC (I_PCM), and Uncompressed must be bit-exact on Y plane!
+        if matches!(
+            vcodec,
+            MxfVideoCodec::Ffv1 | MxfVideoCodec::Hevc | MxfVideoCodec::UncompressedYuv422
+        ) {
             assert_eq!(decoded.y, frames[6].0, "{} Y plane must be bit-exact", vcodec.key());
+        } else if vcodec == MxfVideoCodec::Mpeg2 {
+            // Finding #1 regression: MPEG-2 must preserve actual spatial Y/U/V detail (NOT flat!)
+            let mse: f64 = frames[6]
+                .0
+                .iter()
+                .zip(decoded.y.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / decoded.y.len() as f64;
+            let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
+            assert!(psnr > 34.0, "MPEG-2 decoded spatial PSNR too low: {psnr:.2} dB");
+        } else if vcodec == MxfVideoCodec::Dv {
+            // DV must preserve both mean luma (~147.5 for frame 6) and spatial stripe detail (144..151)
+            let mean_y = decoded.y.iter().map(|&b| f64::from(b)).sum::<f64>() / decoded.y.len() as f64;
+            let min_y = *decoded.y.iter().min().unwrap();
+            let max_y = *decoded.y.iter().max().unwrap();
+            assert!((mean_y - 147.5).abs() < 4.0, "DV decoded frame 6 mean luma mismatch: {mean_y:.2}");
+            assert!(max_y.saturating_sub(min_y) >= 6, "DV decoded frame looks flat: {min_y}..{max_y}");
         }
 
         // Decode ALL audio tracks and verify non-empty audio samples
@@ -553,7 +594,7 @@ fn mxf_container_cli_settings_convert_and_mcp_rpc_e2e() {
     let wav_extra = dir.join("commentary.wav");
     write_wav_file(&wav_extra, 48_000, 2, &make_sine_pcm16(48_000, 2, 24_000, 660.0, 0.3));
 
-    // 3. CLI --mxf-container wrap (uses studio.json defaults: prores_422, pcm24, kag_size 4096, tc 02:30:00:00!)
+    // 3. CLI --mxf-container wrap (uses studio.json defaults: prores_422, pcm24, mxf.audio_tracks=16, kag_size 4096, tc 02:30:00:00!)
     let wrapped_mxf = dir.join("wrapped.mxf");
     let wrap_res = cli_mxf_ok(
         &data_dir,
@@ -569,10 +610,40 @@ fn mxf_container_cli_settings_convert_and_mcp_rpc_e2e() {
     assert_eq!(wrap_res["valid"], json!(true));
     assert_eq!(wrap_res["clean_metadata"], json!(true));
     assert_eq!(wrap_res["edit_units"], json!(6));
-    assert_eq!(wrap_res["audio_tracks"], json!(2)); // MP4 AC-3 decoded->PCM24 + Commentary PCM16
+    // Finding #5: mxf.audio_tracks=16 setting is wired and honored!
+    assert_eq!(wrap_res["audio_tracks"], json!(16));
     assert_eq!(wrap_res["start_timecode"], json!("02:30:00:00"));
     assert_eq!(wrap_res["video_codec"], json!("prores_422"));
     assert!(wrap_res["partition_count"].as_u64().unwrap() >= 3); // Header + Body + Footer
+
+    // Also verify explicit request fields audio_tracks, sample_rate, channels override settings!
+    let custom_layout_mxf = dir.join("custom_layout.mxf");
+    let layout_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": src_mp4.to_str().unwrap(),
+            "output": custom_layout_mxf.to_str().unwrap(),
+            "audio_tracks": 2,
+            "sample_rate": 44100,
+            "channels": 1,
+            "audio_sources": [
+                {"path": wav_extra.to_str().unwrap(), "track_name": "Commentary", "codec": "pcm16"}
+            ]
+        }),
+    );
+    assert_eq!(layout_res["valid"], json!(true));
+    assert_eq!(layout_res["audio_tracks"], json!(2));
+    let layout_inspect = cli_mxf_ok(
+        &data_dir,
+        &json!({"action": "inspect", "source": custom_layout_mxf.to_str().unwrap()}),
+    );
+    let layout_atrks = layout_inspect["audio_tracks"].as_array().unwrap();
+    assert_eq!(layout_atrks.len(), 2);
+    assert_eq!(layout_atrks[0]["sample_rate"], json!(44100));
+    assert_eq!(layout_atrks[0]["channels"], json!(1));
+    assert_eq!(layout_atrks[1]["sample_rate"], json!(44100));
+    assert_eq!(layout_atrks[1]["channels"], json!(1));
 
     // 4. CLI --mxf-container inspect & validate
     let inspect_res = cli_mxf_ok(
@@ -580,7 +651,7 @@ fn mxf_container_cli_settings_convert_and_mcp_rpc_e2e() {
         &json!({"action": "inspect", "source": wrapped_mxf.to_str().unwrap()}),
     );
     assert_eq!(inspect_res["is_op1a"], json!(true));
-    assert_eq!(inspect_res["audio_tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(inspect_res["audio_tracks"].as_array().unwrap().len(), 16);
     assert_eq!(inspect_res["video"]["width"], json!(64));
     assert_eq!(inspect_res["video"]["height"], json!(48));
     assert_eq!(inspect_res["validation"]["valid"], json!(true));
@@ -628,9 +699,10 @@ fn mxf_container_cli_settings_convert_and_mcp_rpc_e2e() {
     );
     assert_eq!(unwrap_res["video_frames_written"], json!(4));
     assert!(raw_vid_out.is_file());
-    assert_eq!(unwrap_res["audio_outputs"].as_array().unwrap().len(), 2);
+    assert_eq!(unwrap_res["audio_outputs"].as_array().unwrap().len(), 16);
     assert!(audio_dir.join("track_01.wav").is_file());
     assert!(audio_dir.join("track_02.wav").is_file());
+    assert!(audio_dir.join("track_16.wav").is_file());
 
     // 7. CLI --probe and --convert (MP4 -> MXF -> MP4 and MXF -> WAV)
     let probe_out = bin_cmd(&data_dir)
@@ -741,4 +813,372 @@ fn mxf_container_cli_settings_convert_and_mcp_rpc_e2e() {
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
     assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+}
+
+#[test]
+fn mxf_precision_preservation_10bit_422_and_24bit_32bit_pcm_roundtrip() {
+    let dir = ScratchDir::new("precision");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Build a 10-bit 4:2:2 ProRes MXF with distinct odd/even chroma rows
+    // and non-zero low 2 bits in 10-bit luma, plus 24-bit & 32-bit PCM with sub-16-bit LSBs.
+    let w = 64usize;
+    let h = 48usize;
+    let cw = w / 2;
+    let mut y10 = vec![0u16; w * h];
+    let mut u10 = vec![512u16; cw * h];
+    let mut v10 = vec![512u16; cw * h];
+    for r in 0..h {
+        for c in 0..w {
+            y10[r * w + c] = (128 + ((c * 11 + r * 7) % 700)) as u16;
+        }
+        // Alternate chroma every single row so 4:2:0 vertical downsampling would destroy it!
+        let cu = if r % 2 == 0 { 260u16 } else { 760u16 };
+        let cv = if r % 2 == 0 { 740u16 } else { 280u16 };
+        for c in 0..cw {
+            u10[r * cw + c] = cu;
+            v10[r * cw + c] = cv;
+        }
+    }
+    let frames_10: Vec<mxf::MxfNativeVideoFrame> = (0..4)
+        .map(|_| mxf::MxfNativeVideoFrame::Yuv422p10 {
+            width: w,
+            height: h,
+            y10: y10.clone(),
+            u10: u10.clone(),
+            v10: v10.clone(),
+        })
+        .collect();
+
+    // Full 32-bit PCM samples with non-zero bits in bits [8..15] (24-bit LSBs) and [0..7] (32-bit LSBs)
+    let total_audio_samples = 4 * 1920 * 2;
+    let pcm_full_24: Vec<i32> = (0..total_audio_samples)
+        .map(|i| (((i as i32 * 37) % 1000) << 16) | (0x5A << 8))
+        .collect();
+    let pcm_full_32: Vec<i32> = (0..total_audio_samples)
+        .map(|i| (((i as i32 * 53) % 1000) << 16) | (0x5A << 8) | 0x3C)
+        .collect();
+
+    let src_mxf = dir.join("master_10bit_24_32.mxf");
+    mxf::encode_native_frames_to_mxf(
+        &src_mxf,
+        w as u32,
+        h as u32,
+        Rational::new(25, 1),
+        MxfVideoCodec::ProRes422Hq,
+        200_000,
+        MxfColorSpace::Bt709,
+        SmpteTimecode::parse("01:00:00:00").unwrap(),
+        512,
+        IndexMode::Vbr,
+        0,
+        true,
+        true,
+        "",
+        frames_10.len(),
+        10,
+        |start, count| Ok(frames_10[start..start + count].to_vec()),
+        vec![
+            mxf::MxfHighPrecisionAudioTrack {
+                track_name: "PCM24".into(),
+                codec: MxfAudioCodec::Pcm24Le,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: mxf::MxfAudioSamples::FullI32(&pcm_full_24),
+            },
+            mxf::MxfHighPrecisionAudioTrack {
+                track_name: "PCM32".into(),
+                codec: MxfAudioCodec::Pcm32Le,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: mxf::MxfAudioSamples::FullI32(&pcm_full_32),
+            },
+        ],
+    )
+    .expect("write 10-bit 4:2:2 + 24/32-bit PCM master MXF");
+
+    // Verify MxfReader preserves 10-bit 4:2:2 video and exact 24/32-bit PCM!
+    let mut reader = MxfReader::open(&src_mxf).unwrap();
+    let dec_v = reader.decode_video_frame(0).unwrap();
+    assert_eq!(dec_v.bit_depth, 10);
+    assert!(dec_v.chroma_422);
+    match &dec_v.native {
+        mxf::MxfNativeVideoFrame::Yuv422p10 { u10: du, .. } => {
+            // Even rows vs odd rows must preserve strong 4:2:2 vertical chroma separation!
+            let even_mean = du[..cw].iter().map(|&x| f64::from(x)).sum::<f64>() / cw as f64;
+            let odd_mean = du[cw..2 * cw].iter().map(|&x| f64::from(x)).sum::<f64>() / cw as f64;
+            assert!(
+                (odd_mean - even_mean).abs() > 250.0,
+                "4:2:2 vertical chroma lost: even={even_mean:.1}, odd={odd_mean:.1}"
+            );
+        }
+        other => panic!("Expected Yuv422p10 from ProRes decode, got {:?}", other),
+    }
+
+    let dec_a24 = reader.decode_audio_track(0, 0, None).unwrap();
+    assert_eq!(&dec_a24.pcm_full_i32[..64], &pcm_full_24[..64]);
+    let dec_a32 = reader.decode_audio_track(1, 0, None).unwrap();
+    assert_eq!(&dec_a32.pcm_full_i32[..64], &pcm_full_32[..64]);
+
+    // Transcode MXF -> MXF via CLI keeping ProRes422Hq + PCM32 and verify zero precision loss!
+    let rewrapped = dir.join("rewrapped_32bit.mxf");
+    let res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": src_mxf.to_str().unwrap(),
+            "output": rewrapped.to_str().unwrap(),
+            "video_codec": "prores_422_hq",
+            "audio_codec": "pcm32"
+        }),
+    );
+    assert_eq!(res["valid"], json!(true));
+    let mut r2 = MxfReader::open(&rewrapped).unwrap();
+    let dec2_v = r2.decode_video_frame(0).unwrap();
+    assert_eq!(dec2_v.bit_depth, 10);
+    assert!(dec2_v.chroma_422);
+    match &dec2_v.native {
+        mxf::MxfNativeVideoFrame::Yuv422p10 { u10: du, .. } => {
+            let even_mean = du[..cw].iter().map(|&x| f64::from(x)).sum::<f64>() / cw as f64;
+            let odd_mean = du[cw..2 * cw].iter().map(|&x| f64::from(x)).sum::<f64>() / cw as f64;
+            assert!(
+                (odd_mean - even_mean).abs() > 200.0,
+                "4:2:2 chroma lost after CLI MXF->MXF transcode: even={even_mean:.1}, odd={odd_mean:.1}"
+            );
+        }
+        other => panic!("Expected Yuv422p10 after transcode, got {:?}", other),
+    }
+    let dec2_a32 = r2.decode_audio_track(1, 0, None).unwrap();
+    assert_eq!(
+        &dec2_a32.pcm_full_i32[..64],
+        &pcm_full_32[..64],
+        "32-bit PCM precision lost across CLI MXF->MXF transcode"
+    );
+
+    // Unwrap 32-bit audio to WAV and verify WAV header reports 32 bits_per_sample!
+    let wav_dir = dir.join("unwrapped_32");
+    let unw = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "unwrap",
+            "source": rewrapped.to_str().unwrap(),
+            "extract_audio_dir": wav_dir.to_str().unwrap(),
+            "audio_track": 1,
+            "start_frame": 0,
+            "frame_count": 2
+        }),
+    );
+    assert_eq!(unw["audio_outputs"][0]["bits_per_sample"], json!(32));
+    let wav_bytes = fs::read(wav_dir.join("track_02.wav")).unwrap();
+    assert_eq!(u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]), 32);
+}
+
+#[test]
+fn mxf_real_media_grainy_film_copy_and_transcode_codecs_e2e() {
+    let real_mp4 = Path::new(r"C:\Users\sdfow\Videos\Disc Library comparisons\Grainy film - 1080p.mp4");
+    if !real_mp4.is_file() {
+        eprintln!("Skipping real-media test (source not present): {}", real_mp4.display());
+        return;
+    }
+
+    let dir = ScratchDir::new("real-grainy");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Real copy-wrap (`video_codec: copy`, `audio_codec: copy`) must strip ALL `Lavc`
+    // encoder metadata from AAC ID_FIL elements and validate 100% clean!
+    let copy_mxf = dir.join("grainy_copy_aac.mxf");
+    let copy_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": real_mp4.to_str().unwrap(),
+            "output": copy_mxf.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "copy",
+            "index_mode": "vbr"
+        }),
+    );
+    assert_eq!(copy_res["valid"], json!(true), "real copy-wrap failed validation: {copy_res}");
+    assert_eq!(copy_res["clean_metadata"], json!(true), "real copy-wrap leaked metadata: {copy_res}");
+    assert_eq!(copy_res["findings"], json!([]));
+    assert_eq!(copy_res["edit_units"], json!(720));
+    assert_eq!(copy_res["audio_tracks"], json!(1));
+    assert_eq!(copy_res["audio_track_details"][0]["codec"], json!("aac"));
+
+    let val_copy = cli_mxf_ok(
+        &data_dir,
+        &json!({"action": "validate", "source": copy_mxf.to_str().unwrap()}),
+    );
+    assert_eq!(val_copy["valid"], json!(true), "{val_copy}");
+    assert_eq!(val_copy["clean"], json!(true), "{val_copy}");
+
+    // Seek & decode real 1080p frame 100 via VBR index table
+    let seek_100 = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "seek",
+            "source": copy_mxf.to_str().unwrap(),
+            "frame": 100,
+            "decode": true
+        }),
+    );
+    assert_eq!(seek_100["resolved_edit_unit"], json!(100));
+    assert_eq!(seek_100["via_index_table"], json!(true));
+    assert_eq!(seek_100["decoded"]["width"], json!(1920));
+    assert_eq!(seek_100["decoded"]["height"], json!(1080));
+
+    // 2. Real copy-video + selected `audio_codec: pcm24` MUST honor pcm24 (NOT leave AAC!)
+    let copy_pcm24_mxf = dir.join("grainy_copy_pcm24.mxf");
+    let pcm24_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": real_mp4.to_str().unwrap(),
+            "output": copy_pcm24_mxf.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "pcm24",
+            "index_mode": "vbr"
+        }),
+    );
+    assert_eq!(pcm24_res["valid"], json!(true), "{pcm24_res}");
+    assert_eq!(pcm24_res["clean_metadata"], json!(true), "{pcm24_res}");
+    assert_eq!(pcm24_res["audio_track_details"][0]["codec"], json!("pcm24"));
+    assert_eq!(pcm24_res["audio_track_details"][0]["bits_per_sample"], json!(24));
+
+    // 3. Real copy-video + selected `audio_codec: mp2` MUST produce valid MP2 audio in MXF!
+    let copy_mp2_mxf = dir.join("grainy_copy_mp2.mxf");
+    let mp2_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": real_mp4.to_str().unwrap(),
+            "output": copy_mp2_mxf.to_str().unwrap(),
+            "video_codec": "copy",
+            "audio_codec": "mp2",
+            "index_mode": "vbr"
+        }),
+    );
+    assert_eq!(mp2_res["valid"], json!(true), "{mp2_res}");
+    assert_eq!(mp2_res["clean_metadata"], json!(true), "{mp2_res}");
+    assert_eq!(mp2_res["audio_track_details"][0]["codec"], json!("mp2"));
+    let mut mp2_reader = MxfReader::open(&copy_mp2_mxf).unwrap();
+    let dec_mp2 = mp2_reader.decode_audio_track(0, 0, Some(24)).unwrap();
+    assert!(
+        dec_mp2.pcm_i16.iter().any(|&s| s.abs() > 100),
+        "decoded real MP2 audio track from MXF should be non-silent"
+    );
+
+    // 4. Real `--convert` MP4 -> MXF must also strip `Lavc` and pass `validate`!
+    let conv_mxf = dir.join("grainy_convert.mxf");
+    let conv_out = bin_cmd(&data_dir)
+        .args([
+            "--convert",
+            real_mp4.to_str().unwrap(),
+            conv_mxf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        conv_out.status.success(),
+        "--convert real MP4->MXF failed: {}",
+        String::from_utf8_lossy(&conv_out.stderr)
+    );
+    let val_conv = cli_mxf_ok(
+        &data_dir,
+        &json!({"action": "validate", "source": conv_mxf.to_str().unwrap()}),
+    );
+    assert_eq!(val_conv["valid"], json!(true), "{val_conv}");
+    assert_eq!(val_conv["clean"], json!(true), "{val_conv}");
+
+    // 5. Extract a real 4-frame 1080p MXF clip from Grainy film and verify real
+    // spatial transcode fidelity across MPEG-2, ProRes 422, HEVC, and DV!
+    let mut src_reader = MxfReader::open(&copy_pcm24_mxf).unwrap();
+    let mut ref_frames = Vec::with_capacity(4);
+    for eu in 0..4u64 {
+        ref_frames.push(src_reader.decode_video_frame(eu).unwrap());
+    }
+    let ref_audio = src_reader.decode_audio_track(0, 0, Some(4)).unwrap();
+    let clip_src = dir.join("grainy_clip_4f.mxf");
+    mxf::encode_native_frames_to_mxf(
+        &clip_src,
+        1920,
+        1080,
+        Rational::new(24000, 1001),
+        MxfVideoCodec::UncompressedYuv422,
+        0,
+        MxfColorSpace::Bt709,
+        SmpteTimecode::parse("01:00:00:00").unwrap(),
+        512,
+        IndexMode::Cbr,
+        0,
+        true,
+        true,
+        "",
+        4,
+        8,
+        |start, count| Ok(ref_frames[start..start + count].iter().map(|f| f.native.clone()).collect()),
+        vec![mxf::MxfHighPrecisionAudioTrack {
+            track_name: "Real Audio".into(),
+            codec: MxfAudioCodec::Pcm24Le,
+            sample_rate: ref_audio.sample_rate,
+            channels: ref_audio.channels,
+            samples: mxf::MxfAudioSamples::FullI32(&ref_audio.pcm_full_i32),
+        }],
+    )
+    .unwrap();
+
+    for (codec, expected_w, expected_h) in [
+        ("mpeg2", 1920usize, 1080usize),
+        ("prores_422", 1920, 1080),
+        ("hevc", 1920, 1080),
+        ("dv", 720, 480),
+    ] {
+        let out_mxf = dir.join(format!("real_clip_{codec}.mxf"));
+        let wres = cli_mxf_ok(
+            &data_dir,
+            &json!({
+                "action": "wrap",
+                "source": clip_src.to_str().unwrap(),
+                "output": out_mxf.to_str().unwrap(),
+                "video_codec": codec,
+                "audio_codec": "pcm24"
+            }),
+        );
+        assert_eq!(wres["valid"], json!(true), "{codec}: {wres}");
+        assert_eq!(wres["clean_metadata"], json!(true), "{codec}: {wres}");
+        let mut r = MxfReader::open(&out_mxf).unwrap();
+        let dec = r.decode_video_frame(2).unwrap();
+        assert_eq!((dec.width, dec.height), (expected_w, expected_h));
+        // Assert spatial variance (never flat!) and high PSNR on full-res codecs
+        let mean = dec.y.iter().map(|&b| f64::from(b)).sum::<f64>() / dec.y.len() as f64;
+        let var = dec
+            .y
+            .iter()
+            .map(|&b| {
+                let d = f64::from(b) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / dec.y.len() as f64;
+        assert!(var > 10.0, "real 1080p {codec} decoded frame has suspiciously low variance: {var:.2}");
+        if expected_w == 1920 && expected_h == 1080 {
+            let mse: f64 = ref_frames[2]
+                .y
+                .iter()
+                .zip(dec.y.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / dec.y.len() as f64;
+            let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
+            assert!(
+                psnr > 32.0,
+                "real 1080p {codec} PSNR vs reference too low: {psnr:.2} dB"
+            );
+        }
+    }
 }

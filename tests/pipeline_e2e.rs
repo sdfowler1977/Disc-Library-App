@@ -114,6 +114,7 @@ mod media_pipeline {
     pub mod mpeg2;
     #[path = "../../src/media_pipeline/mux.rs"]
     pub mod mux;
+    pub use disc_library::media_pipeline::mxf;
     #[path = "../../src/media_pipeline/opus_celt.rs"]
     pub mod opus_celt;
     #[path = "../../src/media_pipeline/picture_clock.rs"]
@@ -953,6 +954,7 @@ fn encode_with_pool_inner(
             }
         }
         SourceKind::Matroska => encode_matroska(request, pool),
+        SourceKind::Mxf => Err("MXF source encoding uses mxf_container or file_convert".into()),
         SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
@@ -1062,6 +1064,7 @@ fn transcode_with_pool_inner(
         SourceKind::ProgramStream => encode_program_stream(request, pool),
         SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
+        SourceKind::Mxf => Err("MXF source transcoding uses mxf_container or file_convert".into()),
         SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
@@ -3451,8 +3454,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]

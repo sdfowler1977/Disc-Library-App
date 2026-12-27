@@ -187,14 +187,14 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Return the current RBSP byte index right after `decode_terminate() == 1` + alignment
-    /// (used for PCM coding unit payloads).
+    /// (used for PCM coding unit payloads and substream boundaries).
     fn pcm_aligned_byte_pos(&self) -> usize {
-        // Because CABAC prefetches 9 bits into `offset`, rewind the unconsumed buffered bits.
+        // ITU-T H.265 §9.3.4.3.5: `reinit_arithmetic` prefetched 9 bits and each
+        // renormalization consumed 1 bit (`total_bits_read = k + 9`). `EncodeFlush`
+        // emits those 9 arithmetic bits plus 1 stop bit (`k + 10`) padded with
+        // `pcm_alignment_zero_bit` to the next byte boundary.
         let total_bits_read = self.byte_pos * 8 - usize::from(self.bits_left);
-        // After terminate == 1 (which consumed the trailing bit), the PCM alignment ends at the
-        // byte boundary following `(total_bits_read - 7)` bits.
-        let consumed_bits = total_bits_read.saturating_sub(7);
-        consumed_bits.div_ceil(8)
+        (total_bits_read + 1).div_ceil(8)
     }
 
     fn decode_tu_bypass(&mut self, max_val: usize) -> usize {
@@ -3675,6 +3675,48 @@ pub fn decode_annexb_yuv420p(
         .into_iter()
         .map(signal_to_legacy)
         .collect::<Vec<_>>();
+    let first = frames
+        .first()
+        .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;
+    Ok((first.width, first.height, fr, frames))
+}
+
+/// Decoded native-depth HEVC picture (`depth` is 8 or 10 bits per sample).
+#[derive(Clone)]
+pub struct DecodedHevcNativeFrame {
+    pub width: usize,
+    pub height: usize,
+    pub depth: u8,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
+}
+
+/// Decode an Annex-B HEVC stream while preserving native 8-bit or 10-bit sample precision.
+pub fn decode_annexb_native(
+    data: &[u8],
+) -> R<(usize, usize, Option<(u32, u32)>, Vec<DecodedHevcNativeFrame>)> {
+    let nals = split_annex_b_nals(data);
+    if nals.is_empty() {
+        return Err("HEVC Annex-B stream contains no NAL units".to_owned());
+    }
+    let mut dec = HevcMainDecoder::new();
+    for nal in nals {
+        dec.feed_nal(nal)?;
+    }
+    let fr = dec.frame_rate;
+    let frames: Vec<DecodedHevcNativeFrame> = dec
+        .flush()
+        .into_iter()
+        .map(|f| DecodedHevcNativeFrame {
+            width: f.width,
+            height: f.height,
+            depth: f.depth,
+            y: f.y,
+            u: f.u,
+            v: f.v,
+        })
+        .collect();
     let first = frames
         .first()
         .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;
