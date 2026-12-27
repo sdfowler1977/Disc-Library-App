@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bb44e3b72ec1b6556004a9dc977c2ed2215389a742d76abf74ad8e8491b3a4eb",
+  "content_digest": "sha256:4061351277b44253fc6aaa8ca10e077ab7944340866348a7ec94a4d006e120f8",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -741,7 +741,10 @@
         "width:uint",
         "height:uint",
         "name:text",
-        "source_wav:path"
+        "source_wav:path",
+        "container:choice:mp4|mkv|mov",
+        "output_dir:path",
+        "name_pattern:text"
       ]
     },
     "crash_safe_recover": {
@@ -1557,6 +1560,35 @@
       "label": "Media server",
       "actions": ["status", "start", "stop", "discover", "renderers", "browse", "search", "send", "control"],
       "fields": ["renderer:text", "source:path", "object_id:text", "filter:text", "command:choice:play|pause|stop|next|previous|seek|volume|transport_info|position_info", "position:text", "volume:uint", "timeout_ms:uint", "title:text"]
+    },
+    "premiere_ingest": {
+      "label": "Premiere ingest",
+      "actions": [
+        "status",
+        "analyze",
+        "plan",
+        "render",
+        "split",
+        "proxy"
+      ],
+      "fields": [
+        "input:path",
+        "output:path",
+        "proxy_output:path",
+        "output_dir:path",
+        "frame_rate:text",
+        "codec:choice:prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq|dnxhr_hqx|h264",
+        "preset:choice:prores_422_master|prores_hq_master|prores_proxy_edit|dnxhr_lb_master|dnxhr_hq_master|dnxhr_sq_master|dnxhr_hqx_master|h264_vbr_1pass_1080p|h264_vbr_2pass_1080p|h264_vbr_1pass_4k|h264_vbr_2pass_4k|h264_crf_18",
+        "rate_control:choice:vbr_1pass|vbr_2pass|crf|cqp",
+        "target_bitrate:uint",
+        "max_bitrate:uint",
+        "crf:uint",
+        "stem_layout:choice:track|channel",
+        "proxy_scale:choice:half|quarter|eighth",
+        "resource_mode:choice:standard|performance|yolo",
+        "workers:uint",
+        "mkv_metadata_limit_bytes:uint"
+      ]
     }
   }
 }

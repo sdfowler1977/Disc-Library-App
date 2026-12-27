@@ -1443,6 +1443,9 @@ fn mcp_same_process_start_status_and_stop_succeed() {
     settings_set(&data, &format!("dlna.http_port={http_port}"));
     settings_set(&data, &format!("dlna.ssdp_port={ssdp_port}"));
     settings_set(&data, "dlna.advertise_interval_seconds=3600");
+    // The MCP endpoint is off by default; `--serve` only prints its loopback
+    // URL when the registered `daemon.mcp` setting enables it.
+    settings_set(&data, "daemon.mcp=true");
 
     struct ChildGuard(Child);
     impl Drop for ChildGuard {
@@ -1477,7 +1480,7 @@ fn mcp_same_process_start_status_and_stop_succeed() {
         .trim()
         .to_owned();
 
-    let call = |args: Value| -> Value {
+    let call_raw = |args: Value| -> (Value, Value) {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1498,6 +1501,10 @@ fn mcp_same_process_start_status_and_stop_succeed() {
         assert_eq!(reply.status, 200, "{}", reply.text());
         let envelope: Value = serde_json::from_slice(&reply.body).expect("mcp json");
         let result = envelope["result"].clone();
+        (envelope, result)
+    };
+    let call = |args: Value| -> Value {
+        let (envelope, result) = call_raw(args);
         assert_eq!(result["isError"].as_bool(), Some(false), "{envelope}");
         let text = result["content"][0]["text"]
             .as_str()
@@ -1507,11 +1514,27 @@ fn mcp_same_process_start_status_and_stop_succeed() {
 
     let started = call(json!({"action": "start"}));
     assert_eq!(started["status"].as_str(), Some("running"), "{started}");
+    assert_eq!(started["resource_mode"].as_str(), Some("standard"), "{started}");
+    assert!(started["max_connections"].as_u64().is_some(), "{started}");
     let status_running = call(json!({"action": "status"}));
     assert_eq!(
         status_running["status"].as_str(),
         Some("running"),
         "{status_running}"
+    );
+    // A scoped failure stays local: an unknown renderer is an MCP tool error
+    // and the media server keeps running.
+    let (envelope, failed) = call_raw(json!({
+        "action": "control",
+        "renderer": "missing-renderer",
+        "command": "play"
+    }));
+    assert_eq!(failed["isError"].as_bool(), Some(true), "{envelope}");
+    let status_after_failure = call(json!({"action": "status"}));
+    assert_eq!(
+        status_after_failure["status"].as_str(),
+        Some("running"),
+        "{status_after_failure}"
     );
     let stopped = call(json!({"action": "stop"}));
     assert_eq!(stopped["status"].as_str(), Some("stopped"), "{stopped}");
@@ -1521,4 +1544,160 @@ fn mcp_same_process_start_status_and_stop_succeed() {
         Some("stopped"),
         "{status_stopped}"
     );
+}
+
+/// Send raw request bytes, half-close the write side, and read the status
+/// code of the answer (zero when the connection closes without one).
+fn raw_status(port: u16, request: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server is reachable");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("the read timeout is set");
+    stream.write_all(request.as_bytes()).expect("the request is sent");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+/// A SOAP POST whose declared body is far beyond any host's measured memory
+/// (2^62 bytes); only the header section is sent.
+fn spoofed_soap_header(port: u16) -> String {
+    format!(
+        "POST /ctl/ContentDirectory HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: text/xml; charset=\"utf-8\"\r\n\
+         SOAPACTION: \"{CONTENT_DIRECTORY}#GetSystemUpdateID\"\r\n\
+         Content-Length: 4611686018427387904\r\nConnection: close\r\n\r\n"
+    )
+}
+
+#[test]
+fn standard_zero_body_limit_follows_measured_budget_and_only_yolo_is_uncapped() {
+    let scratch = Scratch::new("body-measured-e2e");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, _clip_bytes) = populate_library(&library);
+
+    // Standard with the setting at zero: the audit's 2 MiB SOAP body fits
+    // the measured Standard budget and is served...
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "dlna.max_request_body_bytes=0");
+    let server = ServerChild::start(&data, &library);
+    let padded = soap(
+        server.http_port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "GetSystemUpdateID",
+        &" ".repeat(2 * 1024 * 1024),
+    );
+    assert_eq!(padded.status, 200, "{}", padded.text());
+    assert!(padded.text().contains("<Id>1</Id>"), "{}", padded.text());
+    // ...but zero is not uncapped: a body beyond the measured Standard
+    // ceiling is refused before any of it is read.
+    let (status, text) = raw_status(server.http_port, &spoofed_soap_header(server.http_port));
+    assert_eq!(status, 413, "{text}");
+    let healthy = http(server.http_port, "GET", "/description.xml", &[], &[]);
+    assert_eq!(healthy.status, 200);
+    server.stop(&data);
+
+    // Performance is measured as well.
+    settings_set(&data, "memory_budget.mode=performance");
+    let perf = ServerChild::start(&data, &library);
+    let (status, text) = raw_status(perf.http_port, &spoofed_soap_header(perf.http_port));
+    assert_eq!(status, 413, "{text}");
+    perf.stop(&data);
+
+    // YOLO lifts the software cap: the same declared length is accepted and
+    // read until the client stops sending, which is an incomplete request
+    // (400), not a budget refusal (413).
+    settings_set(&data, "memory_budget.mode=yolo");
+    let yolo = ServerChild::start(&data, &library);
+    let (status, text) = raw_status(yolo.http_port, &spoofed_soap_header(yolo.http_port));
+    assert_eq!(status, 400, "{text}");
+    let healthy = http(yolo.http_port, "GET", "/description.xml", &[], &[]);
+    assert_eq!(healthy.status, 200);
+    yolo.stop(&data);
+}
+
+/// Open `count` idle connections the server has admitted: each one is held
+/// open without a request, and any connection the server answered at once
+/// (a refusal) is replaced until all of them are silent.
+fn hold_admitted(port: u16, count: usize) -> Vec<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut held: Vec<TcpStream> = Vec::new();
+    loop {
+        while held.len() < count {
+            held.push(TcpStream::connect(("127.0.0.1", port)).expect("connect"));
+        }
+        thread::sleep(Duration::from_millis(300));
+        held.retain(|stream| {
+            stream
+                .set_nonblocking(true)
+                .expect("the probe switches to non-blocking");
+            let mut probe = [0u8; 1];
+            let mut peek = stream;
+            let silent = matches!(
+                peek.read(&mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            );
+            let _ = stream.set_nonblocking(false);
+            silent
+        });
+        if held.len() == count {
+            return held;
+        }
+        assert!(Instant::now() < deadline, "the server never admitted {count} connections");
+    }
+}
+
+#[test]
+fn standard_connection_budget_is_enforced_on_the_running_server_and_yolo_lifts_it() {
+    let scratch = Scratch::new("connection-budget-e2e");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, clip_bytes) = populate_library(&library);
+
+    // Standard with a runtime-configured budget of two connection workers
+    // (held within the measured one-per-core budget on a single-core host).
+    let slots = thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(2);
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "dlna.max_connections=2");
+    let server = ServerChild::start(&data, &library);
+    let held = hold_admitted(server.http_port, slots);
+    let (status, text) = raw_status(server.http_port, "GET /description.xml HTTP/1.1\r\n\r\n");
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains("Retry-After: 1"), "{text}");
+    assert!(text.contains("connection budget exhausted"), "{text}");
+    // The refusal is scoped: once the held workers finish, the same server
+    // serves the real media with byte ranges again.
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ranged = loop {
+        let (status, _) = raw_status(server.http_port, "HEAD /content/1 HTTP/1.1\r\n\r\n");
+        if status == 200 {
+            break http(server.http_port, "GET", "/content/1", &[("Range", "bytes=0-9")], &[]);
+        }
+        assert!(Instant::now() < deadline, "the server never released its slots");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, clip_bytes[..10]);
+    server.stop(&data);
+
+    // YOLO lifts the connection cap even with the same setting.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let yolo = ServerChild::start(&data, &library);
+    let held = hold_admitted(yolo.http_port, 4);
+    let full = http(yolo.http_port, "GET", "/content/1", &[], &[]);
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, clip_bytes);
+    drop(held);
+    yolo.stop(&data);
 }

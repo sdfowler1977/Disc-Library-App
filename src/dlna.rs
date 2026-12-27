@@ -32,6 +32,7 @@ const SSDP_MULTICAST: &str = "239.255.255.250:1900";
 pub use crate::settings_registry::{
     DLNA_DEFAULT_ADVERTISE_SECONDS as DEFAULT_ADVERTISE_SECONDS,
     DLNA_DEFAULT_HTTP_PORT as DEFAULT_HTTP_PORT,
+    DLNA_DEFAULT_MAX_CONNECTIONS as DEFAULT_MAX_CONNECTIONS,
     DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as DEFAULT_MAX_REQUEST_BODY_BYTES,
     DLNA_DEFAULT_SERVER_NAME as DEFAULT_SERVER_NAME,
     DLNA_DEFAULT_SSDP_PORT as DEFAULT_SSDP_PORT,
@@ -66,8 +67,13 @@ pub struct DlnaConfig {
     /// The target video bitrate of a conversion in kilobits per second.
     pub transcode_bitrate_kbps: u32,
     /// Maximum HTTP request body size in bytes in Standard and Performance
-    /// modes. Zero disables the cap; YOLO mode always lifts this software cap.
+    /// modes, held within the mode's measured memory ceiling. Zero follows
+    /// the measured ceiling; only YOLO mode lifts this software cap.
     pub max_request_body_bytes: u64,
+    /// Maximum concurrent HTTP connection workers in Standard and Performance
+    /// modes, held within the mode's measured thread and memory budget. Zero
+    /// follows the measured budget; only YOLO mode lifts this software cap.
+    pub max_connections: u64,
 }
 
 impl Default for DlnaConfig {
@@ -82,6 +88,7 @@ impl Default for DlnaConfig {
             transcode_height: 0,
             transcode_bitrate_kbps: DEFAULT_TRANSCODE_BITRATE_KBPS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -136,23 +143,204 @@ impl DlnaConfig {
                 config.max_request_body_bytes = limit as u64;
             }
         }
+        if let Ok(limit) = settings.get_int("dlna.max_connections") {
+            if limit >= 0 {
+                config.max_connections = limit as u64;
+            }
+        }
         Ok(config)
     }
 }
 
-/// Resolve the effective HTTP request body cap for the active R16 resource
-/// mode. Returns `None` when uncapped: YOLO resource mode lifts all software
-/// caps, and setting `dlna.max_request_body_bytes` to zero also leaves
-/// request bodies uncapped. No artificial hard upper bound is imposed.
+/// The stack each HTTP connection worker runs on. It is applied to the worker
+/// thread explicitly so the per-connection working set charged against the
+/// R16 ledger is the stack the thread actually reserves.
+pub const CONNECTION_STACK_BYTES: usize = 2 << 20;
+/// The buffer a connection reads request bodies and delivers media through.
+const CONNECTION_IO_BUFFER_BYTES: usize = 64 * 1024;
+/// The request-header bytes a connection holds before further header growth
+/// is charged to the R16 ledger on its own.
+const CONNECTION_HEADER_BYTES: usize = 64 * 1024;
+
+/// The working set one HTTP connection worker holds: its stack, the header
+/// buffer, the body read buffer and the media delivery buffer. Request
+/// bodies and header growth beyond this are charged separately as they
+/// arrive.
+pub fn connection_working_set_bytes() -> u64 {
+    (CONNECTION_STACK_BYTES + CONNECTION_HEADER_BYTES + 2 * CONNECTION_IO_BUFFER_BYTES) as u64
+}
+
+/// Resolve the effective HTTP request body limit under an R16 budget policy.
+///
+/// Returns `None` (uncapped) only in YOLO mode. In Standard and Performance
+/// the limit is the configured value held within the mode's measured
+/// system-memory ceiling (50% of measured RAM in Standard, measured usable
+/// RAM less the reservation in Performance, or a tighter configured
+/// `memory_budget.ceiling_bytes`). A configured zero follows that measured
+/// ceiling; when the host cannot report its memory, zero falls back to the
+/// registry default rather than becoming uncapped.
 pub fn effective_max_request_body_bytes(
     config: &DlnaConfig,
-    mode: crate::memory_budget::ResourceMode,
+    policy: &crate::memory_budget::BudgetPolicy,
 ) -> Option<u64> {
-    if mode.is_yolo() || config.max_request_body_bytes == 0 {
-        None
-    } else {
-        Some(config.max_request_body_bytes)
+    if policy.mode.is_yolo() {
+        return None;
     }
+    let ceiling = policy.system_ceiling();
+    let measured = (ceiling != crate::memory_budget::UNBOUNDED_CEILING).then_some(ceiling);
+    let limit = match (config.max_request_body_bytes, measured) {
+        (0, Some(ceiling)) => ceiling,
+        (0, None) => DEFAULT_MAX_REQUEST_BODY_BYTES,
+        (configured, Some(ceiling)) => configured.min(ceiling),
+        (configured, None) => configured,
+    };
+    Some(limit.max(1))
+}
+
+/// The measured connection-worker budget for a resource policy on a host
+/// exposing `cores` usable logical CPU cores. `None` means uncapped and is
+/// returned only in YOLO mode.
+///
+/// - Standard: one worker per measured core, further held within the
+///   Standard memory ceiling divided by the per-connection working set.
+/// - Performance: the Performance memory ceiling (measured usable RAM less
+///   the reservation) divided by the per-connection working set.
+/// - Either mode on a host that cannot report memory: one worker per core.
+pub fn measured_connection_budget(
+    policy: &crate::memory_budget::BudgetPolicy,
+    cores: usize,
+) -> Option<usize> {
+    use crate::memory_budget::ResourceMode;
+    let cores = cores.max(1);
+    let ceiling = policy.system_ceiling();
+    let by_memory = (ceiling != crate::memory_budget::UNBOUNDED_CEILING).then(|| {
+        usize::try_from(ceiling / connection_working_set_bytes())
+            .unwrap_or(usize::MAX)
+            .max(1)
+    });
+    match policy.mode {
+        ResourceMode::Yolo => None,
+        ResourceMode::Standard => Some(by_memory.map_or(cores, |memory| memory.min(cores))),
+        ResourceMode::Performance => Some(by_memory.unwrap_or(cores)),
+    }
+}
+
+/// The effective concurrent connection limit: a configured positive value
+/// held within the measured budget, or the measured budget itself when the
+/// setting is zero. `None` (uncapped) only in YOLO mode.
+pub fn effective_max_connections(
+    config: &DlnaConfig,
+    policy: &crate::memory_budget::BudgetPolicy,
+    cores: usize,
+) -> Option<usize> {
+    let measured = measured_connection_budget(policy, cores)?;
+    let configured = usize::try_from(config.max_connections).unwrap_or(usize::MAX);
+    Some(if configured == 0 { measured } else { configured.min(measured) })
+}
+
+/// The resource budget a running server reports: the active mode and the
+/// effective body and connection limits (`null` when YOLO lifts them).
+fn budget_report(config: &DlnaConfig, connections: Option<&ConnectionCounter>) -> Value {
+    let policy = crate::memory_budget::shared_system_policy();
+    let mut report = json!({
+        "resource_mode": policy.mode.key(),
+        "max_request_body_bytes": effective_max_request_body_bytes(config, &policy),
+        "max_connections": effective_max_connections(
+            config,
+            &policy,
+            crate::memory_budget::host_cpu_cores(),
+        ),
+        "connection_working_set_bytes": connection_working_set_bytes(),
+    });
+    if let Some(counter) = connections {
+        report["active_connections"] = json!(counter.active());
+        report["refused_connections"] = json!(counter.refused());
+    }
+    report
+}
+
+/// Live connection accounting for one running server.
+#[derive(Debug, Default)]
+pub struct ConnectionCounter {
+    active: std::sync::atomic::AtomicUsize,
+    refused: std::sync::atomic::AtomicU64,
+}
+
+impl ConnectionCounter {
+    /// Connection workers currently serving a request.
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Connections refused because the active budget was exhausted.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Acquire)
+    }
+}
+
+/// One admitted connection: holds its slot and its working-set reservation
+/// until the worker finishes.
+struct ConnectionSlot {
+    counter: Arc<ConnectionCounter>,
+    _lease: crate::memory_budget::HostMemoryLease,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.counter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Admit one connection under the active R16 budget, or report why it is
+/// refused. The slot count is checked and taken on the single accept thread,
+/// and the working set is reserved atomically against the shared ledger, so
+/// concurrent connections cannot together exceed either budget. YOLO mode
+/// never refuses; the reservation is still recorded truthfully.
+fn admit_connection(
+    config: &DlnaConfig,
+    counter: &Arc<ConnectionCounter>,
+) -> Result<ConnectionSlot, String> {
+    let policy = crate::memory_budget::shared_system_policy();
+    let limit = effective_max_connections(config, &policy, crate::memory_budget::host_cpu_cores());
+    let active = counter.active();
+    if let Some(limit) = limit {
+        if active >= limit {
+            return Err(format!(
+                "Media server connection budget exhausted: {active} of {limit} connections in {} mode",
+                policy.mode.label()
+            ));
+        }
+    }
+    let lease = crate::memory_budget::reserve_host_memory(connection_working_set_bytes(), 0)?;
+    counter.active.fetch_add(1, Ordering::AcqRel);
+    Ok(ConnectionSlot {
+        counter: Arc::clone(counter),
+        _lease: lease,
+    })
+}
+
+/// Answer a connection the active budget cannot admit with a scoped 503 and
+/// a retry hint, without starting a worker. Only this connection is refused;
+/// the server keeps serving the connections it admitted.
+fn refuse_connection(mut stream: TcpStream, reason: &str) {
+    let _ = stream.set_nonblocking(true);
+    // Drain request bytes that already arrived so the close does not reset
+    // the connection before the client reads the refusal.
+    let mut sink = [0u8; 4096];
+    while let Ok(read) = stream.read(&mut sink) {
+        if read == 0 {
+            break;
+        }
+    }
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let body = reason.as_bytes();
+    let headers = format!(
+        "Retry-After: 1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    let _ = write_response(&mut stream, "503 Service Unavailable", &headers, body);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// One object the library exposes: a container (folder) or an item (file).
@@ -1914,6 +2102,8 @@ struct RunningServer {
     library: Arc<Library>,
     /// Set to stop the HTTP listener and the SSDP responder.
     stop: Arc<StopSignal>,
+    /// Live connection accounting under the active resource budget.
+    connections: Arc<ConnectionCounter>,
     /// The HTTP listener thread.
     http_handle: Option<thread::JoinHandle<()>>,
     /// The SSDP responder thread.
@@ -2094,6 +2284,8 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
     let base_url = format!("http://{address}:{bound_port}");
 
     let stop = Arc::new(StopSignal::new());
+    let connections = Arc::new(ConnectionCounter::default());
+    let connections_thread = Arc::clone(&connections);
     let library_thread = Arc::clone(&library);
     let config_thread = config.clone();
     let base_url_thread = base_url.clone();
@@ -2109,6 +2301,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
                 &base_url_thread,
                 &udn_thread,
                 stop_http_thread,
+                connections_thread,
             );
         })
         .map_err(|e| e.to_string())?;
@@ -2124,7 +2317,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         })
         .map_err(|e| e.to_string())?;
 
-    let status = json!({
+    let mut status = json!({
         "status": "running",
         "server_name": config.server_name,
         "udn": udn,
@@ -2134,11 +2327,8 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         "library_root": config.library_root.display().to_string(),
         "object_count": library.objects.len(),
         "transcode_enabled": config.transcode_enabled,
-        "max_request_body_bytes": effective_max_request_body_bytes(
-            &config,
-            crate::memory_budget::shared_mode(),
-        ),
     });
+    merge_budget(&mut status, budget_report(&config, Some(&connections)));
     let mut new_server = RunningServer {
         config,
         udn,
@@ -2147,6 +2337,7 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         ssdp_port,
         library,
         stop,
+        connections,
         http_handle: Some(http_handle),
         ssdp_handle: Some(ssdp_handle),
     };
@@ -2219,7 +2410,7 @@ pub fn server_status() -> Value {
         let mut guard = server().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = guard.as_ref() {
             if !running.stop.is_stopped() {
-                return json!({
+                let mut status = json!({
                     "status": "running",
                     "server_name": running.config.server_name,
                     "udn": running.udn,
@@ -2229,15 +2420,16 @@ pub fn server_status() -> Value {
                     "library_root": running.config.library_root.display().to_string(),
                     "object_count": running.library.objects.len(),
                     "transcode_enabled": running.config.transcode_enabled,
-                    "max_request_body_bytes": effective_max_request_body_bytes(
-                        &running.config,
-                        crate::memory_budget::shared_mode(),
-                    ),
                     "renderer_count": renderers()
                         .lock()
                         .map(|r| r.len())
                         .unwrap_or(0),
                 });
+                merge_budget(
+                    &mut status,
+                    budget_report(&running.config, Some(&running.connections)),
+                );
+                return status;
             }
             guard.take()
         } else {
@@ -2263,7 +2455,17 @@ pub fn server_status() -> Value {
     }
 }
 
-/// The HTTP listener loop: accept connections and serve each on its thread.
+/// Copy the resource budget fields into a status object.
+fn merge_budget(status: &mut Value, budget: Value) {
+    if let (Some(target), Value::Object(fields)) = (status.as_object_mut(), budget) {
+        target.extend(fields);
+    }
+}
+
+/// The HTTP listener loop: accept connections and serve each admitted one
+/// on its own worker. Admission follows the active R16 resource budget:
+/// Standard and Performance bound the concurrent workers and their memory
+/// by measurement, and YOLO lifts both caps.
 fn http_listener_loop(
     listener: TcpListener,
     config: &DlnaConfig,
@@ -2271,6 +2473,7 @@ fn http_listener_loop(
     base_url: &str,
     udn: &str,
     stop: Arc<StopSignal>,
+    connections: Arc<ConnectionCounter>,
 ) {
     // Non-blocking accepts let the loop observe the stop flag on its own.
     if listener.set_nonblocking(true).is_err() {
@@ -2282,14 +2485,25 @@ fn http_listener_loop(
         }
         match listener.accept() {
             Ok((stream, _address)) => {
+                let slot = match admit_connection(config, &connections) {
+                    Ok(slot) => slot,
+                    Err(reason) => {
+                        connections.refused.fetch_add(1, Ordering::AcqRel);
+                        refuse_connection(stream, &reason);
+                        continue;
+                    }
+                };
+                let refusal_stream = stream.try_clone().ok();
                 let config = config.clone();
                 let library = library.clone();
                 let base_url = base_url.to_owned();
                 let udn = udn.to_owned();
                 let stop = Arc::clone(&stop);
-                thread::Builder::new()
+                let spawned = thread::Builder::new()
                     .name("dlna-http-connection".into())
+                    .stack_size(CONNECTION_STACK_BYTES)
                     .spawn(move || {
+                        let _slot = slot;
                         let state = ContentDirectoryState::default();
                         serve_connection_stream(
                             stream,
@@ -2300,8 +2514,18 @@ fn http_listener_loop(
                             &udn,
                             &stop,
                         );
-                    })
-                    .ok();
+                    });
+                if let Err(error) = spawned {
+                    // The host refused a worker thread: answer this one
+                    // connection truthfully and keep accepting.
+                    connections.refused.fetch_add(1, Ordering::AcqRel);
+                    if let Some(stream) = refusal_stream {
+                        refuse_connection(
+                            stream,
+                            &format!("Media server could not start a connection worker: {error}"),
+                        );
+                    }
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -2326,18 +2550,24 @@ enum BodyReadError {
     Incomplete,
     /// The host could not allocate the memory needed for the body.
     AllocationFailed,
+    /// The body would exceed the memory the active R16 budget has left once
+    /// every concurrent connection's reservation is counted.
+    BudgetExhausted,
 }
 
 /// Read `content_length` body bytes incrementally in bounded chunks without
 /// pre-allocating attacker-controlled sizes up front. Enforces `max_bytes`
-/// when `Some` (Standard/Performance with a positive limit) and remains
-/// uncapped when `None` (YOLO mode or configured zero), while preserving
-/// fallible allocation recovery via `try_reserve`.
+/// when `Some` (Standard/Performance) and remains uncapped when `None` (YOLO
+/// mode only), while preserving fallible allocation recovery via
+/// `try_reserve`. When `lease` is given, every received chunk is charged to
+/// the shared R16 ledger first, so concurrent bodies are bounded in
+/// aggregate by the measured budget (YOLO records without refusing).
 fn read_request_body<R: Read>(
     stream: &mut R,
     buffered: &[u8],
     content_length: u64,
     max_bytes: Option<u64>,
+    mut lease: Option<&mut crate::memory_budget::HostMemoryLease>,
 ) -> Result<Vec<u8>, BodyReadError> {
     if let Some(limit) = max_bytes {
         if content_length > limit {
@@ -2347,15 +2577,24 @@ fn read_request_body<R: Read>(
     if content_length == 0 {
         return Ok(Vec::new());
     }
+    let mut charge = |bytes: usize| -> Result<(), BodyReadError> {
+        match lease.as_deref_mut() {
+            Some(lease) => lease
+                .expand(bytes as u64, 0)
+                .map_err(|_| BodyReadError::BudgetExhausted),
+            None => Ok(()),
+        }
+    };
     let mut body = Vec::new();
     let initial_take = (buffered.len() as u64).min(content_length) as usize;
     if initial_take > 0 {
+        charge(initial_take)?;
         body.try_reserve(initial_take)
             .map_err(|_| BodyReadError::AllocationFailed)?;
         body.extend_from_slice(&buffered[..initial_take]);
     }
     let mut remaining = content_length - initial_take as u64;
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = [0u8; CONNECTION_IO_BUFFER_BYTES];
     while remaining > 0 {
         let want = (remaining.min(chunk.len() as u64)) as usize;
         match stream.read(&mut chunk[..want]) {
@@ -2366,6 +2605,7 @@ fn read_request_body<R: Read>(
                         return Err(BodyReadError::PayloadTooLarge);
                     }
                 }
+                charge(read)?;
                 body.try_reserve(read)
                     .map_err(|_| BodyReadError::AllocationFailed)?;
                 body.extend_from_slice(&chunk[..read]);
@@ -2388,16 +2628,35 @@ fn serve_connection_stream(
     stop: &Arc<StopSignal>,
 ) {
     let mut stream = stream;
+    // A listener in non-blocking accept mode can hand out non-blocking
+    // sockets on some platforms; the worker reads with timeouts instead.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let max_body = effective_max_request_body_bytes(config, crate::memory_budget::shared_mode());
+    let policy = crate::memory_budget::shared_system_policy();
+    let max_body = effective_max_request_body_bytes(config, &policy);
     let mut buffer = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let mut header_too_large = false;
+    // Header bytes beyond the connection's reserved working set are charged
+    // to the shared R16 ledger as they arrive.
+    let mut header_lease = crate::memory_budget::HostMemoryLease::empty();
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(read) => {
+                let beyond_working_set = (buffer.len() + read).saturating_sub(CONNECTION_HEADER_BYTES)
+                    as u64;
+                let charged = header_lease.bytes();
+                if beyond_working_set > charged
+                    && header_lease.expand(beyond_working_set - charged, 0).is_err()
+                {
+                    refuse_connection(
+                        stream,
+                        "Media server memory budget exhausted while reading request headers",
+                    );
+                    return;
+                }
                 if buffer.try_reserve(read).is_err() {
                     let _ = write_response(
                         &mut stream,
@@ -2412,7 +2671,7 @@ fn serve_connection_stream(
                     break;
                 }
                 if let Some(limit) = max_body {
-                    let header_budget = limit.max(64 * 1024);
+                    let header_budget = limit.max(CONNECTION_HEADER_BYTES as u64);
                     if buffer.len() as u64 > header_budget {
                         header_too_large = true;
                         break;
@@ -2531,8 +2790,22 @@ fn serve_connection_stream(
     }
     if (path == "/ctl/ContentDirectory" || path == "/ctl/ConnectionManager") && method == "POST" {
         let buffered_body = &buffer[status.min(buffer.len())..];
-        let body = match read_request_body(&mut stream, buffered_body, content_length, max_body) {
+        let mut body_lease = crate::memory_budget::HostMemoryLease::empty();
+        let body = match read_request_body(
+            &mut stream,
+            buffered_body,
+            content_length,
+            max_body,
+            Some(&mut body_lease),
+        ) {
             Ok(body) => body,
+            Err(BodyReadError::BudgetExhausted) => {
+                refuse_connection(
+                    stream,
+                    "Media server memory budget exhausted while reading the request body",
+                );
+                return;
+            }
             Err(BodyReadError::PayloadTooLarge) => {
                 let _ = write_response(
                     &mut stream,
@@ -2561,7 +2834,8 @@ fn serve_connection_stream(
                 return;
             }
         };
-        let body_text = String::from_utf8_lossy(&body).to_string();
+        let body_text = String::from_utf8(body)
+            .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned());
         let action = soap_action(&body_text).unwrap_or_default();
         let arguments = soap_arguments(&body_text);
         let outcome = if path == "/ctl/ContentDirectory" {
@@ -2863,7 +3137,7 @@ fn serve_content(
             let _ = write!(stream, "HTTP/1.1 206 Partial Content\r\n{headers}\r\n");
             let _ = file.seek(SeekFrom::Start(start));
             let mut remaining = length;
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut buffer = vec![0u8; CONNECTION_IO_BUFFER_BYTES];
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 match file.read(&mut buffer[..want]) {
@@ -2891,7 +3165,7 @@ fn serve_content(
                 return;
             }
             let _ = write!(stream, "HTTP/1.1 200 OK\r\n{headers}\r\n");
-            let mut buffer = vec![0u8; 64 * 1024];
+            let mut buffer = vec![0u8; CONNECTION_IO_BUFFER_BYTES];
             loop {
                 match file.read(&mut buffer) {
                     Ok(0) => break,
@@ -4103,36 +4377,261 @@ mod tests {
         assert!(reply.contains("Content-Range: bytes */64"), "{reply}");
     }
 
+    /// A measured 32 GiB host with the default reservation.
+    fn measured_policy(mode: crate::memory_budget::ResourceMode) -> crate::memory_budget::BudgetPolicy {
+        crate::memory_budget::BudgetPolicy::new(
+            mode,
+            crate::memory_budget::MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
+        )
+    }
+
+    #[test]
+    fn effective_request_body_limit_follows_measured_r16_budget_and_only_yolo_is_uncapped() {
+        use crate::memory_budget::{
+            BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode, DEFAULT_RESERVE_BYTES,
+        };
+        let standard = measured_policy(ResourceMode::Standard);
+        let performance = measured_policy(ResourceMode::Performance);
+        let yolo = measured_policy(ResourceMode::Yolo);
+        let mut config = DlnaConfig::default();
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &standard),
+            Some(DEFAULT_MAX_REQUEST_BODY_BYTES)
+        );
+        // Runtime-configurable within the measured ceiling:
+        config.max_request_body_bytes = 256;
+        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(256));
+        config.max_request_body_bytes = 512 * 1024 * 1024;
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &performance),
+            Some(512 * 1024 * 1024)
+        );
+        // A configured value beyond the measured mode ceiling is held to it:
+        // 50% of measured RAM in Standard, RAM less the reserve in Performance.
+        config.max_request_body_bytes = 64 << 30;
+        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(16 << 30));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &performance),
+            Some((32 << 30) - DEFAULT_RESERVE_BYTES)
+        );
+        // Zero is never uncapped outside YOLO: it follows the measured ceiling.
+        config.max_request_body_bytes = 0;
+        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(16 << 30));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &performance),
+            Some((32 << 30) - DEFAULT_RESERVE_BYTES)
+        );
+        // A tighter configured memory ceiling tightens the zero setting too.
+        let tight = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(3 << 20),
+        );
+        assert_eq!(effective_max_request_body_bytes(&config, &tight), Some(3 << 20));
+        // A host that cannot report memory keeps the registry default for zero.
+        let unmeasured = BudgetPolicy::new(ResourceMode::Standard, MemoryCapacity::unmeasured());
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &unmeasured),
+            Some(DEFAULT_MAX_REQUEST_BODY_BYTES)
+        );
+        // YOLO lifts the software cap whatever the setting says:
+        assert_eq!(effective_max_request_body_bytes(&config, &yolo), None);
+        config.max_request_body_bytes = 256;
+        assert_eq!(effective_max_request_body_bytes(&config, &yolo), None);
+    }
+
+    #[test]
+    fn connection_budget_is_measured_in_standard_and_performance_and_lifted_in_yolo() {
+        use crate::memory_budget::{
+            BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode, DEFAULT_RESERVE_BYTES,
+        };
+        let per = connection_working_set_bytes();
+        assert!(per >= CONNECTION_STACK_BYTES as u64);
+        let standard = measured_policy(ResourceMode::Standard);
+        let performance = measured_policy(ResourceMode::Performance);
+        let yolo = measured_policy(ResourceMode::Yolo);
+
+        // Standard: one worker per measured core while memory allows it.
+        assert_eq!(measured_connection_budget(&standard, 8), Some(8));
+        assert_eq!(measured_connection_budget(&standard, 1), Some(1));
+        // Performance: the measured usable memory ceiling over the working set.
+        let perf_expected = (((32u64 << 30) - DEFAULT_RESERVE_BYTES) / per) as usize;
+        assert_eq!(measured_connection_budget(&performance, 8), Some(perf_expected));
+        assert!(perf_expected > 8);
+        // YOLO: uncapped.
+        assert_eq!(measured_connection_budget(&yolo, 8), None);
+
+        // A memory ceiling that fits three working sets bounds Standard to three.
+        let tight = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(3 * per + per / 2),
+        );
+        assert_eq!(measured_connection_budget(&tight, 8), Some(3));
+        // A host that cannot report memory keeps one worker per core.
+        let unmeasured = BudgetPolicy::new(ResourceMode::Performance, MemoryCapacity::unmeasured());
+        assert_eq!(measured_connection_budget(&unmeasured, 6), Some(6));
+
+        // The setting is runtime-configurable within the measured budget,
+        // zero follows the measured budget, and YOLO lifts it entirely.
+        let mut config = DlnaConfig::default();
+        assert_eq!(config.max_connections, 0);
+        assert_eq!(effective_max_connections(&config, &standard, 8), Some(8));
+        config.max_connections = 3;
+        assert_eq!(effective_max_connections(&config, &standard, 8), Some(3));
+        config.max_connections = 1_000;
+        assert_eq!(effective_max_connections(&config, &standard, 8), Some(8));
+        assert_eq!(effective_max_connections(&config, &performance, 8), Some(1_000));
+        assert_eq!(effective_max_connections(&config, &yolo, 8), None);
+        config.max_connections = 0;
+        assert_eq!(effective_max_connections(&config, &yolo, 8), None);
+    }
+
+    #[test]
+    fn request_body_reservation_is_charged_to_the_shared_ledger_and_released() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = vec![b'x'; 3 * CONNECTION_IO_BUFFER_BYTES + 17];
+        let mut lease = crate::memory_budget::HostMemoryLease::empty();
+        let mut cursor = &payload[5..];
+        let body = read_request_body(
+            &mut cursor,
+            &payload[..5],
+            payload.len() as u64,
+            None,
+            Some(&mut lease),
+        )
+        .expect("body fits the budget");
+        assert_eq!(body, payload);
+        // Every received byte, buffered or streamed, is held in the ledger.
+        assert_eq!(lease.bytes(), payload.len() as u64);
+        drop(lease);
+    }
+
+    #[test]
+    fn standard_connection_budget_refuses_excess_with_scoped_503_and_yolo_lifts_it() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_budget = crate::memory_budget::shared_config();
+        struct RestoreBudget(crate::memory_budget::BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = stop_server();
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(saved_budget);
+
+        let scratch = UnitScratch::new("connection-budget");
+        std::fs::write(scratch.path().join("clip.mp4"), b"mp4").unwrap();
+        let config_for = |max_connections: u64| {
+            let ssdp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let ssdp_port = ssdp_socket.local_addr().unwrap().port();
+            drop(ssdp_socket);
+            DlnaConfig {
+                http_port: 0,
+                ssdp_port,
+                advertise_interval: Duration::from_secs(3600),
+                library_root: scratch.path().to_path_buf(),
+                max_connections,
+                ..DlnaConfig::default()
+            }
+        };
+        let wait_for = |what: &str, check: &dyn Fn(&Value) -> bool| -> Value {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = server_status();
+                if check(&status) {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "{what}: {status}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let get_description = |port: u16| -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(client, "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            let _ = client.read_to_string(&mut reply);
+            reply
+        };
+
+        // Standard: a configured budget of two is enforced on live workers
+        // (held within the measured one-per-core budget on a single-core host).
+        let slots = 2usize.min(crate::memory_budget::host_cpu_cores());
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        let started = start_server(Some(config_for(2))).expect("server starts");
+        assert_eq!(started["resource_mode"].as_str(), Some("standard"), "{started}");
+        assert_eq!(started["max_connections"].as_u64(), Some(slots as u64), "{started}");
+        assert!(started["max_request_body_bytes"].as_u64().is_some(), "{started}");
+        let port = started["http_port"].as_u64().unwrap() as u16;
+        let held: Vec<TcpStream> = (0..slots)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        wait_for("the idle connections are admitted", &|s: &Value| {
+            s["active_connections"].as_u64() == Some(slots as u64)
+        });
+        let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        refused.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut refusal = String::new();
+        let _ = refused.read_to_string(&mut refusal);
+        assert!(refusal.starts_with("HTTP/1.1 503 Service Unavailable"), "{refusal}");
+        assert!(refusal.contains("Retry-After: 1"), "{refusal}");
+        assert!(refusal.contains("connection budget exhausted"), "{refusal}");
+        // The refusal is scoped: the server is still running and serving.
+        let status = wait_for("refusal is counted", &|s: &Value| s["refused_connections"].as_u64() >= Some(1));
+        assert_eq!(status["status"].as_str(), Some("running"), "{status}");
+        drop(held);
+        wait_for("held connections release their slots", &|s: &Value| {
+            s["active_connections"].as_u64() == Some(0)
+        });
+        let reply = get_description(port);
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        stop_server().expect("stop");
+
+        // YOLO: the same setting no longer caps concurrent workers.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        let started = start_server(Some(config_for(2))).expect("server starts in YOLO");
+        assert_eq!(started["resource_mode"].as_str(), Some("yolo"), "{started}");
+        assert!(started["max_connections"].is_null(), "{started}");
+        assert!(started["max_request_body_bytes"].is_null(), "{started}");
+        let port = started["http_port"].as_u64().unwrap() as u16;
+        let held: Vec<TcpStream> = (0..4)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        wait_for("four idle connections are admitted in YOLO", &|s: &Value| {
+            s["active_connections"].as_u64() == Some(4)
+        });
+        let reply = get_description(port);
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        assert_eq!(server_status()["refused_connections"].as_u64(), Some(0));
+        drop(held);
+        stop_server().expect("stop");
+    }
+
     #[test]
     fn effective_request_body_limit_follows_r16_and_leaves_yolo_uncapped() {
         use crate::memory_budget::ResourceMode;
         let mut config = DlnaConfig::default();
         assert_eq!(
-            effective_max_request_body_bytes(&config, ResourceMode::Standard),
+            effective_max_request_body_bytes(&config, &measured_policy(ResourceMode::Standard)),
             Some(DEFAULT_MAX_REQUEST_BODY_BYTES)
         );
-        // Runtime-configurable with no artificial hard cap:
         config.max_request_body_bytes = 256;
         assert_eq!(
-            effective_max_request_body_bytes(&config, ResourceMode::Standard),
-            Some(256)
-        );
-        config.max_request_body_bytes = 512 * 1024 * 1024;
-        assert_eq!(
-            effective_max_request_body_bytes(&config, ResourceMode::Performance),
-            Some(512 * 1024 * 1024)
-        );
-        // YOLO always lifts the software cap:
-        config.max_request_body_bytes = 256;
-        assert_eq!(
-            effective_max_request_body_bytes(&config, ResourceMode::Yolo),
+            effective_max_request_body_bytes(&config, &measured_policy(ResourceMode::Yolo)),
             None
         );
-        // Zero explicitly disables the cap in any mode:
+        // Zero no longer disables the cap outside YOLO.
         config.max_request_body_bytes = 0;
-        assert_eq!(
-            effective_max_request_body_bytes(&config, ResourceMode::Standard),
-            None
+        assert!(
+            effective_max_request_body_bytes(&config, &measured_policy(ResourceMode::Standard))
+                .is_some()
         );
     }
 
@@ -4140,19 +4639,20 @@ mod tests {
     fn read_request_body_enforces_limit_without_preallocation_and_allows_yolo() {
         let mut empty: &[u8] = b"";
         // Huge Content-Length rejected before any allocation when bounded:
-        let err = read_request_body(&mut empty, b"", u64::MAX, Some(1024));
+        let err = read_request_body(&mut empty, b"", u64::MAX, Some(1024), None);
         assert!(matches!(err, Err(BodyReadError::PayloadTooLarge)));
 
         // Huge spoofed Content-Length with immediate EOF in uncapped YOLO mode
         // fails with Incomplete without attempting a giant pre-allocation:
         let mut empty_yolo: &[u8] = b"";
-        let err_yolo = read_request_body(&mut empty_yolo, b"", 100 * 1024 * 1024 * 1024, None);
+        let err_yolo =
+            read_request_body(&mut empty_yolo, b"", 100 * 1024 * 1024 * 1024, None, None);
         assert!(matches!(err_yolo, Err(BodyReadError::Incomplete)));
 
         // Uncapped YOLO accepts a body larger than a small configured cap:
         let payload = vec![b'x'; 2048];
         let mut cursor = payload.as_slice();
-        let ok = read_request_body(&mut cursor, b"", payload.len() as u64, None).unwrap();
+        let ok = read_request_body(&mut cursor, b"", payload.len() as u64, None, None).unwrap();
         assert_eq!(ok.len(), 2048);
     }
 
@@ -4348,6 +4848,28 @@ mod tests {
         assert!(children.contains("<NumberReturned>2</NumberReturned>"), "{children}");
         assert!(children.contains("clip"), "{children}");
         assert!(children.contains("movies"), "{children}");
+    }
+
+    #[test]
+    fn dlna_budget_settings_are_registered_for_cli_and_ui() {
+        let settings = crate::settings_registry::dlna_settings();
+        for (key, default) in [
+            ("dlna.max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
+            ("dlna.max_connections", DEFAULT_MAX_CONNECTIONS as i64),
+        ] {
+            let descriptor = settings
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("{key} is registered"));
+            assert_eq!(
+                descriptor.default,
+                crate::settings_registry::SettingValue::Int(default)
+            );
+            assert!(descriptor.label.contains("measured"), "{}", descriptor.label);
+            assert!(descriptor.label.contains("YOLO"), "{}", descriptor.label);
+            // The UI Settings tab lists the broadcast/output category.
+            assert_eq!(crate::settings_registry::setting_category(key), "broadcast_output");
+        }
     }
 
     #[test]
