@@ -1457,6 +1457,10 @@ struct AudioMixDspConfig {
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+    /// The live voice chain, once the user has chosen a voice setting. The
+    /// chain is off until then, so the default mix keeps the output it has
+    /// always had.
+    voice_chain: Option<disc_library::live_voice_chain::VoiceChainSettings>,
 }
 
 impl AudioMixDspConfig {
@@ -1481,6 +1485,7 @@ impl AudioMixDspConfig {
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
+                voice_chain: None,
             };
         };
         use disc_library::settings_registry::Origin;
@@ -1531,6 +1536,22 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
+        // The live voice chain is off until the user has chosen a voice
+        // setting, so a mix that never touched the voice settings keeps the
+        // output it has always had. Once a voice setting is chosen the chain
+        // runs with the preset as the base and the chosen values over it,
+        // and a chain whose stages are all switched off stays off.
+        let voice_chosen = disc_library::live_voice_chain::FIELD_NAMES.iter().any(|name| {
+            r.get_with_origin(&format!("audio.{name}")).is_ok_and(|(_, o)| {
+                matches!(
+                    o,
+                    Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
+                )
+            })
+        });
+        let voice_chain = voice_chosen
+            .then(|| disc_library::live_voice_chain::VoiceChainSettings::from_registry(r))
+            .filter(|settings| settings.active());
         Self {
             enabled_tracks,
             desktop_capture_enabled,
@@ -1552,6 +1573,7 @@ impl AudioMixDspConfig {
                 .unwrap_or_else(|_| "off".into()),
             meter_type: r.get_text("audio.meter_type").unwrap_or_else(|_| "true_peak".into()),
             meter_decay_factor: decay_factor,
+            voice_chain,
         }
     }
 }
@@ -1564,6 +1586,12 @@ struct AudioMixDspState {
     gate_open: bool,
     hp_prev_in: [f64; 2],
     hp_prev_out: [f64; 2],
+    /// The live voice chain of the programme, built from the settings the
+    /// user chose. It carries its state from chunk to chunk.
+    voice_chain: Option<disc_library::live_voice_chain::VoiceChain>,
+    /// The live voice chain of the stream output, built the same way when
+    /// the stream is carried separately from the programme.
+    voice_stream_chain: Option<disc_library::live_voice_chain::VoiceChain>,
 }
 
 fn measure_pcm_meter(samples: &[i16], scale: f64, meter_type: &str) -> (f32, f32) {
@@ -1905,6 +1933,30 @@ fn mix_scene_audio(
     // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics.
     apply_live_audio_restoration(&mut samples, &dsp.restoration_preset);
 
+    // The live voice chain front takes the room noise out and controls the
+    // sibilance before the dynamics. The chain carries its state from chunk
+    // to chunk, so it keeps working across buffer boundaries, and a chain
+    // that is off leaves the samples untouched.
+    if dsp.voice_chain.is_some() && !samples.is_empty() {
+        if dsp_state.voice_chain.is_none() {
+            if let Some(settings) = dsp.voice_chain.as_ref() {
+                dsp_state.voice_chain =
+                    disc_library::live_voice_chain::VoiceChain::new(48_000, 2, settings).ok();
+            }
+        }
+        if let Some(chain) = dsp_state.voice_chain.as_mut() {
+            let mut floats: Vec<f64> = samples
+                .iter()
+                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
+                .collect();
+            if chain.process_source(0, &mut floats).is_ok() {
+                for (target, value) in samples.iter_mut().zip(floats.iter()) {
+                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
+                }
+            }
+        }
+    }
+
     // Apply live Studio Audio DSP chain (`noise_gate`, `eq`, `compressor`, `limiter`).
     if dsp.noise_gate_enabled && !samples.is_empty() {
         let peak_norm = samples
@@ -1948,6 +2000,22 @@ fn mix_scene_audio(
             }
         }
     }
+    // The live voice chain rear rides the programme to its loudness target
+    // and holds it under the true-peak ceiling after the dynamics, so the
+    // output lands at the chosen target without clipping.
+    if dsp.voice_chain.is_some() && !samples.is_empty() {
+        if let Some(chain) = dsp_state.voice_chain.as_mut() {
+            let mut floats: Vec<f64> = samples
+                .iter()
+                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
+                .collect();
+            if chain.process_programme(&mut floats).is_ok() {
+                for (target, value) in samples.iter_mut().zip(floats.iter()) {
+                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
+                }
+            }
+        }
+    }
     let ceiling = if dsp.limiter_enabled {
         29_204.0 // -1.0 dBFS true-peak brickwall ceiling
     } else {
@@ -1957,6 +2025,28 @@ fn mix_scene_audio(
         .into_iter()
         .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
         .collect();
+    // The stream output carries the same voice chain, with the state of its
+    // own, when it travels separately from the programme.
+    if need_separate_stream && !stream_samples.is_empty() && dsp.voice_chain.is_some() {
+        if dsp_state.voice_stream_chain.is_none() {
+            if let Some(settings) = dsp.voice_chain.as_ref() {
+                dsp_state.voice_stream_chain =
+                    disc_library::live_voice_chain::VoiceChain::new(48_000, 2, settings).ok();
+            }
+        }
+        if let Some(chain) = dsp_state.voice_stream_chain.as_mut() {
+            let mut floats: Vec<f64> = stream_samples
+                .iter()
+                .map(|&sample| (sample / 32768.0).clamp(-1.0, 1.0))
+                .collect();
+            let front = chain.process_source(0, &mut floats).is_ok();
+            if front && chain.process_programme(&mut floats).is_ok() {
+                for (target, value) in stream_samples.iter_mut().zip(floats.iter()) {
+                    *target = (value * 32768.0).clamp(-32768.0, 32767.0);
+                }
+            }
+        }
+    }
     let stream_out = need_separate_stream.then(|| AudioChunk {
         sample_rate: 48_000,
         channels: 2,
@@ -4304,6 +4394,167 @@ mod tests {
             samples: vec![0; 256],
         };
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
+    }
+
+    #[test]
+    fn live_voice_chain_settings_drive_the_live_mix() {
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+        let untouched = SettingsRegistry::new();
+        assert!(
+            AudioMixDspConfig::from_registry(Some(&untouched)).voice_chain.is_none(),
+            "the built-in defaults must leave the live voice chain off"
+        );
+        let mut chosen = SettingsRegistry::new();
+        chosen
+            .set(
+                "audio.voice_preset",
+                SettingValue::Text("broadcast".into()),
+                Origin::UserOverride,
+            )
+            .unwrap();
+        let settings = AudioMixDspConfig::from_registry(Some(&chosen))
+            .voice_chain
+            .expect("the chosen voice preset must build the live voice chain");
+        assert!(settings.active());
+        assert_eq!(settings.loudness.target_lufs, -23.0);
+        let mut off = SettingsRegistry::new();
+        off.set(
+            "audio.voice_preset",
+            SettingValue::Text("off".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        assert!(
+            AudioMixDspConfig::from_registry(Some(&off))
+                .voice_chain
+                .is_none(),
+            "the off preset must leave the live voice chain off"
+        );
+    }
+
+    #[test]
+    fn live_voice_chain_suppresses_rides_and_limits_the_live_mix() {
+        use disc_library::live_voice_chain::{VoiceChainSettings, VoicePreset};
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Broadcast);
+        // A low ceiling and a quick ride so the work of both stages is
+        // measurable inside a couple of live chunks.
+        settings.loudness.ceiling_dbtp = -14.0;
+        settings.loudness.ride_ms = 400.0;
+        dsp.voice_chain = Some(settings);
+        // The desk clamp is off so the measurement proves the voice chain's
+        // limiter and not the desk's brickwall.
+        dsp.limiter_enabled = false;
+        // The stream is carried separately so the stream chain is proved too.
+        dsp.stream_audio_track = 2;
+        let mut state = AudioMixDspState::default();
+
+        // One second of room noise followed by one second of a hot voice, in
+        // two live chunks so the chain is proved to carry its state across
+        // buffer boundaries.
+        let chunk = |seconds: f64, voice: bool| -> AudioChunk {
+            let count = (48_000.0 * seconds) as usize;
+            let mut samples = Vec::with_capacity(count * 2);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            for index in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let noise = (seed as f64 / u64::MAX as f64 * 2.0 - 1.0) * 0.02;
+                let voice_sample = if voice {
+                    0.9 * (2.0 * std::f64::consts::PI * 220.0 * index as f64 / 48_000.0).sin()
+                } else {
+                    0.0
+                };
+                let sample = ((noise + voice_sample) * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                samples.push(sample);
+                samples.push(sample);
+            }
+            AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples,
+            }
+        };
+
+        let noise_result = mix_scene_audio(
+            &mut session,
+            0,
+            None,
+            Some(chunk(1.0, false)),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(noise_result.program.is_some(), "the noise chunk must mix");
+        let voice_result = mix_scene_audio(
+            &mut session,
+            1000,
+            None,
+            Some(chunk(1.0, true)),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        let voice = voice_result.program.expect("the voice chunk must mix");
+
+        let chain = state
+            .voice_chain
+            .as_ref()
+            .expect("the live mix must build the voice chain");
+        let report = chain.report();
+        assert!(
+            report.noise_floor_db < -30.0,
+            "the chain must learn the room noise floor, it holds {:.1} dB",
+            report.noise_floor_db
+        );
+        assert!(
+            report.noise_reduction_db > 0.0,
+            "the chain must hold the noise down, it holds {:.1} dB",
+            report.noise_reduction_db
+        );
+
+        let lufs = measure_k_weighted_lufs(&voice);
+        assert!(
+            lufs > -26.0 && lufs < -10.0,
+            "the live mix must ride toward its target, it sits at {lufs:.1} LUFS"
+        );
+        let ceiling = 10f64.powf(-14.0 / 20.0);
+        let peak = voice
+            .samples
+            .iter()
+            .map(|&sample| f64::from(sample).abs() / 32768.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            peak <= ceiling + 0.01,
+            "the voice chain limiter must hold the ceiling, the peak was {peak:.3} over {ceiling:.3}"
+        );
+
+        let stream = voice_result
+            .stream_override
+            .expect("the separate stream must be produced");
+        assert_eq!((stream.sample_rate, stream.channels), (48_000, 2));
+        let stream_peak = stream
+            .samples
+            .iter()
+            .map(|&sample| f64::from(sample).abs() / 32768.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            stream_peak <= ceiling + 0.01,
+            "the stream chain must hold the ceiling too, the peak was {stream_peak:.3}"
+        );
+        assert!(
+            state
+                .voice_stream_chain
+                .as_ref()
+                .is_some_and(|chain| chain.report().noise_reduction_db > 0.0),
+            "the stream chain must hold the noise down as well"
+        );
     }
 
     #[test]

@@ -4101,7 +4101,10 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
-        if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
+        if matches!(
+            kind,
+            "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain"
+        ) {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
                 return Some((lines, "Tracks"));
@@ -4173,6 +4176,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "live_voice_chain"
                 | "disc_mastering"
         ) {
             let mut lines = Vec::new();
@@ -4197,6 +4201,7 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     let title = match kind {
         "audio_loudness" => "Audio loudness",
         "audio_mastering" => "Audio mastering",
+        "live_voice_chain" => "Live voice chain",
         _ => "Audio routing",
     };
     push_wrapped(
@@ -4226,6 +4231,33 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
                     .map(|v| format!("{v:.2} LUFS"))
                     .unwrap_or_else(|| "silent".to_owned());
                 push_wrapped(&mut lines, format!("Bus {name} ({bch} ch): {lufs}"));
+            }
+        }
+    } else if kind == "live_voice_chain" {
+        let preset = detail["voice_preset"].as_str().unwrap_or("off");
+        push_wrapped(&mut lines, format!("Voice preset: {preset}"));
+        if let Some(tracks) = detail["tracks"].as_array() {
+            for (index, track) in tracks.iter().enumerate() {
+                let floor = track["noise_floor_db"].as_f64().unwrap_or(0.0);
+                let taken = track["noise_reduction_db"].as_f64().unwrap_or(0.0);
+                let lufs = track["short_term_lufs"].as_f64().unwrap_or(0.0);
+                let ride = track["ride_db"].as_f64().unwrap_or(0.0);
+                let peak = track["true_peak_dbtp"].as_f64().unwrap_or(0.0);
+                let held = track["limiter_peak_dbtp"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Track {}: room {floor:.1} dB ({taken:.1} dB taken out)  ·  loudness {lufs:.1} LUFS  ·  ride {ride:+.1} dB",
+                        index + 1
+                    ),
+                );
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Track {}: true peak {peak:.1} dBTP  ·  the limiter held {held:.1} dBTP",
+                        index + 1
+                    ),
+                );
             }
         }
     } else {
@@ -4646,6 +4678,22 @@ impl OperationPanel {
     fn effective_bool(&self, key: &str) -> bool {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
+    }
+    /// The stage switches of the voice chain follow the preset in hand, so
+    /// the panel shows what the chain will do before anything is touched. A
+    /// switch the saved settings already hold is left alone.
+    fn seed_voice_switches(&mut self, preset: disc_library::live_voice_chain::VoicePreset) {
+        let preset_settings = preset.settings();
+        for (field, from_preset) in [
+            ("voice_suppression_enabled", preset_settings.noise.enabled),
+            ("voice_de_esser_enabled", preset_settings.de_esser.enabled),
+            ("voice_loudness_enabled", preset_settings.loudness.enabled),
+        ] {
+            if self.configured_bools.contains(field) {
+                continue;
+            }
+            self.bool_defaults.insert(field.into(), from_preset);
+        }
     }
     fn field(&self, key: &str) -> &str {
         match key {
@@ -5530,6 +5578,56 @@ impl App {
                     self.operation.fields.insert("stem_format".into(), stem_fmt);
                 }
             }
+            if value == "live_voice_chain" {
+                use disc_library::live_voice_chain::VoicePreset;
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                // The preset the operator has in hand decides what the stage
+                // switches show, so the panel and the chain agree before
+                // anything is touched.
+                let preset = settings
+                    .get_with_origin("audio.voice_preset")
+                    .ok()
+                    .filter(|(_, preset_origin)| {
+                        *preset_origin != crate::settings_registry::Origin::BuiltInDefault
+                    })
+                    .and_then(|(value, _)| {
+                        value.as_text().map(str::to_owned).and_then(|name| VoicePreset::from_name(&name))
+                    })
+                    .or_else(|| {
+                        configured["voice_preset"]
+                            .as_str()
+                            .and_then(VoicePreset::from_name)
+                    })
+                    .unwrap_or(VoicePreset::Podcast);
+                self.operation.seed_voice_switches(preset);
+                // A switch the saved settings hold rides over the preset, the
+                // same way it rides over it in the engine.
+                for (field, key) in [
+                    ("voice_suppression_enabled", "audio.voice_suppression_enabled"),
+                    ("voice_de_esser_enabled", "audio.voice_de_esser_enabled"),
+                    ("voice_loudness_enabled", "audio.voice_loudness_enabled"),
+                ] {
+                    let from_blob = if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        configured[field].as_bool()
+                    } else {
+                        None
+                    };
+                    let from_key = settings
+                        .get_with_origin(key)
+                        .ok()
+                        .filter(|(_, key_origin)| {
+                            *key_origin != crate::settings_registry::Origin::BuiltInDefault
+                        })
+                        .and_then(|(value, _)| value.as_bool());
+                    if let Some(flag) = from_blob.or(from_key) {
+                        self.operation.configured_bools.insert(field.into());
+                        self.operation.bool_defaults.insert(field.into(), flag);
+                    }
+                }
+            }
             if value == "hw_encoder_tuning" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -5759,6 +5857,11 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if field == "voice_preset" {
+                if let Some(preset) = disc_library::live_voice_chain::VoicePreset::from_name(choice) {
+                    self.operation.seed_voice_switches(preset);
+                }
+            }
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {

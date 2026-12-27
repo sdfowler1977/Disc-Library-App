@@ -34,6 +34,7 @@ mod crash_safe_mp4;
 mod container_recording;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
+#[allow(dead_code)] mod live_voice_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;

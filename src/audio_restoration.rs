@@ -66,7 +66,7 @@ const RUMBLE_CUTOFF: f64 = 38.13547087613982;
 const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
 
 /// The absolute gate of the loudness measurement, in loudness units.
-const ABSOLUTE_GATE: f64 = -70.0;
+pub(crate) const ABSOLUTE_GATE: f64 = -70.0;
 
 /// The relative gate sits this far below the gated average.
 const RELATIVE_GATE_STEP: f64 = 10.0;
@@ -78,6 +78,75 @@ const BLOCK_TENTHS: usize = 4;
 /// The quality of a filter that is flat at the top and rolls off at the
 /// rate of two poles.
 const BUTTERWORTH_QUALITY: f64 = 0.7071067811865476;
+
+/// The eight-times oversampled peak kernel: a symmetric Kaiser-windowed sinc
+/// with 33 taps per phase across 8 phases (264-tap polyphase FIR).
+pub const OVERSAMPLE_PHASES: usize = 8;
+
+/// The half of the oversampling kernel that reaches to either side of the
+/// position it measures.
+pub const OVERSAMPLE_HALF: usize = 16;
+
+/// The number of taps of one phase of the oversampling kernel.
+pub const OVERSAMPLE_WIDTH: usize = 2 * OVERSAMPLE_HALF + 1;
+
+/// The width of the window of the oversampling kernel.
+const OVERSAMPLE_WINDOW: f64 = 8.5;
+
+/// The radius the window of the oversampling kernel reaches to.
+const OVERSAMPLE_RADIUS: f64 = 17.0;
+
+/// The guard the true-peak limiter holds its ceiling under, so a peak that
+/// sits between two samples stays under the ceiling.
+pub const LIMITER_GUARD: f64 = 0.985;
+
+/// The modified Bessel function of the first kind at zero order, by its
+/// series. It shapes the interpolation kernel.
+fn bessel_zero(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for step in 1..80 {
+        term *= x * x / (4.0 * (step * step) as f64);
+        sum += term;
+    }
+    sum
+}
+
+/// The eight interpolation phases of the true-peak kernel.
+///
+/// Each phase holds one eighth-sample position between two samples, so the
+/// eight together capture inter-sample peaks with sub-0.01 dB passband ripple.
+/// The kernel is a Kaiser-windowed sinc whose window follows the fractional
+/// position of each tap so every phase stays symmetric around its own centre
+/// and sums to one for exact DC reconstruction.
+pub fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES] {
+    let scale = bessel_zero(OVERSAMPLE_WINDOW);
+    let mut phases = [[0.0f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES];
+    for (phase_index, row) in phases.iter_mut().enumerate() {
+        let phase = phase_index as f64 / OVERSAMPLE_PHASES as f64;
+        let mut sum = 0.0;
+        for (index, tap) in row.iter_mut().enumerate() {
+            let offset = OVERSAMPLE_HALF as f64 - index as f64;
+            let argument = offset + phase;
+            let sinc = if argument == 0.0 {
+                1.0
+            } else {
+                (PI * argument).sin() / (PI * argument)
+            };
+            let edge = (argument / OVERSAMPLE_RADIUS).abs().min(1.0);
+            let window =
+                bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
+            *tap = sinc * window;
+            sum += *tap;
+        }
+        if sum != 0.0 {
+            for tap in row.iter_mut() {
+                *tap /= sum;
+            }
+        }
+    }
+    phases
+}
 
 /// A sound track held in memory: a sample rate and any number of channels.
 #[derive(Clone, Debug)]
@@ -348,7 +417,7 @@ impl Default for DenoiseSettings {
 }
 
 /// The settings of the sibilance control.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeEsserSettings {
     /// Run the stage.
     pub enabled: bool,
@@ -773,9 +842,9 @@ fn mirror_pad(samples: &[f64], pad: usize) -> Vec<f64> {
     padded
 }
 
-/// A second-order section of a filter, with the state of the last samples.
+/// A second-order section of a filter.
 #[derive(Clone, Copy, Debug)]
-struct Biquad {
+pub(crate) struct Biquad {
     /// The feed-forward of the first sample.
     b0: f64,
     /// The feed-forward of the second sample.
@@ -798,7 +867,7 @@ struct Biquad {
 
 impl Biquad {
     /// A section with the given coefficients.
-    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+    pub(crate) fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0,
             b1,
@@ -836,7 +905,7 @@ impl Biquad {
     }
 
     /// A low pass at the given frequency with the given quality.
-    fn low_pass(frequency: f64, quality: f64, rate: f64) -> R<Self> {
+    pub(crate) fn low_pass(frequency: f64, quality: f64, rate: f64) -> R<Self> {
         if frequency <= 0.0 || frequency >= rate / 2.0 {
             return Err(format!(
                 "audio_restoration: the low pass at {frequency} hertz does not fit under the rate {rate}"
@@ -859,7 +928,7 @@ impl Biquad {
     }
 
     /// A high pass at the given frequency with the given quality.
-    fn high_pass(frequency: f64, quality: f64, rate: f64) -> R<Self> {
+    pub(crate) fn high_pass(frequency: f64, quality: f64, rate: f64) -> R<Self> {
         if frequency <= 0.0 || frequency >= rate / 2.0 {
             return Err(format!(
                 "audio_restoration: the high pass at {frequency} hertz does not fit under the rate \
@@ -883,7 +952,7 @@ impl Biquad {
     }
 
     /// The output of the section for one input sample.
-    fn process(&mut self, sample: f64) -> f64 {
+    pub(crate) fn process(&mut self, sample: f64) -> f64 {
         let output = self.b0 * sample + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
@@ -1573,11 +1642,11 @@ fn rebuild_by_prediction(samples: &mut [f64], start: usize, end: usize, model: &
 }
 
 /// What the sibilance control did.
-struct SibilanceResult {
+pub struct SibilanceOutcome {
     /// The number of samples in which the control held the band down.
-    frames: usize,
+    pub frames: usize,
     /// The largest reduction the control applied, in decibels.
-    reduction_db: f64,
+    pub reduction_db: f64,
 }
 
 /// The coefficient of a one-pole smoother with the given time constant.
@@ -1586,74 +1655,132 @@ fn time_coefficient(milliseconds: f64, rate: f64) -> f64 {
     1.0 - (-1.0 / (seconds * rate)).exp()
 }
 
+/// The sibilance control as a stage that carries its state from one buffer to
+/// the next.
+///
+/// The rack holds this control over a whole sound track. A live capture
+/// receives the voice in pieces, so the control is built here as a stage of
+/// its own: the band filters, the measured level and the held reduction ride
+/// across the pieces, and the control acts on the signal as one continuous
+/// sound instead of restarting on every buffer.
+pub struct SibilanceControl {
+    /// The band below the split.
+    low_first: Biquad,
+    /// The band below the split, filtered a second time.
+    low_second: Biquad,
+    /// The band above the split.
+    sibilance: Biquad,
+    /// How quickly the control closes on a sibilant.
+    attack: f64,
+    /// How quickly the control lets go again.
+    release: f64,
+    /// How much of the controlled signal is kept.
+    mix: f64,
+    /// The level of the band above the split the control starts at.
+    threshold_db: f64,
+    /// The range of levels over which the control reaches its full reduction.
+    range_db: f64,
+    /// The largest reduction the control applies.
+    max_reduction_db: f64,
+    /// The measured level of the band above the split.
+    envelope: f64,
+    /// The reduction the control is holding.
+    gain_db: f64,
+}
+
+impl SibilanceControl {
+    /// A control that works to the given settings at the given rate.
+    pub fn new(settings: &DeEsserSettings, rate: f64) -> Option<Self> {
+        let quality = if settings.quality > 0.0 {
+            settings.quality
+        } else {
+            BUTTERWORTH_QUALITY
+        };
+        let low_first = Biquad::low_pass(settings.split_hz, quality, rate).ok()?;
+        let low_second = Biquad::low_pass(settings.split_hz, quality, rate).ok()?;
+        let sibilance = Biquad::high_pass(settings.split_hz, quality, rate).ok()?;
+        Some(Self {
+            low_first,
+            low_second,
+            sibilance,
+            attack: time_coefficient(settings.attack_ms, rate),
+            release: time_coefficient(settings.release_ms, rate),
+            mix: settings.mix.clamp(0.0, 1.0),
+            threshold_db: settings.threshold_db,
+            range_db: settings.range_db,
+            max_reduction_db: settings.max_reduction_db,
+            envelope: 0.0,
+            gain_db: 0.0,
+        })
+    }
+
+    /// Hold the sibilant band of the samples down.
+    ///
+    /// The samples are split in two at the split frequency: the body of the
+    /// voice below it and the sibilance above it. The sibilance is measured
+    /// in the band above the split and, when it stands above the threshold,
+    /// that band is pulled down. The body of the voice is left alone, so it
+    /// keeps its level while the hiss of the sibilance goes down with it.
+    pub fn process(&mut self, samples: &mut [f64]) -> SibilanceOutcome {
+        let mut outcome = SibilanceOutcome {
+            frames: 0,
+            reduction_db: 0.0,
+        };
+        for sample in samples.iter_mut() {
+            let input = *sample;
+            let low_pass = self.low_second.process(self.low_first.process(input));
+            let high = input - low_pass;
+            // The crossover cannot keep the body of the voice out of its own
+            // high band, so the band that is measured is taken above the split
+            // once more.
+            let band = self.sibilance.process(high);
+            let power = band * band;
+            let coefficient = if power > self.envelope {
+                self.attack
+            } else {
+                self.release
+            };
+            self.envelope += coefficient * (power - self.envelope);
+            let level_db = 10.0 * self.envelope.max(1e-20).log10();
+            let target = if level_db > self.threshold_db {
+                ((level_db - self.threshold_db) / self.range_db).clamp(0.0, 1.0)
+                    * self.max_reduction_db
+            } else {
+                0.0
+            };
+            let coefficient = if target < self.gain_db {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain_db += coefficient * (target - self.gain_db);
+            if self.gain_db > 0.01 {
+                outcome.frames += 1;
+            }
+            if self.gain_db > outcome.reduction_db {
+                outcome.reduction_db = self.gain_db;
+            }
+            let gain = 10f64.powf(-self.gain_db / 20.0);
+            let controlled = low_pass + gain * high;
+            *sample = self.mix * controlled + (1.0 - self.mix) * input;
+        }
+        outcome
+    }
+}
+
 /// Hold the sibilant band of a sound track down.
 ///
-/// The track is split in two at the split frequency: the body of the voice
-/// below it and the sibilance above it. The sibilance is measured in the
-/// band above the split and, when it stands above the threshold, that band
-/// is pulled down. The body of the voice is left alone, so it keeps its
-/// level while the hiss of the sibilance goes down with it.
-fn control_sibilance(samples: &mut [f64], settings: &DeEsserSettings, rate: f64) -> SibilanceResult {
-    let mut result = SibilanceResult {
-        frames: 0,
-        reduction_db: 0.0,
-    };
-    if samples.is_empty() {
-        return result;
-    }
-    let quality = if settings.quality > 0.0 {
-        settings.quality
-    } else {
-        BUTTERWORTH_QUALITY
-    };
-    let mut low_first = match Biquad::low_pass(settings.split_hz, quality, rate) {
-        Ok(filter) => filter,
-        Err(_) => return result,
-    };
-    let mut low_second = match Biquad::low_pass(settings.split_hz, quality, rate) {
-        Ok(filter) => filter,
-        Err(_) => return result,
-    };
-    let mut sibilance = match Biquad::high_pass(settings.split_hz, quality, rate) {
-        Ok(filter) => filter,
-        Err(_) => return result,
-    };
-    let attack = time_coefficient(settings.attack_ms, rate);
-    let release = time_coefficient(settings.release_ms, rate);
-    let mix = settings.mix.clamp(0.0, 1.0);
-    let mut envelope = 0.0f64;
-    let mut gain_db = 0.0f64;
-    for sample in samples.iter_mut() {
-        let input = *sample;
-        let low_pass = low_second.process(low_first.process(input));
-        let high = input - low_pass;
-        // The crossover cannot keep the body of the voice out of its own
-        // high band, so the band that is measured is taken above the split
-        // once more.
-        let band = sibilance.process(high);
-        let power = band * band;
-        let coefficient = if power > envelope { attack } else { release };
-        envelope += coefficient * (power - envelope);
-        let level_db = 10.0 * envelope.max(1e-20).log10();
-        let target = if level_db > settings.threshold_db {
-            ((level_db - settings.threshold_db) / settings.range_db).clamp(0.0, 1.0)
-                * settings.max_reduction_db
-            } else {
-            0.0
+/// The control is built for the whole track, so the rack keeps the behaviour
+/// it has always had while the live chain drives the same control across the
+/// pieces of a capture.
+fn control_sibilance(samples: &mut [f64], settings: &DeEsserSettings, rate: f64) -> SibilanceOutcome {
+    let Some(mut control) = SibilanceControl::new(settings, rate) else {
+        return SibilanceOutcome {
+            frames: 0,
+            reduction_db: 0.0,
         };
-        let coefficient = if target < gain_db { attack } else { release };
-        gain_db += coefficient * (target - gain_db);
-        if gain_db > 0.01 {
-            result.frames += 1;
-        }
-        if gain_db > result.reduction_db {
-            result.reduction_db = gain_db;
-        }
-        let gain = 10f64.powf(-gain_db / 20.0);
-        let controlled = low_pass + gain * high;
-        *sample = mix * controlled + (1.0 - mix) * input;
-    }
-    result
+    };
+    control.process(samples)
 }
 
 /// A level the programme was measured at.
@@ -1759,13 +1886,13 @@ fn measure_loudness(programme: &AudioProgram, rate: f64) -> f64 {
 }
 
 /// The loudness of a mean square, in loudness units.
-fn loudness_of(mean_square: f64) -> f64 {
+pub(crate) fn loudness_of(mean_square: f64) -> f64 {
     LOUDNESS_OFFSET + 10.0 * mean_square.max(1e-20).log10()
 }
 
 /// The two sections of the published loudness weighting, built for the rate
 /// the programme runs at.
-fn weighting_filters(rate: f64) -> (Biquad, Biquad) {
+pub(crate) fn weighting_filters(rate: f64) -> (Biquad, Biquad) {
     let shelf_k = (PI * SHELF_CUTOFF / rate).tan();
     let shelf_gain = 10f64.powf(SHELF_GAIN / 20.0);
     let shelf_body = shelf_gain.powf(0.4996667741545416);

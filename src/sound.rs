@@ -695,6 +695,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         "audio_loudness" => return audio_loudness_operation(x),
         "audio_mastering" => return audio_mastering_operation(x),
         "audio_route" => return audio_route_operation(x),
+        "live_voice_chain" => return live_voice_chain_operation(x),
         _ => {}
     }
     if matches!(
@@ -920,6 +921,116 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         }
         _ => Err("Unknown audio operation".into()),
     }
+}
+
+/// The live voice chain over every audio track of one audio or media file.
+///
+/// The chain takes the room noise out of the microphone, controls the
+/// sibilance of the voice and rides the programme to its loudness target
+/// under a true-peak ceiling. The preset is the base and every voice field
+/// that is present overrides the part of the preset it belongs to.
+fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
+    use disc_library::live_voice_chain::{VoiceChain, VoiceChainSettings};
+    let source_path = field(x, "source")?;
+    refuse_parent_dir_segments(source_path, "source")?;
+    let output_path = field(x, "output")?;
+    validate_new_output_path(output_path, &[source_path])?;
+    let format_opt = optional_str(x, "format")?;
+    let out_fmt = AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        out_fmt.validate_bitrate_kbps(br, None, true)?;
+    }
+    let track_opt = optional_usize(x, "track", "live_voice_chain")?;
+    let downmix = optional_bool(x, "downmix", false)?;
+    if track_opt.is_some() && downmix {
+        return Err("Cannot combine explicit track selection (`track`) with `downmix`".into());
+    }
+    let values = x
+        .as_object()
+        .ok_or("The live voice chain needs a set of fields")?;
+    let settings = VoiceChainSettings::from_values(values).map_err(|e| e.to_string())?;
+
+    let program = read_media(Path::new(source_path))?;
+    let selected_tracks =
+        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &selected_tracks {
+            out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
+        }
+    }
+
+    let topology = active_topology(false);
+    let (results, _receipt) = parallel_map(
+        &topology,
+        "live_voice_chain",
+        &selected_tracks,
+        |input| -> Result<(Soundtrack, Value), String> {
+            let mut samples: Vec<f64> = input.samples.iter().copied().map(f64::from).collect();
+            let mut chain = VoiceChain::new(input.sample_rate, input.channels, &settings)
+                .map_err(|e| e.to_string())?;
+            chain.process_recording(&mut samples).map_err(|e| e.to_string())?;
+            let report = chain.report();
+            let detail = json!({
+                "noise_floor_db": report.noise_floor_db,
+                "noise_reduction_db": report.noise_reduction_db,
+                "momentary_lufs": report.momentary_lufs,
+                "short_term_lufs": report.short_term_lufs,
+                "ride_db": report.ride_db,
+                "limiter_db": report.limiter_db,
+                "true_peak_dbtp": report.true_peak_dbtp,
+                "limiter_peak_dbtp": report.limiter_peak_dbtp,
+                "sibilance_db": report.sibilance_db,
+                "latency_samples": chain.latency(),
+            });
+            let mut out = Soundtrack::new(
+                input.sample_rate,
+                input.channels,
+                samples.iter().map(|&value| value as f32).collect(),
+            );
+            out.language = input.language;
+            out.name = input.name.clone();
+            Ok((out, detail))
+        },
+    );
+
+    let mut processed = Vec::with_capacity(results.len());
+    let mut track_reports = Vec::with_capacity(results.len());
+    for (idx, res) in results.into_iter().enumerate() {
+        let (track, mut detail) = res?;
+        detail["default"] = Value::Bool(idx == 0);
+        processed.push(track);
+        track_reports.push(detail);
+    }
+    if processed.is_empty() {
+        return Err("Source has no audio".into());
+    }
+    let out_program = MediaProgram {
+        video_compressed: program.video_compressed,
+        video_decoded: program.video_decoded,
+        audio: processed,
+    };
+    save_program(
+        x,
+        &out_program,
+        &[],
+        json!({
+            "voice_preset": settings.preset.name(),
+            "suppression_enabled": settings.noise.enabled,
+            "suppression_strength": settings.noise.strength,
+            "suppression_adaptation": settings.noise.adaptation,
+            "suppression_quality": settings.noise.quality.name(),
+            "de_esser_enabled": settings.de_esser.enabled,
+            "de_esser_split_hz": settings.de_esser.split_hz,
+            "de_esser_amount_db": settings.de_esser.range_db,
+            "loudness_enabled": settings.loudness.enabled,
+            "target_lufs": settings.loudness.target_lufs,
+            "ceiling_dbtp": settings.loudness.ceiling_dbtp,
+            "limiter_release_ms": settings.loudness.release_ms,
+            "limiter_lookahead_ms": settings.loudness.lookahead_ms,
+            "tracks": track_reports,
+        }),
+    )
 }
 
 /// EBU R128 loudness measurement and normalisation across all audio tracks of

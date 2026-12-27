@@ -1735,6 +1735,37 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "live_voice_chain" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "output",
+                "format",
+                "track",
+                "downmix",
+                "bitrate_kbps",
+                "voice_preset",
+                "voice_suppression_enabled",
+                "voice_suppression_strength",
+                "voice_suppression_adaptation",
+                "voice_suppression_quality",
+                "voice_de_esser_enabled",
+                "voice_de_esser_split_hz",
+                "voice_de_esser_amount_db",
+                "voice_loudness_enabled",
+                "voice_target_lufs",
+                "voice_ceiling_dbtp",
+                "voice_limiter_release_ms",
+                "voice_limiter_lookahead_ms",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown live_voice_chain action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown live_voice_chain field {key:?}"));
+                }
+            }
+        }
         "audio_mastering" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -5689,6 +5720,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "live_voice_chain"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5851,7 +5883,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
-        "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
         _ => None,
     } {
@@ -5881,6 +5913,23 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         "bitrate_kbps",
                         "target_lufs",
                         "ceiling_db",
+                    ],
+                    "live_voice_chain" => &[
+                        "format",
+                        "bitrate_kbps",
+                        "voice_preset",
+                        "voice_suppression_enabled",
+                        "voice_suppression_strength",
+                        "voice_suppression_adaptation",
+                        "voice_suppression_quality",
+                        "voice_de_esser_enabled",
+                        "voice_de_esser_split_hz",
+                        "voice_de_esser_amount_db",
+                        "voice_loudness_enabled",
+                        "voice_target_lufs",
+                        "voice_ceiling_dbtp",
+                        "voice_limiter_release_ms",
+                        "voice_limiter_lookahead_ms",
                     ],
                     _ => &["format", "stem_format", "bitrate_kbps"],
                 };
@@ -5916,6 +5965,17 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    continue
+                }
+                // The voice chain takes its preset as the base, so a voice
+                // setting that still carries a built-in value must not
+                // flatten the preset that was chosen. Only a setting the user
+                // has chosen rides over the preset.
+                None if name == "live_voice_chain"
+                    && field.starts_with("voice_")
+                    && field != "voice_preset"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     continue
@@ -6310,7 +6370,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
