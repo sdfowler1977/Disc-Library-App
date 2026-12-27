@@ -221,6 +221,13 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
+/// Validate the detector policy without loading media or running an action.
+pub fn validate_policy(input: &Value) -> R<()> {
+    let request: SplitRequest = serde_json::from_value(input.clone())
+        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request).map(|_| ())
+}
+
 /// The fields that may be persisted as saved defaults for
 /// `audio_track_splitter`. Request-specific fields (`action`, `input`,
 /// `output_dir`, `output`, `track_sheet`, `manual_splits`, `tags`) belong
@@ -1015,7 +1022,7 @@ fn analyze(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         .input
         .as_deref()
         .ok_or("audio_track_splitter: the analyze action needs an input file")?;
-    let budget = crate::memory_budget::shared_policy();
+    let budget = crate::memory_budget::shared_system_policy();
     let loaded = load(path, false, &budget)?;
     let boundaries = detect_boundaries(&loaded.track, policy)?;
     let total_frames = loaded.track.frames() as u64;
@@ -1167,7 +1174,7 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         .input
         .as_deref()
         .ok_or("audio_track_splitter: the split action needs an input file")?;
-    let budget = crate::memory_budget::shared_policy();
+    let budget = crate::memory_budget::shared_system_policy();
     let loaded = load(path, true, &budget)?;
     let boundaries = detect_boundaries(&loaded.track, policy)?;
     let total_frames = loaded.track.frames() as u64;
@@ -1491,7 +1498,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
     if let Some(output) = request.output.as_deref() {
         reject_parent_dir(Path::new(output))?;
     }
-    let budget = crate::memory_budget::shared_policy();
+    let budget = crate::memory_budget::shared_system_policy();
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
     let file_bytes = meta.len();
     // Reserve input + patched output working set against the active R16 budget.
@@ -1638,7 +1645,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
 /// now: the persisted settings when no explicit field replaces them, the
 /// built-in defaults when nothing is persisted.
 fn status(request: &SplitRequest) -> R<Value> {
-    let budget = crate::memory_budget::shared_policy();
+    let budget = crate::memory_budget::shared_system_policy();
     let max_workers = split_worker_count(&budget, usize::MAX);
     let mut output_formats = vec!["source"];
     output_formats.extend(WRITABLE_FORMATS.iter().copied());

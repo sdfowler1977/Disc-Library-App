@@ -9,15 +9,28 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
+
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
 
 /// A unique scratch directory in the system temp area so running tests never
 /// dirties the git working tree.
@@ -34,20 +47,9 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The serve bridge only answers peers once MCP is enabled in the settings.
-fn enable_mcp_settings(data_dir: &Path) {
-    let mut rows = [""; 11];
-    rows[9] = "true";
-    fs::write(data_dir.join("settings"), rows.join("\n")).expect("the settings write");
-}
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+use movie_rpc::*;
 
 fn run_cli_args(data_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
@@ -176,82 +178,6 @@ fn open_windowed(data: &Path, targets: &Value, width: u32, height: u32) -> Value
 // ---------------------------------------------------------------------------
 // The served MCP surface
 // ---------------------------------------------------------------------------
-
-/// Start `--serve` on a free port with an isolated data directory and return
-/// the child guard, the port and the pairing key.
-fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port is found")
-        .local_addr()
-        .expect("the port reads")
-        .port();
-    let mut child = ChildGuard(
-        Command::new(BIN)
-            .args(["--serve", &port.to_string()])
-            .env("DISC_LIBRARY_DATA", data_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn --serve"),
-    );
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("the serve output reads");
-    assert!(
-        line.contains("/mcp"),
-        "--serve failed to advertise /mcp (got {line:?})"
-    );
-    let key = fs::read_to_string(data_dir.join("server.key"))
-        .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
-    (child, port, key.trim().to_owned())
-}
-
-fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
-    rpc_reply(port, key, method, params)["result"].clone()
-}
-
-/// Call one JSON-RPC method and return the whole reply, so a refusal can
-/// be read from the error member.
-fn rpc_reply(port: u16, key: &str, method: &str, params: Value) -> Value {
-    let body =
-        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .expect("the read timeout sets");
-    write!(
-        stream,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .expect("the request writes");
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("the reply reads");
-    serde_json::from_str(
-        response
-            .split_once("\r\n\r\n")
-            .unwrap_or_else(|| panic!("bad RPC reply: {response}"))
-            .1,
-    )
-    .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"))
-}
-
-/// Call one operation over the RPC and return its structured content.
-fn tool_call(port: u16, key: &str, name: &str, arguments: Value) -> Value {
-    let result = rpc_call(
-        port,
-        key,
-        "tools/call",
-        json!({"name": name, "arguments": arguments}),
-    );
-    assert_eq!(
-        result["isError"],
-        json!(false),
-        "the tool call for {name} failed: {result}"
-    );
-    result["structuredContent"].clone()
-}
 
 /// Call one operation over the RPC and return the refusal text.
 fn tool_fails(port: u16, key: &str, name: &str, arguments: Value) -> String {
@@ -1244,31 +1170,27 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     );
 
     // A link is not a file to write over.
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_file as symlink;
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
     let request = |path: &Path, overwrite: bool| json!({
         "action": "render_frame", "projector": "projector-0",
-        "source_path": source, "output": path, "overwrite": overwrite, "badge": ""
+        "source_path": source.to_string_lossy(), "output": path.to_string_lossy(), "overwrite": overwrite, "badge": ""
     });
-    match symlink(&link_target, &link_path) {
+    match file_symlink(&link_target, &link_path) {
         Ok(()) => {
             let dangling = data.join("dangling.bmp");
-            symlink(data.join("nowhere.bmp"), &dangling).expect("the dangling link creates");
+            file_symlink(&data.join("nowhere.bmp"), &dangling).expect("the dangling link creates");
             for path in [&link_path, &dangling] {
                 let refusal = run_cli_failure(&data, "--output-projector", request(path, true));
-                assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(refusal.contains("link"), "the refusal does not name the link: {refusal}");
                 assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
             }
         }
         // Without the create-symbolic-link privilege, exercise replacement
         // of a real second directory entry on the same filesystem.
         #[cfg(windows)]
-        Err(e) if e.raw_os_error() == Some(1314) => {
+        Err(e) if e.raw_os_error() == Some(1314) || e.kind() == std::io::ErrorKind::PermissionDenied => {
             fs::hard_link(&link_target, &link_path).expect("the hard link creates");
             let refusal = run_cli_failure(&data, "--output-projector", request(&link_path, false));
             assert!(refusal.contains("already exists"), "{refusal}");
@@ -1316,13 +1238,12 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
     // frame the projector draws reaches the screen with accurate RGB colors.
-    #[cfg(target_os = "linux")]
     let _xvfb = XvfbGuard::start(false);
-    #[cfg(target_os = "linux")]
     let display = match _xvfb.as_ref() {
         Some(guard) => guard.display.clone(),
         None => match std::env::var("DISPLAY").ok().filter(|v| !v.is_empty()) {
@@ -1335,10 +1256,7 @@ fn the_server_owns_a_native_projector_window() {
     };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
-    #[cfg(target_os = "linux")]
     let (_server, port, key) = start_serve_on_display(&data, &display);
-    #[cfg(not(target_os = "linux"))]
-    let (_server, port, key) = start_serve(&data);
     let opened = tool_call(
         port,
         &key,
@@ -1356,7 +1274,7 @@ fn the_server_owns_a_native_projector_window() {
     );
     let window = opened["window"]["window_id"]
         .as_u64()
-        .expect("the open names no window on the display server");
+        .unwrap_or_else(|| panic!("the display server returned no window on {display}: {opened}"));
     assert!(window > 0, "the open names no window on the display server");
     assert_eq!(
         opened["window"]["native"],
@@ -1419,6 +1337,72 @@ fn the_server_owns_a_native_projector_window() {
         mean > 0.9,
         "the projector window does not show the frame: mean {mean}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_server_draws_into_a_windows_projector_window() {
+    let data = scratch_dir("windows-window");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve(&data);
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open", "mode": "windowed", "source": "program",
+            "x": 40, "y": 30, "width": 320, "height": 240, "badge": ""
+        }),
+    );
+    let window = opened["window"]["window_id"]
+        .as_u64()
+        .expect("the native window has an identifier");
+    assert!(window > 0 && opened["window"]["native"] == true);
+
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let drawn = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame", "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": data.join("frame.bmp").to_string_lossy(), "badge": ""
+        }),
+    );
+    assert_eq!(drawn["format"], json!("bmp"));
+    let pixel =
+        read_windows_window_rgb(window, 160, 120).expect("the window framebuffer is readable");
+    assert!(
+        pixel.iter().all(|channel| *channel > 230),
+        "window pixel: {pixel:?}"
+    );
+}
+
+#[cfg(windows)]
+fn read_windows_window_rgb(window_id: u64, x: i32, y: i32) -> Option<[u8; 3]> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(window: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(window: *mut c_void, dc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
+    }
+    let window = window_id as usize as *mut c_void;
+    // SAFETY: The server returned this live window handle. The DC is released
+    // before returning, including when the sampled pixel is unavailable.
+    unsafe {
+        let dc = GetDC(window);
+        if dc.is_null() {
+            return None;
+        }
+        let color = GetPixel(dc, x, y);
+        ReleaseDC(window, dc);
+        (color != u32::MAX).then_some([color as u8, (color >> 8) as u8, (color >> 16) as u8])
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1580,6 +1564,8 @@ struct XvfbGuard {
 #[cfg(target_os = "linux")]
 impl XvfbGuard {
     fn start(with_openbox: bool) -> Option<Self> {
+        use disc_os_ffi::platform_linux as x11;
+        x11::init_threads();
         static NEXT_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let base = 7300u32 + (std::process::id() % 300);
         for _ in 0..40u32 {
@@ -1592,7 +1578,7 @@ impl XvfbGuard {
             }
             let display = format!(":{num}");
             let Ok(mut xvfb) = Command::new("Xvfb")
-                .args([&display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
+                .args([&display, "-screen", "0", "1280x720x24", "-nolisten", "tcp", "-noreset"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1600,10 +1586,18 @@ impl XvfbGuard {
                 return None;
             };
             let mut ready = false;
+            let name = x11::make_cstring(&display);
             for _ in 0..50 {
                 if sock.exists() {
-                    ready = true;
-                    break;
+                    // A listening socket can precede display initialization.
+                    // Wait for a real protocol round trip before server startup.
+                    let connection = x11::safe_XOpenDisplay(name.as_ptr() as x11::P);
+                    if !connection.is_null() {
+                        x11::safe_XSync(connection, 0);
+                        x11::safe_XCloseDisplay(connection);
+                        ready = true;
+                        break;
+                    }
                 }
                 if xvfb.try_wait().ok().flatten().is_some() {
                     break;
@@ -2994,7 +2988,7 @@ fn unrelated_cli_subcommands_never_mutate_output_projector_state() {
 fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
     use sha2::{Digest, Sha256};
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(

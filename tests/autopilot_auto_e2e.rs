@@ -20,7 +20,7 @@ pub mod mpeg2;
 use mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 
 /// The declaration the operations panel reads its controls from.
-const OPERATIONS_WIDGET: &str = "design/widgets/widget.disc-library.operations.json";
+const OPERATIONS_WIDGET: &str = "design/widgets/widget.disc-library.operations.dzv3";
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1187,4 +1187,178 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
     );
     assert!(relocated_folder.is_dir(), "empty folder must be preserved in review folder");
     assert!(relocated_doc.is_file(), "decision document must be preserved in review folder");
+}
+
+#[test]
+fn long_names_and_same_basename_sources_preserve_identities_and_never_overwrite() {
+    let scratch = Scratch::new("unique-identities-e2e");
+
+    // 1. Two real MPEG-2 clips whose names exceed 64 characters and share the
+    //    exact same first 72 characters must preserve their full names and
+    //    produce distinct destinations, outputs, and decision documents.
+    let long_a_name =
+        "Family_Archive_1998_Summer_Vacation_Tape_Transfer_Master_Reel_Collection_Part_001";
+    let long_b_name =
+        "Family_Archive_1998_Summer_Vacation_Tape_Transfer_Master_Reel_Collection_Part_002";
+    assert!(long_a_name.len() > 64);
+    assert_eq!(&long_a_name[..72], &long_b_name[..72]);
+
+    let clip_a = scratch.clip(&format!("{long_a_name}.m2v"));
+    let clip_b = scratch.clip(&format!("{long_b_name}.m2v"));
+
+    let res_a = scratch.autopilot(json!({
+        "action": "plan",
+        "source": clip_a,
+        "peer_access": false,
+        "target": "keep",
+        "encoder": "software",
+        "execute": true
+    }));
+    let res_b = scratch.autopilot(json!({
+        "action": "plan",
+        "source": clip_b,
+        "peer_access": false,
+        "target": "keep",
+        "encoder": "software",
+        "execute": true
+    }));
+
+    assert_eq!(res_a["subject"], long_a_name);
+    assert_eq!(res_b["subject"], long_b_name);
+    assert_eq!(res_a["plan"]["label"], long_a_name);
+    assert_eq!(res_b["plan"]["label"], long_b_name);
+    assert_ne!(res_a["destination"], res_b["destination"]);
+    assert_ne!(res_a["decision_document"], res_b["decision_document"]);
+    assert_ne!(
+        res_a["execution"]["output_path"],
+        res_b["execution"]["output_path"]
+    );
+    assert!(Path::new(res_a["execution"]["output_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(res_b["execution"]["output_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(res_a["decision_document"].as_str().unwrap()).is_file());
+    assert!(Path::new(res_b["decision_document"].as_str().unwrap()).is_file());
+
+    // 2. Two real WAV files with the EXACT same filename in different folders
+    //    and different audio waveforms must receive unique identities, never
+    //    overwrite each other, and report genuinely measured audio SNR.
+    let dir_one = scratch.path("reel_one");
+    let dir_two = scratch.path("reel_two");
+    fs::create_dir_all(&dir_one).unwrap();
+    fs::create_dir_all(&dir_two).unwrap();
+    let wav_one = dir_one.join("Studio Session.wav");
+    let wav_two = dir_two.join("Studio Session.wav");
+
+    let write_tone = |path: &Path, freq_hz: f32| {
+        let sample_rate = 48_000u32;
+        let samples = 24_000usize;
+        let data_bytes = (samples * 4) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples {
+            let t = i as f32 / sample_rate as f32;
+            let s = ((t * freq_hz * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, out).unwrap();
+    };
+    write_tone(&wav_one, 440.0);
+    write_tone(&wav_two, 880.0);
+
+    let audio_one = scratch.autopilot(json!({
+        "action": "plan",
+        "source": wav_one,
+        "peer_access": false,
+        "execute": true
+    }));
+    let audio_two = scratch.autopilot(json!({
+        "action": "plan",
+        "source": wav_two,
+        "peer_access": false,
+        "execute": true
+    }));
+
+    assert_ne!(audio_one["subject"], audio_two["subject"]);
+    assert_ne!(audio_one["destination"], audio_two["destination"]);
+    assert_ne!(audio_one["decision_document"], audio_two["decision_document"]);
+    assert_ne!(
+        audio_one["execution"]["output_path"],
+        audio_two["execution"]["output_path"]
+    );
+    assert_ne!(
+        audio_one["execution"]["sha256"],
+        audio_two["execution"]["sha256"]
+    );
+    assert_eq!(audio_one["quality_measured"], true);
+    assert_eq!(audio_two["quality_measured"], true);
+    assert_eq!(
+        audio_one["execution"]["quality_metrics"]["method"],
+        "decoded_audio_snr"
+    );
+    assert!(
+        audio_one["execution"]["quality_metrics"]["samples_compared"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Re-verifying file 1's bytes after file 2 ran proves zero overwrite.
+    let bytes_one = fs::read(audio_one["execution"]["output_path"].as_str().unwrap()).unwrap();
+    let bytes_two = fs::read(audio_two["execution"]["output_path"].as_str().unwrap()).unwrap();
+    assert!(bytes_one.starts_with(b"fLaC"));
+    assert!(bytes_two.starts_with(b"fLaC"));
+    assert_eq!(
+        hex(&Sha256::digest(&bytes_one)),
+        audio_one["execution"]["sha256"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex(&Sha256::digest(&bytes_two)),
+        audio_two["execution"]["sha256"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn operations_dzv3_restored_with_all_master_and_branch_operations() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dzv3_path = manifest_dir.join("design/widgets/widget.disc-library.operations.dzv3");
+    let old_json_path = manifest_dir.join("design/widgets/widget.disc-library.operations.json");
+    assert!(dzv3_path.is_file(), "operations.dzv3 must exist");
+    assert!(
+        !old_json_path.exists(),
+        "renamed operations.json must not remain"
+    );
+
+    let text = fs::read_to_string(&dzv3_path).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        declared_digest(&text),
+        doc["content_digest"].as_str().unwrap(),
+        "operations.dzv3 content_digest must match canonical body"
+    );
+    let controls = doc["controls"].as_object().unwrap();
+    for expected in [
+        "autopilot",
+        "radio_podcast",
+        "color_scopes",
+        "photo_slideshow",
+        "dvd_remote",
+        "streaming_outputs",
+        "audio_track_splitter",
+    ] {
+        assert!(
+            controls.contains_key(expected),
+            "operations.dzv3 missing expected control {expected}"
+        );
+    }
 }

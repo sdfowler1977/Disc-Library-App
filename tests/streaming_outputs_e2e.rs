@@ -367,8 +367,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        // Fan-out keeps this socket idle while negotiating the other targets.
+        // Use the same allowance as the loopback listener and RPC client.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
@@ -571,7 +573,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 120000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -852,7 +854,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(fanout["video_source"], json!("test_pattern"));
     assert_eq!(fanout["diagnostic_test_pattern"], json!(true));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1518,7 +1520,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
         "streaming_outputs",
         json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2, "test_pattern": true}),
     );
-    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
     assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
     assert!(!direct_fanout.to_string().contains(srt_secret));
@@ -1876,7 +1878,7 @@ fn canonical_digest(text: &str) -> String {
 
 #[test]
 fn the_operations_widget_carries_the_streaming_contract() {
-    let source = include_str!("../design/widgets/widget.disc-library.operations.json");
+    let source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let document: Value =
         serde_json::from_str(source).expect("the operations declaration parses");
     let control = document["controls"]["streaming_outputs"]
@@ -2109,15 +2111,25 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // -----------------------------------------------------------------------
     // P2-1: MCP `settings_set` prunes orphaned secrets from
     // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
+    // On Windows the store is encrypted at rest via DPAPI (`CryptProtectData`).
     // -----------------------------------------------------------------------
     let read_secret_store = |path: &Path| -> Value {
-        let raw = fs::read(path).unwrap();
+        let raw = fs::read(path).expect("read secret store bytes");
         #[cfg(windows)]
-        let plain = disc_os_ffi::platform_win::dpapi_unprotect(&raw)
-            .expect("Windows secret store must be DPAPI-protected");
+        let plain = {
+            let lossy = String::from_utf8_lossy(&raw);
+            assert!(
+                !lossy.contains("sk_h264_secret_33")
+                    && !lossy.contains("sk_hevc_secret_11")
+                    && !lossy.contains("sk_av1_secret_22"),
+                "Windows DPAPI secret store must not contain plaintext stream keys on disk"
+            );
+            disc_os_ffi::platform_win::dpapi_unprotect(&raw)
+                .expect("Windows DPAPI decrypts streaming_outputs secret store")
+        };
         #[cfg(not(windows))]
         let plain = raw;
-        serde_json::from_slice(&plain).unwrap()
+        serde_json::from_slice(&plain).expect("parse secret store JSON")
     };
     let secret_file = data.join("secrets").join("streaming_outputs.keys");
     let before_keys = read_secret_store(&secret_file);

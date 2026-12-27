@@ -79,6 +79,8 @@ pub struct Observation {
     pub label: String,
     /// How the source reached the product.
     pub origin: Origin,
+    /// Local source path when probed from a file on disk (never sent to external AI peers).
+    pub source_path: Option<PathBuf>,
     /// What the container states.
     pub media: Option<file_intake::MediaInfo>,
     /// What the survey concluded about the source.
@@ -97,7 +99,9 @@ impl Observation {
         if media.size_bytes == 0 {
             return Err("The source file is empty".into());
         }
-        Ok(Self::measured(&label_from_path(path), Origin::File, media))
+        let mut obs = Self::measured(&label_from_path(path), Origin::File, media);
+        obs.source_path = Some(canonical_source_path(path));
+        Ok(obs)
     }
 
     /// Build an observation from what a caller already measured.
@@ -106,6 +110,7 @@ impl Observation {
         Self {
             label: clean_label(label),
             origin,
+            source_path: None,
             media: Some(media),
             survey: Some(survey),
         }
@@ -116,6 +121,7 @@ impl Observation {
         Self {
             label: clean_label(label),
             origin,
+            source_path: None,
             media: None,
             survey: None,
         }
@@ -777,12 +783,18 @@ pub struct Plan {
 impl Plan {
     /// The folder the finished work is filed in, under the library root.
     pub fn destination(&self) -> String {
-        format!("{}/{}", self.source_class.folder(), self.label)
+        format!(
+            "{}/{}",
+            self.source_class.folder(),
+            safe_path_component(&self.label, 0)
+        )
     }
 
     /// Default output file name inside the destination folder.
     pub fn output_filename(&self) -> String {
-        format!("{}.{}", self.label, self.output_format.name())
+        let ext = self.output_format.name();
+        let stem = safe_path_component(&self.label, ext.len() + 1);
+        format!("{stem}.{ext}")
     }
 
     /// Put the plan's picture size and encoder choice into a job configuration.
@@ -2007,7 +2019,9 @@ fn relocate_to_review(path: &Path, review_base: &Path, category: &str) -> R<Opti
     let dest_dir = review_base.join("review").join("autopilot").join(category);
     fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Cannot create review folder {}: {e}", dest_dir.display()))?;
-    let dest = dest_dir.join(format!("{millis}-{seq}-{leaf}"));
+    let prefix = format!("{millis}-{seq}-");
+    let safe_leaf = safe_path_component(&leaf, prefix.len());
+    let dest = dest_dir.join(format!("{prefix}{safe_leaf}"));
     match fs::rename(path, &dest) {
         Ok(()) => Ok(Some(dest)),
         Err(first_err) => {
@@ -2027,7 +2041,7 @@ fn relocate_to_review(path: &Path, review_base: &Path, category: &str) -> R<Opti
                     path.display()
                 )
             })?;
-            let fallback_dest = fallback_dir.join(format!("{millis}-{seq}-{leaf}"));
+            let fallback_dest = fallback_dir.join(format!("{prefix}{safe_leaf}"));
             fs::rename(path, &fallback_dest).map_err(|e| {
                 format!(
                     "Cannot relocate {} to review ({first_err}); same-volume fallback failed: {e}",
@@ -2051,6 +2065,7 @@ pub struct Engine {
     journal: Option<PathBuf>,
     history_lock: Option<fs::File>,
     current: BTreeMap<String, Plan>,
+    source_files: BTreeMap<String, PathBuf>,
     decisions: Vec<Decision>,
 }
 
@@ -2061,6 +2076,7 @@ impl Engine {
             journal: None,
             history_lock: None,
             current: BTreeMap::new(),
+            source_files: BTreeMap::new(),
             decisions: Vec::new(),
         }
     }
@@ -2203,6 +2219,7 @@ impl Engine {
             }
             None => {
                 self.current.remove(&subject);
+                self.source_files.remove(&subject);
             }
         }
         let folder = self.library_root.join(&relative);
@@ -2248,13 +2265,29 @@ impl Engine {
     fn file(
         &mut self,
         obs: &Observation,
-        plan: Plan,
+        mut plan: Plan,
         source: DecisionSource,
         fallback: Option<String>,
     ) -> R<Decision> {
+        self.lock_history()?;
+        if let Some(src_path) = obs.source_path.as_deref() {
+            let existing_filed = self.filed()?;
+            let mut active_owners: BTreeMap<String, PathBuf> = BTreeMap::new();
+            for entry in &existing_filed {
+                if let Some(ref owner) = entry.source_file {
+                    active_owners.insert(entry.subject.clone(), PathBuf::from(owner));
+                }
+            }
+            for (subj, owner) in &self.source_files {
+                active_owners.insert(subj.clone(), owner.clone());
+            }
+            let unique = disambiguate_against_owners(&plan.label, src_path, &active_owners);
+            if unique != plan.label {
+                plan.label = unique;
+            }
+        }
         let subject = plan.label.clone();
         let receipt = receipt(obs, &plan);
-        self.lock_history()?;
         let previous = self.plan_for(&subject)?;
         let relative = plan.destination();
         let destination = self.library_root.join(&relative);
@@ -2266,15 +2299,15 @@ impl Engine {
             Err(e) => return Err(format!("Cannot file {}: {e}", destination.display())),
         };
         let previous_document = previous.as_ref().and_then(|prior| {
-            let path = self
-                .journal
-                .as_ref()?
-                .parent()?
-                .join("autopilot")
-                .join(format!("{subject}.json"));
+            let base = self.journal.as_ref()?.parent()?.join("autopilot");
+            let path = decision_path_in(&base, &subject);
             let doc: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
             (doc["plan"] == prior.to_value()).then_some(doc)
         });
+        let source_file = obs
+            .source_path
+            .as_ref()
+            .map(|p| p.display().to_string());
         let filed = Filed {
             subject: subject.clone(),
             receipt: receipt.line().to_owned(),
@@ -2284,6 +2317,7 @@ impl Engine {
             created: made.is_some(),
             previous_document,
             root: Some(self.library_root.clone()),
+            source_file,
         };
         if let Some(path) = &self.journal {
             if let Err(e) = write_filed(path, &filed) {
@@ -2298,6 +2332,9 @@ impl Engine {
             }
         }
         self.current.insert(subject.clone(), plan.clone());
+        if let Some(src_path) = obs.source_path.as_ref() {
+            self.source_files.insert(subject.clone(), src_path.clone());
+        }
         let decision = Decision {
             subject,
             plan,
@@ -2341,6 +2378,7 @@ struct Filed {
     created: bool,
     previous_document: Option<Value>,
     root: Option<PathBuf>,
+    source_file: Option<String>,
 }
 
 impl Filed {
@@ -2354,6 +2392,7 @@ impl Filed {
             "created": self.created,
             "previous_document": self.previous_document,
             "root": self.root,
+            "source_file": self.source_file,
         })
     }
 
@@ -2373,6 +2412,7 @@ impl Filed {
                 .cloned()
                 .map(Value::Object),
             root: value["root"].as_str().map(PathBuf::from),
+            source_file: value["source_file"].as_str().map(str::to_owned),
         })
     }
 }
@@ -2436,7 +2476,12 @@ fn label_from_path(path: &Path) -> String {
 fn clean_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || matches!(ch, '/' | '\\' | ':') {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
             out.push(' ');
         } else {
             out.push(ch);
@@ -2456,14 +2501,171 @@ fn clean_label(raw: &str) -> String {
         folded.push(ch);
     }
     let joined = folded.split_whitespace().collect::<Vec<_>>().join(" ");
-    let joined = if joined == "." { String::new() } else { joined };
-    let trimmed: String = joined.chars().take(64).collect();
-    let trimmed = trimmed.trim_end_matches([' ', '.']);
+    let trimmed = joined.trim_matches([' ', '.']);
     if trimmed.is_empty() {
         "Untitled".to_owned()
     } else {
         trimmed.to_owned()
     }
+}
+
+fn short_sha256_hex(bytes: &[u8], hex_len: usize) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(hex_len);
+    for byte in digest {
+        if out.len() >= hex_len {
+            break;
+        }
+        let hi = char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0');
+        let lo = char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0');
+        out.push(hi);
+        if out.len() < hex_len {
+            out.push(lo);
+        }
+    }
+    out
+}
+
+fn canonical_source_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn normalized_source_key(path: &Path) -> String {
+    let canon = canonical_source_path(path).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        canon
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        canon
+    }
+}
+
+fn same_source_path(a: &Path, b: &Path) -> bool {
+    normalized_source_key(a) == normalized_source_key(b)
+}
+
+/// Convert a full human-readable label into a collision-free single filesystem
+/// path component without truncating normal names. Only names exceeding OS
+/// single-component limits (`MAX_COMPONENT_BYTES - reserve_suffix_bytes`) are
+/// compacted with a deterministic SHA-256 suffix computed over the FULL name so
+/// distinct long names can never collide on disk.
+fn safe_path_component(name: &str, reserve_suffix_bytes: usize) -> String {
+    const MAX_COMPONENT_BYTES: usize = 240;
+    let cleaned = clean_label(name);
+    let limit = MAX_COMPONENT_BYTES.saturating_sub(reserve_suffix_bytes);
+    if cleaned.len() <= limit {
+        return cleaned;
+    }
+    let hash = short_sha256_hex(cleaned.as_bytes(), 12);
+    let tag = format!(" [{hash}]");
+    let prefix_budget = limit.saturating_sub(tag.len());
+    let mut cut = 0usize;
+    for (idx, ch) in cleaned.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > prefix_budget {
+            break;
+        }
+        cut = next;
+    }
+    let prefix = cleaned[..cut].trim_end_matches([' ', '.']);
+    if prefix.is_empty() {
+        format!("item [{hash}]")
+    } else {
+        format!("{prefix}{tag}")
+    }
+}
+
+fn label_collides(a: &str, b: &str) -> bool {
+    let a_key = safe_path_component(a, 5);
+    let b_key = safe_path_component(b, 5);
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b) || a_key.eq_ignore_ascii_case(&b_key)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b || a_key == b_key
+    }
+}
+
+fn disambiguate_against_owners(
+    base_label: &str,
+    source_path: &Path,
+    owners: &BTreeMap<String, PathBuf>,
+) -> String {
+    let conflict = |candidate: &str| -> bool {
+        owners.iter().any(|(existing_label, existing_src)| {
+            label_collides(existing_label, candidate)
+                && !same_source_path(existing_src, source_path)
+        })
+    };
+    if !conflict(base_label) {
+        return base_label.to_owned();
+    }
+    let source_key = normalized_source_key(source_path);
+    let hash8 = short_sha256_hex(source_key.as_bytes(), 8);
+    let candidate = format!("{base_label} [{hash8}]");
+    if !conflict(&candidate) {
+        return candidate;
+    }
+    let hash16 = short_sha256_hex(source_key.as_bytes(), 16);
+    let candidate16 = format!("{base_label} [{hash16}]");
+    if !conflict(&candidate16) {
+        return candidate16;
+    }
+    for n in 2u64.. {
+        let next = format!("{base_label} [{hash16}-{n}]");
+        if !conflict(&next) {
+            return next;
+        }
+    }
+    candidate16
+}
+
+fn collect_store_source_owners() -> BTreeMap<String, PathBuf> {
+    let mut owners = BTreeMap::new();
+    if let Ok(filed) = engine().filed() {
+        for entry in filed {
+            if let Some(src) = entry.source_file {
+                owners.insert(entry.subject, PathBuf::from(src));
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(store()) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || path.file_name().and_then(|n| n.to_str()) == Some("recipe-history.json")
+            {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                    if let (Some(subj), Some(file)) =
+                        (doc["subject"].as_str(), doc["file"].as_str())
+                    {
+                        owners.insert(subj.to_owned(), PathBuf::from(file));
+                    }
+                }
+            }
+        }
+    }
+    for (_, doc) in list_pending_proposal_files() {
+        if let (Some(subj), Some(file)) = (doc["subject"].as_str(), doc["file"].as_str()) {
+            owners.entry(subj.to_owned()).or_insert_with(|| PathBuf::from(file));
+        }
+    }
+    owners
+}
+
+fn resolve_unique_label_for_source(base_label: &str, source_path: &Path) -> String {
+    let owners = collect_store_source_owners();
+    disambiguate_against_owners(base_label, source_path, &owners)
 }
 
 fn new_proposal_id(subject: &str) -> String {
@@ -2472,13 +2674,20 @@ fn new_proposal_id(subject: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect();
     let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { "source" } else { slug };
+    let bounded_slug = if slug.is_empty() {
+        "source".to_owned()
+    } else if slug.len() > 96 {
+        let hash = short_sha256_hex(subject.as_bytes(), 12);
+        format!("{}-{hash}", slug[..80].trim_end_matches('-'))
+    } else {
+        slug.to_owned()
+    };
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("proposal-{slug}-{millis}-{seq}")
+    format!("proposal-{bounded_slug}-{millis}-{seq}")
 }
 
 fn write_filed(path: &Path, filed: &Filed) -> R<()> {
@@ -2950,8 +3159,10 @@ pub fn operation(input: &Value) -> R<Value> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("The autopilot proposal names no source file")?;
+            let mut obs = Observation::probe_file(Path::new(source))?;
+            obs.label = resolve_unique_label_for_source(&obs.label, Path::new(source));
             propose_source(
-                Observation::probe_file(Path::new(source))?,
+                obs,
                 Some(source),
                 consult,
                 requested_format,
@@ -2965,8 +3176,10 @@ pub fn operation(input: &Value) -> R<Value> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("The autopilot plan names no source file")?;
+            let mut obs = Observation::probe_file(Path::new(source))?;
+            obs.label = resolve_unique_label_for_source(&obs.label, Path::new(source));
             file_plan(
-                Observation::probe_file(Path::new(source))?,
+                obs,
                 Some(source),
                 consult,
                 requested_format,
@@ -2997,7 +3210,7 @@ fn save_history(history: &recipe_history::RecipeHistory) {
 }
 
 fn propose_source(
-    obs: Observation,
+    mut obs: Observation,
     source: Option<&str>,
     consult: bool,
     requested_format: Option<OutputFormat>,
@@ -3009,6 +3222,11 @@ fn propose_source(
     let (mut baseline, learned_basis) =
         AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
     let _ = apply_plan_overrides(&mut baseline, input, requested_format)?;
+    if let Some(src) = source {
+        let unique = resolve_unique_label_for_source(&baseline.label, Path::new(src));
+        baseline.label = unique.clone();
+        obs.label = unique;
+    }
     validate_plan_semantics(&obs, &baseline, &compute)?;
 
     let mut peer_ready = false;
@@ -3034,6 +3252,11 @@ fn propose_source(
                 verified.fallback = Some(why);
             }
         }
+    }
+    if let Some(src) = source {
+        let unique = resolve_unique_label_for_source(&verified.proposal.label, Path::new(src));
+        verified.proposal.label = unique.clone();
+        obs.label = unique;
     }
     stage_proposal_document(
         "propose",
@@ -3111,7 +3334,7 @@ fn stage_proposal_document(
 }
 
 fn file_plan(
-    obs: Observation,
+    mut obs: Observation,
     source: Option<&str>,
     consult: bool,
     requested_format: Option<OutputFormat>,
@@ -3124,6 +3347,11 @@ fn file_plan(
     let (mut baseline, learned_basis) =
         AutopilotAdvisor::apply_learned_history(&obs, base_raw, &compute, &history);
     let _ = apply_plan_overrides(&mut baseline, input, requested_format)?;
+    if let Some(src) = source {
+        let unique = resolve_unique_label_for_source(&baseline.label, Path::new(src));
+        baseline.label = unique.clone();
+        obs.label = unique;
+    }
     validate_plan_semantics(&obs, &baseline, &compute)?;
 
     let mut peer_ready = false;
@@ -3149,6 +3377,12 @@ fn file_plan(
                 verified.fallback = Some(why);
             }
         }
+    }
+
+    if let Some(src) = source {
+        let unique = resolve_unique_label_for_source(&verified.proposal.label, Path::new(src));
+        verified.proposal.label = unique.clone();
+        obs.label = unique;
     }
 
     // R13 enforcement: an AI-refined proposal MUST NOT be auto-applied or
@@ -3198,7 +3432,7 @@ fn file_plan(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        let (exec, measured_delta) = run_execution_pipeline(
+        let (exec, quality) = run_execution_pipeline(
             Path::new(src_path),
             &obs,
             &decision.plan,
@@ -3207,24 +3441,14 @@ fn file_plan(
             sync_ref.as_deref(),
             &compute,
         )?;
-        let mut history = load_history();
         let default_base = AutopilotAdvisor::propose_for_compute(&obs, &compute);
-        if let Ok(o) = history.record_job(
-            obs.fingerprint(),
-            default_base.to_history_recipe(),
-            decision.plan.to_history_recipe(),
-            measured_delta,
-        ) {
-            save_history(&history);
-            document["recipe_history"] = json!({
-                "recorded": true,
-                "measured_quality_delta": measured_delta,
-                "class_anchor": o.class_anchor,
-                "overridden": o.overridden,
-                "consistent_observations": o.consistent_observations,
-                "default_shifted": o.default_shifted,
-            });
-        }
+        record_measured_quality_in_history(
+            &mut document,
+            &obs,
+            &default_base,
+            &decision.plan,
+            &quality,
+        );
         document["execution"] = exec;
         let _ = write_json(&kept, &document);
     }
@@ -3277,13 +3501,20 @@ fn accept_staged(
         .as_str()
         .and_then(Origin::parse)
         .unwrap_or(Origin::File);
-    let obs = match source_file.as_deref() {
+    let mut obs = match source_file.as_deref() {
         Some(p) if Path::new(p).is_file() => Observation::probe_file(Path::new(p))?,
         _ => Observation::unmeasured(
             staged["subject"].as_str().unwrap_or(&plan.label),
             origin,
         ),
     };
+    if let Some(src) = source_file.as_deref() {
+        let unique = resolve_unique_label_for_source(&plan.label, Path::new(src));
+        plan.label = unique.clone();
+        obs.label = unique;
+    } else {
+        obs.label = plan.label.clone();
+    }
     let compute = ComputeAssessment::measure();
     validate_plan_semantics(&obs, &plan, &compute)?;
 
@@ -3339,7 +3570,7 @@ fn accept_staged(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        let (exec, measured_delta) = run_execution_pipeline(
+        let (exec, quality) = run_execution_pipeline(
             Path::new(src_path),
             &obs,
             &decision.plan,
@@ -3348,24 +3579,13 @@ fn accept_staged(
             sync_ref.as_deref(),
             &compute,
         )?;
-        let mut history = load_history();
-        if let Ok(o) = history.record_job(
-            obs.fingerprint(),
-            baseline.to_history_recipe(),
-            decision.plan.to_history_recipe(),
-            measured_delta,
-        ) {
-            save_history(&history);
-            document["recipe_history"] = json!({
-                "recorded": true,
-                "measured_quality_delta": measured_delta,
-                "class_anchor": o.class_anchor,
-                "overridden": o.overridden,
-                "consistent_observations": o.consistent_observations,
-                "default_shifted": o.default_shifted,
-            });
-        }
-        document["quality_measured"] = json!(true);
+        record_measured_quality_in_history(
+            &mut document,
+            &obs,
+            &baseline,
+            &decision.plan,
+            &quality,
+        );
         document["execution"] = exec;
         let _ = write_json(&kept, &document);
     }
@@ -3390,9 +3610,13 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
-    let inferred_subject = explicit_subject
-        .clone()
-        .or_else(|| explicit_source.as_deref().map(|s| label_from_path(Path::new(s))));
+    let inferred_subject = explicit_subject.clone().or_else(|| {
+        explicit_source.as_deref().map(|s| {
+            let p = Path::new(s);
+            let base = label_from_path(p);
+            resolve_unique_label_for_source(&base, p)
+        })
+    });
 
     // R13 safeguard: refuse to auto-execute if an unaccepted AI proposal is pending.
     if let Some(ref subj) = inferred_subject {
@@ -3412,11 +3636,23 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
     let (subject, source_path, obs, mut plan, baseline_plan, destination, existing_doc) =
         if let Some(ref subj) = inferred_subject {
             let doc_path = decision_path(subj);
-            if doc_path.is_file() {
-                let raw = fs::read_to_string(&doc_path)
-                    .map_err(|e| format!("Cannot read filed decision for {subj:?}: {e}"))?;
-                let doc: Value = serde_json::from_str(&raw)
-                    .map_err(|e| format!("Invalid filed decision for {subj:?}: {e}"))?;
+            let existing_matches_source = if doc_path.is_file() {
+                fs::read_to_string(&doc_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .map(|doc| {
+                        let same_file = match (explicit_source.as_deref(), doc["file"].as_str()) {
+                            (Some(req_src), Some(doc_src)) => {
+                                same_source_path(Path::new(req_src), Path::new(doc_src))
+                            }
+                            _ => true,
+                        };
+                        (same_file, doc)
+                    })
+            } else {
+                None
+            };
+            if let Some((true, doc)) = existing_matches_source {
                 let filed_plan = Plan::from_value(&doc["plan"])
                     .ok_or_else(|| format!("Filed decision for {subj:?} has no valid plan"))?;
                 let src = explicit_source
@@ -3425,7 +3661,8 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                     .ok_or_else(|| {
                         format!("Filed decision for {subj:?} has no source file; supply 'source'")
                     })?;
-                let obs = Observation::probe_file(Path::new(&src))?;
+                let mut obs = Observation::probe_file(Path::new(&src))?;
+                obs.label = filed_plan.label.clone();
                 let base_plan = Plan::from_value(&doc["baseline"])
                     .unwrap_or_else(|| AutopilotAdvisor::propose_for_compute(&obs, &compute));
                 let dest = doc["destination"]
@@ -3445,11 +3682,14 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
                 let src = explicit_source
                     .clone()
                     .ok_or("Autopilot execute requires either a filed subject or a source file")?;
-                let obs = Observation::probe_file(Path::new(&src))?;
+                let mut obs = Observation::probe_file(Path::new(&src))?;
+                obs.label = resolve_unique_label_for_source(subj, Path::new(&src));
                 let mut eng = engine();
                 let mut det_plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
                 let det_base = det_plan.clone();
                 let _ = apply_plan_overrides(&mut det_plan, input, requested_format)?;
+                det_plan.label = resolve_unique_label_for_source(&det_plan.label, Path::new(&src));
+                obs.label = det_plan.label.clone();
                 let decision = eng.accept_proposal(
                     &obs,
                     det_plan,
@@ -3488,7 +3728,7 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
     }
     validate_plan_semantics(&obs, &plan, &compute)?;
 
-    let (execution, measured_delta) = run_execution_pipeline(
+    let (execution, quality) = run_execution_pipeline(
         &source_path,
         &obs,
         &plan,
@@ -3497,18 +3737,6 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
         sync_ref.as_deref(),
         &compute,
     )?;
-
-    // Record real measured execution quality delta in R18 RecipeHistory.
-    let mut history = load_history();
-    let outcome = history
-        .record_job(
-            obs.fingerprint(),
-            baseline_plan.to_history_recipe(),
-            plan.to_history_recipe(),
-            measured_delta,
-        )
-        .ok();
-    save_history(&history);
 
     let kept = decision_path(&subject);
     let mut document = existing_doc.unwrap_or_else(|| json!({}));
@@ -3519,18 +3747,9 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
     document["destination"] = json!(destination.display().to_string());
     document["plan"] = plan.to_value();
     document["compute"] = compute.to_value();
-    document["quality_measured"] = json!(true);
-    document["measured_quality_delta"] = json!(measured_delta);
-    if let Some(o) = outcome {
-        document["recipe_history"] = json!({
-            "recorded": true,
-            "measured_quality_delta": measured_delta,
-            "class_anchor": o.class_anchor,
-            "overridden": o.overridden,
-            "consistent_observations": o.consistent_observations,
-            "default_shifted": o.default_shifted,
-        });
-    }
+    // Record real measured execution quality delta in R18 RecipeHistory only
+    // when fidelity was genuinely measured; never record fabricated scores.
+    record_measured_quality_in_history(&mut document, &obs, &baseline_plan, &plan, &quality);
     document["execution"] = execution.clone();
     document["receipt"] = json!(format!(
         "executed {} -> {} ({} bytes, verified)",
@@ -3566,22 +3785,27 @@ struct VerifiedArtifact {
 }
 
 /// Real post-encode quality measurement computed from the source and output
-/// artifacts (never a hardcoded constant).
+/// artifacts. When decoding is unavailable, `measured` is `false` and
+/// `quality_delta` is `None` (never a fabricated constant).
 #[derive(Clone, Debug)]
 struct QualityMeasurement {
+    measured: bool,
     method: &'static str,
+    reason: Option<&'static str>,
     psnr_db: Option<f64>,
     luma_mae: Option<f64>,
     audio_snr_db: Option<f64>,
     frames_compared: usize,
     samples_compared: usize,
-    quality_delta: f64,
+    quality_delta: Option<f64>,
 }
 
 impl QualityMeasurement {
     fn to_value(&self) -> Value {
         json!({
+            "measured": self.measured,
             "method": self.method,
+            "reason": self.reason,
             "psnr_db": self.psnr_db,
             "luma_mae": self.luma_mae,
             "audio_snr_db": self.audio_snr_db,
@@ -3589,6 +3813,51 @@ impl QualityMeasurement {
             "samples_compared": self.samples_compared,
             "quality_delta": self.quality_delta,
         })
+    }
+}
+
+fn record_measured_quality_in_history(
+    document: &mut Value,
+    obs: &Observation,
+    baseline: &Plan,
+    executed_plan: &Plan,
+    quality: &QualityMeasurement,
+) {
+    document["quality_measured"] = json!(quality.measured);
+    document["measured_quality_delta"] = json!(quality.quality_delta);
+    if let (true, Some(delta)) = (quality.measured, quality.quality_delta) {
+        let mut history = load_history();
+        match history.record_job(
+            obs.fingerprint(),
+            baseline.to_history_recipe(),
+            executed_plan.to_history_recipe(),
+            delta,
+        ) {
+            Ok(o) => {
+                save_history(&history);
+                document["recipe_history"] = json!({
+                    "recorded": true,
+                    "measured_quality_delta": delta,
+                    "class_anchor": o.class_anchor,
+                    "overridden": o.overridden,
+                    "consistent_observations": o.consistent_observations,
+                    "default_shifted": o.default_shifted,
+                });
+            }
+            Err(err) => {
+                document["recipe_history"] = json!({
+                    "recorded": false,
+                    "reason": err,
+                });
+            }
+        }
+    } else {
+        document["recipe_history"] = json!({
+            "recorded": false,
+            "reason": quality
+                .reason
+                .unwrap_or("quality measurement unavailable; unmeasured result not recorded"),
+        });
     }
 }
 
@@ -3868,25 +4137,29 @@ fn measure_artifact_quality(
                     };
                     let delta = ((snr_db - 30.0) / 40.0).clamp(-1.0, 2.0);
                     return QualityMeasurement {
+                        measured: true,
                         method: "decoded_audio_snr",
+                        reason: None,
                         psnr_db: None,
                         luma_mae: None,
                         audio_snr_db: Some((snr_db * 100.0).round() / 100.0),
                         frames_compared: 0,
                         samples_compared: n,
-                        quality_delta: (delta * 1000.0).round() / 1000.0,
+                        quality_delta: Some((delta * 1000.0).round() / 1000.0),
                     };
                 }
             }
         }
         return QualityMeasurement {
-            method: "audio_stream_verification",
+            measured: false,
+            method: "audio_decode_unavailable",
+            reason: Some("audio decoding unavailable for fidelity comparison"),
             psnr_db: None,
             luma_mae: None,
             audio_snr_db: None,
             frames_compared: 0,
             samples_compared: 0,
-            quality_delta: 0.25,
+            quality_delta: None,
         };
     }
 
@@ -3960,46 +4233,32 @@ fn measure_artifact_quality(
                     delta -= 0.25;
                 }
                 return QualityMeasurement {
+                    measured: true,
                     method: "decoded_luma_psnr",
+                    reason: None,
                     psnr_db: Some((psnr_db * 100.0).round() / 100.0),
                     luma_mae: Some((mae * 100.0).round() / 100.0),
                     audio_snr_db: None,
                     frames_compared: sample_count,
                     samples_compared: 0,
-                    quality_delta: (delta * 1000.0).round() / 1000.0,
+                    quality_delta: Some((delta * 1000.0).round() / 1000.0),
                 };
             }
         }
     }
 
-    // Structural & timing fallback when codec (e.g. hardware HEVC/AV1) has no
-    // in-process pixel decoder yet: compute delta from measured bitrate/CFR/sync
-    // compliance instead of a fake fixed constant.
-    let mut delta = 0.2f64;
-    if verified.constant_frame_rate_verified == Some(true) {
-        delta += 0.2;
-    }
-    if verified.video_frames.is_some_and(|n| n > 0) {
-        delta += 0.15;
-    }
-    if let (Some(actual), Some(target)) = (
-        verified.measured_video_bitrate_kbps,
-        plan.target_bitrate_kbps,
-    ) {
-        let ratio = (f64::from(actual) - f64::from(target)).abs() / f64::from(target.max(1));
-        delta += (0.25 - ratio * 0.5).clamp(-0.4, 0.25);
-    }
-    if verified.max_av_drift_ms.is_some_and(|d| d.abs() > 80) {
-        delta -= 0.3;
-    }
+    // Pixel decoding unavailable: report unmeasured quality truthfully rather
+    // than fabricating a proxy quality delta.
     QualityMeasurement {
-        method: "bitstream_and_timing_metrics",
+        measured: false,
+        method: "video_decode_unavailable",
+        reason: Some("video decoding unavailable for fidelity comparison"),
         psnr_db: None,
         luma_mae: None,
         audio_snr_db: None,
         frames_compared: 0,
         samples_compared: 0,
-        quality_delta: (delta.clamp(-1.0, 1.5) * 1000.0).round() / 1000.0,
+        quality_delta: None,
     }
 }
 
@@ -4122,7 +4381,7 @@ fn run_execution_pipeline(
     explicit_output: Option<&Path>,
     audio_sync_reference: Option<&Path>,
     compute: &ComputeAssessment,
-) -> R<(Value, f64)> {
+) -> R<(Value, QualityMeasurement)> {
     fs::create_dir_all(destination)
         .map_err(|e| format!("Cannot create destination folder {}: {e}", destination.display()))?;
     let output_path = explicit_output
@@ -4341,7 +4600,7 @@ fn run_execution_pipeline(
             "audio_resync_offset_ms": exec_receipt.audio_resync_offset_ms,
             "audio_speed_ratio": exec_receipt.audio_speed_ratio,
         },
-        "quality_measured": true,
+        "quality_measured": quality.measured,
         "measured_quality_delta": quality.quality_delta,
         "quality_metrics": quality.to_value(),
         "repair_passes": repair_passes,
@@ -4367,7 +4626,7 @@ fn run_execution_pipeline(
             "fallback_reason": exec_receipt.fallback_reason.or_else(|| compute.fallback_reason.clone()),
         },
     });
-    Ok((report_json, quality.quality_delta))
+    Ok((report_json, quality))
 }
 
 fn writer(path: &Path) -> R<fs::File> {
@@ -4518,8 +4777,13 @@ fn proposal_path(id: &str) -> PathBuf {
     proposals_dir().join(format!("{id}.json"))
 }
 
+fn decision_path_in(base: &Path, subject: &str) -> PathBuf {
+    let key = safe_path_component(subject, 5);
+    base.join(format!("{key}.json"))
+}
+
 fn decision_path(subject: &str) -> PathBuf {
-    store().join(format!("{subject}.json"))
+    decision_path_in(&store(), subject)
 }
 
 fn write_json(path: &Path, value: &Value) -> R<()> {
@@ -5510,5 +5774,206 @@ mod tests {
         let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline, &ai);
         assert_eq!(verified.source, DecisionSource::Refined);
         assert!(verified.fallback.is_none());
+    }
+
+    #[test]
+    fn clean_label_preserves_full_names_beyond_64_characters() {
+        let name_a = "Family_Archive_1998_Summer_Vacation_Tape_Transfer_Master_Reel_Collection_Part_001";
+        let name_b = "Family_Archive_1998_Summer_Vacation_Tape_Transfer_Master_Reel_Collection_Part_002";
+        assert!(name_a.len() > 64);
+        assert_eq!(&name_a[..64], &name_b[..64]);
+
+        let cleaned_a = clean_label(name_a);
+        let cleaned_b = clean_label(name_b);
+        assert_eq!(cleaned_a, name_a);
+        assert_eq!(cleaned_b, name_b);
+        assert_ne!(cleaned_a, cleaned_b);
+
+        let plan_a = AutopilotAdvisor::propose_deterministic(&Observation::unmeasured(
+            name_a,
+            Origin::File,
+        ));
+        let plan_b = AutopilotAdvisor::propose_deterministic(&Observation::unmeasured(
+            name_b,
+            Origin::File,
+        ));
+        assert_eq!(plan_a.label, name_a);
+        assert_eq!(plan_b.label, name_b);
+        assert_ne!(plan_a.destination(), plan_b.destination());
+        assert_ne!(plan_a.output_filename(), plan_b.output_filename());
+        assert_ne!(decision_path(&plan_a.label), decision_path(&plan_b.label));
+    }
+
+    #[test]
+    fn ultra_long_labels_stay_distinct_and_within_os_component_limits() {
+        let prefix = "A".repeat(260);
+        let name_a = format!("{prefix}_Reel_001");
+        let name_b = format!("{prefix}_Reel_002");
+
+        let plan_a = AutopilotAdvisor::propose_deterministic(&Observation::unmeasured(
+            &name_a,
+            Origin::File,
+        ));
+        let plan_b = AutopilotAdvisor::propose_deterministic(&Observation::unmeasured(
+            &name_b,
+            Origin::File,
+        ));
+        assert_eq!(plan_a.label, name_a);
+        assert_eq!(plan_b.label, name_b);
+        assert_ne!(plan_a.destination(), plan_b.destination());
+        assert_ne!(plan_a.output_filename(), plan_b.output_filename());
+        assert_ne!(decision_path(&plan_a.label), decision_path(&plan_b.label));
+
+        let dest_leaf_a = Path::new(&plan_a.destination())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let dec_leaf_a = decision_path(&plan_a.label)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(dest_leaf_a.len() <= 240, "folder component too long: {}", dest_leaf_a.len());
+        assert!(
+            plan_a.output_filename().len() <= 240,
+            "output filename too long: {}",
+            plan_a.output_filename().len()
+        );
+        assert!(dec_leaf_a.len() <= 245, "decision filename too long: {}", dec_leaf_a.len());
+    }
+
+    #[test]
+    fn distinct_sources_with_same_basename_never_overwrite_each_other() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-unique-identities");
+        let dir_a = data.path.join("reel_a");
+        let dir_b = data.path.join("reel_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let wav_a = dir_a.join("Session Master.wav");
+        let wav_b = dir_b.join("Session Master.wav");
+        write_test_wav(&wav_a, 48_000, 48_000);
+        // Distinct audio waveform so output FLAC bytes and SHA-256 differ.
+        {
+            let sample_rate = 48_000u32;
+            let samples_per_channel = 48_000usize;
+            let data_bytes = (samples_per_channel * 2 * 2) as u32;
+            let mut out = Vec::with_capacity(44 + data_bytes as usize);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..samples_per_channel {
+                let t = i as f32 / sample_rate as f32;
+                let s = ((t * 880.0 * std::f32::consts::TAU).sin() * 14_000.0) as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(&wav_b, out).unwrap();
+        }
+
+        let exec_a = operation(&json!({
+            "action": "plan",
+            "source": wav_a.display().to_string(),
+            "peer_access": false,
+            "execute": true,
+        }))
+        .unwrap();
+        let exec_b = operation(&json!({
+            "action": "plan",
+            "source": wav_b.display().to_string(),
+            "peer_access": false,
+            "execute": true,
+        }))
+        .unwrap();
+
+        assert_ne!(exec_a["subject"], exec_b["subject"]);
+        assert_ne!(exec_a["destination"], exec_b["destination"]);
+        assert_ne!(exec_a["decision_document"], exec_b["decision_document"]);
+        assert_ne!(
+            exec_a["execution"]["output_path"],
+            exec_b["execution"]["output_path"]
+        );
+        assert_ne!(exec_a["execution"]["sha256"], exec_b["execution"]["sha256"]);
+
+        let out_a = PathBuf::from(exec_a["execution"]["output_path"].as_str().unwrap());
+        let out_b = PathBuf::from(exec_b["execution"]["output_path"].as_str().unwrap());
+        assert!(out_a.is_file());
+        assert!(out_b.is_file());
+        let (_, sha_a_after) = sha256_file(&out_a).unwrap();
+        let (_, sha_b_after) = sha256_file(&out_b).unwrap();
+        assert_eq!(sha_a_after, exec_a["execution"]["sha256"].as_str().unwrap());
+        assert_eq!(sha_b_after, exec_b["execution"]["sha256"].as_str().unwrap());
+        assert!(Path::new(exec_a["decision_document"].as_str().unwrap()).is_file());
+        assert!(Path::new(exec_b["decision_document"].as_str().unwrap()).is_file());
+    }
+
+    #[test]
+    fn unmeasured_audio_quality_reports_truthfully_and_does_not_pollute_recipe_history() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-unmeasured-audio");
+        let wav = data.path.join("Source Tone.wav");
+        write_test_wav(&wav, 48_000, 48_000);
+        // Real unparseable/undecodable audio output file to exercise the
+        // audio-decoding-unavailable branch of `measure_artifact_quality`.
+        let undecodable = data.path.join("Undecodable Output.flac");
+        fs::write(&undecodable, b"NOT_DECODABLE_AUDIO_STREAM").unwrap();
+
+        let obs = Observation::probe_file(&wav).unwrap();
+        let compute = ComputeAssessment::cpu_only(4);
+        let plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+        assert!(plan.output_format.is_audio_only());
+
+        let verified = VerifiedArtifact {
+            bytes: 26,
+            sha256: "0".repeat(64),
+            container: "flac".to_owned(),
+            video_width: None,
+            video_height: None,
+            video_codec: None,
+            video_frames: None,
+            video_keyframes: None,
+            all_intra_verified: None,
+            measured_video_bitrate_kbps: None,
+            measured_fps: None,
+            constant_frame_rate_verified: None,
+            audio_codec: Some("flac".to_owned()),
+            audio_sample_rate: Some(48_000),
+            audio_channels: Some(2),
+            max_av_drift_ms: None,
+        };
+
+        let quality = measure_artifact_quality(&wav, &undecodable, &plan, &verified);
+        assert!(!quality.measured, "unmeasured audio must not claim measured=true");
+        assert!(
+            quality.quality_delta.is_none(),
+            "must not fabricate quality_delta (got {:?})",
+            quality.quality_delta
+        );
+        assert!(quality.audio_snr_db.is_none());
+        assert_eq!(quality.samples_compared, 0);
+        assert_eq!(quality.method, "audio_decode_unavailable");
+        assert!(quality.reason.is_some());
+
+        let mut doc = json!({});
+        record_measured_quality_in_history(&mut doc, &obs, &plan, &plan, &quality);
+        assert_eq!(doc["quality_measured"], false);
+        assert!(doc["measured_quality_delta"].is_null());
+        assert_eq!(doc["recipe_history"]["recorded"], false);
+        assert!(
+            !history_path().exists(),
+            "unmeasured audio must not write fabricated measurements into RecipeHistory"
+        );
+        assert_eq!(load_history().inspect().record_count, 0);
     }
 }

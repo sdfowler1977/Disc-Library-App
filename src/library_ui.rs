@@ -139,11 +139,17 @@ struct Librarian {
     convert_pct: f32,
     convert_job: Option<Receiver<ConvertEvent>>,
     stream_view: bool,
+    stream_tab: usize,
     stream_url: String,
     stream_title: String,
     stream_out: String,
     stream_max_height: u32,
     stream_episode_split: bool,
+    stream_sched_dur_secs: u64,
+    stream_sched_recur: usize,
+    stream_radio_query: String,
+    stream_wish_artist: String,
+    stream_wish_title: String,
     stream_stop: Arc<AtomicBool>,
     stream_job: Option<Receiver<StreamUiEvent>>,
     stream_segments: usize,
@@ -244,9 +250,12 @@ impl App {
         if !self.lib.stream_episode_split && self.lib.stream_segments == 0 {
             self.lib.stream_episode_split = true;
         }
+        if self.lib.stream_sched_dur_secs == 0 {
+            self.lib.stream_sched_dur_secs = 60;
+        }
         if self.lib.note.is_empty() {
             self.lib.note =
-                "Paste an HLS (.m3u8), MPEG-DASH (.mpd), RTSP, or MPEG-TS URL to capture directly in pure Rust.".into();
+                "Paste an HLS (.m3u8), MPEG-DASH (.mpd), RTSP, MPEG-TS, ICY Radio, or Podcast RSS URL.".into();
         }
     }
 
@@ -489,6 +498,9 @@ impl App {
             "stream-url" => Some(&mut self.lib.stream_url),
             "stream-title" => Some(&mut self.lib.stream_title),
             "stream-out" => Some(&mut self.lib.stream_out),
+            "stream-radio-q" => Some(&mut self.lib.stream_radio_query),
+            "stream-wish-artist" => Some(&mut self.lib.stream_wish_artist),
+            "stream-wish-title" => Some(&mut self.lib.stream_wish_title),
             "resync-src" => Some(&mut self.lib.resync_src),
             "resync-ref" => Some(&mut self.lib.resync_ref),
             _ => None,
@@ -907,9 +919,208 @@ impl App {
                         let _ = tx.send(StreamUiEvent::Done(res));
                     });
                 }
+                _ if k.starts_with("stream-tab:") => {
+                    if let Ok(tab) = k["stream-tab:".len()..].parse::<usize>() {
+                        self.lib.stream_tab = tab.min(3);
+                        self.lib.field.clear();
+                    }
+                }
                 _ if k.starts_with("stream-res:") => {
                     if let Ok(h) = k["stream-res:".len()..].parse::<u32>() {
                         self.lib.stream_max_height = h;
+                    }
+                }
+                _ if k.starts_with("stream-sched-dur:") => {
+                    if let Ok(secs) = k["stream-sched-dur:".len()..].parse::<u64>() {
+                        self.lib.stream_sched_dur_secs = secs.max(15);
+                    }
+                }
+                _ if k.starts_with("stream-sched-recur:") => {
+                    if let Ok(idx) = k["stream-sched-recur:".len()..].parse::<usize>() {
+                        self.lib.stream_sched_recur = idx.min(2);
+                    }
+                }
+                "stream-sched-add" => {
+                    let url = self.lib.stream_url.trim().to_owned();
+                    if url.is_empty() {
+                        return Err("Enter a stream URL before scheduling.".into());
+                    }
+                    let _ = disc_library::stream_ingest::StreamProtocol::detect(&url)?;
+                    let lib_root = if self.lib.stream_out.trim().is_empty() {
+                        PathBuf::from(&self.cfg.dest)
+                    } else {
+                        PathBuf::from(self.lib.stream_out.trim())
+                    };
+                    let now = disc_library::stream_ingest::now_epoch_secs();
+                    let sched_path = disc_library::stream_ingest::default_schedule_path(&home());
+                    let mut sched = disc_library::stream_ingest::RecordingSchedule::load(&sched_path)?;
+                    let id = format!("sched-{now}-{}", sched.entries.len() + 1);
+                    let name = if self.lib.stream_title.trim().is_empty() {
+                        "Scheduled Capture".to_owned()
+                    } else {
+                        self.lib.stream_title.trim().to_owned()
+                    };
+                    let recurrence = match self.lib.stream_sched_recur {
+                        1 => disc_library::stream_ingest::ScheduleRecurrence::Daily,
+                        2 => disc_library::stream_ingest::ScheduleRecurrence::Weekly,
+                        _ => disc_library::stream_ingest::ScheduleRecurrence::Once,
+                    };
+                    sched.add(
+                        disc_library::stream_ingest::ScheduleEntry {
+                            id: id.clone(),
+                            name,
+                            url,
+                            library_root: lib_root,
+                            start_epoch_secs: now.saturating_add(60),
+                            duration_secs: self.lib.stream_sched_dur_secs.max(60),
+                            recurrence,
+                            status: disc_library::stream_ingest::ScheduleStatus::Pending,
+                            last_run_epoch_secs: None,
+                            output_files: Vec::new(),
+                            last_error: None,
+                        },
+                        true,
+                    )?;
+                    sched.save(&sched_path)?;
+                    if let Some(ref worker) = self.stream_scheduler {
+                        worker.trigger_now();
+                    }
+                    self.lib.note = format!("Scheduled {id} (starts in 60s).");
+                }
+                "stream-sched-run-due" => {
+                    let sched_path = disc_library::stream_ingest::default_schedule_path(&home());
+                    let now = disc_library::stream_ingest::now_epoch_secs();
+                    let stop = AtomicBool::new(false);
+                    let outcomes = disc_library::stream_ingest::RecordingSchedule::execute_due_persisted(
+                        &sched_path,
+                        now,
+                        Duration::from_secs(15),
+                        &stop,
+                    )?;
+                    self.lib.note = format!("Processed {} due scheduled capture(s).", outcomes.len());
+                }
+                _ if k.starts_with("stream-sched-cancel:") => {
+                    let id = &k["stream-sched-cancel:".len()..];
+                    let sched_path = disc_library::stream_ingest::default_schedule_path(&home());
+                    let mut sched = disc_library::stream_ingest::RecordingSchedule::load(&sched_path)?;
+                    if sched.cancel(id) {
+                        sched.save(&sched_path)?;
+                        self.lib.note = format!("Cancelled schedule {id}.");
+                    }
+                }
+                _ if k.starts_with("stream-radio-pick:") => {
+                    let id = &k["stream-radio-pick:".len()..];
+                    let cat_path = disc_library::stream_ingest::default_catalog_path(&home());
+                    let cat = disc_library::stream_ingest::RadioCatalog::load_or_default(&cat_path)?;
+                    if let Some(st) = cat.stations.iter().find(|s| s.id == id) {
+                        self.lib.stream_url = st.stream_url.clone();
+                        self.lib.stream_title = st.name.clone();
+                        self.lib.stream_tab = 0;
+                        self.lib.note = format!("Loaded radio station: {} ({} kbps).", st.name, st.bitrate_kbps);
+                    }
+                }
+                "stream-wish-add" => {
+                    let artist = self.lib.stream_wish_artist.trim().to_owned();
+                    let title = self.lib.stream_wish_title.trim().to_owned();
+                    if artist.is_empty() && title.is_empty() {
+                        return Err("Enter an artist or track title for the wishlist.".into());
+                    }
+                    let wl_path = disc_library::stream_ingest::default_wishlist_path(&home());
+                    let mut wl = disc_library::stream_ingest::CaptureWishlist::load(&wl_path)?;
+                    let id = format!(
+                        "wish-{}-{}",
+                        disc_library::stream_ingest::now_epoch_secs(),
+                        wl.items.len() + 1
+                    );
+                    wl.add(disc_library::stream_ingest::WishlistItem {
+                        id: id.clone(),
+                        artist,
+                        title,
+                        genre: String::new(),
+                        min_bitrate_kbps: 128,
+                        status: disc_library::stream_ingest::WishlistStatus::Pending,
+                        matched_path: None,
+                        matched_epoch_secs: None,
+                    })?;
+                    wl.save(&wl_path)?;
+                    self.lib.stream_wish_artist.clear();
+                    self.lib.stream_wish_title.clear();
+                    self.lib.note = format!("Added wishlist item {id}.");
+                }
+                _ if k.starts_with("stream-wish-rm:") => {
+                    let id = &k["stream-wish-rm:".len()..];
+                    let wl_path = disc_library::stream_ingest::default_wishlist_path(&home());
+                    let mut wl = disc_library::stream_ingest::CaptureWishlist::load(&wl_path)?;
+                    if wl.remove(id) {
+                        wl.save(&wl_path)?;
+                        self.lib.note = format!("Removed wishlist item {id}.");
+                    }
+                }
+                "stream-pod-sub" => {
+                    let feed_url = self.lib.stream_url.trim().to_owned();
+                    if feed_url.is_empty() {
+                        return Err("Enter a podcast RSS or Atom feed URL first.".into());
+                    }
+                    let lib_root = if self.lib.stream_out.trim().is_empty() {
+                        PathBuf::from(&self.cfg.dest)
+                    } else {
+                        PathBuf::from(self.lib.stream_out.trim())
+                    };
+                    let subs_path = disc_library::stream_ingest::default_subscriptions_path(&home());
+                    let mut subs = disc_library::stream_ingest::PodcastSubscriptions::load(&subs_path)?;
+                    let id = format!(
+                        "pod-{}-{}",
+                        disc_library::stream_ingest::now_epoch_secs(),
+                        subs.subscriptions.len() + 1
+                    );
+                    let title = if self.lib.stream_title.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        self.lib.stream_title.trim().to_owned()
+                    };
+                    subs.subscribe(disc_library::stream_ingest::PodcastSubscription {
+                        id: id.clone(),
+                        title: title.clone(),
+                        feed_url,
+                        library_root: lib_root,
+                        auto_download: true,
+                        max_episodes_per_sync: 5,
+                        sync_interval_secs: 3600,
+                        seen_enclosures: Vec::new(),
+                        last_sync_epoch_secs: None,
+                    })?;
+                    subs.save(&subs_path)?;
+                    self.lib.note = format!("Subscribed to podcast {title}.");
+                }
+                "stream-pod-sync" => {
+                    let subs_path = disc_library::stream_ingest::default_subscriptions_path(&home());
+                    let wl_path = disc_library::stream_ingest::default_wishlist_path(&home());
+                    let mut subs = disc_library::stream_ingest::PodcastSubscriptions::load(&subs_path)?;
+                    let stop = AtomicBool::new(false);
+                    let now = disc_library::stream_ingest::now_epoch_secs();
+                    let ids: Vec<String> = subs.subscriptions.iter().map(|s| s.id.clone()).collect();
+                    let mut captured = 0usize;
+                    for id in ids {
+                        if let Ok(s) = subs.sync_one(
+                            &id,
+                            now,
+                            Duration::from_secs(15),
+                            &stop,
+                            Some(&wl_path),
+                        ) {
+                            captured += s.episodes_captured;
+                        }
+                    }
+                    subs.save(&subs_path)?;
+                    self.lib.note = format!("Podcast sync finished ({captured} new episode(s)).");
+                }
+                _ if k.starts_with("stream-pod-rm:") => {
+                    let id = &k["stream-pod-rm:".len()..];
+                    let subs_path = disc_library::stream_ingest::default_subscriptions_path(&home());
+                    let mut subs = disc_library::stream_ingest::PodcastSubscriptions::load(&subs_path)?;
+                    if subs.unsubscribe(id) {
+                        subs.save(&subs_path)?;
+                        self.lib.note = format!("Unsubscribed podcast {id}.");
                     }
                 }
                 _ => {}
@@ -917,7 +1128,15 @@ impl App {
             return Ok(());
         }
         if self.lib.stream_view
-            && matches!(k, "edit:stream-url" | "edit:stream-title" | "edit:stream-out")
+            && matches!(
+                k,
+                "edit:stream-url"
+                    | "edit:stream-title"
+                    | "edit:stream-out"
+                    | "edit:stream-radio-q"
+                    | "edit:stream-wish-artist"
+                    | "edit:stream-wish-title"
+            )
         {
             self.lib.field = k[5..].into();
             self.all = true;
@@ -1669,7 +1888,7 @@ impl App {
                 }
 
                 c.txt(x + 16, t + 468, span - 32, "AI enhancement tier", 13, true, CYAN);
-                for (i, lbl) in ["Auto", "Fast SOTA", "Temporal AI", "Max AI"]
+                for (i, lbl) in ["Auto", "Fast", "Temporal AI", "Max AI"]
                     .iter()
                     .enumerate()
                 {
@@ -1850,35 +2069,254 @@ impl App {
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
             c.txt(
                 x,
-                t + 19,
+                t + 16,
                 span - 120,
-                "Direct Stream Capture (HLS · DASH · RTSP · MPEG-TS)",
-                24,
+                "Stream Capture, Scheduler, Radio & Podcasts",
+                22,
                 true,
                 WHITE,
             );
-            self.btn(c, right - 96, t + 17, 96, 34, "lib:stream-back", "Back", 0);
-            c.txt(
-                x,
-                t + 58,
-                span,
-                "Pure-Rust network stream ingest with AES-128-CBC decrypt, DRM blackout guard, episode auto-split & Movies/TV organizer.",
-                14,
-                false,
-                SOFT,
-            );
+            self.btn(c, right - 96, t + 14, 96, 32, "lib:stream-back", "Back", 0);
+
+            // R6 segmented workspace switcher (zero scrolling, zero dropdowns).
+            for (tab_i, lbl) in [
+                "Direct Capture",
+                "Scheduler",
+                "Radio & Wishlist",
+                "Podcasts",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let tw = (span - 30) / 4;
+                self.btn(
+                    c,
+                    x + tab_i as i32 * (tw + 10),
+                    t + 54,
+                    tw,
+                    30,
+                    &format!("lib:stream-tab:{tab_i}"),
+                    lbl,
+                    if self.lib.stream_tab == tab_i { 2 } else { 0 },
+                );
+            }
+
+            if self.lib.stream_tab == 1 {
+                let sched_status = self
+                    .stream_scheduler
+                    .as_ref()
+                    .map(|w| w.status())
+                    .unwrap_or_default();
+                c.txt(
+                    x,
+                    t + 96,
+                    span,
+                    &format!(
+                        "Background Scheduler: {}  ·  Pending: {}  ·  Completed: {}  ·  Failed: {}",
+                        if sched_status.running { "Active" } else { "Stopped" },
+                        sched_status.pending_count,
+                        sched_status.completed_count,
+                        sched_status.failed_count
+                    ),
+                    13,
+                    true,
+                    GREEN,
+                );
+                let url_text = self.lib.stream_url.clone();
+                self.disc_field(c, x, t + 120, span, "stream-url", &url_text, "Scheduled stream or podcast feed URL");
+                let title_text = self.lib.stream_title.clone();
+                self.disc_field(c, x, t + 164, span, "stream-title", &title_text, "Scheduled capture name");
+
+                c.txt(x, t + 210, 120, "Recurrence", 13, true, CYAN);
+                for (i, lbl) in ["Once", "Daily", "Weekly"].iter().enumerate() {
+                    self.btn(
+                        c,
+                        x + 124 + i as i32 * 96,
+                        t + 206,
+                        88,
+                        30,
+                        &format!("lib:stream-sched-recur:{i}"),
+                        lbl,
+                        if self.lib.stream_sched_recur == i { 2 } else { 0 },
+                    );
+                }
+                c.txt(x + 430, t + 210, 80, "Duration", 13, true, CYAN);
+                for (i, &(secs, lbl)) in [(60u64, "1m"), (900, "15m"), (1800, "30m"), (3600, "60m")]
+                    .iter()
+                    .enumerate()
+                {
+                    self.btn(
+                        c,
+                        x + 514 + i as i32 * 70,
+                        t + 206,
+                        64,
+                        30,
+                        &format!("lib:stream-sched-dur:{secs}"),
+                        lbl,
+                        if self.lib.stream_sched_dur_secs == secs { 2 } else { 0 },
+                    );
+                }
+
+                self.btn(c, x, t + 248, 190, 34, "lib:stream-sched-add", "Schedule (+60s)", 1);
+                self.btn(c, x + 202, t + 248, 160, 34, "lib:stream-sched-run-due", "Run Due Now", 0);
+
+                let sched_path = disc_library::stream_ingest::default_schedule_path(&home());
+                let sched = disc_library::stream_ingest::RecordingSchedule::load(&sched_path)
+                    .unwrap_or_default();
+                for (idx, entry) in sched.entries.iter().take(4).enumerate() {
+                    let ry = t + 296 + idx as i32 * 44;
+                    c.panel(x, ry, span, 38, 8, FIELD, LINE);
+                    c.txt(
+                        x + 12,
+                        ry + 10,
+                        span - 130,
+                        &format!(
+                            "{}  ·  {:?}  ·  {:?}  ·  {}s",
+                            entry.name, entry.recurrence, entry.status, entry.duration_secs
+                        ),
+                        13,
+                        false,
+                        WHITE,
+                    );
+                    self.btn(
+                        c,
+                        right - 102,
+                        ry + 4,
+                        92,
+                        30,
+                        &format!("lib:stream-sched-cancel:{}", entry.id),
+                        "Cancel",
+                        0,
+                    );
+                }
+                c.txt(x, bottom - 46, span, &self.lib.note, 13, false, AMBER);
+                return;
+            }
+
+            if self.lib.stream_tab == 2 {
+                c.txt(x, t + 94, span, "Live Radio Station Directory (filter by name, genre, or country)", 13, true, CYAN);
+                let q_text = self.lib.stream_radio_query.clone();
+                self.disc_field(c, x, t + 114, span, "stream-radio-q", &q_text, "Filter stations (e.g. Jazz, Ambient, Classical, Rock)…");
+                let cat_path = disc_library::stream_ingest::default_catalog_path(&home());
+                let cat = disc_library::stream_ingest::RadioCatalog::load_or_default(&cat_path)
+                    .unwrap_or_default();
+                let matches = cat.search(&self.lib.stream_radio_query, None, 0);
+                for (idx, st) in matches.into_iter().take(4).enumerate() {
+                    let ry = t + 158 + idx as i32 * 40;
+                    c.panel(x, ry, span, 34, 8, FIELD, LINE);
+                    c.txt(
+                        x + 12,
+                        ry + 8,
+                        span - 140,
+                        &format!("{}  ·  {}  ·  {} kbps {}", st.name, st.genre, st.bitrate_kbps, st.format),
+                        13,
+                        false,
+                        WHITE,
+                    );
+                    self.btn(
+                        c,
+                        right - 116,
+                        ry + 3,
+                        108,
+                        28,
+                        &format!("lib:stream-radio-pick:{}", st.id),
+                        "Use Station",
+                        2,
+                    );
+                }
+                c.txt(x, t + 330, span, "Capture Wishlist (auto-fulfilled when matching songs record)", 13, true, CYAN);
+                let wa = self.lib.stream_wish_artist.clone();
+                let wt = self.lib.stream_wish_title.clone();
+                let half = (span - 138) / 2;
+                self.disc_field(c, x, t + 350, half, "stream-wish-artist", &wa, "Artist…");
+                self.disc_field(c, x + half + 10, t + 350, half, "stream-wish-title", &wt, "Track title…");
+                self.btn(c, right - 116, t + 350, 116, 34, "lib:stream-wish-add", "Add Wish", 1);
+
+                let wl_path = disc_library::stream_ingest::default_wishlist_path(&home());
+                let wl = disc_library::stream_ingest::CaptureWishlist::load(&wl_path)
+                    .unwrap_or_default();
+                for (idx, item) in wl.items.iter().take(3).enumerate() {
+                    let ry = t + 394 + idx as i32 * 38;
+                    c.panel(x, ry, span, 32, 8, FIELD, LINE);
+                    c.txt(
+                        x + 12,
+                        ry + 7,
+                        span - 120,
+                        &format!("{} — {}  [{:?}]", item.artist, item.title, item.status),
+                        13,
+                        false,
+                        WHITE,
+                    );
+                    self.btn(
+                        c,
+                        right - 96,
+                        ry + 3,
+                        88,
+                        26,
+                        &format!("lib:stream-wish-rm:{}", item.id),
+                        "Remove",
+                        0,
+                    );
+                }
+                c.txt(x, bottom - 46, span, &self.lib.note, 13, false, AMBER);
+                return;
+            }
+
+            if self.lib.stream_tab == 3 {
+                c.txt(x, t + 94, span, "Podcast RSS / Atom Subscriptions (auto-synced with episode deduplication)", 13, true, CYAN);
+                let url_text = self.lib.stream_url.clone();
+                self.disc_field(c, x, t + 114, span, "stream-url", &url_text, "https://example.org/podcast.rss");
+                let title_text = self.lib.stream_title.clone();
+                self.disc_field(c, x, t + 158, span - 290, "stream-title", &title_text, "Podcast show name");
+                self.btn(c, right - 278, t + 158, 132, 34, "lib:stream-pod-sub", "Subscribe", 1);
+                self.btn(c, right - 136, t + 158, 136, 34, "lib:stream-pod-sync", "Sync All Now", 0);
+
+                let subs_path = disc_library::stream_ingest::default_subscriptions_path(&home());
+                let subs = disc_library::stream_ingest::PodcastSubscriptions::load(&subs_path)
+                    .unwrap_or_default();
+                for (idx, sub) in subs.subscriptions.iter().take(5).enumerate() {
+                    let ry = t + 210 + idx as i32 * 44;
+                    c.panel(x, ry, span, 38, 8, FIELD, LINE);
+                    c.txt(
+                        x + 12,
+                        ry + 10,
+                        span - 140,
+                        &format!(
+                            "{}  ·  {} episode(s) saved  ·  {}",
+                            sub.title,
+                            sub.seen_enclosures.len(),
+                            sub.feed_url
+                        ),
+                        13,
+                        false,
+                        WHITE,
+                    );
+                    self.btn(
+                        c,
+                        right - 116,
+                        ry + 4,
+                        108,
+                        30,
+                        &format!("lib:stream-pod-rm:{}", sub.id),
+                        "Unsubscribe",
+                        0,
+                    );
+                }
+                c.txt(x, bottom - 46, span, &self.lib.note, 13, false, AMBER);
+                return;
+            }
 
             let proto_badge = match disc_library::stream_ingest::StreamProtocol::detect(&self.lib.stream_url) {
                 Ok(p) => format!("Detected: {}", p.label()),
-                Err(_) => "Paste http(s)://…m3u8, .mpd, rtsp://, or udp:// URL".into(),
+                Err(_) => "Paste http(s)://…m3u8, .mpd, rtsp://, udp://, icy://, or .rss URL".into(),
             };
-            c.txt(x, t + 90, 260, "Stream URL", 13, true, CYAN);
-            c.txt(x + 270, t + 90, span - 270, &proto_badge, 13, false, GREEN);
+            c.txt(x, t + 94, 240, "Stream URL", 13, true, CYAN);
+            c.txt(x + 250, t + 94, span - 250, &proto_badge, 13, false, GREEN);
             let url_text = self.lib.stream_url.clone();
             self.disc_field(
                 c,
                 x,
-                t + 112,
+                t + 114,
                 span,
                 "stream-url",
                 &url_text,
@@ -1887,7 +2325,7 @@ impl App {
 
             c.txt(
                 x,
-                t + 160,
+                t + 158,
                 span,
                 "Title (auto-files TV S01E01 into TV/<Show>/Season 01/ or Movies/<Title>/)",
                 13,
@@ -1898,19 +2336,19 @@ impl App {
             self.disc_field(
                 c,
                 x,
-                t + 182,
+                t + 178,
                 span,
                 "stream-title",
                 &title_text,
                 "Show Name S01E01  or  Movie Title (2024)",
             );
 
-            c.txt(x, t + 230, span, "Destination library folder", 13, true, CYAN);
+            c.txt(x, t + 222, span, "Destination library folder", 13, true, CYAN);
             let out_text = self.lib.stream_out.clone();
             self.disc_field(
                 c,
                 x,
-                t + 252,
+                t + 242,
                 span - 140,
                 "stream-out",
                 &out_text,
@@ -1919,7 +2357,7 @@ impl App {
             self.btn(
                 c,
                 right - 130,
-                t + 252,
+                t + 242,
                 130,
                 34,
                 "lib:stream-pick-out",
@@ -1927,8 +2365,8 @@ impl App {
                 0,
             );
 
-            c.panel(x, t + 306, span, 152, 10, FIELD, LINE);
-            c.txt(x + 16, t + 320, span - 32, "Maximum variant quality", 13, true, CYAN);
+            c.panel(x, t + 290, span, 140, 10, FIELD, LINE);
+            c.txt(x + 16, t + 302, span - 32, "Maximum variant quality", 13, true, CYAN);
             for (i, &(h_val, lbl)) in [
                 (0u32, "Best Available"),
                 (2160, "4K (2160p)"),
@@ -1941,9 +2379,9 @@ impl App {
                 self.btn(
                     c,
                     x + 16 + i as i32 * 168,
-                    t + 344,
+                    t + 324,
                     158,
-                    34,
+                    32,
                     &format!("lib:stream-res:{h_val}"),
                     lbl,
                     if self.lib.stream_max_height == h_val { 2 } else { 0 },
@@ -1952,9 +2390,9 @@ impl App {
             self.btn(
                 c,
                 x + 16,
-                t + 394,
+                t + 372,
                 286,
-                36,
+                34,
                 "lib:stream-split",
                 if self.lib.stream_episode_split {
                     "Auto-split episodes on discontinuity · On"
@@ -1965,7 +2403,7 @@ impl App {
             );
             c.txt(
                 x + 318,
-                t + 402,
+                t + 380,
                 span - 334,
                 "DRM Black-Frame & Encryption Guard: Active (refuses Widevine/FairPlay/PlayReady)",
                 13,
@@ -1991,7 +2429,7 @@ impl App {
             );
             c.txt(
                 x,
-                t + 474,
+                t + 444,
                 span,
                 &format!("Target path preview: {}", preview_path.display()),
                 13,
@@ -2008,7 +2446,7 @@ impl App {
                     .collect();
                 c.txt(
                     x,
-                    t + 500,
+                    t + 470,
                     span,
                     &format!("Saved ({}): {}", self.lib.stream_outputs.len(), first_two.join("  |  ")),
                     13,
@@ -2016,16 +2454,16 @@ impl App {
                     CYAN,
                 );
             }
-            c.txt(x, t + 536, span, &self.lib.note, 14, false, AMBER);
+            c.txt(x, t + 502, span, &self.lib.note, 14, false, AMBER);
 
             let busy = self.lib.stream_job.is_some();
             if busy {
                 self.btn(
                     c,
                     right - 350,
-                    bottom - 58,
+                    bottom - 52,
                     156,
-                    38,
+                    36,
                     "lib:stream-stop",
                     "Stop capture",
                     0,
@@ -2034,9 +2472,9 @@ impl App {
             self.btn(
                 c,
                 right - 180,
-                bottom - 58,
+                bottom - 52,
                 180,
-                38,
+                36,
                 if busy { "" } else { "lib:stream-run" },
                 if busy { "Capturing…" } else { "Start capture" },
                 1,
@@ -3843,18 +4281,22 @@ fn direct_stream_capture_gui_opens_and_captures_live_hls_into_organized_library(
     app.action("open_stream_capture").unwrap();
     assert!(app.page == Page::Library);
     assert!(app.lib.stream_view);
-    app.draw(&mut canvas);
-    // Verify zero overlapping hitboxes inside Direct Stream Capture view.
-    for i in 0..app.hits.len() {
-        for j in (i + 1)..app.hits.len() {
-            let a = &app.hits[i];
-            let b = &app.hits[j];
-            let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-            assert!(
-                !overlap,
-                "Overlapping Direct Stream UI hitboxes: '{}' and '{}'",
-                a.action, b.action
-            );
+    // Verify zero overlapping hitboxes across all 4 segmented Stream Capture tabs.
+    for tab in [1usize, 2, 3, 0] {
+        app.action(&format!("lib:stream-tab:{tab}")).unwrap();
+        app.draw(&mut canvas);
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Stream Capture tab {tab} UI hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
         }
     }
 

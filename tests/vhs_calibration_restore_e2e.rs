@@ -1432,12 +1432,12 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 #[test]
 fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest() {
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 48,
-        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio, got {}",
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio + color_scopes, got {}",
         controls.len()
     );
     for expected in [
@@ -1462,6 +1462,7 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
         "live_chapter_markers",
         "recording_pause",
         "whep_studio",
+        "color_scopes",
     ] {
         assert!(
             controls.contains_key(expected),
@@ -2276,7 +2277,7 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     assert_eq!(intake_props["sources"]["items"]["type"], "string");
 
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.json");
+        .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let intake_fields: Vec<&str> = ops["controls"]["legacy_intake"]["fields"]
         .as_array()
