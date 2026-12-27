@@ -8,7 +8,8 @@
 //! No third-party engine, no subprocess and no unsafe code.
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub type R<T> = Result<T, String>;
@@ -70,13 +71,80 @@ const EXPORT_FIELDS: &[&str] = &[
 /// Quality, codec and release tokens stripped from a derived title so the
 /// exported NFO carries playback metadata only.
 const TITLE_NOISE_TOKENS: &[&str] = &[
-    "1080p", "2160p", "1440p", "720p", "576p", "480p", "360p", "x264", "x265", "h264", "h265",
-    "hevc", "avc", "mvc", "vp9", "av1", "webrip", "web-dl", "webdl", "web", "bluray", "blu-ray",
-    "brrip", "dvdrip", "remux", "hdrip", "hd-rip", "dvdr", "hdtv", "satrip", "r5", "tc", "ws",
-    "dvdscr", "bdscr", "pros", "line", "aac2", "aac", "ac3", "eac3", "dts", "dts-hd", "truehd",
-    "atmos", "flac", "opus", "ogg", "mp3", "pcm", "5.1", "7.1", "2.0", "xvid", "divx", "hdr",
-    "hdr10", "hdr10plus", "dv", "dolby", "vision", "multi", "dual", "audio", "proper", "repack",
-    "extended", "ultimate", "cut", "internal", "german", "english", "readnfo", "UNRATED",
+    "1080p",
+    "2160p",
+    "1440p",
+    "720p",
+    "576p",
+    "480p",
+    "360p",
+    "x264",
+    "x265",
+    "h264",
+    "h265",
+    "hevc",
+    "avc",
+    "mvc",
+    "vp9",
+    "av1",
+    "webrip",
+    "web-dl",
+    "webdl",
+    "web",
+    "bluray",
+    "blu-ray",
+    "brrip",
+    "dvdrip",
+    "remux",
+    "hdrip",
+    "hd-rip",
+    "dvdr",
+    "hdtv",
+    "satrip",
+    "r5",
+    "tc",
+    "ws",
+    "dvdscr",
+    "bdscr",
+    "pros",
+    "line",
+    "aac2",
+    "aac",
+    "ac3",
+    "eac3",
+    "dts",
+    "dts-hd",
+    "truehd",
+    "atmos",
+    "flac",
+    "opus",
+    "ogg",
+    "mp3",
+    "pcm",
+    "5.1",
+    "7.1",
+    "2.0",
+    "xvid",
+    "divx",
+    "hdr",
+    "hdr10",
+    "hdr10plus",
+    "dv",
+    "dolby",
+    "vision",
+    "multi",
+    "dual",
+    "audio",
+    "proper",
+    "repack",
+    "extended",
+    "ultimate",
+    "cut",
+    "internal",
+    "german",
+    "english",
+    "readnfo",
+    "UNRATED",
 ];
 
 // ---------------------------------------------------------------------------
@@ -157,12 +225,7 @@ fn number(fields: &Map<String, Value>, key: &str) -> R<Option<f64>> {
     }
 }
 
-fn choice(
-    fields: &Map<String, Value>,
-    key: &str,
-    allowed: &[&str],
-    fallback: &str,
-) -> R<String> {
+fn choice(fields: &Map<String, Value>, key: &str, allowed: &[&str], fallback: &str) -> R<String> {
     let value = text(fields, key)?.unwrap_or_else(|| fallback.to_string());
     if allowed.contains(&value.as_str()) {
         Ok(value)
@@ -255,6 +318,31 @@ pub fn validate_request_fields(fields: &Map<String, Value>) -> R<()> {
             ));
         }
     }
+    for (key, value) in fields {
+        if value.is_null() {
+            return Err(format!("The library export {key:?} field cannot be null"));
+        }
+        if let Some(raw) = value.as_str() {
+            if !raw.chars().all(xml_character) {
+                return Err(format!("The {key} field contains an invalid XML character"));
+            }
+            if matches!(key.as_str(), "root" | "source" | "output" | "art") && raw.trim().is_empty()
+            {
+                return Err(format!("Provide a nonempty {key} path"));
+            }
+        }
+    }
+    for key in ["root", "source", "output", "art"] {
+        text(fields, key)?;
+    }
+    if integer(fields, "workers")?.is_some_and(|v| v < 0) {
+        return Err("The worker count cannot be negative".into());
+    }
+    for key in ["year", "season", "episode"] {
+        if integer(fields, key)?.is_some_and(|v| u32::try_from(v).is_err()) {
+            return Err(format!("The {key} must be an unsigned 32-bit integer"));
+        }
+    }
     match action {
         "export" => {
             choice(fields, "target", &TARGETS, "kodi")?;
@@ -319,6 +407,21 @@ pub fn validate_request_fields(fields: &Map<String, Value>) -> R<()> {
 // ---------------------------------------------------------------------------
 // XML tree, reader and writer
 // ---------------------------------------------------------------------------
+
+pub fn validate_defaults(fields: &Map<String, Value>) -> R<()> {
+    for key in ["action", "source", "root", "art", "output"] {
+        if fields.contains_key(key) {
+            return Err(format!("Provide {key} with the operation"));
+        }
+    }
+    let mut config = fields.clone();
+    config.insert("action".into(), json!("export"));
+    validate_request_fields(&config)
+}
+
+fn xml_character(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+}
 
 /// One XML element: a name, attributes, child elements and character data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,7 +501,11 @@ fn escape_attribute(value: &str) -> String {
 }
 
 fn write_node(out: &mut String, node: &XmlNode, depth: usize, indent: bool) {
-    let pad = if indent { "  ".repeat(depth) } else { String::new() };
+    let pad = if indent {
+        "  ".repeat(depth)
+    } else {
+        String::new()
+    };
     out.push_str(&pad);
     out.push('<');
     out.push_str(&node.name);
@@ -471,10 +578,12 @@ fn decode_entity(raw: &str) -> R<String> {
                     .parse::<u32>()
                     .map_err(|_| format!("Malformed numeric character reference &#{number}"))?
             };
-            char::from_u32(code).ok_or_else(|| {
-                format!("Numeric character reference &#{number} is not a character")
-            })?
-            .to_string()
+            char::from_u32(code)
+                .filter(|c| xml_character(*c))
+                .ok_or_else(|| {
+                    format!("Numeric character reference &#{number} is not a character")
+                })?
+                .to_string()
         } else {
             match body {
                 "amp" => "&".to_string(),
@@ -498,7 +607,8 @@ struct XmlReader<'a> {
 
 impl<'a> XmlReader<'a> {
     fn skip_whitespace(&mut self) {
-        while self.pos < self.data.len() && matches!(self.data[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        while self.pos < self.data.len()
+            && matches!(self.data[self.pos], b' ' | b'\t' | b'\r' | b'\n')
         {
             self.pos += 1;
         }
@@ -588,6 +698,9 @@ impl<'a> XmlReader<'a> {
             self.expect(b'=')?;
             self.skip_whitespace();
             let value = self.read_quoted()?;
+            if node.attributes.iter().any(|(k, _)| k == &key) {
+                return Err(format!("Duplicate attribute {key}"));
+            }
             node.attributes.push((key, value));
         }
         let mut text = String::new();
@@ -629,6 +742,11 @@ impl<'a> XmlReader<'a> {
                     );
                     continue;
                 }
+                if self.data[self.pos..].starts_with(b"<?") {
+                    self.pos += 2;
+                    self.skip_until(b"?>")?;
+                    continue;
+                }
                 let child = self.parse_element()?;
                 node.children.push(child);
                 continue;
@@ -652,6 +770,13 @@ impl<'a> XmlReader<'a> {
 /// instructions, a document type declaration and a byte order mark are
 /// accepted and discarded.
 pub fn parse_xml(bytes: &[u8]) -> R<XmlNode> {
+    if !std::str::from_utf8(bytes)
+        .map_err(|_| "Invalid UTF-8 in XML")?
+        .chars()
+        .all(xml_character)
+    {
+        return Err("Invalid XML character".into());
+    }
     let mut data = bytes;
     if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
         data = &data[3..];
@@ -710,6 +835,25 @@ pub struct Cover {
 }
 
 impl Cover {
+    fn extension(&self) -> &'static str {
+        match self.mime.as_str() {
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            "image/webp" => "webp",
+            _ => "jpg",
+        }
+    }
+
+    fn picture(bytes: Vec<u8>) -> R<Self> {
+        let mime = image_mime(&bytes).ok_or("The file is not a picture")?;
+        let cover = build_cover(mime.into(), bytes);
+        if cover.width == 0 || cover.height == 0 {
+            return Err("The cover is not a picture with valid dimensions".into());
+        }
+        Ok(cover)
+    }
+
     fn summary(&self) -> Value {
         json!({
             "format": self.mime,
@@ -748,7 +892,38 @@ fn read_u32_be(bytes: &[u8], at: usize) -> Option<u32> {
 /// Reads picture dimensions from a PNG or JPEG header. Other formats report
 /// zero, which the formats treat as "unknown" rather than as an error.
 fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
-    if bytes.len() > 24 && &bytes[1..4] == b"PNG" {
+    if bytes.len() >= 13 && bytes.starts_with(b"GIF8") {
+        return (
+            u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+            u16::from_le_bytes([bytes[8], bytes[9]]) as u32,
+        );
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        return (
+            u32::from_le_bytes(bytes[18..22].try_into().unwrap()),
+            i32::from_le_bytes(bytes[22..26].try_into().unwrap()).unsigned_abs(),
+        );
+    }
+    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") {
+        let le = |p| u16::from_le_bytes([bytes[p], bytes[p + 1]]) as u32;
+        match &bytes[12..16] {
+            b"VP8X" => {
+                return (
+                    1 + le(24) + ((bytes[26] as u32) << 16),
+                    1 + le(27) + ((bytes[29] as u32) << 16),
+                )
+            }
+            b"VP8 " => return (le(26) & 0x3fff, le(28) & 0x3fff),
+            b"VP8L" => {
+                return (
+                    1 + (le(21) & 0x3fff),
+                    1 + ((le(22) >> 6) | (((bytes[24] & 15) as u32) << 10)),
+                )
+            }
+            _ => {}
+        }
+    }
+    if bytes.len() > 24 && &bytes[1..4] == b"PNG" && &bytes[12..16] == b"IHDR" {
         if let (Some(width), Some(height)) = (read_u32_be(bytes, 16), read_u32_be(bytes, 20)) {
             return (width, height);
         }
@@ -769,7 +944,8 @@ fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
                 Some(slice) => u16::from_be_bytes([slice[0], slice[1]]) as usize,
                 None => break,
             };
-            let start_segment = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+            let start_segment =
+                matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
             if start_segment {
                 // A start-of-frame segment carries the sample precision and
                 // then the picture height and width, two bytes each after the
@@ -807,10 +983,19 @@ fn mp4_box_end(data: &[u8], start: usize) -> Option<usize> {
     } else {
         size
     };
-    if header < 8 || start + header > data.len() {
+    if header < (if size == 1 { 16 } else { 8 }) || start.checked_add(header)? > data.len() {
         return None;
     }
     Some(start + header)
+}
+
+fn mp4_body(data: &[u8], start: usize) -> usize {
+    start
+        + if read_u32_be(data, start) == Some(1) {
+            16
+        } else {
+            8
+        }
 }
 
 fn mp4_box_type(data: &[u8], start: usize) -> Option<[u8; 4]> {
@@ -819,7 +1004,12 @@ fn mp4_box_type(data: &[u8], start: usize) -> Option<[u8; 4]> {
     Some(kind)
 }
 
-fn mp4_child_range(data: &[u8], start: usize, end: usize, kind: &[u8; 4]) -> Option<(usize, usize)> {
+fn mp4_child_range(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    kind: &[u8; 4],
+) -> Option<(usize, usize)> {
     let mut cursor = start;
     while cursor + 8 <= end {
         let box_end = mp4_box_end(data, cursor)?;
@@ -828,11 +1018,10 @@ fn mp4_child_range(data: &[u8], start: usize, end: usize, kind: &[u8; 4]) -> Opt
         }
         if mp4_box_type(data, cursor)? == *kind {
             // A `meta` box carries version and flags before its children.
-            let body = if &data[cursor + 4..cursor + 8] == b"meta" {
-                cursor + 12
-            } else {
-                cursor + 8
-            };
+            let body = mp4_body(data, cursor) + if kind == b"meta" { 4 } else { 0 };
+            if body > box_end {
+                return None;
+            }
             return Some((body, box_end));
         }
         cursor = box_end;
@@ -849,7 +1038,7 @@ pub fn mp4_cover(data: &[u8]) -> R<Option<Cover>> {
             break;
         };
         if mp4_box_type(data, cursor) == Some(*b"moov") {
-            moov = Some((cursor + 8, end));
+            moov = Some((mp4_body(data, cursor), end));
             break;
         }
         cursor = end;
@@ -869,28 +1058,11 @@ pub fn mp4_cover(data: &[u8]) -> R<Option<Cover>> {
     let Some((covr_start, covr_end)) = mp4_child_range(data, ilst_start, ilst_end, b"covr") else {
         return Ok(None);
     };
-    // The covr element holds one data fullbox: version and flags, a type
-    // indicator, then the picture bytes.
-    let mut item = covr_start;
-    let mut picture = None;
-    while item + 8 <= covr_end {
-        let Some(item_end) = mp4_box_end(data, item) else {
-            break;
-        };
-        if mp4_box_type(data, item) == Some(*b"data") && item_end >= item + 16 {
-            picture = Some((item + 16, item_end));
-            break;
-        }
-        item = item_end;
-    }
-    let Some((data_start, data_end)) = picture else {
+    let Some((body, end)) = mp4_child_range(data, covr_start, covr_end, b"data") else {
         return Ok(None);
     };
-    let bytes = data[data_start..data_end].to_vec();
-    let mime = image_mime(&bytes)
-        .map(|mime| mime.to_string())
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    Ok(Some(build_cover(mime, bytes)))
+    let bytes = data.get(body + 8..end).ok_or("Truncated MP4 cover")?;
+    Cover::picture(bytes.to_vec()).map(Some)
 }
 
 fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -914,19 +1086,17 @@ fn mp4_data_indicator(mime: &str) -> u32 {
     match mime {
         "image/jpeg" => 13,
         "image/png" => 14,
-        "image/gif" => 15,
+        "image/gif" => 12,
+        "image/bmp" => 27,
         _ => 0,
     }
 }
 
 fn mp4_covr_atom(cover: &Cover) -> Vec<u8> {
-    // The data fullbox carries version and flags, then a separate four-byte
-    // type indicator, then the picture bytes. The reader skips all sixteen
-    // header bytes, so the indicator must not be folded into the flags.
-    let mut body = Vec::with_capacity(cover.bytes.len() + 4);
-    body.extend_from_slice(&mp4_data_indicator(&cover.mime).to_be_bytes());
+    // Type in the low 24 bits of the first word, followed by a zero locale.
+    let mut body = vec![0; 4];
     body.extend_from_slice(&cover.bytes);
-    let data = iso_full_box(b"data", 0, 0, &body);
+    let data = iso_full_box(b"data", 0, mp4_data_indicator(&cover.mime), &body);
     iso_box(b"covr", &data)
 }
 
@@ -934,191 +1104,106 @@ fn mp4_covr_atom(cover: &Cover) -> Vec<u8> {
 /// rewritten file keeps pointing at the right samples. The offset tables sit
 /// inside `trak > mdia > minf > stbl`, so the walk descends through the
 /// container boxes.
-fn mp4_shift_chunk_offsets(body: &mut [u8], delta: i64) -> R<()> {
+fn mp4_shift_chunk_offsets(body: &mut [u8], boundary: u64, delta: i64, level: usize) -> R<()> {
     let mut cursor = 0;
-    while cursor + 8 <= body.len() {
-        let size = read_u32_be(body, cursor).ok_or("A moov box is truncated")? as usize;
-        if size < 8 || cursor + size > body.len() {
-            return Err("A moov box is truncated".into());
-        }
-        let kind = mp4_box_type(body, cursor).expect("a box type");
-        if kind == *b"stco" || kind == *b"co64" {
-            // A fullbox: version and flags, then the entry count.
-            let count = read_u32_be(body, cursor + 12).ok_or("A chunk offset table is truncated")?;
-            let entry = if kind == *b"stco" { 4 } else { 8 };
-            for index in 0..count {
-                let at = cursor + 16 + (index as usize) * entry;
-                if at + entry > cursor + size {
-                    return Err("A chunk offset table is truncated".into());
-                }
-                let current = if kind == *b"stco" {
-                    read_u32_be(body, at).ok_or("A chunk offset is truncated")? as i64
-                } else {
-                    let mut wide = [0u8; 8];
-                    wide.copy_from_slice(body.get(at..at + 8).ok_or("A chunk offset is truncated")?);
-                    u64::from_be_bytes(wide) as i64
-                };
-                let shifted = current + delta;
-                if kind == *b"stco" {
-                    body[at..at + 4].copy_from_slice(&(shifted.max(0) as u32).to_be_bytes());
-                } else {
-                    body[at..at + 8].copy_from_slice(&(shifted.max(0) as u64).to_be_bytes());
+    while cursor < body.len() {
+        let end = mp4_box_end(body, cursor).ok_or("Truncated MP4 container")?;
+        let kind = mp4_box_type(body, cursor).ok_or("Missing MP4 box type")?;
+        let start = mp4_body(body, cursor);
+        let payload = &mut body[start..end];
+        if matches!(&kind, b"stco" | b"co64") {
+            let count = read_u32_be(payload, 4).ok_or("Truncated chunk table")? as usize;
+            let width = if &kind == b"stco" { 4 } else { 8 };
+            let table = payload
+                .get_mut(8..8 + count * width)
+                .ok_or("Truncated chunk offsets")?;
+            for slot in table.chunks_exact_mut(width) {
+                let mut bytes = [0; 8];
+                bytes[8 - width..].copy_from_slice(slot);
+                let old = u64::from_be_bytes(bytes);
+                if old >= boundary {
+                    let new = old
+                        .checked_add_signed(delta)
+                        .ok_or("MP4 chunk offset overflow")?;
+                    if width == 4 && new > u32::MAX as u64 {
+                        return Err("MP4 chunk offset needs a 64-bit table".into());
+                    }
+                    slot.copy_from_slice(&new.to_be_bytes()[8 - width..]);
                 }
             }
-        } else if kind == *b"trak"
-            || kind == *b"mdia"
-            || kind == *b"minf"
-            || kind == *b"stbl"
-            || kind == *b"moof"
-            || kind == *b"traf"
-        {
-            mp4_shift_chunk_offsets(&mut body[cursor + 8..cursor + size], delta)?;
+        } else if [*b"trak", *b"mdia", *b"minf", *b"stbl"].get(level) == Some(&kind) {
+            mp4_shift_chunk_offsets(payload, boundary, delta, level + 1)?;
         }
-        cursor += size;
+        cursor = end;
     }
     Ok(())
 }
 
-/// Writes a cover into an MP4, replacing any existing `covr` atom. Boxes that
-/// do not change keep their bytes, and chunk offsets shift only when the
-/// rewritten `moov` moves the sample data.
-pub fn mp4_embed(data: &[u8], cover: &Cover) -> R<Vec<u8>> {
+// Replace only the metadata path. Refuse malformed child spans before the
+// staged file can replace the original, preserving all unrelated bytes.
+fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
+    let Some((next, rest)) = chain.split_first() else {
+        return Ok(mp4_covr_atom(cover));
+    };
     let mut cursor = 0;
-    let mut moov_span = None;
-    while cursor + 8 <= data.len() {
-        let Some(end) = mp4_box_end(data, cursor) else {
-            break;
-        };
-        if mp4_box_type(data, cursor) == Some(*b"moov") {
-            moov_span = Some((cursor, end));
-            break;
+    let mut result = Vec::new();
+    let mut found = false;
+    while cursor < body.len() {
+        let end = mp4_box_end(body, cursor).ok_or("Truncated MP4 metadata")?;
+        let kind = mp4_box_type(body, cursor).ok_or("Missing MP4 metadata type")?;
+        if &kind == next && !found {
+            let start = mp4_body(body, cursor);
+            let skip = if next == b"meta" { 4 } else { 0 };
+            let children = body
+                .get(start + skip..end)
+                .ok_or("Truncated MP4 metadata header")?;
+            let mut updated = mp4_metadata(children, rest, cover)?;
+            if rest.is_empty() {
+                result.extend(updated);
+            } else {
+                if skip > 0 {
+                    updated.splice(0..0, body[start..start + skip].iter().copied());
+                }
+                result.extend(iso_box(next, &updated));
+            }
+            found = true;
+        } else {
+            result.extend_from_slice(&body[cursor..end]);
         }
         cursor = end;
     }
-    let Some((moov_start, moov_end)) = moov_span else {
-        return Err("The MP4 holds no moov box".into());
-    };
-
-    // Locate the metadata chain moov > udta > meta > ilst once.
-    let udta = mp4_child_range(data, moov_start + 8, moov_end, b"udta");
-    let meta = match udta {
-        Some((start, end)) => mp4_child_range(data, start, end, b"meta"),
-        None => None,
-    };
-    let ilst = match meta {
-        Some((start, end)) => mp4_child_range(data, start, end, b"ilst"),
-        None => None,
-    };
-
-    // The rebuilt ilst keeps every entry except the old covr, then the new one.
-    let mut ilst_children: Vec<u8> = Vec::new();
-    if let Some((ilst_start, ilst_end)) = ilst {
-        let mut item = ilst_start;
-        while item + 8 <= ilst_end {
-            let Some(item_end) = mp4_box_end(data, item) else {
-                break;
-            };
-            if mp4_box_type(data, item) != Some(*b"covr") {
-                ilst_children.extend_from_slice(&data[item..item_end]);
-            }
-            item = item_end;
+    if !found {
+        let updated = mp4_metadata(&[], rest, cover)?;
+        if rest.is_empty() {
+            result.extend(updated);
+        } else if next == b"meta" {
+            let mut meta = iso_full_box(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+            meta.extend(updated);
+            result.extend(iso_full_box(next, 0, 0, &meta));
+        } else {
+            result.extend(iso_box(next, &updated));
         }
     }
-    ilst_children.extend_from_slice(&mp4_covr_atom(cover));
+    Ok(result)
+}
 
-    // The rebuilt meta keeps its version and flags and every entry except the
-    // old ilst, then the rebuilt ilst.
-    let mut version_flags = [0u8; 4];
-    let mut meta_children: Vec<u8> = Vec::new();
-    if let Some((meta_start, meta_end)) = meta {
-        version_flags.copy_from_slice(
-            data
-                .get(meta_start - 4..meta_start)
-                .ok_or("The meta box is truncated")?,
-        );
-        let mut item = meta_start;
-        while item + 8 <= meta_end {
-            let Some(item_end) = mp4_box_end(data, item) else {
-                break;
-            };
-            let is_ilst = ilst.is_some_and(|(children, _)| item + 8 == children);
-            if !is_ilst {
-                meta_children.extend_from_slice(&data[item..item_end]);
-            }
-            item = item_end;
-        }
+fn mp4_movie(movie: &[u8], boundary: u64, cover: &Cover) -> R<Vec<u8>> {
+    if movie
+        .len()
+        .saturating_add(cover.bytes.len())
+        .saturating_add(128)
+        > u32::MAX as usize
+    {
+        return Err("MP4 metadata exceeds the compact box representation".into());
     }
-    meta_children.extend_from_slice(&iso_box(b"ilst", &ilst_children));
-    let mut meta_box = Vec::with_capacity(meta_children.len() + 12);
-    meta_box.extend_from_slice(&((meta_children.len() + 12) as u32).to_be_bytes());
-    meta_box.extend_from_slice(b"meta");
-    meta_box.extend_from_slice(&version_flags);
-    meta_box.extend_from_slice(&meta_children);
-
-    // The rebuilt udta keeps every entry except the old meta, then the
-    // rebuilt meta.
-    let mut udta_children: Vec<u8> = Vec::new();
-    if let Some((udta_start, udta_end)) = udta {
-        let mut item = udta_start;
-        while item + 8 <= udta_end {
-            let Some(item_end) = mp4_box_end(data, item) else {
-                break;
-            };
-            let is_meta = meta.is_some_and(|(children, _)| item + 12 == children);
-            if !is_meta {
-                udta_children.extend_from_slice(&data[item..item_end]);
-            }
-            item = item_end;
-        }
-    }
-    udta_children.extend_from_slice(&meta_box);
-
-    // The rebuilt moov keeps every entry except the old udta, then the
-    // rebuilt udta.
-    let mut moov_body: Vec<u8> = Vec::new();
-    let mut item = moov_start + 8;
-    while item + 8 <= moov_end {
-        let Some(end) = mp4_box_end(data, item) else {
-            break;
-        };
-        if mp4_box_type(data, item) != Some(*b"udta") {
-            moov_body.extend_from_slice(&data[item..end]);
-        }
-        item = end;
-    }
-    moov_body.extend_from_slice(&iso_box(b"udta", &udta_children));
-
-    // Chunk offsets point at absolute sample positions. They shift only when
-    // the sample data sits after the rewritten moov.
-    let mut mdat_start = None;
-    let mut cursor = 0;
-    while cursor + 8 <= data.len() {
-        let Some(end) = mp4_box_end(data, cursor) else {
-            break;
-        };
-        if mp4_box_type(data, cursor) == Some(*b"mdat") {
-            mdat_start = Some(cursor);
-            break;
-        }
-        cursor = end;
-    }
-    let delta = match mdat_start {
-        Some(at) if at > moov_start => {
-            (moov_body.len() + 8) as i64 - (moov_end - moov_start) as i64
-        }
-        _ => 0,
-    };
-    mp4_shift_chunk_offsets(&mut moov_body, delta)?;
-    let mut moov = Vec::with_capacity(moov_body.len() + 8);
-    moov.extend_from_slice(&((moov_body.len() + 8) as u32).to_be_bytes());
-    moov.extend_from_slice(b"moov");
-    moov.extend_from_slice(&moov_body);
-
-    let mut out = Vec::with_capacity(data.len() + moov.len());
-    out.extend_from_slice(&data[..moov_start]);
-    out.extend_from_slice(&moov);
-    out.extend_from_slice(&data[moov_end..]);
-    Ok(out)
+    let mut body = mp4_metadata(
+        &movie[mp4_body(movie, 0)..],
+        &[*b"udta", *b"meta", *b"ilst", *b"covr"],
+        cover,
+    )?;
+    let delta = body.len() as i64 + 8 - movie.len() as i64;
+    mp4_shift_chunk_offsets(&mut body, boundary, delta, 0)?;
+    Ok(iso_box(b"moov", &body))
 }
 
 // -- Matroska ---------------------------------------------------------------
@@ -1202,7 +1287,7 @@ fn ebml_size(data: &[u8], at: usize) -> Option<(usize, usize, bool)> {
     };
     // A length-N VINT carries 7N value bits; the marker bit is above them.
     let value = raw & ((1u64 << (7 * length)) - 1);
-    let unknown = length == 8 && value == (1u64 << 56) - 1;
+    let unknown = value == (1u64 << (7 * length)) - 1;
     Some((value as usize, end, unknown))
 }
 
@@ -1215,23 +1300,25 @@ struct EbmlNode {
 fn ebml_children(data: &[u8], start: usize, end: usize) -> R<Vec<EbmlNode>> {
     let mut out = Vec::new();
     let mut cursor = start;
-    while cursor + 1 < end {
-        let Some((id, _)) = ebml_vint(data, cursor, true) else {
-            break;
-        };
-        let Some((_, body_end, _)) = ebml_element_end(data, cursor) else {
-            break;
-        };
-        let node_end = body_end.min(end);
-        if node_end <= cursor {
-            break;
+    if end > data.len() {
+        return Err("Truncated Matroska element".into());
+    }
+    while cursor < end {
+        let (id, _) = ebml_vint(data, cursor, true).ok_or("Invalid Matroska element id")?;
+        let (payload, mut next, unknown) =
+            ebml_element_end(data, cursor).ok_or("Invalid Matroska size")?;
+        if unknown {
+            next = crate::media_pipeline::mkv::find_unknown_ebml_end(id as u32, data, payload, end);
+        }
+        if next > end || next <= cursor || payload > next {
+            return Err("Truncated Matroska element".into());
         }
         out.push(EbmlNode {
             id,
             start: cursor,
-            end: node_end,
+            end: next,
         });
-        cursor = node_end;
+        cursor = next;
     }
     Ok(out)
 }
@@ -1278,7 +1365,7 @@ fn ebml_write_vint(out: &mut Vec<u8>, id: u64) {
 fn ebml_write_size(out: &mut Vec<u8>, size: usize) {
     let size = size as u64;
     let mut length = 1;
-    while length < 8 && size >= (1u64 << (7 * length)) {
+    while length < 8 && size >= (1u64 << (7 * length)) - 1 {
         length += 1;
     }
     let marker = 1u64 << (8 * (length - 1) + (8 - length));
@@ -1320,7 +1407,10 @@ fn ebml_uint_payload(payload: &[u8]) -> R<u64> {
 /// Appends an unsigned integer element with the narrowest size encoding.
 fn ebml_write_uint(out: &mut Vec<u8>, id: u64, value: u64) {
     let raw = value.to_be_bytes();
-    let first = raw.iter().position(|byte| *byte != 0).unwrap_or(raw.len() - 1);
+    let first = raw
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(raw.len() - 1);
     ebml_write_binary(out, id, &raw[first..]);
 }
 
@@ -1353,7 +1443,11 @@ fn mkv_rewrite_seek_head(body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Ve
         let Some((size, body_start, unknown)) = ebml_size(body, id_end) else {
             break;
         };
-        let elem_end = if unknown { body.len() } else { body_start + size };
+        let elem_end = if unknown {
+            body.len()
+        } else {
+            body_start + size
+        };
         if elem_end > body.len() {
             return Err("A Matroska SeekHead child is truncated".into());
         }
@@ -1414,7 +1508,11 @@ fn mkv_rewrite_cues(body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Vec<u8>
         let Some((size, body_start, unknown)) = ebml_size(body, id_end) else {
             break;
         };
-        let elem_end = if unknown { body.len() } else { body_start + size };
+        let elem_end = if unknown {
+            body.len()
+        } else {
+            body_start + size
+        };
         if elem_end > body.len() {
             return Err("A Matroska Cues child is truncated".into());
         }
@@ -1488,99 +1586,256 @@ fn mkv_rewrite_cues(body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Vec<u8>
     Ok(out)
 }
 
-/// Finds the embedded cover attached to a Matroska file.
-pub fn mkv_cover(data: &[u8]) -> R<Option<Cover>> {
-    let mut nodes = Vec::new();
-    let mut cursor = 0;
-    while cursor + 1 < data.len() {
-        let Some((id, _)) = ebml_vint(data, cursor, true) else {
-            break;
-        };
-        let Some((_, end, _)) = ebml_element_end(data, cursor) else {
-            break;
-        };
-        if end <= cursor {
-            break;
-        }
-        nodes.push(EbmlNode { id, start: cursor, end });
-        cursor = end;
+// Container edits are disjoint byte ranges. Read metadata with seeks and
+// stream untouched sample ranges to the staged file, including large titles.
+type Edit = (usize, usize, Vec<u8>);
+
+fn range(reader: &mut (impl Read + Seek), start: usize, end: usize) -> R<Vec<u8>> {
+    let len = end.checked_sub(start).ok_or("Invalid metadata range")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate metadata: {e}"))?;
+    reader
+        .seek(SeekFrom::Start(start as u64))
+        .map_err(|e| e.to_string())?;
+    reader
+        .take(len as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() != len {
+        return Err("Truncated media metadata".into());
     }
-    let Some(segment) = nodes.iter().find(|node| node.id == SEGMENT_ID) else {
-        return Ok(None);
+    Ok(bytes)
+}
+
+fn copy_edits(
+    reader: &mut (impl Read + Seek),
+    writer: &mut impl Write,
+    len: usize,
+    edits: &[Edit],
+) -> R<()> {
+    let mut at = 0;
+    let mut copy = |start: usize, end: usize, bytes: &[u8]| -> R<()> {
+        if start < at || end < start || end > len {
+            return Err("Overlapping media edits".into());
+        }
+        reader
+            .seek(SeekFrom::Start(at as u64))
+            .map_err(|e| e.to_string())?;
+        let count = (start - at) as u64;
+        if std::io::copy(&mut reader.take(count), writer).map_err(|e| e.to_string())? != count {
+            return Err("The source was truncated during embedding".into());
+        }
+        writer.write_all(bytes).map_err(|e| e.to_string())?;
+        at = end;
+        Ok(())
     };
-    let segment_children = ebml_children_of(data, segment)?;
-    let attachments = segment_children
-        .iter()
-        .find(|node| node.id == ATTACHMENTS_ID);
-    let Some(attachments) = attachments else {
-        return Ok(None);
+    for (start, end, bytes) in edits {
+        copy(*start, *end, bytes)?;
+    }
+    copy(len, len, &[])
+}
+
+fn movie_span(reader: &mut (impl Read + Seek), len: usize) -> R<(usize, usize)> {
+    let mut at = 0;
+    while at < len {
+        let h = range(reader, at, (at + 16).min(len))?;
+        let size = match read_u32_be(&h, 0).ok_or("Truncated MP4 box")? {
+            0 => len - at,
+            1 => usize::try_from(u64::from_be_bytes(
+                h.get(8..16).ok_or("Truncated MP4 box")?.try_into().unwrap(),
+            ))
+            .map_err(|_| "MP4 size overflow")?,
+            n => n as usize,
+        };
+        if size < mp4_body(&h, 0) || size > len - at {
+            return Err("Invalid MP4 box size".into());
+        }
+        if &h[4..8] == b"moov" {
+            return Ok((at, at + size));
+        }
+        at += size;
+    }
+    Err("The MP4 holds no moov box".into())
+}
+
+fn flac_header(reader: &mut (impl Read + Seek), len: usize) -> R<Vec<u8>> {
+    if range(reader, 0, 4)? != b"fLaC" {
+        return Err("Invalid FLAC signature".into());
+    }
+    let mut at = 4;
+    loop {
+        let h = range(reader, at, at + 4)?;
+        at += 4 + (read_u32_be(&h, 0).unwrap() & 0xff_ffff) as usize;
+        if at > len {
+            return Err("Truncated FLAC metadata".into());
+        }
+        if h[0] & 128 != 0 {
+            return range(reader, 0, at);
+        }
+    }
+}
+
+struct Segment {
+    id_end: usize,
+    body: usize,
+    end: usize,
+    unknown: bool,
+    attachments: Option<Edit>,
+    seeks: Vec<Edit>,
+    cues: Vec<Edit>,
+}
+
+fn element(
+    reader: &mut (impl Read + Seek),
+    at: usize,
+    end: usize,
+) -> R<(u64, usize, usize, usize, bool)> {
+    let header = range(reader, at, (at + 16).min(end))?;
+    let (id, id_end) = ebml_vint(&header, 0, true).ok_or("Invalid Matroska element id")?;
+    let (size, body, unknown) = ebml_size(&header, id_end).ok_or("Invalid Matroska size")?;
+    let body = at + body;
+    let next = if unknown {
+        end
+    } else {
+        body.checked_add(size).ok_or("Matroska size overflow")?
     };
-    for attached in ebml_children_of(data, attachments)? {
+    if next > end {
+        return Err("Truncated Matroska element".into());
+    }
+    Ok((id, at + id_end, body, next, unknown))
+}
+
+fn segment(reader: &mut (impl Read + Seek), len: usize, indices: bool) -> R<Segment> {
+    let mut at = 0;
+    while at < len {
+        let (id, id_end, body, end, unknown) = element(reader, at, len)?;
+        if id != SEGMENT_ID {
+            at = end;
+            continue;
+        }
+        let mut seg = Segment {
+            id_end,
+            body,
+            end,
+            unknown,
+            attachments: None,
+            seeks: vec![],
+            cues: vec![],
+        };
+        at = body;
+        while at < end {
+            let (id, _, start, mut next, open) = element(reader, at, end)?;
+            if open && id == 0x1f43_b675 {
+                // A streaming cluster ends at the next segment-level element.
+                next = start;
+                while next < end {
+                    let (id, _, _, after, unknown) = element(reader, next, end)?;
+                    if matches!(
+                        id,
+                        0x1f43_b675
+                            | SEEK_HEAD_ID
+                            | CUES_ID
+                            | ATTACHMENTS_ID
+                            | 0x1549_a966
+                            | 0x1654_ae6b
+                            | 0x1043_a770
+                            | 0x1254_c367
+                    ) {
+                        break;
+                    }
+                    if unknown {
+                        return Err("Invalid open cluster child".into());
+                    }
+                    next = after;
+                }
+            } else if open {
+                return Err("Invalid open segment child".into());
+            }
+            match id {
+                ATTACHMENTS_ID => {
+                    seg.attachments = Some((at, next, range(reader, start, next)?));
+                    if !indices {
+                        break;
+                    }
+                }
+                SEEK_HEAD_ID if indices => seg.seeks.push((at, next, range(reader, start, next)?)),
+                CUES_ID if indices => seg.cues.push((at, next, range(reader, start, next)?)),
+                _ => {}
+            }
+            at = next;
+        }
+        return Ok(seg);
+    }
+    Err("The Matroska file holds no Segment element".into())
+}
+
+fn attachment_cover(body: &[u8]) -> R<Option<Cover>> {
+    let mut fallback = None;
+    for attached in ebml_children(body, 0, body.len())? {
         if attached.id != ATTACHED_FILE_ID {
             continue;
         }
-        let children = ebml_children_of(data, &attached)?;
-        let file_data = children.iter().find(|node| node.id == FILE_DATA_ID);
-        let Some(file_data) = file_data else {
+        let children = ebml_children_of(body, &attached)?;
+        let field = |id| {
+            children
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| ebml_payload(body, c))
+        };
+        let Some(bytes) = field(FILE_DATA_ID) else {
             continue;
         };
-        let bytes = ebml_payload(data, file_data).to_vec();
-        if bytes.is_empty() {
+        if image_mime(bytes).is_none() {
             continue;
         }
-        let mime = children
-            .iter()
-            .find(|node| node.id == FILE_MIME_ID)
-            .map(|node| String::from_utf8_lossy(ebml_payload(data, node)).trim().to_string())
-            .filter(|mime| !mime.is_empty())
-            .or_else(|| image_mime(&bytes).map(|mime| mime.to_string()))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        return Ok(Some(build_cover(mime, bytes)));
+        let name = String::from_utf8_lossy(field(FILE_NAME_ID).unwrap_or_default());
+        let cover = Cover::picture(bytes.to_vec())?;
+        if front_attachment(&name) {
+            return Ok(Some(cover));
+        }
+        fallback.get_or_insert(cover);
     }
-    Ok(None)
+    Ok(fallback)
+}
+
+fn front_attachment(name: &str) -> bool {
+    matches!(
+        strip_extension(name).to_ascii_lowercase().as_str(),
+        "cover" | "front" | "poster" | "folder"
+    )
 }
 
 /// Writes a cover into a Matroska file as an attached file, replacing any
 /// attachment that already holds the same file name. Seek and cue positions
 /// are counted from the first byte of the segment data, so the rewrite
 /// converges every `SeekHead` and `Cues` position against each edit it makes.
-pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
-    let mut top = Vec::new();
-    let mut cursor = 0;
-    while cursor + 1 < data.len() {
-        let Some((id, _)) = ebml_vint(data, cursor, true) else {
-            break;
-        };
-        let Some((_, end, _)) = ebml_element_end(data, cursor) else {
-            break;
-        };
-        if end <= cursor {
-            break;
-        }
-        top.push((id, cursor, end));
-        cursor = end;
-    }
-    let Some((_, segment_start, segment_end)) =
-        top.iter().find(|(id, _, _)| *id == SEGMENT_ID).copied()
-    else {
-        return Err("The Matroska file holds no Segment element".into());
-    };
-    let (_, id_end) = ebml_vint(data, segment_start, true).expect("a segment id");
-    let (segment_size, size_end, segment_unknown) =
-        ebml_size(data, id_end).expect("a segment size");
-    let children = ebml_children(data, size_end, segment_end)?;
-
+fn mkv_edits(seg: Segment, cover: &Cover, file_name: &str) -> R<Vec<Edit>> {
+    let Segment {
+        id_end,
+        body: size_end,
+        end: segment_end,
+        unknown: segment_unknown,
+        attachments,
+        seeks: seek_bodies,
+        cues: cues_bodies,
+    } = seg;
+    let segment_size = segment_end - size_end;
     // Rebuild the Attachments element without any attachment that already
     // carries this file name, then append the new cover to it. A file with no
     // Attachments element gains one at the end of the segment data.
     let mut new_attached_file = Vec::new();
+    let mut uids = BTreeSet::new();
+    let mut replaced_uid = None;
     ebml_write_string(&mut new_attached_file, FILE_NAME_ID, file_name);
     ebml_write_string(&mut new_attached_file, FILE_MIME_ID, &cover.mime);
     ebml_write_binary(&mut new_attached_file, FILE_DATA_ID, &cover.bytes);
     let mut attachments_body = Vec::new();
-    let primary_span = match children.iter().find(|node| node.id == ATTACHMENTS_ID) {
-        Some(node) => {
-            for attached in ebml_children_of(data, node)? {
+    let primary_span = match attachments {
+        Some((start, end, body)) => {
+            let data = &body[..];
+            for attached in ebml_children(data, 0, data.len())? {
                 if attached.id != ATTACHED_FILE_ID {
                     attachments_body.extend_from_slice(&data[attached.start..attached.end]);
                     continue;
@@ -1590,15 +1845,36 @@ pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
                     .filter(|child| child.id == FILE_NAME_ID)
                     .map(|child| String::from_utf8_lossy(ebml_payload(data, child)).to_string())
                     .collect::<Vec<_>>();
-                if names.iter().any(|name| name == file_name) {
+                let fields = ebml_children_of(data, &attached)?;
+                let uid = fields
+                    .iter()
+                    .find(|c| c.id == 0x46ae)
+                    .and_then(|c| ebml_uint_payload(ebml_payload(data, c)).ok());
+                let image = fields
+                    .iter()
+                    .any(|c| c.id == FILE_DATA_ID && image_mime(ebml_payload(data, c)).is_some());
+                if image
+                    && names
+                        .iter()
+                        .any(|name| name == file_name || front_attachment(name))
+                {
+                    replaced_uid = uid;
                     continue;
+                }
+                if let Some(uid) = uid {
+                    uids.insert(uid);
                 }
                 attachments_body.extend_from_slice(&data[attached.start..attached.end]);
             }
-            (node.start, node.end)
+            (start, end)
         }
         None => (segment_end, segment_end),
     };
+    let uid = replaced_uid
+        .filter(|id| *id != 0 && !uids.contains(id))
+        .or_else(|| (1..=u64::MAX).find(|id| !uids.contains(id)))
+        .ok_or("No free attachment identifier")?;
+    ebml_write_uint(&mut new_attached_file, 0x46ae, uid);
     ebml_write_master(&mut attachments_body, ATTACHED_FILE_ID, &new_attached_file);
     let mut primary_element = Vec::with_capacity(attachments_body.len() + 8);
     ebml_write_vint(&mut primary_element, ATTACHMENTS_ID);
@@ -1610,21 +1886,13 @@ pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
     // against each other, because each index element's own length depends on
     // the values it carries.
     let data_start = size_end;
-    let mut seek_bodies: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    let mut cues_bodies: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    for child in &children {
-        if child.id == SEEK_HEAD_ID {
-            seek_bodies.push((child.start, child.end, ebml_payload(data, child).to_vec()));
-        } else if child.id == CUES_ID {
-            cues_bodies.push((child.start, child.end, ebml_payload(data, child).to_vec()));
-        }
-    }
     let mut seek_deltas = vec![0i64; seek_bodies.len()];
     let mut cues_deltas = vec![0i64; cues_bodies.len()];
-    let mut seek_edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    let mut cues_edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    let mut converged = false;
-    for _pass in 0..8 {
+    let mut visited = BTreeSet::new();
+    let (seek_edits, cues_edits) = loop {
+        if !visited.insert((seek_deltas.clone(), cues_deltas.clone())) {
+            return Err("Matroska index positions form a cycle".into());
+        }
         // Universal offset shift rule: a position originally at old_rel shifts
         // by the delta of an edit iff old_rel >= edit_end_rel. An element that
         // grows keeps its own place; only the elements behind it move.
@@ -1660,19 +1928,11 @@ pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
             next_cues_edits.push((*start, *end, updated));
         }
         if next_seek_deltas == seek_deltas && next_cues_deltas == cues_deltas {
-            seek_edits = next_seek_edits;
-            cues_edits = next_cues_edits;
-            converged = true;
-            break;
+            break (next_seek_edits, next_cues_edits);
         }
         seek_deltas = next_seek_deltas;
         cues_deltas = next_cues_deltas;
-        seek_edits = next_seek_edits;
-        cues_edits = next_cues_edits;
-    }
-    if !converged {
-        return Err("Matroska SeekHead/Cues offset convergence did not stabilize".into());
-    }
+    };
 
     let mut edits: Vec<(usize, usize, Vec<u8>)> =
         Vec::with_capacity(1 + seek_edits.len() + cues_edits.len());
@@ -1684,15 +1944,6 @@ pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
     for (start, end, bytes) in &edits {
         total_delta += bytes.len() as i64 - (end - start) as i64;
     }
-    let mut out = Vec::with_capacity(data.len().saturating_add(total_delta.max(0) as usize) + 16);
-    let mut cursor = 0;
-    for (start, end, bytes) in &edits {
-        out.extend_from_slice(&data[cursor..*start]);
-        out.extend_from_slice(bytes);
-        cursor = *end;
-    }
-    out.extend_from_slice(&data[cursor..]);
-
     if !segment_unknown {
         let new_size = segment_size as i64 + total_delta;
         if new_size < 0 {
@@ -1707,23 +1958,9 @@ pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
                 bytes
             }
         };
-        if encoded.len() == width {
-            out[id_end..size_end].copy_from_slice(&encoded);
-        } else {
-            let mut new_header = Vec::with_capacity(encoded.len() + (id_end - segment_start));
-            new_header.extend_from_slice(&data[segment_start..id_end]);
-            new_header.extend_from_slice(&encoded);
-            let old_len = size_end - segment_start;
-            let new_len = new_header.len();
-            let mut new_out =
-                Vec::with_capacity(out.len().saturating_add(new_len).saturating_sub(old_len));
-            new_out.extend_from_slice(&out[..segment_start]);
-            new_out.extend_from_slice(&new_header);
-            new_out.extend_from_slice(&out[size_end..]);
-            out = new_out;
-        }
+        edits.insert(0, (id_end, size_end, encoded));
     }
-    Ok(out)
+    Ok(edits)
 }
 
 // -- FLAC -------------------------------------------------------------------
@@ -1771,45 +2008,37 @@ fn flac_blocks(data: &[u8]) -> R<(Vec<FlacBlock>, usize)> {
 
 fn flac_picture_payload(data: &[u8], block: &FlacBlock) -> Option<Cover> {
     let body = &data[block.start + 4..block.end];
-    let picture_type = read_u32_be(body, 0)? as u32;
-    if picture_type > 17 {
-        return None;
-    }
+    read_u32_be(body, 0)?;
     let mime_length = read_u32_be(body, 4)? as usize;
     if body.len() < 8 + mime_length + 4 {
         return None;
     }
-    let mime = String::from_utf8_lossy(&body[8..8 + mime_length]).trim().to_string();
     let description_at = 8 + mime_length;
     let description_length = read_u32_be(body, description_at)? as usize;
     if body.len() < description_at + 4 + description_length + 20 {
         return None;
     }
-    let description =
-        String::from_utf8_lossy(&body[description_at + 4..description_at + 4 + description_length])
-            .trim()
-            .to_string();
     let data_at = description_at + 4 + description_length + 16;
     let data_length = read_u32_be(body, data_at)? as usize;
     if body.len() < data_at + 4 + data_length {
         return None;
     }
     let bytes = body[data_at + 4..data_at + 4 + data_length].to_vec();
-    let mime = if mime.is_empty() {
-        image_mime(&bytes)
-            .unwrap_or("application/octet-stream")
-            .to_string()
-    } else {
-        mime
-    };
-    let _ = description;
-    Some(build_cover(mime, bytes))
+    Cover::picture(bytes).ok()
+}
+
+fn front_block(data: &[u8], block: &FlacBlock) -> bool {
+    block.kind == FLAC_PICTURE_BLOCK && read_u32_be(&data[block.start + 4..block.end], 0) == Some(3)
 }
 
 /// Finds the embedded cover in a FLAC file.
 pub fn flac_cover(data: &[u8]) -> R<Option<Cover>> {
     let (blocks, _) = flac_blocks(data)?;
-    for block in blocks.iter().filter(|block| block.kind == FLAC_PICTURE_BLOCK) {
+    for block in blocks.iter().filter(|b| front_block(data, b)).chain(
+        blocks
+            .iter()
+            .filter(|b| b.kind == FLAC_PICTURE_BLOCK && !front_block(data, b)),
+    ) {
         if let Some(cover) = flac_picture_payload(data, block) {
             return Ok(Some(cover));
         }
@@ -1832,7 +2061,11 @@ fn flac_picture_block(cover: &Cover, last: bool) -> Vec<u8> {
     body.extend_from_slice(&(cover.bytes.len() as u32).to_be_bytes());
     body.extend_from_slice(&cover.bytes);
     let mut out = Vec::with_capacity(body.len() + 4);
-    out.push(if last { 0x80 | FLAC_PICTURE_BLOCK } else { FLAC_PICTURE_BLOCK });
+    out.push(if last {
+        0x80 | FLAC_PICTURE_BLOCK
+    } else {
+        FLAC_PICTURE_BLOCK
+    });
     out.extend_from_slice(&((body.len() as u32).to_be_bytes()[1..]));
     out.extend_from_slice(&body);
     out
@@ -1842,17 +2075,23 @@ fn flac_picture_block(cover: &Cover, last: bool) -> Vec<u8> {
 /// keeping every other metadata block and the whole audio stream.
 pub fn flac_embed(data: &[u8], cover: &Cover) -> R<Vec<u8>> {
     let (blocks, audio_start) = flac_blocks(data)?;
+    if cover.bytes.len() + cover.mime.len() + 32 > 0xff_ffff {
+        return Err("Cover exceeds the FLAC 24-bit metadata length".into());
+    }
+    if blocks
+        .first()
+        .is_none_or(|b| b.kind != 0 || b.end - b.start != 38)
+    {
+        return Err("Invalid FLAC stream information".into());
+    }
     let mut out = Vec::with_capacity(data.len() + cover.bytes.len() + 16);
     out.extend_from_slice(b"fLaC");
     let kept: Vec<&FlacBlock> = blocks
         .iter()
-        .filter(|block| block.kind != FLAC_PICTURE_BLOCK)
+        .filter(|block| !front_block(data, block))
         .collect();
-    let total = kept.len() + 1;
-    for (index, block) in kept.iter().enumerate() {
-        let last = index + 1 == total;
-        let header = data[block.start];
-        out.push(if last { header | 0x80 } else { header & 0x7F });
+    for block in kept {
+        out.push(data[block.start] & 0x7f);
         out.extend_from_slice(&data[block.start + 1..block.start + 4]);
         out.extend_from_slice(&data[block.start + 4..block.end]);
     }
@@ -1908,7 +2147,6 @@ fn clean_title(raw: &str) -> String {
 fn is_noise_token(token: &str) -> bool {
     let lowered = token.to_lowercase();
     TITLE_NOISE_TOKENS.contains(&lowered.as_str())
-        || lowered.chars().all(|character| character.is_ascii_digit())
 }
 
 /// Derives title, year and episode numbering from a file or folder name and
@@ -1919,29 +2157,37 @@ fn derive_metadata(stem: &str) -> Derived {
     let mut showtitle = None;
     let mut title_source = stem.to_string();
 
-    let bytes = stem.as_bytes();
-    let mut index = 0;
-    while index + 3 < bytes.len() {
-        let candidate = &stem[index..];
-        let matched = if bytes[index].eq_ignore_ascii_case(&b's') {
-            episode_pattern(candidate, 1)
-        } else {
-            episode_pattern(candidate, 0)
-        };
-        if let Some((season_value, episode_value, consumed)) = matched {
-            season = Some(season_value);
-            episode = Some(episode_value);
-            showtitle = Some(clean_title(&stem[..index]));
-            title_source = format!(
-                "{} - S{:02}E{:02}",
-                showtitle.as_deref().unwrap_or(""),
-                season_value,
-                episode_value
-            );
-            index += consumed;
+    for (index, ch) in stem.char_indices() {
+        if index > 0
+            && stem[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
             continue;
         }
-        index += 1;
+        let prefixed = ch.eq_ignore_ascii_case(&'s');
+        if !prefixed && !ch.is_ascii_digit() {
+            continue;
+        }
+        if let Some((s, e, consumed)) = episode_pattern(&stem[index..], usize::from(prefixed)) {
+            season = Some(s);
+            episode = Some(e);
+            let show = clean_title(&stem[..index])
+                .trim_end_matches([' ', '-'])
+                .to_owned();
+            if !show.is_empty() {
+                showtitle = Some(show);
+            }
+            let suffix =
+                clean_title(stem[index + consumed..].trim_start_matches([' ', '-', '.', '_']));
+            title_source = if suffix.is_empty() {
+                format!("{} - S{s:02}E{e:02}", showtitle.as_deref().unwrap_or(""))
+            } else {
+                suffix
+            };
+            break;
+        }
     }
 
     let mut year = None;
@@ -1951,10 +2197,10 @@ fn derive_metadata(stem: &str) -> Derived {
         if token.is_empty() {
             continue;
         }
-        let digits: String = token.chars().filter(|c| c.is_ascii_digit()).collect();
+        let digits = token;
         if digits.len() == 4 {
             let parsed: u32 = digits.parse().unwrap_or(0);
-            if (1900..=2099).contains(&parsed) && year.is_none() {
+            if parsed >= 1000 && year.is_none() && !title_parts.is_empty() {
                 year = Some(parsed);
                 continue;
             }
@@ -1982,14 +2228,11 @@ fn derive_metadata(stem: &str) -> Derived {
 fn episode_pattern(candidate: &str, offset: usize) -> Option<(u32, u32, usize)> {
     let bytes = candidate.as_bytes();
     let mut cursor = offset;
-    if cursor < bytes.len() && bytes[cursor].eq_ignore_ascii_case(&b's') {
-        cursor += 1;
-    }
     let season_start = cursor;
     while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
         cursor += 1;
     }
-    if cursor == season_start || cursor - season_start > 3 {
+    if cursor == season_start {
         return None;
     }
     let season: u32 = candidate[season_start..cursor].parse().ok()?;
@@ -1997,7 +2240,9 @@ fn episode_pattern(candidate: &str, offset: usize) -> Option<(u32, u32, usize)> 
         return None;
     }
     let separator = bytes[cursor];
-    if !matches!(separator, b'e' | b'E' | b'x' | b'X' | b'.' | b'_' | b' ' | b'-') {
+    if !(matches!(separator, b'x' | b'X')
+        || (offset == 1 && matches!(separator, b'e' | b'E' | b'.' | b'_' | b' ' | b'-')))
+    {
         return None;
     }
     cursor += 1;
@@ -2005,7 +2250,7 @@ fn episode_pattern(candidate: &str, offset: usize) -> Option<(u32, u32, usize)> 
     while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
         cursor += 1;
     }
-    if cursor == episode_start || cursor - episode_start > 3 {
+    if cursor == episode_start {
         return None;
     }
     let episode: u32 = candidate[episode_start..cursor].parse().ok()?;
@@ -2052,18 +2297,39 @@ fn read_file(path: &Path) -> R<Vec<u8>> {
 }
 
 fn cover_of(path: &Path) -> R<Option<Cover>> {
-    let data = read_file(path)?;
-    match extension_of(path).as_str() {
-        "mkv" | "mka" | "webm" => mkv_cover(&data),
-        "flac" | "m4a" | "m4b" | "alac" => {
-            if data.len() > 4 && &data[..4] == b"fLaC" {
-                flac_cover(&data)
-            } else {
-                mp4_cover(&data)
-            }
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let extension = extension_of(path);
+    if !matches!(
+        extension.as_str(),
+        "mkv"
+            | "mka"
+            | "webm"
+            | "flac"
+            | "m4a"
+            | "m4b"
+            | "alac"
+            | "mp4"
+            | "mov"
+            | "m4v"
+            | "mp4v"
+            | "qt"
+    ) {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    match extension.as_str() {
+        "mkv" | "mka" | "webm" => match segment(&mut file, len, false)?.attachments {
+            Some((_, _, body)) => attachment_cover(&body),
+            None => Ok(None),
+        },
+        "flac" => flac_cover(&flac_header(&mut file, len)?),
+        _ => {
+            let (start, end) = movie_span(&mut file, len)?;
+            mp4_cover(&range(&mut file, start, end)?)
         }
-        "mp4" | "mov" | "m4v" | "mp4v" | "qt" => mp4_cover(&data),
-        _ => Ok(None),
     }
 }
 
@@ -2075,7 +2341,6 @@ struct ScanItem {
     derived: Derived,
     nfo: Option<PathBuf>,
     art: BTreeMap<String, PathBuf>,
-    cover: Option<Cover>,
 }
 
 fn art_role_for(name: &str) -> Option<&'static str> {
@@ -2092,22 +2357,43 @@ fn art_role_for(name: &str) -> Option<&'static str> {
     None
 }
 
-fn list_folder_art(folder: &Path) -> BTreeMap<String, PathBuf> {
+fn children(folder: &Path) -> R<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in
+        std::fs::read_dir(folder).map_err(|e| format!("Cannot list {}: {e}", folder.display()))?
+    {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !link(&meta) && (meta.is_dir() || meta.is_file()) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn folder_art(paths: &[PathBuf], stem: &str) -> BTreeMap<String, PathBuf> {
     let mut found = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return found;
-    };
-    let mut names: Vec<PathBuf> = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
-    names.sort();
-    for path in names {
-        if !path.is_file() {
+    for path in paths {
+        if !matches!(
+            extension_of(path).as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp"
+        ) || !path.is_file()
+        {
             continue;
         }
-        let Some(role) = art_role_for(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-        else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some(role) = art_role_for(&name) else {
             continue;
         };
-        found.entry(role.to_string()).or_insert(path);
+        let base = strip_extension(&name);
+        if base.eq_ignore_ascii_case(&format!("{stem}-{role}")) {
+            found.insert(role.to_string(), path.clone());
+        } else if base.eq_ignore_ascii_case(role) || base.eq_ignore_ascii_case("folder") {
+            found
+                .entry(role.to_string())
+                .or_insert_with(|| path.clone());
+        }
     }
     found
 }
@@ -2121,7 +2407,7 @@ fn find_nfo(path: &Path) -> Option<PathBuf> {
         format!("tvshow.{NFO_EXTENSION}"),
     ] {
         let candidate = folder.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && candidate.symlink_metadata().is_ok_and(|m| !link(&m)) {
             return Some(candidate);
         }
     }
@@ -2138,88 +2424,93 @@ fn find_folder_nfo(folder: &Path) -> Option<PathBuf> {
         format!("{stem}.{NFO_EXTENSION}"),
     ] {
         let candidate = folder.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && candidate.symlink_metadata().is_ok_and(|m| !link(&m)) {
             return Some(candidate);
         }
     }
     None
 }
 
-fn walk_library(root: &Path, wanted: &[String]) -> R<Vec<ScanItem>> {
-    let metadata = std::fs::metadata(root)
-        .map_err(|error| format!("{} could not be read: {error}", root.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("{} is not a directory", root.display()));
-    }
-    let mut queue = vec![root.to_path_buf()];
+fn walk_library(root: &Path, wanted: &[String], audio: bool) -> R<Vec<ScanItem>> {
+    let meta =
+        std::fs::metadata(root).map_err(|e| format!("Cannot read {}: {e}", root.display()))?;
+    let mut queue = vec![root.to_owned()];
     let mut items = Vec::new();
     while let Some(folder) = queue.pop() {
-        let entries = std::fs::read_dir(&folder)
-            .map_err(|error| format!("{} could not be listed: {error}", folder.display()))?;
-        let mut children: Vec<PathBuf> =
-            entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
-        children.sort();
-        for path in children {
-            if path
-                .file_name()
-                .map(|name| name.to_string_lossy().starts_with('.'))
-                .unwrap_or(false)
+        let single = folder == root && (meta.is_file() || disc_structure(root).is_some());
+        let listing = if single {
+            if audio {
+                Vec::new()
+            } else {
+                children(
+                    root.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )?
+            }
+        } else {
+            children(&folder)?
+        };
+        let paths = if single {
+            std::slice::from_ref(&folder)
+        } else {
+            &listing[..]
+        };
+        for path in paths {
+            if !single
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
             {
                 continue;
             }
-            let kind = classify(&path);
-            let Some(kind) = kind else {
-                if path.is_dir() && disc_structure(&path).is_none() {
-                    queue.push(path);
+            let is_dir = path.is_dir();
+            let kind = match classify(path) {
+                Some(kind) => kind,
+                None if is_dir => {
+                    queue.push(path.clone());
+                    continue;
                 }
-                continue;
+                None if audio
+                    && matches!(
+                        extension_of(path).as_str(),
+                        "flac" | "mka" | "m4a" | "m4b" | "alac" | "qt" | "mp4v"
+                    ) =>
+                {
+                    "music"
+                }
+                None => continue,
             };
-            let is_disc = kind == "disc";
-            let resolved = if is_disc {
-                "disc".to_string()
+            let stem = if is_dir {
+                path.file_name()
             } else {
-                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let derived = derive_metadata(&stem);
-                if derived.episode.is_some() {
-                    "episode".to_string()
-                } else {
-                    "movie".to_string()
-                }
+                path.file_stem()
+            }
+            .unwrap_or_default()
+            .to_string_lossy();
+            let derived = derive_metadata(&stem);
+            let kind = match kind {
+                "video" if derived.episode.is_some() => "episode",
+                "video" => "movie",
+                kind => kind,
             };
-            if !wanted.iter().any(|name| name == &resolved) {
+            if !audio && !wanted.iter().any(|k| k == kind) {
                 continue;
             }
-            let derived = if is_disc {
-                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                derive_metadata(&stem)
+            let (nfo, art) = if audio {
+                (None, BTreeMap::new())
+            } else if is_dir {
+                (find_folder_nfo(path), folder_art(&children(path)?, &stem))
             } else {
-                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                derive_metadata(&stem)
+                (find_nfo(path), folder_art(&listing, &stem))
             };
-            let structure = if is_disc && path.is_dir() {
-                disc_structure(&path)
-            } else {
-                None
-            };
-            let nfo = if path.is_file() {
-                find_nfo(&path)
-            } else {
-                find_folder_nfo(&path)
-            };
-            let art = if path.is_file() {
-                list_folder_art(path.parent().unwrap_or(root))
-            } else {
-                list_folder_art(&path)
-            };
-            let cover = if path.is_file() { cover_of(&path)? } else { None };
             items.push(ScanItem {
-                path,
-                kind: resolved,
-                structure,
+                path: path.clone(),
+                kind: kind.into(),
+                structure: is_dir.then(|| disc_structure(path)).flatten(),
                 derived,
                 nfo,
                 art,
-                cover,
             });
         }
     }
@@ -2268,7 +2559,10 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
     if let Some(title) = node.text_of("originaltitle") {
         meta.original_title = Some(title);
     }
-    if let Some(year) = node.text_of("year").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(year) = node
+        .text_of("year")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
         meta.year = Some(year);
     }
     if let Some(plot) = node.text_of("plot").or_else(|| node.text_of("summary")) {
@@ -2292,7 +2586,11 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
             meta.director.push(value.to_string());
         }
     }
-    for actor in node.find_all("actor") {
+    for actor in node
+        .find_all("actor")
+        .into_iter()
+        .chain(node.find_all("Role"))
+    {
         let name = actor
             .find("name")
             .map(|node| node.text.trim().to_string())
@@ -2311,7 +2609,7 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
         .or_else(|| node.text_of("value"))
         .and_then(|value| value.parse::<f64>().ok())
     {
-        meta.rating = Some(rating);
+        meta.rating = rating.is_finite().then_some(rating);
     }
     if let Some(premiered) = node
         .text_of("premiered")
@@ -2320,16 +2618,25 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
     {
         meta.premiered = Some(premiered);
     }
-    if let Some(mpaa) = node.text_of("mpaa").or_else(|| node.text_of("content_rating")) {
+    if let Some(mpaa) = node
+        .text_of("mpaa")
+        .or_else(|| node.text_of("content_rating"))
+    {
         meta.mpaa = Some(mpaa);
     }
     if let Some(showtitle) = node.text_of("showtitle").or_else(|| node.text_of("show")) {
         meta.showtitle = Some(showtitle);
     }
-    if let Some(season) = node.text_of("season").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(season) = node
+        .text_of("season")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
         meta.season = Some(season);
     }
-    if let Some(episode) = node.text_of("episode").and_then(|value| value.parse::<u32>().ok()) {
+    if let Some(episode) = node
+        .text_of("episode")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
         meta.episode = Some(episode);
     }
     meta
@@ -2389,7 +2696,7 @@ fn overrides_from_fields(fields: &Map<String, Value>) -> R<Metadata> {
         meta.title = title;
     }
     if let Some(year) = integer(fields, "year")? {
-        meta.year = Some(year.max(0) as u32);
+        meta.year = Some(year as u32);
     }
     if let Some(plot) = text(fields, "plot")? {
         meta.plot = Some(plot);
@@ -2416,10 +2723,10 @@ fn overrides_from_fields(fields: &Map<String, Value>) -> R<Metadata> {
         meta.showtitle = Some(showtitle);
     }
     if let Some(season) = integer(fields, "season")? {
-        meta.season = Some(season.max(0) as u32);
+        meta.season = Some(season as u32);
     }
     if let Some(episode) = integer(fields, "episode")? {
-        meta.episode = Some(episode.max(0) as u32);
+        meta.episode = Some(episode as u32);
     }
     Ok(meta)
 }
@@ -2456,18 +2763,25 @@ fn resolve_metadata(item: &ScanItem, overrides: &Metadata) -> R<Metadata> {
 fn template_values(meta: &Metadata, kind: &str, target: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("title".into(), meta.title.clone());
-    values.insert("year".into(), meta.year.map(|year| year.to_string()).unwrap_or_default());
+    values.insert(
+        "year".into(),
+        meta.year.map(|year| year.to_string()).unwrap_or_default(),
+    );
     values.insert(
         "showtitle".into(),
         meta.showtitle.clone().unwrap_or_else(|| meta.title.clone()),
     );
     values.insert(
         "season".into(),
-        meta.season.map(|season| season.to_string()).unwrap_or_default(),
+        meta.season
+            .map(|season| season.to_string())
+            .unwrap_or_default(),
     );
     values.insert(
         "episode".into(),
-        meta.episode.map(|episode| episode.to_string()).unwrap_or_default(),
+        meta.episode
+            .map(|episode| episode.to_string())
+            .unwrap_or_default(),
     );
     values.insert("kind".into(), kind.to_string());
     values.insert("target".into(), target.to_string());
@@ -2507,7 +2821,11 @@ fn render_template(template: &str, values: &BTreeMap<String, String>) -> R<Strin
     while cursor < bytes.len() {
         if bytes[cursor] != b'{' {
             out.push(template[cursor..].chars().next().expect("a character"));
-            cursor += template[cursor..].chars().next().expect("a character").len_utf8();
+            cursor += template[cursor..]
+                .chars()
+                .next()
+                .expect("a character")
+                .len_utf8();
             continue;
         }
         let close = template[cursor..]
@@ -2522,11 +2840,15 @@ fn render_template(template: &str, values: &BTreeMap<String, String>) -> R<Strin
         let value = values
             .get(key)
             .ok_or_else(|| format!("The template {template:?} names the unknown key {key:?}"))?;
-        let mut rendered = value.clone();
+        // Only literal template separators may create subdirectories.
+        let mut rendered = value.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
         if let Some(width) = width {
             let width: usize = width
                 .parse()
                 .map_err(|_| format!("The template {template:?} has a malformed width"))?;
+            if width > 255 {
+                return Err("The template width exceeds a filesystem component".into());
+            }
             if rendered.len() < width {
                 rendered = format!("{}{rendered}", "0".repeat(width - rendered.len()));
             }
@@ -2565,7 +2887,12 @@ fn template_field(
 ) -> R<String> {
     Ok(text(fields, key)?
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| defaults.get(key).cloned().unwrap_or_else(|| key.to_string())))
+        .unwrap_or_else(|| {
+            defaults
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| key.to_string())
+        }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2583,14 +2910,20 @@ fn build_movie_document(target: &str, meta: &Metadata, art: &BTreeMap<String, St
     let mut root = XmlNode::new(if plex { "Movie" } else { "movie" });
     root.child("title").set_text(&meta.title);
     if let Some(original) = &meta.original_title {
-        root.child(if plex { "originalTitle" } else { "originaltitle" }).set_text(original);
+        root.child(if plex {
+            "originalTitle"
+        } else {
+            "originaltitle"
+        })
+        .set_text(original);
     }
     if let Some(year) = meta.year {
         root.child("year").set_text(&year.to_string());
     }
     let plot = meta.plot.clone().or_else(|| meta.tagline.clone());
     if let Some(plot) = &plot {
-        root.child(if plex { "summary" } else { "plot" }).set_text(plot);
+        root.child(if plex { "summary" } else { "plot" })
+            .set_text(plot);
     }
     if let Some(tagline) = &meta.tagline {
         root.child("tagline").set_text(tagline);
@@ -2602,9 +2935,7 @@ fn build_movie_document(target: &str, meta: &Metadata, art: &BTreeMap<String, St
     repeated(&mut root, "director", &meta.director);
     for (name, role) in &meta.actors {
         let actor = root.child(if plex { "Role" } else { "actor" });
-        actor
-            .child(if plex { "name" } else { "name" })
-            .set_text(name);
+        actor.child("name").set_text(name);
         if let Some(role) = role {
             actor.child("role").set_text(role);
         }
@@ -2613,18 +2944,20 @@ fn build_movie_document(target: &str, meta: &Metadata, art: &BTreeMap<String, St
         root.child("rating").set_text(&format_rating(rating));
     }
     if let Some(premiered) = &meta.premiered {
-        root.child(if plex { "originally_available_at" } else { "premiered" })
-            .set_text(premiered);
+        root.child(if plex {
+            "originally_available_at"
+        } else {
+            "premiered"
+        })
+        .set_text(premiered);
     }
     if let Some(mpaa) = &meta.mpaa {
-        root.child(if plex { "content_rating" } else { "mpaa" }).set_text(mpaa);
+        root.child(if plex { "content_rating" } else { "mpaa" })
+            .set_text(mpaa);
     }
     if !plex {
         for (role, path) in art {
-            let name = Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.to_string());
+            let name = path;
             match role.as_str() {
                 "poster" => {
                     root.child("thumb").attr("aspect", "poster").set_text(&name);
@@ -2646,11 +2979,9 @@ fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
     let plex = target == "plex";
     let mut root = XmlNode::new(if plex { "Episode" } else { "episodedetails" });
     root.child("title").set_text(&meta.title);
-    let show = meta
-        .showtitle
-        .clone()
-        .unwrap_or_else(|| meta.title.clone());
-    root.child(if plex { "show" } else { "showtitle" }).set_text(&show);
+    let show = meta.showtitle.clone().unwrap_or_else(|| meta.title.clone());
+    root.child(if plex { "show" } else { "showtitle" })
+        .set_text(&show);
     if let Some(season) = meta.season {
         root.child("season").set_text(&season.to_string());
     }
@@ -2661,7 +2992,8 @@ fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
         root.child("year").set_text(&year.to_string());
     }
     if let Some(plot) = &meta.plot {
-        root.child(if plex { "summary" } else { "plot" }).set_text(plot);
+        root.child(if plex { "summary" } else { "plot" })
+            .set_text(plot);
     }
     repeated(&mut root, "genre", &meta.genre);
     repeated(&mut root, "director", &meta.director);
@@ -2669,8 +3001,12 @@ fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
         root.child("rating").set_text(&format_rating(rating));
     }
     if let Some(premiered) = &meta.premiered {
-        root.child(if plex { "originally_available_at" } else { "firstaired" })
-            .set_text(premiered);
+        root.child(if plex {
+            "originally_available_at"
+        } else {
+            "firstaired"
+        })
+        .set_text(premiered);
     }
     root
 }
@@ -2680,13 +3016,11 @@ fn build_show_document(target: &str, meta: &Metadata, art: &BTreeMap<String, Str
     let mut root = XmlNode::new(if plex { "TVShow" } else { "tvshow" });
     // A show document always describes the show, never the episode that
     // carried it here, so the show title wins over the derived episode title.
-    let show_title = meta
-        .showtitle
-        .clone()
-        .unwrap_or_else(|| meta.title.clone());
+    let show_title = meta.showtitle.clone().unwrap_or_else(|| meta.title.clone());
     root.child("title").set_text(&show_title);
     if let Some(plot) = &meta.plot {
-        root.child(if plex { "summary" } else { "plot" }).set_text(plot);
+        root.child(if plex { "summary" } else { "plot" })
+            .set_text(plot);
     }
     if let Some(studio) = &meta.studio {
         root.child("studio").set_text(studio);
@@ -2696,18 +3030,20 @@ fn build_show_document(target: &str, meta: &Metadata, art: &BTreeMap<String, Str
         root.child("rating").set_text(&format_rating(rating));
     }
     if let Some(premiered) = &meta.premiered {
-        root.child(if plex { "originally_available_at" } else { "premiered" })
-            .set_text(premiered);
+        root.child(if plex {
+            "originally_available_at"
+        } else {
+            "premiered"
+        })
+        .set_text(premiered);
     }
     if let Some(mpaa) = &meta.mpaa {
-        root.child(if plex { "content_rating" } else { "mpaa" }).set_text(mpaa);
+        root.child(if plex { "content_rating" } else { "mpaa" })
+            .set_text(mpaa);
     }
     if !plex {
         for (role, path) in art {
-            let name = Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.to_string());
+            let name = path;
             match role.as_str() {
                 "poster" => {
                     root.child("thumb").attr("aspect", "poster").set_text(&name);
@@ -2726,11 +3062,7 @@ fn build_show_document(target: &str, meta: &Metadata, art: &BTreeMap<String, Str
 }
 
 fn format_rating(rating: f64) -> String {
-    if (rating - rating.round()).abs() < f64::EPSILON {
-        format!("{}", rating as i64)
-    } else {
-        format!("{rating}")
-    }
+    rating.to_string()
 }
 
 fn node_to_json(node: &XmlNode) -> Value {
@@ -2751,139 +3083,177 @@ fn canonical_of(path: &Path) -> R<PathBuf> {
         .map_err(|error| format!("{} could not be resolved: {error}", path.display()))
 }
 
-fn is_under(child: &Path, parent: &Path) -> bool {
-    child.starts_with(parent)
+fn link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Directory junctions are reparse points too.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
 }
 
-/// The longest existing ancestor of `path`, so a planned write can be checked
-/// against the resolved root before it exists.
-fn existing_prefix(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
-    loop {
-        if current.exists() {
-            return current;
-        }
-        if !current.pop() {
-            return PathBuf::new();
-        }
+fn inspect(path: &Path) -> R<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if link(&meta) => Err(format!("The library path {} is a link", path.display())),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Cannot inspect {}: {e}", path.display())),
     }
 }
 
-/// Joins a relative library path onto a root, refusing any `..` that escapes
-/// the root and any symlink that would carry the write outside it.
+// Check even the last component, including dangling links. No directories
+// need to exist for a dry run. Treat template syntax consistently on all hosts.
 fn safe_child(root: &Path, relative: &Path) -> R<PathBuf> {
+    if relative.as_os_str().is_empty() {
+        return Err("Empty library path".into());
+    }
     let mut joined = root.to_path_buf();
     for component in relative.components() {
         match component {
-            Component::ParentDir => {
-                if !joined.pop() {
-                    return Err(format!(
-                        "The library path {:?} escapes the root {}",
-                        relative.display(),
-                        root.display()
-                    ));
+            Component::Normal(part) => {
+                let name = part.to_string_lossy();
+                let base = name
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if name.contains([':', '\\', '*', '?', '"', '<', '>', '|'])
+                    || name.ends_with(['.', ' '])
+                    || matches!(
+                        base.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    || (base.len() == 4
+                        && (base.starts_with("COM") || base.starts_with("LPT"))
+                        && base.as_bytes()[3].is_ascii_digit())
+                {
+                    return Err(format!("Invalid library path component {name:?}"));
                 }
+                joined.push(part);
+                inspect(&joined)?;
             }
-            Component::Normal(part) => joined.push(part),
             Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => {
+            Component::ParentDir => {
                 return Err(format!(
-                    "The library path {:?} is absolute",
+                    "The library path {} escapes the root",
+                    relative.display()
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "The library path {} is absolute",
                     relative.display()
                 ))
             }
         }
     }
-    let prefix = existing_prefix(&joined);
-    if let Ok(resolved) = canonical_of(&prefix) {
-        let resolved_root = canonical_of(root)?;
-        if !is_under(&resolved, &resolved_root) && resolved != resolved_root {
-            return Err(format!(
-                "The library path {:?} resolves through a link outside {}",
-                relative.display(),
-                root.display()
-            ));
-        }
+    if joined == root {
+        return Err("Empty library path".into());
     }
     Ok(joined)
 }
 
-fn relative_to(root: &Path, path: &Path) -> PathBuf {
-    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
 }
 
-/// Resolves a destination against the collision policy. `claimed` tracks the
-/// paths this run has already taken so two items cannot collide with each other.
+type Claims = BTreeSet<PathBuf>;
+
 fn resolve_destination(
     destination: &Path,
     policy: &str,
-    claimed: &mut Vec<PathBuf>,
+    claimed: &mut Claims,
 ) -> R<(PathBuf, &'static str)> {
-    if claimed.iter().any(|path| path == destination) {
-        return Err(format!(
-            "{} is planned twice in this export",
-            destination.display()
-        ));
+    let key = path_key(destination);
+    let existing = inspect(destination)?;
+    if existing.is_none() && claimed.insert(key.clone()) {
+        return Ok((destination.to_owned(), "write"));
     }
-    if !destination.exists() {
-        claimed.push(destination.to_path_buf());
-        return Ok((destination.to_path_buf(), "write"));
-    }
-    let action = match policy {
-        "overwrite" => {
-            claimed.push(destination.to_path_buf());
-            return Ok((destination.to_path_buf(), "overwrite"));
+    match policy {
+        "skip" if !existing.is_some_and(|m| !m.is_file()) => {
+            return Ok((destination.to_owned(), "skip"))
         }
-        "skip" => {
-            claimed.push(destination.to_path_buf());
-            return Ok((destination.to_path_buf(), "skip"));
+        "overwrite" if !claimed.contains(&key) && destination.is_file() => {
+            claimed.insert(key);
+            return Ok((destination.to_owned(), "overwrite"));
         }
+        "rename" => {}
         "fail" => {
             return Err(format!(
                 "{} already exists and the collision policy is fail",
                 destination.display()
             ))
         }
-        _ => "rename",
-    };
-    let stem = destination
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let extension = destination
-        .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
-    let parent = destination.parent().unwrap_or(Path::new("."));
-    for counter in 1..=1000u32 {
-        let candidate = parent.join(format!("{stem} ({counter}){extension}"));
-        if !candidate.exists() && !claimed.iter().any(|path| path == &candidate) {
-            claimed.push(candidate.clone());
-            return Ok((candidate, action));
+        _ => {
+            return Err(format!(
+                "Cannot replace a directory or a second planned output at {}",
+                destination.display()
+            ))
         }
     }
-    Err(format!(
-        "{} could not be given a free name",
-        destination.display()
-    ))
+    let stem = destination
+        .file_stem()
+        .ok_or("Missing output name")?
+        .to_string_lossy();
+    let extension = destination
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    let mut counter = 1u64;
+    loop {
+        let candidate = destination.with_file_name(format!("{stem} ({counter}){extension}"));
+        if inspect(&candidate)?.is_none() && claimed.insert(path_key(&candidate)) {
+            return Ok((candidate, "rename"));
+        }
+        counter = counter
+            .checked_add(1)
+            .ok_or("Exhausted file name counter")?;
+    }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> R<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{} could not be created: {error}", parent.display()))?;
+fn publish(path: &Path, replace: bool, build: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<()> {
+    let parent = path.parent().ok_or("Missing output directory")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    let (tmp, mut file) = loop {
+        let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+        let tmp = parent.join(format!(".library-{nonce:016x}.tmp"));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot stage {}: {e}", path.display())),
+        }
+    };
+    let result = build(&mut file).and_then(|_| file.sync_all().map_err(|e| e.to_string()));
+    drop(file);
+    let result = result.and_then(|_| {
+        // Never replace a file that appeared after planning a new destination.
+        if replace {
+            std::fs::rename(&tmp, path)
+        } else {
+            std::fs::hard_link(&tmp, path)
+        }
+        .map_err(|e| format!("Cannot publish {}: {e}", path.display()))
+    });
+    if !replace || result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    let temporary = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .map(|extension| extension.to_string_lossy().to_string())
-            .unwrap_or_else(|| "out".to_string())
-    ));
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("{} could not be written: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("{} could not be placed: {error}", path.display())
+    result
+}
+
+fn write_file(path: &Path, bytes: &[u8], replace: bool) -> R<()> {
+    publish(path, replace, |file| {
+        file.write_all(bytes).map_err(|e| e.to_string())
     })
 }
 
@@ -2900,14 +3270,14 @@ where
     if total == 0 {
         return Vec::new();
     }
-    let threads = if workers <= 0 {
-        std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1)
-            .min(total)
-            .max(1)
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(total);
+    let threads = if workers == 0 {
+        available
     } else {
-        (workers as usize).clamp(1, total)
+        (workers as usize).clamp(1, available)
     };
     let slots: Vec<Mutex<Option<R<O>>>> = (0..total).map(|_| Mutex::new(None)).collect();
     if threads == 1 {
@@ -2966,15 +3336,11 @@ fn scan_item_json(item: &ScanItem) -> Value {
         entry["nfo"] = json!(path.display().to_string());
     }
     if !item.art.is_empty() {
-        entry["art"] = json!(
-            item.art
-                .iter()
-                .map(|(role, path)| json!({"role": role, "path": path.display().to_string()}))
-                .collect::<Vec<_>>()
-        );
-    }
-    if let Some(cover) = &item.cover {
-        entry["cover"] = cover.summary();
+        entry["art"] = json!(item
+            .art
+            .iter()
+            .map(|(role, path)| json!({"role": role, "path": path.display().to_string()}))
+            .collect::<Vec<_>>());
     }
     entry
 }
@@ -2986,32 +3352,18 @@ fn require_path(fields: &Map<String, Value>, key: &str) -> R<PathBuf> {
 }
 
 fn run_scan(fields: &Map<String, Value>) -> R<Value> {
-    let root = require_path(fields, "root")?;
+    let root = text(fields, "root")?
+        .or(text(fields, "source")?)
+        .map(PathBuf::from)
+        .ok_or("The library export root or source field is required")?;
     let wanted = kinds(fields)?;
     let workers = integer(fields, "workers")?.unwrap_or(0);
-    let source = text(fields, "source")?;
-    let items = if let Some(source) = source {
-        let path = PathBuf::from(&source);
-        let metadata = std::fs::metadata(&path)
-            .map_err(|error| format!("{} could not be read: {error}", path.display()))?;
-        if metadata.is_dir() {
-            walk_library(&path, &wanted)?
-        } else {
-            let mut single = walk_library(
-                path.parent().unwrap_or(Path::new(".")),
-                &wanted,
-            )?;
-            single.retain(|item| item.path == path);
-            single
-        }
-    } else {
-        walk_library(&root, &wanted)?
-    };
+    let base = text(fields, "source")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let items = walk_library(&base, &wanted, false)?;
     let reported = parallel_map(&items, workers, |_index, item| {
-        let mut cover = item.cover.clone();
-        if cover.is_none() && item.path.is_file() {
-            cover = cover_of(&item.path)?;
-        }
+        let cover = cover_of(&item.path)?;
         let mut entry = scan_item_json(item);
         if let Some(cover) = &cover {
             entry["cover"] = cover.summary();
@@ -3033,6 +3385,7 @@ fn run_scan(fields: &Map<String, Value>) -> R<Value> {
         "kinds": wanted,
         "items": entries,
         "count": entries.len(),
+        "success": failures.is_empty(),
         "errors": failures,
     }))
 }
@@ -3054,16 +3407,13 @@ fn run_read(fields: &Map<String, Value>) -> R<Value> {
         return Err("The library export read needs a source or a root".into());
     }
     paths.sort();
-    let mut documents = Vec::new();
-    for path in paths {
-        let bytes = read_file(&path)?;
-        let document = parse_xml(&bytes)?;
-        documents.push(json!({
-            "path": path.display().to_string(),
-            "bytes": bytes.len(),
-            "document": node_to_json(&document),
-        }));
-    }
+    let documents = parallel_map(&paths, 0, |_, path| {
+        let bytes = read_file(path)?;
+        let document = parse_xml(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(json!({"path":path, "bytes":bytes.len(), "document":node_to_json(&document)}))
+    })
+    .into_iter()
+    .collect::<R<Vec<_>>>()?;
     Ok(json!({
         "operation": "library_export",
         "action": "read",
@@ -3081,12 +3431,7 @@ fn collect_nfo_files(folder: &Path, out: &mut Vec<PathBuf>) -> R<()> {
     }
     let mut queue = vec![folder.to_path_buf()];
     while let Some(current) = queue.pop() {
-        let entries = std::fs::read_dir(&current)
-            .map_err(|error| format!("{} could not be listed: {error}", current.display()))?;
-        let mut children: Vec<PathBuf> =
-            entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
-        children.sort();
-        for path in children {
+        for path in children(&current)? {
             if path.is_dir() {
                 queue.push(path);
             } else if extension_of(&path) == NFO_EXTENSION {
@@ -3110,107 +3455,53 @@ fn run_extract_art(fields: &Map<String, Value>) -> R<Value> {
     } else {
         return Err("The library export extract needs a source or a root".into());
     };
-    let metadata = std::fs::metadata(&base)
-        .map_err(|error| format!("{} could not be read: {error}", base.display()))?;
-    let wanted: Vec<String> = KINDS.iter().map(|kind| (*kind).to_string()).collect();
-    let items = if metadata.is_dir() {
-        walk_library(&base, &wanted)?
-    } else {
-        let mut single = walk_library(base.parent().unwrap_or(Path::new(".")), &wanted)?;
-        single.retain(|item| item.path == base);
-        if single.is_empty() {
-            // A cover-carrying file the library scan does not classify - a
-            // FLAC or MPEG-4 audio track - still extracts its embedded art.
-            if let Some(cover) = cover_of(&base)? {
-                let extension = extension_of(&base);
-                let stem = base
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                single.push(ScanItem {
-                    kind: if matches!(extension.as_str(), "flac" | "m4a" | "m4b" | "alac") {
-                        "music".to_string()
-                    } else {
-                        "video".to_string()
-                    },
-                    path: base.clone(),
-                    structure: None,
-                    derived: derive_metadata(&stem),
-                    nfo: find_nfo(&base),
-                    art: list_folder_art(&base),
-                    cover: Some(cover),
-                });
-            }
-        }
-        single
-    };
+    let items = walk_library(&base, &[], true)?;
+    if items.is_empty() && base.is_file() {
+        return Err(format!("{} is not a supported media file", base.display()));
+    }
     let destination = output.map(PathBuf::from);
-    let claimed = std::sync::Mutex::new(Vec::new());
-    let results = parallel_map(&items, workers, |_index, item| {
-        let Some(cover) = &item.cover else {
-            return Ok(json!({
-                "path": item.path.display().to_string(),
-                "written": Value::Null,
-            }));
-        };
-        let stem = item
-            .path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_string())
-            .unwrap_or_else(|| "cover".to_string());
-        let name = format!("{stem}-poster");
-        let extension = match cover.mime.as_str() {
-            "image/png" => "png",
-            "image/gif" => "gif",
-            "image/bmp" => "bmp",
-            "image/webp" => "webp",
-            _ => "jpg",
-        };
-        let folder = destination
-            .clone()
-            .unwrap_or_else(|| item.path.parent().unwrap_or(Path::new(".")).to_path_buf());
-        let target = safe_child(&folder, Path::new(&format!("{name}.{extension}")))?;
-        let mut guard = claimed.lock().expect("the claimed list");
-        let (target, action) = resolve_destination(&target, &policy, &mut guard)?;
-        drop(guard);
-        if action == "skip" {
-            return Ok(json!({
-                "path": item.path.display().to_string(),
-                "written": Value::Null,
-                "skipped": target.display().to_string(),
-            }));
-        }
-        write_file(&target, &cover.bytes)?;
-        Ok(json!({
-            "path": item.path.display().to_string(),
-            "written": target.display().to_string(),
-            "bytes": cover.bytes.len(),
-            "format": cover.mime,
-            "action": action,
-        }))
-    });
+    let mut claimed = Claims::new();
     let mut written = Vec::new();
     let mut skipped = 0;
     let mut errors = Vec::new();
-    for result in results {
-        match result {
-            Ok(entry) => {
-                if entry["written"].is_null() {
-                    skipped += 1;
-                } else {
-                    written.push(entry);
-                }
+    // Read independently, but allocate output names in source order.
+    let covers = parallel_map(&items, workers, |_, item| cover_of(&item.path));
+    for (item, result) in items.iter().zip(covers) {
+        let extract = || -> R<Option<Value>> {
+            let Some(cover) = result? else {
+                return Ok(None);
+            };
+            let stem = item
+                .path
+                .file_stem()
+                .ok_or("Missing media name")?
+                .to_string_lossy();
+            let folder = destination
+                .as_deref()
+                .unwrap_or_else(|| item.path.parent().unwrap_or(Path::new(".")));
+            let target = safe_child(
+                folder,
+                Path::new(&format!("{stem}-poster.{}", cover.extension())),
+            )?;
+            let (target, action) = resolve_destination(&target, &policy, &mut claimed)?;
+            if action == "skip" {
+                return Ok(None);
             }
-            Err(error) => errors.push(error),
+            write_file(&target, &cover.bytes, action == "overwrite")?;
+            Ok(Some(
+                json!({"path":item.path, "written":target, "bytes":cover.bytes.len(),
+                "format":cover.mime, "action":action}),
+            ))
+        };
+        match extract() {
+            Ok(Some(entry)) => written.push(entry),
+            Ok(None) => skipped += 1,
+            Err(e) => errors.push(format!("{}: {e}", item.path.display())),
         }
     }
     Ok(json!({
-        "operation": "library_export",
-        "action": "extract_art",
-        "written": written.len(),
-        "skipped": skipped,
-        "files": written,
-        "errors": errors,
+        "operation":"library_export", "action":"extract_art", "written":written.len(),
+        "skipped":skipped, "files":written, "success":errors.is_empty(), "errors":errors,
     }))
 }
 
@@ -3224,22 +3515,20 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
         return Err(format!("{} is not a file", source.display()));
     }
     let cover = if let Some(art) = art {
-        let bytes = read_file(&PathBuf::from(&art))?;
-        let mime = image_mime(&bytes)
-            .ok_or_else(|| format!("{} is not a picture", art))?
-            .to_string();
-        build_cover(mime, bytes)
+        Cover::picture(read_file(Path::new(&art))?)?
     } else {
         cover_of(&source)?.ok_or_else(|| {
-            format!("{} holds no embedded cover and no art file was named", source.display())
+            format!(
+                "{} holds no embedded cover and no art file was named",
+                source.display()
+            )
         })?
     };
     let target = match output {
         Some(output) => PathBuf::from(output),
         None => source.clone(),
     };
-    let bytes = embed_into(&source, &cover, &target)?;
-    write_file(&target, &bytes)?;
+    embed_into(&source, &cover, &target, false)?;
     Ok(json!({
         "operation": "library_export",
         "action": "embed_art",
@@ -3252,22 +3541,38 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
     }))
 }
 
-fn embed_into(source: &Path, cover: &Cover, target: &Path) -> R<Vec<u8>> {
-    let data = read_file(source)?;
-    match extension_of(source).as_str() {
-        "mkv" | "mka" | "webm" => {
-            let name = target
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| "cover.jpg".to_string());
-            mkv_embed(&data, cover, &name)
+fn embed_into(source: &Path, cover: &Cover, target: &Path, dry_run: bool) -> R<u64> {
+    let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let edits = match extension_of(source).as_str() {
+        "mkv" | "mka" | "webm" => mkv_edits(
+            segment(&mut file, len, true)?,
+            cover,
+            &format!("cover.{}", cover.extension()),
+        )?,
+        "flac" => {
+            let header = flac_header(&mut file, len)?;
+            vec![(0, header.len(), flac_embed(&header, cover)?)]
         }
-        "flac" => flac_embed(&data, cover),
-        "mp4" | "mov" | "m4v" | "m4a" | "m4b" | "qt" => mp4_embed(&data, cover),
-        other => Err(format!(
-            "The file extension {other:?} carries no cover art slot"
-        )),
+        "mp4" | "mov" | "m4v" | "m4a" | "m4b" | "qt" | "alac" | "mp4v" => {
+            let (start, end) = movie_span(&mut file, len)?;
+            let movie = range(&mut file, start, end)?;
+            vec![(start, end, mp4_movie(&movie, end as u64, cover)?)]
+        }
+        other => {
+            return Err(format!(
+                "The file extension {other:?} carries no cover art slot"
+            ))
+        }
+    };
+    let mut size = len;
+    for (start, end, new) in &edits {
+        size = size - (end - start) + new.len();
     }
+    if !dry_run {
+        publish(target, true, |out| copy_edits(&mut file, out, len, &edits))?;
+    }
+    Ok(size as u64)
 }
 
 fn run_export(fields: &Map<String, Value>) -> R<Value> {
@@ -3283,297 +3588,171 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
     let source = text(fields, "source")?;
     let output = text(fields, "output")?.map(PathBuf::from);
 
-    let mut defaults = default_templates(&target);
-    defaults.insert(
-        "season_folder_template".into(),
-        template_field(fields, "season_folder_template", &defaults)?,
-    );
-    let movie_folder = template_field(fields, "movie_folder_template", &defaults)?;
-    let show_folder = template_field(fields, "show_folder_template", &defaults)?;
-    let season_folder = defaults
-        .get("season_folder_template")
-        .cloned()
-        .unwrap_or_else(|| "Season {season:02}".into());
-    let movie_nfo = template_field(fields, "movie_nfo_template", &defaults)?;
-    let show_nfo = template_field(fields, "show_nfo_template", &defaults)?;
-    let episode_nfo = template_field(fields, "episode_nfo_template", &defaults)?;
-    let poster_name = template_field(fields, "poster_name", &defaults)?;
-    let fanart_name = template_field(fields, "fanart_name", &defaults)?;
-    let banner_name = template_field(fields, "banner_name", &defaults)?;
-
-    let metadata = std::fs::metadata(&root)
-        .map_err(|error| format!("{} could not be read: {error}", root.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("{} is not a directory", root.display()));
+    let defaults = default_templates(&target);
+    let template = |key| template_field(fields, key, &defaults);
+    let movie_folder = template("movie_folder_template")?;
+    let show_folder = template("show_folder_template")?;
+    let season_folder = template("season_folder_template")?;
+    let movie_nfo = template("movie_nfo_template")?;
+    let show_nfo = template("show_nfo_template")?;
+    let episode_nfo = template("episode_nfo_template")?;
+    let art_names = [
+        ("poster", template("poster_name")?),
+        ("fanart", template("fanart_name")?),
+        ("banner", template("banner_name")?),
+    ];
+    let base = source.as_deref().map(Path::new).unwrap_or(&root);
+    if source.is_some()
+        && (!base.exists() || !canonical_of(base)?.starts_with(canonical_of(&root)?))
+    {
+        return Err(format!(
+            "{} holds no media of the selected kinds under the root",
+            base.display()
+        ));
     }
-    let mut items = walk_library(&root, &wanted)?;
-    if let Some(source) = source {
-        let path = PathBuf::from(source);
-        items.retain(|item| item.path == path);
-        if items.is_empty() {
-            return Err(format!(
-                "{} holds no media of the selected kinds",
-                path.display()
-            ));
-        }
+    let items = walk_library(base, &wanted, false)?;
+    if source.is_some() && items.is_empty() {
+        return Err(format!(
+            "{} holds no media of the selected kinds",
+            base.display()
+        ));
     }
-    if items.is_empty() {
-        return Ok(json!({
-            "operation": "library_export",
-            "action": "export",
-            "target": target,
-            "dry_run": dry_run,
-            "root": root.display().to_string(),
-            "plans": [],
-            "written": 0,
-            "skipped": 0,
-            "errors": [],
-        }));
-    }
-
     let export_root = output.unwrap_or_else(|| root.clone());
-    // The export root may not exist yet, so create it before resolving it;
-    // canonicalize requires the path to be present.
-    std::fs::create_dir_all(&export_root)
-        .map_err(|error| format!("{} could not be created: {error}", export_root.display()))?;
-    let export_root = canonical_of(&export_root)?;
-
-    let claimed = std::sync::Mutex::new(Vec::new());
-    let plans = parallel_map(&items, workers, |_index, item| {
+    if inspect(&export_root)?.is_some_and(|m| !m.is_dir()) {
+        return Err(format!("{} is not a directory", export_root.display()));
+    }
+    let prepared = parallel_map(&items, workers, |_, item| {
         let meta = resolve_metadata(item, &overrides)?;
-        let values = template_values(&meta, &item.kind, &target);
-        let mut writes: Vec<Value> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-
-        let mut plan = |path: PathBuf, kind: &str, bytes: Vec<u8>, note: String| -> R<()> {
-            // Every caller resolves `path` against the export root before
-            // planning; re-resolving it through the library root would hand
-            // safe_child an absolute path whenever the export writes elsewhere
-            // than the library tree.
-            let target_path = if path.starts_with(&export_root) {
-                path
-            } else {
-                safe_child(&export_root, &relative_to(&root, &path))?
-            };
-            let mut guard = claimed.lock().expect("the claimed list");
-            let (target_path, action) = resolve_destination(&target_path, &policy, &mut guard)?;
-            drop(guard);
-            if action == "skip" {
-                writes.push(json!({
-                    "path": target_path.display().to_string(),
-                    "kind": kind,
-                    "action": action,
-                    "bytes": bytes.len(),
-                    "note": note,
-                }));
-                return Ok(());
+        let mut art = BTreeMap::new();
+        for (role, path) in &item.art {
+            art.insert(role.clone(), Cover::picture(read_file(path)?)?);
+        }
+        if !art.contains_key("poster") {
+            if let Some(cover) = cover_of(&item.path)? {
+                art.insert("poster".into(), cover);
             }
-            if !dry_run {
-                write_file(&target_path, &bytes)?;
-            }
-            writes.push(json!({
-                "path": target_path.display().to_string(),
-                "kind": kind,
-                "action": action,
-                "bytes": bytes.len(),
-                "note": note,
-            }));
-            Ok(())
-        };
+        }
+        Ok((meta, art))
+    });
 
-        let art: BTreeMap<String, String> = item
-            .art
-            .iter()
-            .map(|(role, path)| {
-                (
-                    role.clone(),
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.to_string_lossy().to_string()),
-                )
-            })
-            .collect();
-
-        match item.kind.as_str() {
-            "episode" => {
-                let show_name = render_template(&show_folder, &values)?;
-                let show_root = PathBuf::from(&show_name);
-                let show_document = build_show_document(&target, &meta, &art);
-                let show_path = safe_child(&export_root, &show_root.join(render_template(&show_nfo, &values)?))?;
-                if let Err(error) = plan(show_path, "nfo", write_xml(&show_document, xml_indent, true).into_bytes(), "show metadata".into()) {
-                    errors.push(error);
-                }
-                for (role, path) in &item.art {
-                    let name = match role.as_str() {
-                        "poster" => poster_name.clone(),
-                        "fanart" => fanart_name.clone(),
-                        "banner" => banner_name.clone(),
-                        _ => continue,
-                    };
-                    let extension = path
-                        .extension()
-                        .map(|extension| extension.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "jpg".to_string());
-                    let bytes = read_file(path)?;
-                    let relative = show_root.join(format!("{name}.{extension}"));
-                    if let Err(error) = plan(safe_child(&export_root, &relative)?, "art", bytes, format!("{role} art")) {
-                        errors.push(error);
+    let mut claimed = Claims::new();
+    let mut shows = BTreeSet::new();
+    let mut reports = Vec::new();
+    let mut all_errors = Vec::new();
+    let (mut written, mut skipped, mut planned) = (0usize, 0usize, 0usize);
+    for (item, result) in items.iter().zip(prepared) {
+        let mut writes = Vec::new();
+        let mut errors = Vec::new();
+        let mut title = item.derived.title.clone();
+        let operation = (|| -> R<()> {
+            let (meta, art) = result?;
+            title.clone_from(&meta.title);
+            let values = template_values(&meta, &item.kind, &target);
+            let render = |pattern: &str| render_template(pattern, &values);
+            let episode = item.kind == "episode";
+            let folder = PathBuf::from(render(if episode { &show_folder } else { &movie_folder })?);
+            let nfo = folder.join(render(if episode { &show_nfo } else { &movie_nfo })?);
+            let show_key = (path_key(&nfo), values["showtitle"].clone());
+            let shared = episode && shows.contains(&show_key);
+            let mut pending = Vec::new();
+            let mut reserve =
+                |relative: &Path, kind: &'static str, bytes: Vec<u8>, note: String| -> R<PathBuf> {
+                    if kind == "nfo" && extension_of(relative) != NFO_EXTENSION {
+                        return Err("A metadata template must produce an .nfo file".into());
                     }
+                    let path = safe_child(&export_root, relative)?;
+                    let (path, action) = resolve_destination(&path, &policy, &mut claimed)?;
+                    pending.push((path.clone(), action, kind, bytes, note));
+                    Ok(path)
+                };
+            if !shared {
+                let mut names = BTreeMap::new();
+                for (role, pattern) in &art_names {
+                    let Some(picture) = art.get(*role) else {
+                        continue;
+                    };
+                    let relative =
+                        folder.join(format!("{}.{}", render(pattern)?, picture.extension()));
+                    let path = reserve(
+                        &relative,
+                        "art",
+                        picture.bytes.clone(),
+                        format!("{role} art"),
+                    )?;
+                    let parent = export_root.join(nfo.parent().unwrap_or(Path::new("")));
+                    let relative = path
+                        .strip_prefix(parent)
+                        .map_err(|_| "The NFO must be able to reference its artwork")?;
+                    names.insert(
+                        role.to_string(),
+                        relative.to_string_lossy().replace('\\', "/"),
+                    );
                 }
-                let season_name = render_template(&season_folder, &values)?;
-                let episode_relative = PathBuf::from(&show_name)
-                    .join(season_name)
-                    .join(render_template(&episode_nfo, &values)?);
+                let document = if episode {
+                    build_show_document(&target, &meta, &names)
+                } else {
+                    build_movie_document(&target, &meta, &names)
+                };
+                let note = if episode { "show" } else { &item.kind };
+                reserve(
+                    &nfo,
+                    "nfo",
+                    write_xml(&document, xml_indent, true).into_bytes(),
+                    format!("{note} metadata"),
+                )?;
+            }
+            if episode {
+                let path = folder
+                    .join(render(&season_folder)?)
+                    .join(render(&episode_nfo)?);
                 let document = build_episode_document(&target, &meta);
-                if let Err(error) = plan(
-                    safe_child(&export_root, &episode_relative)?,
+                reserve(
+                    &path,
                     "nfo",
                     write_xml(&document, xml_indent, true).into_bytes(),
                     "episode metadata".into(),
-                ) {
-                    errors.push(error);
-                }
+                )?;
             }
-            _ => {
-                let folder = render_template(&movie_folder, &values)?;
-                let folder_path = PathBuf::from(&folder);
-                for (role, path) in &item.art {
-                    let name = match role.as_str() {
-                        "poster" => poster_name.clone(),
-                        "fanart" => fanart_name.clone(),
-                        "banner" => banner_name.clone(),
-                        _ => continue,
-                    };
-                    let extension = path
-                        .extension()
-                        .map(|extension| extension.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "jpg".to_string());
-                    let bytes = read_file(path)?;
-                    let relative = folder_path.join(format!("{name}.{extension}"));
-                    if let Err(error) = plan(safe_child(&export_root, &relative)?, "art", bytes, format!("{role} art")) {
-                        errors.push(error);
+            // Validate every path and collision for this item before publishing it.
+            for (path, action, kind, bytes, note) in pending {
+                if action == "skip" {
+                    skipped += 1;
+                } else {
+                    planned += 1;
+                    if !dry_run {
+                        write_file(&path, &bytes, action == "overwrite")?;
+                        written += 1;
                     }
                 }
-                let cover = item.cover.clone().or_else(|| {
-                    item.art
-                        .get("poster")
-                        .and_then(|path| read_file(path).ok())
-                        .map(|bytes| {
-                            build_cover(
-                                image_mime(&bytes)
-                                    .unwrap_or("application/octet-stream")
-                                    .to_string(),
-                                bytes,
-                            )
-                        })
-                });
-                let mut document_art = art.clone();
-                if let Some(cover) = &cover {
-                    let extension = match cover.mime.as_str() {
-                        "image/png" => "png",
-                        "image/gif" => "gif",
-                        "image/bmp" => "bmp",
-                        "image/webp" => "webp",
-                        _ => "jpg",
-                    };
-                    document_art
-                        .entry("poster".into())
-                        .or_insert_with(|| format!("{poster_name}.{extension}"));
-                }
-                let document = build_movie_document(&target, &meta, &document_art);
-                let relative = folder_path.join(render_template(&movie_nfo, &values)?);
-                if let Err(error) = plan(
-                    safe_child(&export_root, &relative)?,
-                    "nfo",
-                    write_xml(&document, xml_indent, true).into_bytes(),
-                    if item.kind == "disc" {
-                        "disc metadata".into()
-                    } else {
-                        "movie metadata".into()
-                    },
-                ) {
-                    errors.push(error);
-                }
-                if embed {
-                    if let (Some(cover), true) = (cover.clone(), item.path.is_file()) {
-                        let container = extension_of(&item.path);
-                        if matches!(
-                            container.as_str(),
-                            "mkv" | "mka" | "webm" | "flac" | "mp4" | "mov" | "m4v" | "m4a" | "m4b" | "qt"
-                        ) {
-                            match embed_into(&item.path, &cover, &item.path) {
-                                Ok(bytes) => {
-                                    if !dry_run {
-                                        write_file(&item.path, &bytes)?;
-                                    }
-                                    writes.push(json!({
-                                        "path": item.path.display().to_string(),
-                                        "kind": "embed",
-                                        "action": if dry_run { "plan" } else { "write" },
-                                        "bytes": bytes.len(),
-                                        "note": "embedded cover",
-                                    }));
-                                }
-                                Err(error) => errors.push(error),
-                            }
-                        }
+                writes.push(json!({"path":path,"kind":kind,"action":action,"bytes":bytes.len(),"note":note}));
+            }
+            if episode {
+                shows.insert(show_key);
+            }
+            if embed && item.path.is_file() {
+                if let Some(cover) = art.get("poster") {
+                    let size = embed_into(&item.path, cover, &item.path, dry_run)?;
+                    planned += 1;
+                    if !dry_run {
+                        written += 1;
                     }
+                    writes.push(json!({"path":item.path, "kind":"embed", "action":if dry_run {"plan"} else {"write"},
+                        "bytes":size, "note":"embedded cover"}));
                 }
             }
+            Ok(())
+        })();
+        if let Err(error) = operation {
+            all_errors.push(format!("{}: {error}", item.path.display()));
+            errors.push(error);
         }
-        Ok(json!({
-            "path": item.path.display().to_string(),
-            "kind": item.kind,
-            "title": meta.title,
-            "writes": writes,
-            "errors": errors,
-        }))
-    });
-
-    let mut written = 0;
-    let mut skipped = 0;
-    let mut all_errors: Vec<String> = Vec::new();
-    let mut reports = Vec::new();
-    for result in plans {
-        match result {
-            Ok(report) => {
-                let errors = report["errors"]
-                    .as_array()
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                for error in errors {
-                    all_errors.push(format!("{}: {error}", report["path"].as_str().unwrap_or("")));
-                }
-                if let Some(writes) = report["writes"].as_array() {
-                    for write in writes {
-                        match write["action"].as_str() {
-                            Some("skip") => skipped += 1,
-                            _ => written += 1,
-                        }
-                    }
-                }
-                reports.push(report);
-            }
-            Err(error) => all_errors.push(error),
-        }
+        reports.push(json!({"path":item.path, "kind":item.kind, "title":title, "writes":writes, "errors":errors}));
     }
     Ok(json!({
-        "operation": "library_export",
-        "action": "export",
-        "target": target,
-        "dry_run": dry_run,
-        "root": root.display().to_string(),
-        "output": export_root.display().to_string(),
-        "items": reports.len(),
-        "written": written,
-        "skipped": skipped,
-        "plans": reports,
-        "errors": all_errors,
+        "operation":"library_export", "action":"export", "target":target,
+        "dry_run":dry_run, "root":root, "output":export_root, "items":reports.len(),
+        "planned":planned, "written":written, "skipped":skipped, "plans":reports,
+        "success":all_errors.is_empty(), "errors":all_errors,
     }))
 }
 

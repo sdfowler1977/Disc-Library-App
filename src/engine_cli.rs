@@ -6079,6 +6079,9 @@ fn operation_defaults_inner(
             crate::restore_presets::validate_persisted_defaults(&Value::Object(values.clone()))?;
         }
     }
+    if name == "library_export" {
+        crate::library_export::validate_defaults(&values)?;
+    }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }

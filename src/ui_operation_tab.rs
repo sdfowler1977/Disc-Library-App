@@ -6045,6 +6045,43 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "library_export" {
+            let count = |key: &str| resp[key].as_u64().unwrap_or(0);
+            let mut lines = vec![match resp["action"].as_str()? {
+                "scan" => format!("{} media items", count("count")),
+                "read" => format!("{} metadata documents", count("count")),
+                "export" if resp["dry_run"] == true => format!("Dry run ? {} planned ? {} skipped", count("planned"), count("skipped")),
+                "export" | "extract_art" => format!("{} written ? {} skipped", count("written"), count("skipped")),
+                "embed_art" => format!("Embedded {} ? {} bytes", resp["format"].as_str()?, count("bytes")),
+                _ => return None,
+            }];
+            for error in resp["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+                push_wrapped(&mut lines, format!("Error: {error}"));
+            }
+            for field in ["output", "target"] {
+                if let Some(path) = resp[field].as_str() {
+                    push_wrapped(&mut lines, path.to_owned());
+                }
+            }
+            for key in ["items", "documents", "plans", "files"] {
+                for row in resp[key].as_array().into_iter().flatten() {
+                    if let Some(path) = row.get("written").or_else(||row.get("path")).and_then(OperationValue::as_str) {
+                        push_wrapped(&mut lines, path.to_owned());
+                    }
+                    for write in row["writes"].as_array().into_iter().flatten() {
+                        if let Some(path) = write["path"].as_str() {
+                            push_wrapped(&mut lines, format!("{} ? {path}", write["action"].as_str().unwrap_or("")));
+                        }
+                    }
+                    for field in row["document"]["children"].as_array().into_iter().flatten() {
+                        if let (Some(name), Some(text)) = (field["name"].as_str(), field["text"].as_str()) {
+                            if !text.trim().is_empty() { push_wrapped(&mut lines, format!("{name} ? {text}")); }
+                        }
+                    }
+                }
+            }
+            return Some((lines, "Library"));
+        }
         if kind == "timecode_slate" {
             let lines = format_timecode_slate_lines(resp);
             if !lines.is_empty() {
@@ -6119,6 +6156,7 @@ fn operation_result_lines(
                 | "radio_podcast"
                 | "restore_presets"
                 | "color_scopes"
+                | "library_export"
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -8267,23 +8305,15 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "library_export" {
-                let settings = crate::engine_cli::runtime_settings()?;
-                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                // dry_run and embed default to false and xml_indent to true;
-                // an untouched switch is never sent, so the engine default
-                // stands unless the operator sets it.
-                for (key, default_on) in [("dry_run", false), ("embed", false), ("xml_indent", true)] {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault
-                        && configured.get(key).is_some()
-                    {
-                        self.operation.configured_bools.insert(key.into());
-                    }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                self.operation.source.clear();
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                let configured = crate::engine_cli::operation_input(value, r#"{"action":"export"}"#, true)?;
+                for (key, fallback) in [("dry_run", false), ("embed", false), ("xml_indent", true)] {
+                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
+                }
+                for (key, fallback) in [("target", "kodi"), ("collision", "rename")] {
+                    self.operation.fields.insert(key.into(), configured[key].as_str().unwrap_or(fallback).into());
                 }
             }
             if value == "per_app_audio" {
@@ -8515,6 +8545,16 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "library_export" {
+                crate::library_export::allowed_fields_for_action(value)?;
+                if (self.operation.action == "embed_art") != (value == "embed_art") {
+                    self.operation.output.clear();
+                }
+                if self.operation.action != value {
+                    self.operation.result.clear();
+                    self.operation.last_response = None;
+                }
+            }
             if self.operation.kind == "preview_viewport" {
                 if !widget_list(self.operation.kind, "actions").contains(&value) {
                     return Err("Unknown viewport action".into());
@@ -10792,6 +10832,7 @@ impl App {
                                     | "radio_podcast"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "library_export"
                                     | "timecode_slate"
                                     | "streaming_outputs"
                                     | "transport_rist"
@@ -18283,6 +18324,66 @@ mod operation_tests {
         draw_color_frame(&mut canvas, &image, 0, 0, 3, 1);
         let pixels = canvas.data();
         assert_eq!(&pixels[..3], &[0x545454, 0xaaaaaa, 0xffffff]);
+    }
+
+    #[test]
+    fn library_export_ui_runs_actions_and_respects_live_switches() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-export-ui");
+        let root = data.path.join("films");
+        let output = data.path.join("metadata");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Film (2025).avi"), b"RIFF\x04\x00\x00\x00AVI ").unwrap();
+        fs::write(data.path.join("studio.json"),
+            r#"{"overrides":{"library_export":"{\"target\":\"plex\",\"dry_run\":true,\"xml_indent\":false}"}}"#).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:library_export").unwrap();
+        app.draw(&mut canvas);
+        for action in crate::library_export::ACTIONS {
+            let command = format!("op:action:{action}");
+            assert!(app.hits.iter().any(|h| h.action == command), "{command}");
+            app.action(&command).unwrap();
+            assert_eq!(app.operation.action, action);
+        }
+        app.action("op:action:scan").unwrap();
+        app.action("op:field:root").unwrap();
+        app.input(root.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["count"], 1);
+        app.action("op:action:export").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:target:kodi").unwrap();
+        assert!(app.operation.effective_bool("dry_run"));
+        assert!(!app.operation.effective_bool("xml_indent"));
+        execute(&mut app, &mut canvas);
+        assert!(!output.exists());
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["planned"], 1);
+        app.action("op:toggle:dry_run").unwrap();
+        execute(&mut app, &mut canvas);
+        let nfo = output.join("Film (2025)").join("movie.nfo");
+        assert!(nfo.is_file(), "{}", app.operation.result);
+        let (lines, _) = operation_result_lines("library_export", app.operation.last_response.as_ref(), &app.operation.result).unwrap();
+        assert!(lines[0].contains("1 written"), "{lines:?}");
+        if let Ok(path) = std::env::var("DISC_LIBRARY_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            canvas.save_snapshot(&path, "Library export");
+        }
+        app.action("op:action:read").unwrap();
+        app.operation.source = nfo.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["documents"][0]["document"]["name"], "movie");
+        app.action("op:action:embed_art").unwrap();
+        assert!(app.operation.output.is_empty());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(!app.operation.result.is_empty());
+        app.action("op:action:scan").unwrap();
+        app.operation.source.clear();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["count"], 1);
     }
 
     #[test]
