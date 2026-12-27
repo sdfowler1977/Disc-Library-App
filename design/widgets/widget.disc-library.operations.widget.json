@@ -131,6 +131,11 @@
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
     },
+    "color_scopes": {
+      "label": "Colour grading",
+      "actions": ["measure", "grade", "export_lut"],
+      "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
+    },
     "radio_hub": {
       "label": "Internet radio",
       "actions": ["status", "catalog_list", "catalog_search", "station_add", "station_remove", "station_favorite", "record_stream", "record_parallel", "wishlist_list", "wishlist_add", "wishlist_remove", "schedule_list", "schedule_add", "schedule_remove", "schedule_run"],

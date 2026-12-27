@@ -430,12 +430,47 @@ impl FrameData {
             green.push(px[1]);
             blue.push(px[2]);
         }
+        let alpha = self.has_alpha.then(|| {
+            let mut a = Vec::with_capacity(count);
+            for px in self.rgba16.chunks_exact(4) {
+                a.push(px[3]);
+            }
+            a
+        });
+        let primaries = match self.color.primaries.as_str() {
+            "bt2020" => Some(9),
+            "display_p3" => Some(12),
+            "bt601" => Some(6),
+            "bt709" | "srgb" => Some(1),
+            _ => None,
+        };
+        let transfer = match self.color.transfer.as_str() {
+            "pq" => Some(16),
+            "hlg" => Some(18),
+            "srgb" => Some(13),
+            "linear" => Some(8),
+            "bt601" => Some(6),
+            "bt709" => Some(1),
+            _ => None,
+        };
+        let matrix = match self.color.matrix.as_str() {
+            "bt2020nc" => Some(9),
+            "bt601" => Some(6),
+            "rgb" => Some(0),
+            "bt709" => Some(1),
+            _ => None,
+        };
         Ok(crate::color_scopes::Frame {
             width: self.width as usize,
             height: self.height as usize,
             red,
             green,
             blue,
+            depth: self.bit_depth.max(8),
+            alpha,
+            primaries,
+            transfer,
+            matrix,
         })
     }
 }

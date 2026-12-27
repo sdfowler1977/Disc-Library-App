@@ -11,14 +11,18 @@
 //! several worker counts prove that the bands are joined in order rather than
 //! in whatever order the workers happened to finish.
 
+#[path = "../src/memory_budget.rs"]
+pub mod memory_budget;
+
 #[path = "../src/color_scopes.rs"]
 mod color_scopes;
 
 use color_scopes::{
     CubeLut, CurvePoint, Frame, Grade, GradingPipeline, Hsl, HslRange, Key, KeyCorrection, Keyer,
-    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK,
-    RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
+    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, EIGHT_BIT_LEVELS, LEVELS,
+    LUMA_WEIGHTS, PEAK, RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
 };
+use serde_json::json;
 
 /// The width of one bar of the test picture, in columns.
 const BAR_WIDTH: usize = 4;
@@ -978,15 +982,129 @@ LUT_3D_SIZE 2\n\
     assert_eq!(curve.map([0.5, 0.5, 0.5]), [0.25, 0.25, 0.25]);
 }
 
+/// Regression test for Blocker #2: `CurveTable::map` must index each RGB
+/// channel independently instead of applying Red's index to Green and Blue.
+#[test]
+fn one_dimensional_shaper_lut_maps_each_rgb_channel_independently() {
+    let identity_text = "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 1.0 1.0\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let identity = CubeLut::parse(identity_text).expect("parse identity 1D+3D cube");
+    for (sample, expected) in [
+        ([PEAK, 0, 0], [1.0, 0.0, 0.0]),
+        ([0, PEAK, 0], [0.0, 1.0, 0.0]),
+        ([0, 0, PEAK], [0.0, 0.0, 1.0]),
+        ([PEAK, PEAK, 0], [1.0, 1.0, 0.0]),
+        ([0, PEAK, PEAK], [0.0, 1.0, 1.0]),
+        ([PEAK, 0, PEAK], [1.0, 0.0, 1.0]),
+        ([PEAK, PEAK, PEAK], [1.0, 1.0, 1.0]),
+        ([0, 0, 0], [0.0, 0.0, 0.0]),
+        (
+            [32 * 257, 192 * 257, 64 * 257],
+            [32.0 / 255.0, 192.0 / 255.0, 64.0 / 255.0],
+        ),
+    ] {
+        let out = identity.map(sample);
+        for c in 0..3 {
+            assert!(
+                (out[c] - expected[c]).abs() < 1e-6,
+                "identity 1D+3D LUT corrupted channel {c} of {sample:?}: got {out:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    // Asymmetric per-channel 3-node 1D shaper followed by identity 3D grid:
+    //   R: 0.0 -> 0.0, 0.5 -> 0.2, 1.0 -> 1.0
+    //   G: 0.0 -> 0.0, 0.5 -> 0.8, 1.0 -> 1.0
+    //   B: 0.0 -> 0.1, 0.5 -> 0.4, 1.0 -> 0.9
+    let asym_text = "LUT_1D_SIZE 3\n\
+0.0 0.0 0.1\n\
+0.2 0.8 0.4\n\
+1.0 1.0 0.9\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let asym = CubeLut::parse(asym_text).expect("parse asymmetric 1D+3D cube");
+    let curve = asym.one_dimensional.as_ref().unwrap();
+    // Sample with distinct per-channel positions: R=0.25, G=0.5, B=0.75.
+    // Expected: R = lerp(0.0, 0.2, 0.5) = 0.1, G = 0.8, B = lerp(0.4, 0.9, 0.5) = 0.65.
+    let c_out = curve.map([0.25, 0.5, 0.75]);
+    assert!((c_out[0] - 0.1).abs() < 1e-12, "got {c_out:?}");
+    assert!((c_out[1] - 0.8).abs() < 1e-12, "got {c_out:?}");
+    assert!((c_out[2] - 0.65).abs() < 1e-12, "got {c_out:?}");
+
+    // Pure green (0, PEAK, 0): R=0 -> 0.0, G=1 -> 1.0, B=0 -> 0.1.
+    let green_out = asym.map([0, PEAK, 0]);
+    assert!((green_out[0] - 0.0).abs() < 1e-6, "got {green_out:?}");
+    assert!((green_out[1] - 1.0).abs() < 1e-6, "got {green_out:?}");
+    assert!((green_out[2] - 0.1).abs() < 1e-6, "got {green_out:?}");
+
+    // Out-of-range 1D shaper output (> 1.0) clamps to the 3D grid boundary instead of wrapping to black.
+    let overshoot_text = "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.25 1.25 1.25\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let overshoot = CubeLut::parse(overshoot_text).expect("parse overshoot 1D+3D cube");
+    let clamped = overshoot.map([PEAK, 0, PEAK]);
+    assert!((clamped[0] - 1.0).abs() < 1e-6, "overshoot R clamped: {clamped:?}");
+    assert!((clamped[1] - 0.0).abs() < 1e-6, "overshoot G clamped: {clamped:?}");
+    assert!((clamped[2] - 1.0).abs() < 1e-6, "overshoot B clamped: {clamped:?}");
+}
+
+/// R1 compliance check: color_scopes modules contain zero subprocess spawning and zero unsafe code.
+#[test]
+fn color_scopes_modules_hold_no_subprocesses_or_unsafe() {
+    for (name, source) in [
+        ("src/color_scopes.rs", include_str!("../src/color_scopes.rs")),
+        (
+            "src/color_scopes_media.rs",
+            include_str!("../src/color_scopes_media.rs"),
+        ),
+    ] {
+        for forbidden in [
+            "Command",
+            "std::process",
+            "process::Command",
+            "CommandExt",
+            "unsafe {",
+            "unsafe fn",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not contain {forbidden:?}"
+            );
+        }
+    }
+}
+
 /// A table is read from the file it is held in.
 #[test]
 fn a_table_is_read_from_its_file() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("color-scopes-scratch")
-        .join("a-table.cube");
-    std::fs::create_dir_all(path.parent().expect("a directory"))
-        .expect("the scratch directory is made");
+    let dir = ScratchDir::new("a-table");
+    let path = dir.path().join("a-table.cube");
     std::fs::write(
         &path,
         "TITLE \"from a file\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n\
@@ -999,8 +1117,6 @@ fn a_table_is_read_from_its_file() {
     assert_eq!(table.size, 2);
     assert_eq!(table.samples.len(), 8);
     assert!(CubeLut::read(&path.join("nothing.cube")).is_err(), "a missing file");
-
-    let _ = std::fs::remove_file(&path);
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,4 +1531,864 @@ fn a_pipeline_reports_the_stage_that_is_not_sound() {
         .apply(&frame, 1)
         .expect_err("an inverting midtone wheel is refused");
     assert!(error.contains("invert"), "the refusal says why: {error}");
+}
+
+// ---------------------------------------------------------------------------
+// The operation the product exposes
+// ---------------------------------------------------------------------------
+
+/// A unique per-test temporary directory cleaned up automatically on drop.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "disc-library-color-scopes-{name}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("the scratch directory is made");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The text of a path, which every request carries as text.
+fn text(path: &std::path::Path) -> &str {
+    path.to_str().expect("a path that is text")
+}
+
+/// Writes a picture to a file in the plain sample format the operation reads.
+fn write_plain_picture(path: &std::path::Path, frame: &Frame) {
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut bytes =
+        format!("P6\n{} {}\n{}\n", frame.width, frame.height, EIGHT_BIT_LEVELS - 1).into_bytes();
+    for index in 0..red.len() {
+        bytes.push(red[index]);
+        bytes.push(green[index]);
+        bytes.push(blue[index]);
+    }
+    std::fs::write(path, bytes).expect("the picture is written");
+}
+
+/// Reads a picture written in the plain sample format back, holding its
+/// geometry and its samples.
+///
+/// The reading is done here rather than through the module, so a check that
+/// agrees with the picture agrees with the file on the disk and not with the
+/// code that wrote it.
+fn read_plain_picture(path: &std::path::Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let bytes = std::fs::read(path).expect("the picture is read");
+    assert!(
+        bytes.starts_with(b"P6\n"),
+        "the picture at {} carries the plain sample magic",
+        path.display()
+    );
+    let mut at = 3;
+    let mut numbers = Vec::with_capacity(3);
+    while numbers.len() < 3 {
+        while bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        numbers.push(
+            std::str::from_utf8(&bytes[start..at])
+                .expect("the header is text")
+                .parse::<usize>()
+                .expect("the header carries numbers"),
+        );
+    }
+    at += 1;
+    let (width, height) = (numbers[0], numbers[1]);
+    let mut samples = Vec::with_capacity(width * height);
+    for index in 0..width * height {
+        samples.push([
+            bytes[at + index * 3],
+            bytes[at + index * 3 + 1],
+            bytes[at + index * 3 + 2],
+        ]);
+    }
+    assert_eq!(
+        bytes.len() - at,
+        width * height * 3,
+        "the picture holds room for every sample it names"
+    );
+    (width, height, samples)
+}
+
+/// The operation measures the scopes a request names and no others, and its
+/// answer carries the numbers the standard's bars produce.
+#[test]
+fn the_operation_measures_the_scopes_a_request_names() {
+    let directory = ScratchDir::new("operation-measure");
+    let source = directory.path().join("bars.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "measure",
+        "source": text(&source),
+        "scopes": "parade",
+        "workers": 2,
+    }))
+    .expect("the measurement runs");
+
+    assert_eq!(answer["action"], "measure", "the answer names what ran");
+    assert_eq!(answer["source"], text(&source));
+    assert_eq!(answer["width"], frame.width as u64);
+    assert_eq!(answer["height"], frame.height as u64);
+    assert_eq!(answer["frames"], 1);
+    assert_eq!(answer["workers"], 2, "the receipt names the workers it used");
+
+    let scopes = answer["scopes"].as_object().expect("the scopes are an object");
+    assert_eq!(
+        scopes.len(),
+        1,
+        "a scope the request does not name is not measured"
+    );
+    assert!(scopes.contains_key("parade"), "the named scope is measured");
+
+    let statistics = &answer["scopes"]["parade"]["red"]["statistics"];
+    let count = frame.width * frame.height;
+    assert_eq!(statistics["count"], count as u64, "the count of the red");
+    assert_eq!(statistics["low"], 0, "the low of the red");
+    assert_eq!(statistics["high"], PEAK as u64, "the high of the red");
+
+    // The mean is the total of every red sample over the number of samples,
+    // read here off the bars themselves.
+    let total: u64 = bars().iter().map(|bar| bar[0] as u64).sum();
+    let expected = total as f64 * BAR_SAMPLES as f64 / count as f64;
+    let mean = statistics["mean"].as_f64().expect("the mean is a number");
+    assert!(
+        (mean - expected).abs() < 1e-9,
+        "the mean of the red reads as {mean} rather than {expected}"
+    );
+}
+
+/// The operation grades a picture and writes the result, and a grading the
+/// request does not name carries the picture across unchanged.
+#[test]
+fn the_operation_writes_the_picture_the_grading_makes() {
+    let directory = ScratchDir::new("operation-grade");
+    let source = directory.path().join("bars.ppm");
+    let plain = directory.path().join("plain.ppm");
+    let lifted = directory.path().join("lifted.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&plain),
+    }))
+    .expect("the grading runs");
+    assert_eq!(answer["action"], "grade", "the answer names what ran");
+    assert_eq!(answer["output"], text(&plain));
+    assert_eq!(answer["frames"], 1);
+
+    let (width, height, carried) = read_plain_picture(&plain);
+    assert_eq!(
+        (width, height),
+        (frame.width, frame.height),
+        "the geometry is held"
+    );
+    let (_, _, untouched) = read_plain_picture(&source);
+    assert_eq!(
+        carried, untouched,
+        "a grading the request does not name leaves the picture alone"
+    );
+
+    // The shadow wheel lifts the black bar by the amount the wheel publishes
+    // and leaves the white bar where it is, because its control is worth
+    // nothing at white.
+    color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&lifted),
+        "shadow_red": 0.25,
+    }))
+    .expect("the grading runs");
+    let (_, _, graded) = read_plain_picture(&lifted);
+
+    let lifted_sample = (0.25 * PEAK as f64).round();
+    let expected = (lifted_sample / PEAK as f64 * (EIGHT_BIT_LEVELS - 1) as f64).round() as u8;
+    assert_eq!(
+        graded[0],
+        [expected, 0, 0],
+        "the black bar carries the lift in the channel it was asked for"
+    );
+    let white = (BAR_COUNT - 1) * BAR_WIDTH;
+    assert_eq!(
+        graded[white],
+        [(EIGHT_BIT_LEVELS - 1) as u8; 3],
+        "the white bar did not move"
+    );
+}
+
+/// The operation bakes a grading into a cube table, and the table it writes
+/// carries the grading at every node of the grid.
+#[test]
+fn the_operation_bakes_a_table_that_carries_the_grading() {
+    let directory = ScratchDir::new("operation-lut");
+    let table_path = directory.path().join("neutral.cube");
+
+    let answer = color_scopes::operation(&json!({
+        "action": "export_lut",
+        "output": text(&table_path),
+        "lut_edge": 2,
+    }))
+    .expect("the table is baked");
+    assert_eq!(answer["action"], "export_lut", "the answer names what ran");
+    assert_eq!(answer["output"], text(&table_path));
+    assert_eq!(answer["lut_edge"], 2);
+    assert_eq!(answer["samples"], 8);
+
+    let table = CubeLut::read(&table_path).expect("the table is read back");
+    assert_eq!(table.size, 2, "the table carries the edge it was asked for");
+    assert_eq!(table.samples.len(), 8);
+
+    // A grading the request does not name bakes to the identity, so the node
+    // at a place of the grid holds that place. The grid is held red index
+    // fastest, which is the order read here off the index itself.
+    for (index, sample) in table.samples.iter().enumerate() {
+        let expected = [
+            (index % 2) as f64,
+            ((index / 2) % 2) as f64,
+            (index / 4) as f64,
+        ];
+        for (place, held) in sample.iter().zip(expected) {
+            assert!(
+                (place - held).abs() < 1e-9,
+                "the node at {index} holds {place} rather than {held}"
+            );
+        }
+    }
+}
+
+/// The operation refuses unknown fields, cross-action fields, nulls, blanks,
+/// wrong types, and invalid saved defaults.
+#[test]
+fn the_operation_refuses_a_field_it_does_not_read() {
+    assert_eq!(color_scopes::ACTIONS, ["measure", "grade", "export_lut"]);
+    assert!(color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"scopes"));
+    assert!(color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"output"));
+    assert!(color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"frame"));
+    assert!(!color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"lut"));
+    assert!(color_scopes::allowed_fields_for_action("grade")
+        .unwrap()
+        .contains(&"lut_intensity"));
+    assert!(!color_scopes::allowed_fields_for_action("grade")
+        .unwrap()
+        .contains(&"lut_edge"));
+    assert!(color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"lut_edge"));
+    assert!(!color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"source"));
+    assert!(!color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"frame"));
+    assert!(color_scopes::allowed_fields_for_action("shade").is_err());
+
+    let error = color_scopes::operation(&json!({"action": "measure", "colur": "red"}))
+        .expect_err("a mistyped field is refused");
+    assert!(
+        error.contains("colur"),
+        "the refusal names the field it read: {error}"
+    );
+
+    let error = color_scopes::operation(&json!({"action": "shade"}))
+        .expect_err("an action the operation does not answer is refused");
+    assert!(
+        error.contains("shade"),
+        "the refusal names the action it read: {error}"
+    );
+
+    // Cross-action fields are strictly rejected.
+    for bad in [
+        json!({"action": "measure", "source": "a.ppm", "lut": "in.cube"}),
+        json!({"action": "measure", "source": "a.ppm", "shadow_red": 0.1}),
+        json!({"action": "measure", "source": "a.ppm", "lut_edge": 5}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "scopes": "all"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "histogram_bins": 16}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_edge": 5}),
+        json!({"action": "export_lut", "output": "b.cube", "source": "a.ppm"}),
+        json!({"action": "export_lut", "output": "b.cube", "frame": 0}),
+        json!({"action": "export_lut", "output": "b.cube", "lut": "in.cube"}),
+        json!({"action": "export_lut", "output": "b.cube", "lut_intensity": 0.5}),
+        json!({"action": "export_lut", "output": "b.cube", "scopes": "parade"}),
+    ] {
+        assert!(
+            color_scopes::validate_request(&bad).is_err(),
+            "cross-action request must be rejected: {bad}"
+        );
+    }
+
+    // Nulls, empty/blank strings, floats for counts, non-arrays, unknown nested keys, and out-of-range values are rejected.
+    for bad in [
+        json!({"action": null}),
+        json!({"action": ""}),
+        json!({"action": "   "}),
+        json!({"action": "measure", "source": null}),
+        json!({"action": "measure", "source": ""}),
+        json!({"action": "measure", "source": "   "}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": null}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": ""}),
+        json!({"action": "measure", "source": "a.ppm", "report": "  "}),
+        json!({"action": "measure", "source": "a.ppm", "workers": 1.5}),
+        json!({"action": "measure", "source": "a.ppm", "workers": 2.0}),
+        json!({"action": "measure", "source": "a.ppm", "workers": -1}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": "parade", "vectorscope_cells": 0}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": "parade", "histogram_bins": 0}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "shadow_red": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_intensity": 1.5}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_intensity": -0.1}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": "bad"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": [{"channel": "luma", "position": 0.0, "value": 0.0, "extra": 1}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": "bad"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"bogus": 1}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"hue_softness": -1.0}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"saturation_low": 0.8, "saturation_high": 0.2}]}),
+        json!({"action": "export_lut", "output": "b.cube", "lut_edge": 2.0}),
+    ] {
+        assert!(
+            color_scopes::validate_request(&bad).is_err(),
+            "malformed request must be rejected: {bad}"
+        );
+    }
+
+    // Valid defaults pass; request-only, unknown, null, and out-of-range defaults fail.
+    assert!(color_scopes::validate_defaults(&json!({
+        "scopes": "histogram",
+        "vectorscope_cells": 16,
+        "histogram_bins": 64,
+        "lut_edge": 17,
+        "lut_intensity": 0.75,
+        "workers": 2,
+        "shadow_red": 0.05,
+        "pivot": 0.5,
+    }))
+    .is_ok());
+
+    for bad_default in [
+        json!({"action": "measure"}),
+        json!({"source": "/tmp/a.ppm"}),
+        json!({"output": "/tmp/b.ppm"}),
+        json!({"report": "/tmp/r.json"}),
+        json!({"lut": "/tmp/l.cube"}),
+        json!({"bogus": 1}),
+        json!({"scopes": null}),
+        json!({"scopes": "invalid"}),
+        json!({"histogram_bins": 0}),
+        json!({"vectorscope_cells": 0}),
+        json!({"lut_edge": 1}),
+        json!({"lut_intensity": 2.0}),
+        json!({"pivot": 1.5}),
+        json!({"midtone_red": -1.5}),
+        json!({"highlight_green": -2.0}),
+        json!({"keys": [{"hue_softness": -0.5}]}),
+    ] {
+        assert!(
+            color_scopes::validate_defaults(&bad_default).is_err(),
+            "invalid default must be rejected: {bad_default}"
+        );
+    }
+}
+
+#[test]
+fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write() {
+    let dir = ScratchDir::new("traversal");
+    let source = dir.path().join("source.ppm");
+    write_plain_picture(&source, &test_picture());
+    let clean_out = dir.path().join("never-written.cube");
+    let clean_grade = dir.path().join("never-graded.ppm");
+
+    for bad_path in ["../../evil.cube", "/tmp/foo/../../evil2.cube"] {
+        let lut_req = json!({
+            "action": "export_lut",
+            "output": bad_path,
+            "lut_edge": 2,
+        });
+        assert!(color_scopes::validate_request(&lut_req).is_err(), "{bad_path}");
+        let err = color_scopes::operation(&lut_req).expect_err("traversal output refused");
+        assert!(err.contains("output") && err.contains(".."), "{err}");
+
+        let grade_req = json!({
+            "action": "grade",
+            "source": source,
+            "output": bad_path,
+        });
+        assert!(color_scopes::validate_request(&grade_req).is_err(), "{bad_path}");
+        let err = color_scopes::operation(&grade_req).expect_err("traversal grade output refused");
+        assert!(err.contains("output") && err.contains(".."), "{err}");
+
+        let measure_report_req = json!({
+            "action": "measure",
+            "source": source,
+            "scopes": "parade",
+            "report": bad_path,
+        });
+        assert!(color_scopes::validate_request(&measure_report_req).is_err(), "{bad_path}");
+        let err = color_scopes::operation(&measure_report_req)
+            .expect_err("traversal measure report refused");
+        assert!(err.contains("report") && err.contains(".."), "{err}");
+
+        // Valid output + traversal report must refuse before writing output too.
+        let lut_bad_report = json!({
+            "action": "export_lut",
+            "output": clean_out,
+            "report": bad_path,
+            "lut_edge": 2,
+        });
+        assert!(color_scopes::operation(&lut_bad_report).is_err(), "{bad_path}");
+        assert!(!clean_out.exists(), "output must not be created when report has '..'");
+
+        let grade_bad_report = json!({
+            "action": "grade",
+            "source": source,
+            "output": clean_grade,
+            "report": bad_path,
+        });
+        assert!(color_scopes::operation(&grade_bad_report).is_err(), "{bad_path}");
+        assert!(!clean_grade.exists(), "graded picture must not be created when report has '..'");
+    }
+}
+
+#[test]
+fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_enforced() {
+    let dir = ScratchDir::new("bounds-and-budget");
+    let source = dir.path().join("source.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    // Direct Rust scope calls reject out-of-range counts cleanly without panicking.
+    for bad_bins in [usize::MAX, 20_000_000usize, 99_999usize, color_scopes::MAX_HISTOGRAM_BINS + 1] {
+        let err = color_scopes::measure_histogram(&frame, bad_bins, 2)
+            .expect_err("oversized histogram_bins must fail cleanly");
+        assert!(err.contains("histogram_bins"), "{bad_bins}: {err}");
+    }
+    for bad_cells in [usize::MAX, 4_000usize, color_scopes::MAX_VECTORSCOPE_CELLS + 1] {
+        let err = color_scopes::measure_vectorscope(&frame, bad_cells, 2)
+            .expect_err("oversized vectorscope_cells must fail cleanly");
+        assert!(err.contains("vectorscope_cells"), "{bad_cells}: {err}");
+    }
+
+    // JSON request and saved-defaults validators reject u64::MAX, 99999, 20_000_000, and 4000.
+    for bad_req in [
+        json!({"action": "measure", "source": source, "scopes": "histogram", "histogram_bins": u64::MAX}),
+        json!({"action": "measure", "source": source, "scopes": "histogram", "histogram_bins": 99_999}),
+        json!({"action": "measure", "source": source, "scopes": "histogram", "histogram_bins": 20_000_000}),
+        json!({"action": "measure", "source": source, "scopes": "vectorscope", "vectorscope_cells": 4_000}),
+        json!({"action": "measure", "source": source, "scopes": "vectorscope", "vectorscope_cells": u64::MAX}),
+        json!({"action": "export_lut", "output": dir.path().join("huge.cube"), "lut_edge": 1_000}),
+        json!({"action": "measure", "source": source, "workers": u64::MAX}),
+    ] {
+        assert!(color_scopes::validate_request(&bad_req).is_err(), "{bad_req}");
+        assert!(color_scopes::operation(&bad_req).is_err(), "{bad_req}");
+    }
+
+    for bad_default in [
+        json!({"histogram_bins": u64::MAX}),
+        json!({"histogram_bins": 99_999}),
+        json!({"vectorscope_cells": 4_000}),
+        json!({"vectorscope_cells": u64::MAX}),
+        json!({"lut_edge": 512}),
+        json!({"workers": u64::MAX}),
+    ] {
+        assert!(color_scopes::validate_defaults(&bad_default).is_err(), "{bad_default}");
+    }
+
+    // R16 memory budget charging refuses allocations exceeding the active ceiling cleanly.
+    let policy = memory_budget::BudgetPolicy::with_ceiling(
+        memory_budget::ResourceMode::Standard,
+        memory_budget::MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false),
+        0,
+        memory_budget::Ceiling::Bytes(1024),
+    );
+    let mut ledger = memory_budget::ResidencyLedger::new(policy);
+    color_scopes::charge_ledger(&mut ledger, "color_scopes:fit", 512)
+        .expect("512 bytes fits under 1024-byte ceiling");
+    ledger.pin("color_scopes:fit");
+    assert!(color_scopes::charge_ledger(&mut ledger, "concurrent", 513).is_err());
+    assert_eq!(ledger.resident_system(), 512);
+    assert!(ledger.unload("color_scopes:fit"));
+    color_scopes::charge_ledger(&mut ledger, "concurrent", 513).unwrap();
+    let refusal = color_scopes::charge_ledger(&mut ledger, "color_scopes:over", 4096)
+        .expect_err("4096 bytes must be refused by 1024-byte ceiling");
+    assert!(
+        refusal.contains("4096") && refusal.contains("1024"),
+        "budget refusal must report needed and allowed bytes: {refusal}"
+    );
+}
+
+#[test]
+fn cancellation_and_competing_publishers_leave_only_whole_files() {
+    let dir = ScratchDir::new("publication");
+    let source = dir.path().join("bars.ppm");
+    let output = dir.path().join("grade.ppm");
+    let report = dir.path().join("grade.json");
+    write_plain_picture(&source, &test_picture());
+    let request = json!({"action":"grade", "source":source, "output":output, "report":report});
+    let staged = || std::fs::read_dir(dir.path()).unwrap()
+        .flatten().filter(|f| f.path().extension().is_some_and(|e| e == "part")).count();
+
+    // Cancel after writing both files, just before committing the primary.
+    let result = color_scopes::grade_with_cancel(&request, &|| staged() == 2);
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(!output.exists() && !report.exists());
+    assert_eq!(staged(), 0);
+
+    let result = color_scopes::grade_with_cancel(&request, &|| {
+        if staged() == 2 {
+            std::fs::write(&output, b"prior output").unwrap();
+        }
+        false
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"prior output");
+    assert!(!report.exists());
+    assert_eq!(staged(), 0);
+
+    let retry = dir.path().join("retry.ppm");
+    let mut request = request;
+    request["output"] = json!(retry);
+    let result = color_scopes::grade_with_cancel(&request, &|| {
+        if staged() == 2 {
+            std::fs::write(&report, b"prior report").unwrap();
+        }
+        false
+    }).unwrap();
+    assert!(result["report_error"].is_string());
+    assert_eq!(std::fs::read(&retry).unwrap(), std::fs::read(&source).unwrap());
+    assert_eq!(std::fs::read(&report).unwrap(), b"prior report");
+    assert_eq!(staged(), 0);
+}
+
+#[test]
+fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
+    let dir = ScratchDir::new("extension-enforcement");
+    let source = dir.path().join("source.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+    let table = identity_table(2);
+    let report = dir.path().join("never-written-report.json");
+
+    // write_picture and grade strictly enforce picture extensions (.ppm, .png, .bmp, .jpg, .jpeg)
+    // and write zero bytes on unsupported/spoofed extensions (.mp4, .mov, .mkv, .txt, .cube, .json, none).
+    for bad_name in [
+        "spoofed.mp4",
+        "spoofed.mov",
+        "spoofed.mkv",
+        "spoofed.txt",
+        "spoofed.cube",
+        "spoofed.json",
+        "no_extension",
+        "trailing_dot.",
+        ".ppm",
+    ] {
+        let bad_out = dir.path().join(bad_name);
+        let direct_err = color_scopes::write_picture(&bad_out, &frame)
+            .expect_err("write_picture must reject unsupported output extension");
+        assert!(
+            direct_err.contains(".ppm") && direct_err.contains(".png"),
+            "{bad_name} refusal must cite picture extensions: {direct_err}"
+        );
+        assert!(!bad_out.exists(), "{bad_name} must not be created");
+
+        let req = json!({
+            "action": "grade",
+            "source": source,
+            "output": bad_out,
+            "report": report,
+        });
+        assert!(
+            color_scopes::validate_request(&req).is_err(),
+            "validate_request must reject {bad_name}"
+        );
+        let op_err =
+            color_scopes::operation(&req).expect_err("grade must reject unsupported output");
+        assert!(
+            op_err.contains(".ppm") && op_err.contains(".png"),
+            "{bad_name} operation refusal must cite picture extensions: {op_err}"
+        );
+        assert!(!bad_out.exists(), "{bad_name} must not exist after refusal");
+        assert!(
+            !report.exists(),
+            "report must not be written when grade output extension is rejected"
+        );
+    }
+
+    // R5 report anti-spoofing: non-.json report paths (r.mp4, r.mov, r.png, r.txt, none) are rejected
+    // across measure, grade, and export_lut with zero bytes written to report or output.
+    for bad_rep_name in ["r.mp4", "r.mov", "r.mkv", "r.png", "r.ppm", "r.cube", "r.txt", "r_no_ext", ".json"] {
+        let bad_rep = dir.path().join(bad_rep_name);
+        let untouched_out = dir.path().join("untouched-by-bad-report.png");
+        let untouched_lut = dir.path().join("untouched-by-bad-report.cube");
+        for req in [
+            json!({"action": "measure", "source": source, "output": untouched_out, "report": bad_rep}),
+            json!({"action": "grade", "source": source, "output": untouched_out, "report": bad_rep}),
+            json!({"action": "export_lut", "output": untouched_lut, "lut_edge": 2, "report": bad_rep}),
+        ] {
+            assert!(color_scopes::validate_request(&req).is_err(), "{bad_rep_name}");
+            let err = color_scopes::operation(&req).expect_err("non-.json report must be refused");
+            assert!(err.contains("report") && err.contains(".json"), "{bad_rep_name}: {err}");
+            assert!(!bad_rep.exists(), "{bad_rep_name} must not be created");
+            assert!(!untouched_out.exists(), "output must not be created when report is rejected");
+            assert!(!untouched_lut.exists(), "lut must not be created when report is rejected");
+        }
+    }
+
+    let trailing_sep_ppm = format!("{}/", dir.path().join("dir.ppm").display());
+    assert!(color_scopes::write_picture(std::path::Path::new(&trailing_sep_ppm), &frame).is_err());
+
+    // Case-insensitive .PPM and .Ppm are accepted and write valid P6 PPM bytes.
+    for ok_name in ["UPPER.PPM", "Mixed.Ppm"] {
+        let ok_out = dir.path().join(ok_name);
+        color_scopes::operation(&json!({
+            "action": "grade",
+            "source": source,
+            "output": ok_out,
+        }))
+        .expect("case-insensitive .ppm must succeed");
+        let (w, h, samples) = read_plain_picture(&ok_out);
+        assert_eq!((w, h), (frame.width, frame.height));
+        assert_eq!(samples.len(), frame.width * frame.height);
+    }
+
+    // write_cube and export_lut strictly enforce .cube (case-insensitive) and write zero bytes on mismatch.
+    for bad_name in [
+        "spoofed.mp4",
+        "spoofed.mov",
+        "spoofed.png",
+        "spoofed.ppm",
+        "spoofed.jpg",
+        "spoofed.txt",
+        "no_extension",
+        "trailing_dot.",
+        ".cube",
+    ] {
+        let bad_out = dir.path().join(format!("lut-{bad_name}"));
+        let bad_out = if bad_name == ".cube" {
+            dir.path().join(".cube")
+        } else {
+            bad_out
+        };
+        let direct_err = color_scopes::write_cube(&bad_out, &table)
+            .expect_err("write_cube must reject non-.cube output");
+        assert!(
+            direct_err.contains(".cube"),
+            "{bad_name} refusal must cite .cube: {direct_err}"
+        );
+        assert!(!bad_out.exists(), "{bad_name} must not be created");
+
+        let req = json!({
+            "action": "export_lut",
+            "output": bad_out,
+            "lut_edge": 2,
+            "report": report,
+        });
+        assert!(
+            color_scopes::validate_request(&req).is_err(),
+            "validate_request must reject {bad_name}"
+        );
+        let op_err =
+            color_scopes::operation(&req).expect_err("export_lut must reject non-.cube output");
+        assert!(
+            op_err.contains(".cube"),
+            "{bad_name} operation refusal must cite .cube: {op_err}"
+        );
+        assert!(!bad_out.exists(), "{bad_name} must not exist after refusal");
+        assert!(
+            !report.exists(),
+            "report must not be written when LUT output extension is rejected"
+        );
+    }
+
+    let trailing_sep_cube = format!("{}/", dir.path().join("dir.cube").display());
+    assert!(color_scopes::write_cube(std::path::Path::new(&trailing_sep_cube), &table).is_err());
+
+    // Case-insensitive .CUBE and .Cube are accepted and write valid Cube LUT text.
+    for ok_name in ["UPPER.CUBE", "Mixed.Cube"] {
+        let ok_out = dir.path().join(ok_name);
+        color_scopes::operation(&json!({
+            "action": "export_lut",
+            "output": ok_out,
+            "lut_edge": 2,
+        }))
+        .expect("case-insensitive .cube must succeed");
+        let parsed = CubeLut::read(&ok_out).expect("written .cube parses cleanly");
+        assert_eq!(parsed.size, 2);
+        assert_eq!(parsed.samples.len(), 8);
+    }
+}
+
+#[test]
+fn hdr_hlg_display_rgb_preserves_bt2100_ootf_and_waveform_renders_complete_nits_labels() {
+    // 1. BT.2100 HLG OOTF scales scene-linear RGB by Y_s^0.2 so chromatic ratios stay faithful.
+    let mut hlg = Frame::new(2, 1).expect("frame");
+    hlg.primaries = Some(1);
+    hlg.transfer = Some(18);
+    hlg.matrix = Some(0);
+    // Pixel 0: neutral mid-HLG (0.5 -> 1/12 scene-linear -> ~50.76 nits -> gain 50.76/150.76 = 0.3367 -> sRGB ~157).
+    // Pixel 1: chromatic HLG with R=0.75, G=0.5, B=0.25. Under luminance-coupled OOTF,
+    // R/G linear ratio stays exactly scene_R / scene_G rather than distorting by power 1.2.
+    hlg.set(0, 0, [32768, 32768, 32768]);
+    hlg.set(1, 0, [49152, 32768, 16384]);
+    let (dr, dg, db) = hlg.display_rgb();
+    assert_eq!(dr[0], dg[0]);
+    assert_eq!(dg[0], db[0]);
+    assert!((i32::from(dr[0]) - 157).abs() <= 2, "neutral HLG display: {}", dr[0]);
+    // Compute exact ITU-R BT.2100 Table 5 HLG OOTF reference independently and verify
+    // luminance-coupled OOTF matches (rather than per-channel power 1.2, which darkens B to ~49).
+    let inv_hlg = |e: f64| -> f64 {
+        if e <= 0.5 {
+            e * e / 3.0
+        } else {
+            (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+        }
+    };
+    let srgb = |linear: f64| -> u8 {
+        let enc = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (255.0 * enc.clamp(0.0, 1.0)).round() as u8
+    };
+    let scene = [49152.0 / 65535.0, 32768.0 / 65535.0, 16384.0 / 65535.0].map(inv_hlg);
+    let ys = LUMA_WEIGHTS[0] * scene[0] + LUMA_WEIGHTS[1] * scene[1] + LUMA_WEIGHTS[2] * scene[2];
+    let disp = scene.map(|v| v * 1000.0 * ys.powf(0.2));
+    let gain = 1.0 / (100.0 + disp[0].max(disp[1]).max(disp[2]));
+    let expected = disp.map(|v| srgb(v * gain));
+    assert_eq!(
+        [dr[1], dg[1], db[1]],
+        expected,
+        "HLG BT.2100 OOTF display RGB mismatch"
+    );
+    // Verify chromatic B differs materially from independent per-channel power 1.2 (~49 vs 63).
+    assert!(
+        db[1] >= 60,
+        "HLG display B should follow luminance-coupled OOTF (~63), got {}",
+        db[1]
+    );
+
+    // 2. Render PQ (transfer=16) and HLG (transfer=18) waveform scopes and verify:
+    //    - 'N' in "NITS" and '9' in "92" (PQ mid) render actual label pixels (not blank glyphs)
+    //    - Plot left border at tile.x + 34 = 42 is never overwritten by LABEL_COLOR [138, 154, 178].
+    let dir = ScratchDir::new("hdr-waveform-labels");
+    for (name, transfer) in [("pq", 16u16), ("hlg", 18u16)] {
+        let mut src_frame = Frame::solid(8, 4, 32768).expect("hdr frame");
+        src_frame.primaries = Some(9);
+        src_frame.transfer = Some(transfer);
+        src_frame.matrix = Some(0);
+        let src_png = dir.path().join(format!("{name}.png"));
+        color_scopes::write_picture(&src_png, &src_frame).expect("write hdr png");
+
+        let scope_png = dir.path().join(format!("{name}-waveform.png"));
+        color_scopes::operation(&json!({
+            "action": "measure",
+            "source": src_png,
+            "output": scope_png,
+            "scopes": "waveform",
+            "workers": 1,
+        }))
+        .expect("measure hdr waveform");
+
+        let bytes = std::fs::read(&scope_png).expect("read scope png");
+        let (decoded, _) =
+            color_scopes::decode_still_picture(&scope_png, &bytes, false).expect("decode scope png");
+        assert_eq!((decoded.width, decoded.height), (768, 320));
+        let is_label = |x: usize, y: usize| -> bool {
+            let [r, g, b] = decoded.sample(x, y);
+            ((r as u32 + 128) / 257) == 138
+                && ((g as u32 + 128) / 257) == 154
+                && ((b as u32 + 128) / 257) == 178
+        };
+        // tile = (8, 8, 752, 304) -> "NITS" starts at x = 8 + 752 - 34 = 726, y = 16.
+        let n_pixels: usize = (726..731)
+            .flat_map(|x| (16..23).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_label(x, y))
+            .count();
+        assert!(
+            n_pixels >= 10,
+            "{name} waveform 'N' glyph in NITS was not rendered ({n_pixels} pixels)"
+        );
+        // Plot left border is at x = 8 + 34 = 42, y = 30..300; no label pixel may collide with it.
+        let border_collisions = (30..300).filter(|&y| is_label(42, y)).count();
+        assert_eq!(
+            border_collisions, 0,
+            "{name} waveform nit labels collided with plot border at x=42"
+        );
+        if transfer == 16 {
+            // PQ mid label "92" is right-aligned at plot.x - 4 - 11 = 27, y = 8 + 152 = 160.
+            let nine_pixels: usize = (27..32)
+                .flat_map(|x| (160..167).map(move |y| (x, y)))
+                .filter(|&(x, y)| is_label(x, y))
+                .count();
+            assert!(
+                nine_pixels >= 10,
+                "PQ waveform '9' glyph in 92 was not rendered ({nine_pixels} pixels)"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_progressive_jpeg_with_invalid_dc_category_is_refused_without_panic() {
+    // Minimal SOF2 (progressive) JPEG whose DC Huffman table maps 1-bit code `0` to symbol 12 (> 11).
+    let mut jpg = Vec::new();
+    jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    // DQT table 0 (all 1s)
+    jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    jpg.extend_from_slice(&[1u8; 64]);
+    // SOF2: 8-bit, 8x8, 1 component (id=1, hv=0x11, q=0)
+    jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]);
+    // DHT DC table 0: one 1-bit code -> symbol 12 (illegal 8-bit JPEG DC category)
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
+    // SOS: 1 component (id=1, td=0, ta=0), Ss=0, Se=0, Ah=0, Al=0
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    // Entropy data: leading 0 bit decodes symbol 12
+    jpg.extend_from_slice(&[0x00, 0x00, 0xFF, 0xD9]);
+
+    let dir = ScratchDir::new("bad-prog-jpeg");
+    let bad = dir.path().join("bad-dc.jpg");
+    std::fs::write(&bad, jpg).expect("write malformed jpeg");
+    let err = color_scopes::operation(&json!({
+        "action": "measure",
+        "source": bad,
+        "scopes": "parade",
+    }))
+    .expect_err("invalid progressive DC category must be refused");
+    assert!(
+        err.contains("DC category"),
+        "expected DC category error, got: {err}"
+    );
 }

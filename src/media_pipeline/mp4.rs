@@ -1856,6 +1856,9 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    /// Container colour description from a `colr` (`nclx`/`nclc`) box:
+    /// `(primaries, transfer, matrix_coefficients, full_range)`.
+    pub color_description: Option<(u16, u16, u16, Option<bool>)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -2729,6 +2732,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2904,6 +2908,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2961,6 +2966,7 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     Option<(u8, u8)>,
+    Option<(u16, u16, u16, Option<bool>)>,
     [u8; 2],
     Vec<u8>,
     Vec<u8>,
@@ -2981,6 +2987,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
+    let mut color_description = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
@@ -3010,6 +3017,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
+            | b"png "
             | b"AVDJ"
             | b"v210"
             | b"2vuy"
@@ -3036,6 +3044,19 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
                 field_order = Some((fiel[0], fiel[1]));
+            }
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
+                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
+                    Some((colr[10] & 0x80) != 0)
+                } else {
+                    None
+                };
+                color_description = Some((primaries, transfer, matrix, full_range));
             }
         }
     } else if matches!(
@@ -3150,6 +3171,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,

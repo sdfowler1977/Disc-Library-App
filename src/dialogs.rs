@@ -1711,6 +1711,8 @@ impl App {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
+        #[cfg(target_os="linux")]
+        let p = p.canonicalize().msg()?;
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {

@@ -915,7 +915,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
 }
 
 /// Encode a source using a pre-opened multi-accelerator neural pool when
-/// encoding an MPEG-2 program stream (e.g. Hexagon NPU + Adreno GPU in
+/// encoding an MPEG-2 program stream (e.g. NPU + Adreno GPU in
 /// parallel, or multi-GPU RTX 3090/4090/5090 desktops).
 pub fn encode_with_neural_pool(
     request: &mut EncodeRequest,
@@ -2080,7 +2080,7 @@ fn encode_program_stream(
         // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
         // encoding and MP4 muxing on a dedicated scoped thread via a bounded
         // 2-frame channel. At 1080p and 4K, H.264 encoding hides completely
-        // behind the Hexagon NPU frame window.
+        // behind the NPU frame window.
         enum PreparedItem {
             Video {
                 y: Vec<u8>,
@@ -4920,7 +4920,7 @@ fn sr_topology_bounds_workers_by_cores_and_memory() {
 #[test]
 fn npu_scheduler_routes_deterministically_and_relocates() {
     let devices = vec![
-        DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false),
+        DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 8u64 << 30, false),
         DeviceProfile::accelerator(NpuEngine::Vulkan, FORMAT_ALL, 4u64 << 30, false),
     ];
     let router = ComputeRouter::new(devices, standard_policy());
@@ -4929,7 +4929,7 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // carries it, and the same inputs always produce the same decision.
     let quantized = compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25));
     let first = router.route(&quantized).expect("routes");
-    assert_eq!(first.engine, NpuEngine::HexagonNpu);
+    assert_eq!(first.engine, NpuEngine::Npu);
     assert_eq!(first.per_sample_bytes, quantized.per_sample_bytes().unwrap());
     assert!(!first.preferred_honored);
     assert_eq!(first.budget_bytes, 4u64 << 30);
@@ -4954,11 +4954,11 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     // A failure relocates the job to the next eligible engine, and the
     // relocation is recorded with its cause.
     let relocated = router
-        .route_after_failure(&quantized, NpuEngine::HexagonNpu, RelocationCause::ExecutionFailed)
+        .route_after_failure(&quantized, NpuEngine::Npu, RelocationCause::ExecutionFailed)
         .expect("relocates");
     assert_eq!(relocated.engine, NpuEngine::Vulkan);
     let relocation = relocated.relocated.expect("the relocation is recorded");
-    assert_eq!(relocation.from, NpuEngine::HexagonNpu);
+    assert_eq!(relocation.from, NpuEngine::Npu);
     assert_eq!(relocation.to, NpuEngine::Vulkan);
     assert_eq!(relocation.cause, RelocationCause::ExecutionFailed);
 
@@ -4971,7 +4971,7 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
         MemoryCapacity::new(64, 32, 0, 0, false),
     );
     let tight = ComputeRouter::new(
-        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 64, false)],
+        vec![DeviceProfile::accelerator(NpuEngine::Npu, FORMAT_INT8, 64, false)],
         tiny,
     );
     match tight.route(&quantized) {
@@ -5052,7 +5052,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     // the quantized path, a graphics device exposed for compute work drives
     // the graphics-compute path, and one that is not exposed for compute
     // work makes no engine.
-    assert_eq!(engine_for(&npu), Some(NpuEngine::HexagonNpu));
+    assert_eq!(engine_for(&npu), Some(NpuEngine::Npu));
     assert_eq!(engine_for(&gpu), Some(NpuEngine::Graphics));
     assert_eq!(engine_for(&idle), None);
 
@@ -5066,7 +5066,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     let quantized = router
         .route(&compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
         .expect("routes");
-    assert_eq!(quantized.engine, NpuEngine::HexagonNpu);
+    assert_eq!(quantized.engine, NpuEngine::Npu);
 
     // A machine without accelerators keeps the CPU baseline, and the report
     // says why the other engines were passed over.
@@ -5079,7 +5079,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         decision
             .skipped
             .iter()
-            .any(|s| s.engine == NpuEngine::HexagonNpu && s.reason == SkipReason::NotPresent)
+            .any(|s| s.engine == NpuEngine::Npu && s.reason == SkipReason::NotPresent)
     );
 
     // The system's compute preference puts the discrete adapter ahead of
@@ -5105,7 +5105,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
         assert!(!accelerator.device.name.is_empty());
         match accelerator.device.kind {
             Kind::Npu => {
-                assert_eq!(engine_for(&accelerator), Some(NpuEngine::HexagonNpu));
+                assert_eq!(engine_for(&accelerator), Some(NpuEngine::Npu));
             }
             Kind::Gpu if accelerator.compute => {
                 assert!(engine_for(&accelerator).is_some());
