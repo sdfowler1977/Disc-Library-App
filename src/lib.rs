@@ -3,6 +3,7 @@ extern crate self as disc_library;
 pub mod capture_playbooks;
 pub mod recording_pause;
 pub mod transport_srt;
+pub mod transport_rist;
 pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;

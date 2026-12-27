@@ -4065,6 +4065,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
+        "transport_rist",
+        "RIST transport (Simple TR-06-1 and Main TR-06-2 with RTP, RTCP NACK retransmission, jitter buffer, GRE tunneling and AES-128/256 encryption)",
+        "{}",
+    ),
+    (
         "multicam_sync",
         "Angle synchronization (second, max_lag, window, min_overlap)",
         "{}",
@@ -4397,6 +4402,72 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             30000,
             Rule::Positive,
         ),
+        (
+            "rist.buffer_ms",
+            "RIST jitter and retransmission buffer in milliseconds",
+            200,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.mtu",
+            "RIST RTP payload MTU in bytes",
+            1316,
+            Rule::Positive,
+        ),
+        (
+            "rist.reorder_window_packets",
+            "RIST reorder window size in packets",
+            1024,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.nack_interval_ms",
+            "RIST RTCP NACK retransmission interval in milliseconds",
+            20,
+            Rule::Positive,
+        ),
+        (
+            "rist.max_retransmits",
+            "RIST maximum retransmissions per packet (zero for unlimited)",
+            10,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.rtcp_interval_ms",
+            "RIST RTCP sender/receiver report interval in milliseconds",
+            100,
+            Rule::Positive,
+        ),
+        (
+            "rist.keepalive_ms",
+            "RIST Main profile GRE keepalive interval in milliseconds",
+            1000,
+            Rule::Positive,
+        ),
+        (
+            "rist.timeout_ms",
+            "RIST transfer timeout in milliseconds",
+            15000,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_src_port",
+            "RIST Main profile GRE virtual source port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.virt_dst_port",
+            "RIST Main profile GRE virtual destination port",
+            1968,
+            Rule::Positive,
+        ),
+        (
+            "rist.bandwidth_kbps",
+            "RIST transmit pacing bandwidth in kbps (zero for uncapped)",
+            0,
+            Rule::NonNegative,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -4409,14 +4480,59 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    for (key, label, rule) in [
-        ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
-        ("srt.bind", "Local socket address", Rule::Text),
-        ("srt.peer", "Remote socket address", Rule::Text),
+    for (key, label, default_val, rule) in [
+        ("srt.passphrase_file", "Stream passphrase file", "", Rule::Text),
+        ("srt.bind", "Local socket address", "", Rule::Text),
+        ("srt.peer", "Remote socket address", "", Rule::Text),
         (
             "srt.role",
             "Connection role",
+            "",
             Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        (
+            "rist.profile",
+            "RIST profile (Simple TR-06-1 or Main TR-06-2)",
+            "main",
+            Rule::Choice(&["simple", "main"]),
+        ),
+        (
+            "rist.role",
+            "RIST connection role",
+            "",
+            Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        ("rist.bind", "RIST local socket address", "", Rule::Text),
+        ("rist.peer", "RIST remote socket address", "", Rule::Text),
+        (
+            "rist.encryption",
+            "RIST Main profile PSK encryption cipher",
+            "none",
+            Rule::Choice(&["none", "aes128", "aes256"]),
+        ),
+        (
+            "rist.passphrase_file",
+            "RIST Main profile passphrase file",
+            "",
+            Rule::Text,
+        ),
+        (
+            "rist.tunnel_mode",
+            "RIST Main profile GRE tunnel encapsulation",
+            "reduced_overhead",
+            Rule::Choice(&["reduced_overhead", "ipv4_udp"]),
+        ),
+        (
+            "rist.nack_mode",
+            "RIST RTCP NACK encoding mode",
+            "range",
+            Rule::Choice(&["range", "bitmask", "both"]),
+        ),
+        (
+            "rist.cname",
+            "RIST RTCP SDES CNAME identifier",
+            "disc-library",
+            Rule::Text,
         ),
     ] {
         entries.push(descriptor(
@@ -4424,7 +4540,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Text,
             Unit::None,
-            SettingValue::Text(String::new()),
+            SettingValue::Text(default_val.to_string()),
             rule,
             BOTH_MODES,
             1,
@@ -5121,7 +5237,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "stream.protocol",
             "Stream transport protocol",
             "rtmps",
-            &["rtmp", "rtmps", "srt", "custom"],
+            &["rtmp", "rtmps", "srt", "rist", "custom"],
         ),
         (
             "output.container",

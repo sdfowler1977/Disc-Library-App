@@ -2681,7 +2681,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, rist, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -2702,6 +2702,16 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::Rist, Some(endpoint)) => {
+                    if !matches!(
+                        crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?,
+                        crate::screen_capture::studio::stream::Endpoint::Rist { .. }
+                    ) {
+                        return Err("RIST source needs a rist:// endpoint".into());
+                    }
+                    endpoint.to_string()
+                }
+                (SourceKind::Rist, None) => return Err("RIST source needs an endpoint".into()),
                 (_, Some(id)) => sanitize_name(id)?,
                 (_, None) => kind.name().to_string(),
             };
@@ -4151,7 +4161,7 @@ impl Studio {
             } else {
                 None
             }
-        } else if kind == "srt" {
+        } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
         } else {
             Some(safe_source_token(name, kind))
@@ -5447,7 +5457,7 @@ impl Desktop {
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|rist|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -6323,7 +6333,7 @@ impl Desktop {
                 );
                 props.insert(
                     "protocol".into(),
-                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
+                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip", "rist"]}),
                 );
                 props.insert(
                     "direction".into(),
@@ -6365,6 +6375,61 @@ impl Desktop {
                         }
                     }),
                 );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "transport_rist" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": crate::transport_rist::ACTIONS})),
+                    ("role", json!({"type": "string", "enum": ["caller", "listener", "rendezvous"]})),
+                    ("url", json!({"type": "string"})),
+                    ("source", json!({"type": "string"})),
+                    ("output", json!({"type": "string"})),
+                    ("peer", json!({"type": "string"})),
+                    ("bind", json!({"type": "string"})),
+                    ("profile", json!({"type": "string", "enum": ["simple", "main"]})),
+                    ("encryption", json!({"type": "string", "enum": ["none", "aes128", "aes256"]})),
+                    ("passphrase", json!({"type": "string", "writeOnly": true})),
+                    ("pbkdf2_iterations", json!({"type": "integer", "minimum": 1})),
+                    ("authenticate_packets", json!({"type": "boolean"})),
+                    ("key_rotation_packets", json!({"type": "integer", "minimum": 0})),
+                    ("tunnel_mode", json!({"type": "string", "enum": ["reduced_overhead", "ipv4_udp"]})),
+                    ("nack_mode", json!({"type": "string", "enum": ["range", "bitmask", "both"]})),
+                    ("buffer_ms", json!({"type": "integer", "minimum": 0})),
+                    ("latency_ms", json!({"type": "integer", "minimum": 0})),
+                    ("mtu", json!({"type": "integer", "minimum": 16})),
+                    ("reorder_window_packets", json!({"type": "integer", "minimum": 0})),
+                    ("nack_interval_ms", json!({"type": "integer", "minimum": 1})),
+                    ("max_retransmits", json!({"type": "integer", "minimum": 0})),
+                    ("rtcp_interval_ms", json!({"type": "integer", "minimum": 1})),
+                    ("keepalive_ms", json!({"type": "integer", "minimum": 1})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("virt_src_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("virt_dst_port", json!({"type": "integer", "minimum": 1, "maximum": 65534})),
+                    ("bandwidth_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("cname", json!({"type": "string"})),
+                    ("payload_type", json!({"type": "integer", "minimum": 0, "maximum": 127})),
+                    ("count", json!({"type": "integer", "minimum": 1})),
+                    (
+                        "packets",
+                        json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "kind": {"type": "integer", "minimum": 0, "maximum": 255},
+                                    "pts_ms": {"type": "integer", "minimum": 0},
+                                    "payload_base64": {"type": "string"}
+                                },
+                                "required": ["kind", "pts_ms", "payload_base64"]
+                            }
+                        }),
+                    ),
+                ] {
+                    props.insert(k.into(), v);
+                }
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "disc_mastering" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

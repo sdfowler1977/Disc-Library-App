@@ -4902,6 +4902,9 @@ pub fn help() -> String {
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--transport-rist listen '{"profile":"main","bind":"127.0.0.1:1968","output":"received.ts","buffer_ms":200}'
+--transport-rist send   '{"profile":"main","peer":"127.0.0.1:1968","source":"source.ts","encryption":"aes256","passphrase":"secret"}'
+--transport-rist inspect '{"url":"rist://127.0.0.1:1968?profile=main&buffer=200&encryption=aes256"}'
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
@@ -4968,6 +4971,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "transport_rist"
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
@@ -5583,6 +5587,43 @@ pub(crate) fn stream_passphrase() -> R<Option<String>> {
     Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// Resolve only the local RIST passphrase source (`DISC_LIBRARY_RIST_PASSPHRASE`
+/// or `rist.passphrase_file`).
+pub(crate) fn rist_passphrase() -> R<Option<String>> {
+    if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+        return Ok(Some(value));
+    }
+    let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+        Some((_, value)) => value,
+        None => runtime_settings()?
+            .get_text("rist.passphrase_file")
+            .unwrap_or_default(),
+    };
+    if file.is_empty() {
+        return Ok(None);
+    }
+    let mut input =
+        File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+    let meta = input
+        .metadata()
+        .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+    if !meta.is_file() {
+        return Err("Expected a regular RIST passphrase file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("RIST passphrase file must be private to its owner".into());
+        }
+    }
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|_| "Unable to read the RIST passphrase")?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
 /// Pause, resume, toggle or inspect a live recording.
 ///
 /// Without `connection` the command drives the recording running in this
@@ -5875,6 +5916,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
+        "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
@@ -5964,6 +6006,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
                         || name == "output_projector"
+                        || name == "transport_rist"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
@@ -6031,6 +6074,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {
+            fields.insert("passphrase".into(), Value::String(secret));
+        }
+    }
+    if name == "transport_rist" && !fields.contains_key("passphrase") {
+        if let Some(secret) = rist_passphrase()? {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
@@ -6367,6 +6415,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

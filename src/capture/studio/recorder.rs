@@ -38,8 +38,8 @@ use disc_os_ffi::encode_settings::{
 use super::scene::{Layer, SourceSpec};
 use super::sources::{FrameSource, SourceKind, ColorSource};
 use super::stream::{
-    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
-    StreamTracks,
+    Endpoint, RistStreamSink, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec,
+    SrtStreamSink, StreamTracks,
 };
 use super::StudioSession;
 use crate::live_chapter_markers;
@@ -711,7 +711,9 @@ fn run(
         scene
             .layers
             .iter()
-            .any(|layer| layer.visible && layer.source.kind == SourceKind::Srt)
+            .any(|layer| {
+                layer.visible && matches!(layer.source.kind, SourceKind::Srt | SourceKind::Rist)
+            })
     });
     if has_blocking_srt_source {
         // Release the caller before waiting for a remote SRT peer to connect.
@@ -917,6 +919,11 @@ fn run(
             let endpoint = Endpoint::parse(target_url)?;
             let sink: Box<dyn PacketSink> = match &endpoint {
                 Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
+                    &endpoint,
+                    StreamTracks::BOTH,
+                    Duration::from_secs(20),
+                )?),
+                Endpoint::Rist { .. } => Box::new(RistStreamSink::connect(
                     &endpoint,
                     StreamTracks::BOTH,
                     Duration::from_secs(20),
@@ -1667,6 +1674,7 @@ fn redact_stream_url(url: &str) -> String {
             Endpoint::Rtmp { host, port, app, .. } => format!("rtmp://{host}:{port}/{app}/***"),
             Endpoint::Rtmps { host, port, app, .. } => format!("rtmps://{host}:{port}/{app}/***"),
             Endpoint::Srt { host, port, .. } => format!("srt://{host}:{port}"),
+            Endpoint::Rist { host, port, .. } => format!("rist://{host}:{port}"),
             Endpoint::Whip { secure, host, port, path, .. } => {
                 let clean_path = path.split('?').next().unwrap_or("/whip");
                 let scheme = if secure { "whips" } else { "whip" };
@@ -4034,6 +4042,21 @@ fn register_scene_sources(
                 )?;
                 session.registry_mut().register_srt(&id, source);
             }
+            SourceKind::Rist if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let endpoint = Endpoint::parse(&id)?;
+                let Endpoint::Rist { url, .. } = endpoint else {
+                    return Err("RIST scene source requires a rist:// endpoint".into());
+                };
+                let passphrase = crate::engine_cli::rist_passphrase().ok().flatten();
+                let source = super::stream::RistStreamSource::open_from_url(
+                    &url,
+                    passphrase.as_deref(),
+                )?;
+                session.registry_mut().register_rist(&id, source);
+            }
             SourceKind::NetworkStream if is_active => {
                 if session.registry_mut().contains(&id) {
                     continue;
@@ -5142,7 +5165,9 @@ struct ResilientSink {
 }
 
 fn is_retryable_stream_error(error: &str) -> bool {
-    error.starts_with("SRT_RETRYABLE:") || error.starts_with("RTMP_RETRYABLE:")
+    error.starts_with("SRT_RETRYABLE:")
+        || error.starts_with("RIST_RETRYABLE:")
+        || error.starts_with("RTMP_RETRYABLE:")
 }
 
 impl PacketSink for ResilientSink {

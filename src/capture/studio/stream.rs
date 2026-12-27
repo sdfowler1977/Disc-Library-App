@@ -53,7 +53,7 @@ impl StreamTracks {
     }
 }
 
-/// A parsed stream endpoint: rtmp, rtmps, srt, or whip (RFC 9725 WebRTC ingest).
+/// A parsed stream endpoint: rtmp, rtmps, srt, rist, or whip (RFC 9725 WebRTC ingest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Rtmp {
@@ -74,6 +74,12 @@ pub enum Endpoint {
         stream_id: String,
         mode: Option<String>,
     },
+    Rist {
+        host: String,
+        port: u16,
+        stream_id: String,
+        url: String,
+    },
     Whip {
         secure: bool,
         host: String,
@@ -84,7 +90,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Parse an rtmp, rtmps, srt, whip, whips, or HTTPS WHIP ingest address.
+    /// Parse an rtmp, rtmps, srt, rist, whip, whips, or HTTPS WHIP ingest address.
     pub fn parse(url: &str) -> R<Self> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -94,6 +100,14 @@ impl Endpoint {
             ("rtmp", &trimmed["rtmp://".len()..])
         } else if lower.starts_with("srt://") {
             ("srt", &trimmed["srt://".len()..])
+        } else if lower.starts_with("rist://") {
+            let parsed = crate::transport_rist::RistUrl::parse(trimmed)?;
+            return Ok(Endpoint::Rist {
+                host: parsed.host,
+                port: parsed.port,
+                stream_id: parsed.stream_id,
+                url: trimmed.to_owned(),
+            });
         } else if lower.starts_with("whips://") {
             ("whips", &trimmed["whips://".len()..])
         } else if lower.starts_with("whip://") {
@@ -107,7 +121,7 @@ impl Endpoint {
             ("whips", &trimmed["https://".len()..])
         } else {
             return Err(format!(
-                "The stream endpoint must be an rtmp, rtmps, srt, whip, or whips address: {url}"
+                "The stream endpoint must be an rtmp, rtmps, srt, rist, whip, or whips address: {url}"
             ));
         };
         let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
@@ -219,6 +233,7 @@ impl Endpoint {
             Endpoint::Rtmp { .. } => "rtmp",
             Endpoint::Rtmps { .. } => "rtmps",
             Endpoint::Srt { .. } => "srt",
+            Endpoint::Rist { .. } => "rist",
             Endpoint::Whip { secure: true, .. } => "whips",
             Endpoint::Whip { secure: false, .. } => "whip",
         }
@@ -229,6 +244,7 @@ impl Endpoint {
             Endpoint::Rtmp { host, .. } => host,
             Endpoint::Rtmps { host, .. } => host,
             Endpoint::Srt { host, .. } => host,
+            Endpoint::Rist { host, .. } => host,
             Endpoint::Whip { host, .. } => host,
         }
     }
@@ -238,6 +254,7 @@ impl Endpoint {
             Endpoint::Rtmp { port, .. } => *port,
             Endpoint::Rtmps { port, .. } => *port,
             Endpoint::Srt { port, .. } => *port,
+            Endpoint::Rist { port, .. } => *port,
             Endpoint::Whip { port, .. } => *port,
         }
     }
@@ -247,7 +264,7 @@ impl Endpoint {
         match self {
             Endpoint::Rtmp { app, stream, .. } => Some((app, stream)),
             Endpoint::Rtmps { app, stream, .. } => Some((app, stream)),
-            Endpoint::Srt { .. } | Endpoint::Whip { .. } => None,
+            Endpoint::Srt { .. } | Endpoint::Rist { .. } | Endpoint::Whip { .. } => None,
         }
     }
 }
@@ -2394,6 +2411,321 @@ impl SrtStreamSource {
     }
 
     pub fn generation(&self) -> u64 { self.generation }
+}
+
+// -- RIST (VSF TR-06-1 Simple & VSF TR-06-2 Main) ---------------------------
+
+/// Build a `RistConfig` from runtime settings and optional `rist://` URL parameters.
+pub fn configured_rist_transport(
+    url_override: Option<&crate::transport_rist::RistUrl>,
+    passphrase_override: Option<&str>,
+) -> R<(crate::transport_rist::RistConfig, Duration)> {
+    let mut cfg = crate::transport_rist::RistConfig::default();
+    if let Ok(settings) = crate::engine_cli::runtime_settings() {
+        let get_u64 = |name: &str| -> Option<u64> {
+            if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
+                return raw.trim().parse::<u64>().ok();
+            }
+            settings.get_int(name).ok().and_then(|v| u64::try_from(v).ok())
+        };
+        let get_text = |name: &str| -> Option<String> {
+            if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
+                return Some(raw);
+            }
+            settings.get_text(name).ok()
+        };
+        if let Some(p) = get_text("rist.profile").filter(|s| !s.is_empty()) {
+            cfg.profile = crate::transport_rist::RistProfile::parse(&p)?;
+        }
+        if let Some(v) = get_u64("rist.buffer_ms") {
+            cfg.buffer_ms = u32::try_from(v).map_err(|_| "invalid rist.buffer_ms")?;
+        }
+        if let Some(v) = get_u64("rist.mtu") {
+            cfg.mtu = usize::try_from(v).map_err(|_| "invalid rist.mtu")?;
+        }
+        if let Some(v) = get_u64("rist.reorder_window_packets") {
+            cfg.reorder_window_packets =
+                usize::try_from(v).map_err(|_| "invalid rist.reorder_window_packets")?;
+        }
+        if let Some(v) = get_u64("rist.nack_interval_ms") {
+            cfg.nack_interval_ms = u32::try_from(v).map_err(|_| "invalid rist.nack_interval_ms")?;
+        }
+        if let Some(v) = get_u64("rist.max_retransmits") {
+            cfg.max_retransmits = u32::try_from(v).map_err(|_| "invalid rist.max_retransmits")?;
+        }
+        if let Some(v) = get_u64("rist.rtcp_interval_ms") {
+            cfg.rtcp_interval_ms = u32::try_from(v).map_err(|_| "invalid rist.rtcp_interval_ms")?;
+        }
+        if let Some(v) = get_u64("rist.keepalive_ms") {
+            cfg.keepalive_ms = u32::try_from(v).map_err(|_| "invalid rist.keepalive_ms")?;
+        }
+        if let Some(v) = get_u64("rist.timeout_ms") {
+            cfg.timeout_ms = v;
+        }
+        if let Some(enc) = get_text("rist.encryption").filter(|s| !s.is_empty()) {
+            cfg.encryption = crate::transport_rist::RistEncryption::parse(&enc)?;
+        }
+        if let Some(tm) = get_text("rist.tunnel_mode").filter(|s| !s.is_empty()) {
+            cfg.tunnel_mode = crate::transport_rist::TunnelMode::parse(&tm)?;
+        }
+        if let Some(nm) = get_text("rist.nack_mode").filter(|s| !s.is_empty()) {
+            cfg.nack_mode = crate::transport_rist::NackMode::parse(&nm)?;
+        }
+        if let Some(v) = get_u64("rist.virt_src_port") {
+            cfg.virt_src_port = u16::try_from(v).map_err(|_| "invalid rist.virt_src_port")?;
+        }
+        if let Some(v) = get_u64("rist.virt_dst_port") {
+            cfg.virt_dst_port = u16::try_from(v).map_err(|_| "invalid rist.virt_dst_port")?;
+        }
+        if let Some(v) = get_u64("rist.bandwidth_kbps") {
+            cfg.bandwidth_kbps = u32::try_from(v).map_err(|_| "invalid rist.bandwidth_kbps")?;
+        }
+        if let Some(c) = get_text("rist.cname").filter(|s| !s.is_empty()) {
+            cfg.cname = c;
+        }
+    }
+    if let Some(u) = url_override {
+        u.apply_to(&mut cfg);
+    }
+    if let Some(pass) = passphrase_override.filter(|s| !s.is_empty()) {
+        cfg.passphrase = pass.to_owned();
+        if cfg.encryption == crate::transport_rist::RistEncryption::None
+            && cfg.profile == crate::transport_rist::RistProfile::Main
+        {
+            cfg.encryption = crate::transport_rist::RistEncryption::Aes256;
+        }
+    } else if cfg.passphrase.is_empty() {
+        if let Ok(Some(secret)) = crate::engine_cli::rist_passphrase() {
+            if !secret.is_empty() {
+                cfg.passphrase = secret;
+                if cfg.encryption == crate::transport_rist::RistEncryption::None
+                    && cfg.profile == crate::transport_rist::RistProfile::Main
+                {
+                    cfg.encryption = crate::transport_rist::RistEncryption::Aes256;
+                }
+            }
+        }
+    }
+    cfg.payload_type = crate::transport_rist::RTP_PT_LIVE_FRAME;
+    cfg.validate()?;
+    let timeout = Duration::from_millis(cfg.timeout_ms);
+    Ok((cfg, timeout))
+}
+
+/// RIST streaming output sink implementing `PacketSink` for live Studio & fan-out destinations.
+pub struct RistStreamSink {
+    sender: crate::transport_rist::RistSender,
+    tracks: StreamTracks,
+    wire_bytes_sent: u64,
+}
+
+impl RistStreamSink {
+    pub fn connect(endpoint: &Endpoint, tracks: StreamTracks, timeout: Duration) -> R<Self> {
+        Self::connect_with_passphrase(endpoint, tracks, "", timeout)
+    }
+
+    pub fn connect_with_passphrase(
+        endpoint: &Endpoint,
+        tracks: StreamTracks,
+        passphrase: &str,
+        timeout: Duration,
+    ) -> R<Self> {
+        let Endpoint::Rist { url, host, port, .. } = endpoint else {
+            return Err("RIST endpoint required".into());
+        };
+        let parsed = crate::transport_rist::RistUrl::parse(url)?;
+        let (cfg, configured_timeout) = configured_rist_transport(
+            Some(&parsed),
+            (!passphrase.is_empty()).then_some(passphrase),
+        )?;
+        let effective_timeout = timeout.max(configured_timeout);
+
+        let role = parsed.role.unwrap_or_else(|| {
+            crate::engine_cli::runtime_settings()
+                .ok()
+                .and_then(|s| s.get_text("rist.role").ok())
+                .filter(|r| !r.is_empty())
+                .and_then(|r| crate::transport_rist::RistRole::parse(&r).ok())
+                .unwrap_or(crate::transport_rist::RistRole::Caller)
+        });
+        let endpoint_addr = (host.as_str(), *port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve RIST endpoint: {e}"))?
+            .next()
+            .ok_or("RIST endpoint has no address")?;
+
+        let (bind, peer) = match role {
+            crate::transport_rist::RistRole::Caller => {
+                let bind = if endpoint_addr.is_ipv4() {
+                    "0.0.0.0:0".parse().expect("v4 bind")
+                } else {
+                    "[::]:0".parse().expect("v6 bind")
+                };
+                (bind, Some(endpoint_addr))
+            }
+            crate::transport_rist::RistRole::Listener => (endpoint_addr, None),
+            crate::transport_rist::RistRole::Rendezvous => {
+                let bind_str = crate::engine_cli::runtime_settings()
+                    .ok()
+                    .and_then(|s| s.get_text("rist.bind").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("RIST rendezvous requires rist.bind")?;
+                let bind = bind_str
+                    .parse()
+                    .map_err(|e| format!("invalid rist.bind: {e}"))?;
+                (bind, Some(endpoint_addr))
+            }
+        };
+
+        let mut sender = crate::transport_rist::RistSender::open(role, bind, peer, cfg)?;
+        if role == crate::transport_rist::RistRole::Listener {
+            sender.wait_for_peer(effective_timeout)?;
+        }
+        Ok(Self {
+            sender,
+            tracks,
+            wire_bytes_sent: 0,
+        })
+    }
+
+    pub fn send_packet(&mut self, packet: &Packet) -> R<()> {
+        if !self.tracks.carries(packet.kind) {
+            return Ok(());
+        }
+        let kind = match packet.kind {
+            PacketKind::Config => 0,
+            PacketKind::KeyFrame => 1,
+            PacketKind::DeltaFrame => 2,
+            PacketKind::Audio => 3,
+        };
+        self.send_live_kind(kind, packet.pts_ms, packet.bytes.clone())
+    }
+
+    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=7`).
+    pub fn send_aux_audio(&mut self, track_id: u8, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        if !self.tracks.audio || track_id == 0 {
+            return Ok(());
+        }
+        self.send_live_kind(0x80 | track_id.min(7), pts_ms, bytes)
+    }
+
+    fn send_live_kind(&mut self, kind: u8, pts_ms: u64, payload: Vec<u8>) -> R<()> {
+        let live = crate::transport_rist::RistLivePacket {
+            kind,
+            pts_ms,
+            payload,
+        };
+        let written = self.sender.send_message(
+            crate::transport_rist::RTP_PT_LIVE_FRAME,
+            pts_ms,
+            &live.encode(),
+        )?;
+        self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(written as u64);
+        Ok(())
+    }
+
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_sent
+    }
+
+    pub fn stats(&self) -> crate::transport_rist::RistStats {
+        self.sender.stats()
+    }
+}
+
+impl PacketSink for RistStreamSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        self.send_packet(packet)
+    }
+
+    fn finish(&mut self) -> R<()> {
+        self.sender.drain(Duration::from_millis(200))
+    }
+}
+
+/// RIST live capture input source receiving RTP/RTCP (Simple & Main profiles) into Studio scenes.
+pub struct RistStreamSource {
+    receiver: crate::transport_rist::RistReceiver,
+    generation: u64,
+}
+
+impl RistStreamSource {
+    pub fn open_from_url(url: &str, passphrase: Option<&str>) -> R<Self> {
+        let parsed = crate::transport_rist::RistUrl::parse(url)?;
+        let (cfg, _) = configured_rist_transport(Some(&parsed), passphrase)?;
+        let role = parsed
+            .role
+            .unwrap_or(crate::transport_rist::RistRole::Listener);
+        let addr = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve RIST source address: {e}"))?
+            .next()
+            .ok_or("RIST source endpoint has no address")?;
+        let (bind, peer) = match role {
+            crate::transport_rist::RistRole::Listener => (addr, None),
+            crate::transport_rist::RistRole::Caller => {
+                let b = if addr.is_ipv4() {
+                    "0.0.0.0:0".parse().expect("v4 bind")
+                } else {
+                    "[::]:0".parse().expect("v6 bind")
+                };
+                (b, Some(addr))
+            }
+            crate::transport_rist::RistRole::Rendezvous => (addr, Some(addr)),
+        };
+        let receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, cfg)?;
+        Ok(Self {
+            receiver,
+            generation: 0,
+        })
+    }
+
+    pub fn open(
+        role: crate::transport_rist::RistRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        config: crate::transport_rist::RistConfig,
+    ) -> R<Self> {
+        let receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, config)?;
+        Ok(Self {
+            receiver,
+            generation: 0,
+        })
+    }
+
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.receiver.local_addr()
+    }
+
+    pub fn receive(&mut self, wait: Duration) -> R<Vec<Packet>> {
+        let messages = self.receiver.receive_messages(wait)?;
+        let mut out = Vec::with_capacity(messages.len());
+        for (_id, _ts, msg) in messages {
+            let live = crate::transport_rist::RistLivePacket::decode(&msg)?;
+            let kind = match live.kind {
+                0 => PacketKind::Config,
+                1 => PacketKind::KeyFrame,
+                2 => PacketKind::DeltaFrame,
+                3 => PacketKind::Audio,
+                k if (k & 0x80) != 0 => continue, // Auxiliary audio track handled separately
+                _ => return Err("unknown encoded RIST live packet kind".into()),
+            };
+            out.push(Packet {
+                kind,
+                pts_ms: live.pts_ms,
+                bytes: live.payload,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> crate::transport_rist::RistStats {
+        self.receiver.stats()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 #[cfg(test)]

@@ -304,7 +304,7 @@ impl App {
         c.txt(iix, f_y, half, "Stream output", 11, true, SOFT);
         c.txt(iix + half + 6, f_y, half, "Capture card / SDI", 11, true, SOFT);
         let stream_val = self.edit.extra.capture_stream.clone();
-        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps:// or srt://");
+        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps://, srt://, or rist://");
         let card_val = self.edit.extra.capture_card.clone();
         self.cap_field(c, iix + half + 6, f_y + 14, half, 24, "capedit:card", &card_val, "Any input device");
 
