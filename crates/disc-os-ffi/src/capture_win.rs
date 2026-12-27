@@ -1573,6 +1573,7 @@ pub struct WasapiMicCapture {
     bits: u16,
     is_float: bool,
     channel_mask: u32,
+    device_label: String,
 }
 
 impl WasapiMicCapture {
@@ -1600,7 +1601,7 @@ impl WasapiMicCapture {
         if vcall!(endpoint, 3, *mut u32 => &mut flow) < 0 || flow != 1 {
             return None;
         }
-        Self::open_device(device)
+        Self::open_device(device, id.to_owned())
     }
 
     /// Open the system default capture (microphone/multichannel interface) endpoint, trying
@@ -1620,10 +1621,10 @@ impl WasapiMicCapture {
                 return None;
             }
         }
-        Self::open_device(device)
+        Self::open_device(device, "default capture endpoint".to_owned())
     }
 
-    fn open_device(device: Com) -> Option<Self> {
+    fn open_device(device: Com, device_label: String) -> Option<Self> {
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
             < 0
@@ -1666,7 +1667,18 @@ impl WasapiMicCapture {
             bits,
             is_float,
             channel_mask,
+            device_label,
         })
+    }
+
+    /// The label of the open capture endpoint.
+    pub fn device_label(&self) -> &str {
+        &self.device_label
+    }
+
+    /// Drain the captured audio in the endpoint's native format as interleaved PCM16.
+    pub fn read_native_pcm(&self) -> Vec<i16> {
+        self.drain_native_i16()
     }
 
     /// Native captured channel count reported by the WASAPI capture device mix format (`1..=8`).
@@ -1784,6 +1796,191 @@ impl Drop for WasapiMicCapture {
     fn drop(&mut self) {
         let _ = vcall!(self.client, 11);
     }
+}
+
+/// One capture endpoint the host offers for audio input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasapiInputEndpoint {
+    /// The endpoint identifier the capture path accepts.
+    pub id: String,
+    /// The device label shown to the user.
+    pub name: String,
+    /// The native channel count the endpoint offers (`1..=8`).
+    pub channels: u16,
+    /// The native sample rate the endpoint offers, in Hz.
+    pub sample_rate: u32,
+    /// True for the system default capture endpoint.
+    pub is_default: bool,
+}
+
+/// `PROPERTYKEY`: a format identifier plus a property id.
+#[repr(C)]
+struct PropertyKey {
+    fmtid: G,
+    pid: u32,
+}
+
+/// `PKEY_Device_FriendlyName`: the label Windows shows for a device.
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: g(0xa45c254edf1c4efd802067d146a850e0),
+    pid: 14,
+};
+
+/// `VT_LPWSTR`: the property variant type that carries a wide string.
+const VT_LPWSTR: u16 = 31;
+
+/// `STGM_READ`: open the property store for reading only.
+const STGM_READ: u32 = 1;
+
+/// Read a NUL-terminated wide string the platform owns.
+fn wide_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: `ptr` is a NUL-terminated wide string owned by the platform; the
+    // scan stops at the terminator the platform guarantees.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` wide units follow `ptr` and are all readable.
+    let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(units)
+}
+
+/// The endpoint identifier of one `IMMDevice`.
+fn endpoint_id(device: &Com) -> Option<String> {
+    let mut id_ptr: *const u16 = std::ptr::null();
+    // IMMDevice::GetId is vtable slot 5 and returns a CoTaskMemAlloc'd wide string.
+    if vcall!(device, 5, *mut *const u16 => &mut id_ptr) < 0 || id_ptr.is_null() {
+        return None;
+    }
+    let id = wide_string(id_ptr);
+    // SAFETY: `id_ptr` was allocated by GetId through CoTaskMemAlloc and is freed once.
+    unsafe { CoTaskMemFree(id_ptr as *mut u16) };
+    Some(id)
+}
+
+/// The label Windows shows for one `IMMDevice`.
+fn endpoint_friendly_name(device: &Com) -> Option<String> {
+    let mut store = Com::default();
+    // IMMDevice::OpenPropertyStore is vtable slot 4 and takes a storage access mode.
+    if vcall!(device, 4, u32 => STGM_READ, *mut P => &mut store.0) < 0 || store.0.is_null() {
+        return None;
+    }
+    let mut variant = crate::media_mf::PropVariant::default();
+    // IPropertyStore::GetValue is vtable slot 5.
+    if vcall!(
+        store,
+        5,
+        *const PropertyKey => &PKEY_DEVICE_FRIENDLY_NAME,
+        *mut crate::media_mf::PropVariant => &mut variant
+    ) < 0
+    {
+        return None;
+    }
+    let name = if variant.vt == VT_LPWSTR {
+        let ptr = variant.value as *const u16;
+        if ptr.is_null() {
+            None
+        } else {
+            Some(wide_string(ptr))
+        }
+    } else {
+        None
+    };
+    if name.is_some() {
+        // SAFETY: the variant owns the string it returned; clearing frees it once.
+        unsafe { crate::media_mf::PropVariantClear(&mut variant) };
+    }
+    name
+}
+
+/// The native capture format one endpoint offers.
+fn endpoint_native_format(device: &Com) -> (u16, u32) {
+    let mut client = Com::default();
+    // IMMDevice::Activate is vtable slot 3 and asks for an IAudioClient.
+    if vcall!(
+        device,
+        3,
+        *const G => &IID_IAUDIO_CLIENT,
+        u32 => 23,
+        P => nil(),
+        *mut P => &mut client.0
+    ) < 0
+        || client.0.is_null()
+    {
+        return (2, 48_000);
+    }
+    let mut fmt_ptr: P = nil();
+    // IAudioClient::GetMixFormat is vtable slot 8.
+    if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
+        return (2, 48_000);
+    }
+    // SAFETY: fmt_ptr points to a CoTaskMemAlloc'd WAVEFORMATEX/WAVEFORMATEXTENSIBLE
+    // that is read here and freed immediately after.
+    let (channels, sample_rate, _, _, _) = unsafe { parse_wasapi_mix_format(fmt_ptr) };
+    // SAFETY: fmt_ptr was allocated by GetMixFormat through CoTaskMemAlloc.
+    unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
+    (channels, sample_rate)
+}
+
+/// The identifier of the system default capture endpoint.
+fn default_capture_endpoint_id(enumerator: &Com) -> Option<String> {
+    let mut device = Com::default();
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint is vtable slot 4.
+    // EDataFlow::eCapture = 1; ERole::eConsole = 0.
+    if vcall!(enumerator, 4, u32 => 1, u32 => 0, *mut P => &mut device.0) < 0
+        || device.0.is_null()
+    {
+        return None;
+    }
+    endpoint_id(&device)
+}
+
+/// Enumerate every capture endpoint (microphone, line-in, USB interface) the host offers.
+///
+/// A host with no capture endpoint returns an empty list, so the caller can
+/// report the absence in its own words.
+pub fn open_capture_endpoints() -> Vec<WasapiInputEndpoint> {
+    let Ok(enumerator) = audio_endpoints() else {
+        return Vec::new();
+    };
+    let default_id = default_capture_endpoint_id(&enumerator);
+    let mut collection = Com::default();
+    // IMMDeviceEnumerator::EnumAudioEndpoints is vtable slot 3.
+    // EDataFlow::eCapture = 1; ERole::eAll = 0xFFFFFFFF.
+    if vcall!(enumerator, 3, u32 => 1, u32 => 0xFFFF_FFFF, *mut P => &mut collection.0) < 0
+        || collection.0.is_null()
+    {
+        return Vec::new();
+    }
+    let mut count = 0u32;
+    // IMMDeviceCollection::GetCount is vtable slot 3.
+    if vcall!(collection, 3, *mut u32 => &mut count) < 0 {
+        return Vec::new();
+    }
+    let mut endpoints = Vec::new();
+    for index in 0..count {
+        let mut device = Com::default();
+        // IMMDeviceCollection::Item is vtable slot 4.
+        if vcall!(collection, 4, u32 => index, *mut P => &mut device.0) < 0 || device.0.is_null() {
+            continue;
+        }
+        let Some(id) = endpoint_id(&device) else {
+            continue;
+        };
+        let name = endpoint_friendly_name(&device).unwrap_or_else(|| id.clone());
+        let (channels, sample_rate) = endpoint_native_format(&device);
+        endpoints.push(WasapiInputEndpoint {
+            is_default: default_id.as_deref() == Some(id.as_str()),
+            id,
+            name,
+            channels,
+            sample_rate,
+        });
+    }
+    endpoints
 }
 
 fn set_u32(t: &Com, k: G, v: u32) -> R<()> {

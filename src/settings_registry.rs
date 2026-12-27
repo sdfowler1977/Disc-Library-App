@@ -2739,6 +2739,46 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             1,
         ),
+        descriptor(
+            "capture.audio_input_device",
+            "Audio input device (empty follows the runtime default)",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.audio_input_sample_rate_hz",
+            "Audio input sample rate",
+            ValueType::Int,
+            Unit::Hertz,
+            SettingValue::Int(48_000),
+            Rule::BoundedInt { min: 1, max: 384_000 },
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.audio_input_channels",
+            "Audio input channel count",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(2),
+            Rule::BoundedInt { min: 1, max: 8 },
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.audio_input_gain_db",
+            "Audio input gain",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(0.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     entries
@@ -4240,6 +4280,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "per_app_audio",
         "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
+        "{}",
+    ),
+    (
+        "audio_input_capture",
+        "Native audio input capture from a microphone or line-in device (action list_devices, capture or probe; device, sample_rate, channels, gain_db, output, duration_ms, overwrite)",
         "{}",
     ),
     (

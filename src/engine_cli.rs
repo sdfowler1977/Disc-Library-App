@@ -1903,6 +1903,53 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "audio_input_capture" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The audio input capture operation needs an action: list_devices, capture or probe."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The audio input capture action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "list_devices" => &["action"],
+                "probe" => &[
+                    "action",
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "gain_db",
+                    "duration_ms",
+                ],
+                "capture" => &[
+                    "action",
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "gain_db",
+                    "duration_ms",
+                    "output",
+                    "overwrite",
+                ],
+                other => {
+                    return Err(format!(
+                        "The audio input capture operation has no {other} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "audio_input_capture",
+                allowed,
+            )?;
+        }
         "per_app_audio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => {
@@ -5178,6 +5225,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "disc_mastering"
             | "whep_studio"
             | "per_app_audio"
+            | "audio_input_capture"
             | "broadcast_capture"
     ) {
         return Err("Expected a JSON object".into());
@@ -6009,12 +6057,32 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             fields.insert(field.into(), value);
         }
     }
+    if name == "audio_input_capture" {
+        // The saved capture preferences fill the request fields the caller
+        // omits; a field the request names itself is left alone.
+        for (field, key) in [
+            ("device", "capture.audio_input_device"),
+            ("sample_rate", "capture.audio_input_sample_rate_hz"),
+            ("channels", "capture.audio_input_channels"),
+            ("gain_db", "capture.audio_input_gain_db"),
+        ] {
+            if explicit.contains_key(field) {
+                continue;
+            }
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            if origin == Origin::BuiltInDefault {
+                continue;
+            }
+            fields.insert(field.into(), saved.to_json());
+        }
+    }
     if matches!(
         name,
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
             | "per_app_audio"
+            | "audio_input_capture"
             | "output_projector"
             | "audio_track_splitter"
             | "radio_hub"
@@ -6826,6 +6894,7 @@ pub(crate) fn run_operation(
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
+        "audio_input_capture" => disc_library::audio_input_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" => sound::operation(name, &x),

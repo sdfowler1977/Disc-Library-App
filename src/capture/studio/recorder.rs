@@ -950,14 +950,35 @@ fn run(
     let mic_device = runtime_reg
         .as_ref()
         .and_then(|r| r.get_text("audio.mic_device_1").ok());
-    let mut audio = (!embedded_sound).then(|| {
+    let selected_input = runtime_reg
+        .as_ref()
+        .map(|r| SelectedInput {
+            device: r.get_text("capture.audio_input_device").unwrap_or_default(),
+            sample_rate: r
+                .get_int("capture.audio_input_sample_rate_hz")
+                .unwrap_or_default()
+                .max(0) as u32,
+            channels: r
+                .get_int("capture.audio_input_channels")
+                .unwrap_or_default()
+                .max(0) as u16,
+            gain_db: r.get_float("capture.audio_input_gain_db").unwrap_or_default(),
+        })
+        .unwrap_or_default();
+    let audio = (!embedded_sound).then(|| {
         AudioSource::open(
             !audio_dsp.mic_1_disabled,
             inputs.is_empty(),
             mic_device.as_deref(),
             audio_dsp.channel_count,
+            &selected_input,
         )
     });
+    let mut audio = match audio {
+        Some(Ok(source)) => Some(source),
+        Some(Err(reason)) => return Err(reason),
+        None => None,
+    };
     let mut applications = if inputs.is_empty() {
         None
     } else {
@@ -6030,6 +6051,53 @@ impl PacketSink for AdGateSink {
     }
 }
 
+/// The input device the operator chose for the session.
+///
+/// The choice comes from the audio input capture operation, so the device the
+/// studio records is one of the devices the operator could enumerate.
+#[derive(Clone, Debug, Default)]
+struct SelectedInput {
+    /// The device identifier the operator chose. Empty means the platform default.
+    device: String,
+    /// The rate the operator asked the device for.
+    sample_rate: u32,
+    /// The channel count the operator asked the device for.
+    channels: u16,
+    /// The trim the operator set on the input, in decibels.
+    gain_db: f64,
+}
+
+/// The audio the chosen input device delivered, on the pipeline rate.
+///
+/// The device delivers the format it opened with, so the block is converted
+/// to the rate the studio mixes, records and monitors in before it reaches
+/// the mixer. The clock stays the video clock, so the sound stays in step
+/// with the picture it is recorded with.
+fn read_selected_input(
+    input: &disc_os_ffi::audio_input::InputStream,
+    gain_db: f64,
+) -> Option<AudioChunk> {
+    let samples = input.read();
+    if samples.is_empty() {
+        return None;
+    }
+    let channels = usize::from(input.channels().clamp(1, 8));
+    let rate = input.sample_rate();
+    let mut samples = if rate == 48_000 || rate == 0 {
+        samples
+    } else {
+        crate::capture::resample_multichannel_i16(&samples, channels, rate, 48_000)
+    };
+    if gain_db != 0.0 {
+        disc_library::audio_input_capture::apply_gain(&mut samples, gain_db);
+    }
+    Some(AudioChunk {
+        sample_rate: 48_000,
+        channels: channels as u16,
+        samples,
+    })
+}
+
 /// The sound the studio records: the system desktop loopback (Track 1) AND live
 /// microphone input (Track 2) where the platform offers them (Windows WASAPI or
 /// Linux PipeWire / PulseAudio / ALSA).
@@ -6042,10 +6110,18 @@ struct AudioSource {
     loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
     #[cfg(target_os = "linux")]
     mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    /// The device the operator chose, opened through the shared audio input
+    /// runtime. It stands in for the platform microphone when it is present.
+    input: Option<disc_os_ffi::audio_input::InputStream>,
+    /// The trim the operator set on that input, in decibels.
+    input_gain_db: f64,
 }
 
 impl AudioSource {
     fn has_mic(&self) -> bool {
+        if self.input.is_some() {
+            return true;
+        }
         #[cfg(any(windows, target_os = "linux"))]
         {
             self.mic.is_some()
@@ -6061,55 +6137,104 @@ impl AudioSource {
         enable_loopback: bool,
         mic_device: Option<&str>,
         requested_channels: usize,
-    ) -> Self {
+        selected: &SelectedInput,
+    ) -> Result<Self, String> {
         let req_ch = requested_channels.clamp(1, 8) as u8;
+        let chosen = selected.device.trim();
+        let explicit = !chosen.is_empty() && !chosen.eq_ignore_ascii_case("default");
+        let input = if explicit {
+            let rate = if selected.sample_rate > 0 {
+                selected.sample_rate
+            } else {
+                48_000
+            };
+            let channels = if selected.channels > 0 {
+                selected.channels
+            } else {
+                u16::from(req_ch)
+            };
+            Some(
+                disc_os_ffi::audio_input::InputStream::open(chosen, rate, channels)
+                    .map_err(|reason| {
+                        format!("The selected audio input device could not be opened: {reason}")
+                    })?,
+            )
+        } else {
+            None
+        };
+        // The chosen device replaces the platform microphone, so the session
+        // records the device the operator named and nothing else.
+        let use_platform_mic = input.is_none();
         #[cfg(windows)]
         {
-            let _ = req_ch;
-            Self {
+            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
+            Ok(Self {
                 loopback: enable_loopback
                     .then(disc_os_ffi::capture_win::WasapiLoopback::open)
                     .flatten(),
-                mic: match mic_device.map(str::trim) {
-                    _ if !enable_mic => None,
-                    Some(id) if !enable_loopback && !id.eq_ignore_ascii_case("default") => {
-                        disc_os_ffi::capture_win::WasapiMicCapture::open_endpoint(id)
+                mic: if !use_platform_mic {
+                    None
+                } else {
+                    match mic_device.map(str::trim) {
+                        _ if !enable_mic => None,
+                        Some(id) if !enable_loopback && !id.eq_ignore_ascii_case("default") => {
+                            disc_os_ffi::capture_win::WasapiMicCapture::open_endpoint(id)
+                        }
+                        _ => disc_os_ffi::capture_win::WasapiMicCapture::open(),
                     }
-                    _ => disc_os_ffi::capture_win::WasapiMicCapture::open(),
                 },
-            }
+                input,
+                input_gain_db: selected.gain_db,
+            })
         }
         #[cfg(target_os = "linux")]
         {
-            Self {
+            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
+            Ok(Self {
                 loopback: enable_loopback
                     .then(|| {
                         disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch)
                     })
                     .flatten(),
-                mic: match mic_device.map(str::trim) {
-                    _ if !enable_mic => None,
-                    Some(name) if !enable_loopback && !name.eq_ignore_ascii_case("default") => {
-                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_named_microphone_channels(
-                            name, req_ch,
-                        )
+                mic: if !use_platform_mic {
+                    None
+                } else {
+                    match mic_device.map(str::trim) {
+                        _ if !enable_mic => None,
+                        Some(name) if !enable_loopback && !name.eq_ignore_ascii_case("default") => {
+                            disc_os_ffi::audio_linux::LinuxAudioCapture::open_named_microphone_channels(
+                                name, req_ch,
+                            )
+                        }
+                        _ => disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_channels(
+                            req_ch,
+                        ),
                     }
-                    _ => disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone_channels(
-                        req_ch,
-                    ),
                 },
-            }
+                input,
+                input_gain_db: selected.gain_db,
+            })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (enable_mic, enable_loopback, mic_device, req_ch);
-            Self {}
+            let _ = (enable_mic, enable_loopback, mic_device, req_ch, use_platform_mic);
+            Ok(Self {
+                input,
+                input_gain_db: selected.gain_db,
+            })
         }
     }
 
     /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA)
     /// along with their native captured channel counts (1..=8ch).
     fn backend_note(&self) -> Option<String> {
+        if let Some(input) = self.input.as_ref() {
+            return Some(format!(
+                "{} Input ({}ch)",
+                input.backend().label(),
+                input.channels()
+            ));
+        }
         #[cfg(windows)]
         {
             match (self.loopback.as_ref(), self.mic.as_ref()) {
@@ -6173,11 +6298,14 @@ impl AudioSource {
                     l.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
                 decode_chunk(ch, bytes)
             });
-            let mic_chunk = self.mic.as_ref().and_then(|m| {
-                let (ch, bytes) =
-                    m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
-                decode_chunk(ch, bytes)
-            });
+            let mic_chunk = match self.input.as_ref() {
+                Some(input) => read_selected_input(input, self.input_gain_db),
+                None => self.mic.as_ref().and_then(|m| {
+                    let (ch, bytes) =
+                        m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
+                    decode_chunk(ch, bytes)
+                }),
+            };
             (loop_chunk, mic_chunk)
         }
         #[cfg(target_os = "linux")]
@@ -6186,10 +6314,13 @@ impl AudioSource {
                 let (ch, bytes) = l.read_multichannel_48k_pcm();
                 decode_chunk(ch, bytes)
             });
-            let mic_chunk = self.mic.as_ref().and_then(|m| {
-                let (ch, bytes) = m.read_multichannel_48k_pcm();
-                decode_chunk(ch, bytes)
-            });
+            let mic_chunk = match self.input.as_ref() {
+                Some(input) => read_selected_input(input, self.input_gain_db),
+                None => self.mic.as_ref().and_then(|m| {
+                    let (ch, bytes) = m.read_multichannel_48k_pcm();
+                    decode_chunk(ch, bytes)
+                }),
+            };
             (loop_chunk, mic_chunk)
         }
         #[cfg(not(any(windows, target_os = "linux")))]

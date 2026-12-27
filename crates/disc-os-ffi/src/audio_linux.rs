@@ -383,6 +383,7 @@ mod linux_impl {
         backend: LinuxAudioBackend,
         device_label: String,
         channels: u16,
+        sample_rate: u32,
     }
 
     fn channel_attempt_order(requested: u8) -> Vec<u8> {
@@ -403,6 +404,22 @@ mod linux_impl {
         out
     }
 
+    /// True when the name addresses an ALSA PCM device rather than a
+    /// PipeWire/PulseAudio source name.
+    pub fn is_alsa_device_name(name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(rest) = name.strip_prefix("plughw:") {
+            return !rest.is_empty();
+        }
+        if let Some(rest) = name.strip_prefix("hw:") {
+            return !rest.is_empty();
+        }
+        matches!(name, "default" | "pipewire" | "pulse")
+    }
+
     impl LinuxAudioCapture {
         /// Open system desktop loopback capture (Track 1) on Linux with stereo default.
         pub fn open_loopback() -> Option<Self> {
@@ -414,11 +431,11 @@ mod linux_impl {
         pub fn open_loopback_channels(requested_channels: u8) -> Option<Self> {
             let order = channel_attempt_order(requested_channels);
             if let Some(cap) =
-                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")], &order)
+                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")], &order, 48_000)
             {
                 return Some(cap);
             }
-            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"], &order)
+            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"], &order, 48_000)
         }
 
         /// Open live microphone capture (Track 2) on Linux with stereo default.
@@ -430,11 +447,11 @@ mod linux_impl {
         pub fn open_microphone_channels(requested_channels: u8) -> Option<Self> {
             let order = channel_attempt_order(requested_channels);
             if let Some(cap) =
-                Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order)
+                Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order, 48_000)
             {
                 return Some(cap);
             }
-            Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"], &order)
+            Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"], &order, 48_000)
         }
 
         /// A named microphone is an explicit choice. Never substitute the
@@ -446,18 +463,46 @@ mod linux_impl {
         /// Open a named microphone / capture source requesting `1..=8` channels
         /// without falling back to the default source.
         pub fn open_named_microphone_channels(name: &str, requested_channels: u8) -> Option<Self> {
-            let name = name.trim();
+            let order = channel_attempt_order(requested_channels);
+            Self::open_pulse("Microphone", &[Some(name)], &order, 48_000)
+        }
+
+        /// Open one named capture device at an explicit sample rate and channel count.
+        ///
+        /// The device name selects the runtime: an ALSA PCM name (`hw:1,0`,
+        /// `plughw:1,0`, `default`, `pipewire`, `pulse`) opens through ALSA, and
+        /// any other name opens as a PipeWire/PulseAudio source. The requested
+        /// rate and channel count are honoured by the runtime when it can; the
+        /// caller reads back the format the device actually delivered.
+        pub fn open_capture_device(device: &str, sample_rate: u32, channels: u8) -> Option<Self> {
+            let name = device.trim();
             if name.is_empty() || name.contains('\0') {
                 return None;
             }
-            let order = channel_attempt_order(requested_channels);
-            Self::open_pulse("Microphone", &[Some(name)], &order)
+            let order = channel_attempt_order(channels);
+            let rate = if sample_rate == 0 { 48_000 } else { sample_rate };
+            if is_alsa_device_name(name) {
+                let alsa_name = name.to_owned();
+                // A raw hardware device also gets the plugin variant, which
+                // converts the hardware's own format to the requested one.
+                let plughw = if let Some(rest) = alsa_name.strip_prefix("hw:") {
+                    format!("plughw:{rest}")
+                } else {
+                    String::new()
+                };
+                if plughw.is_empty() {
+                    return Self::open_alsa(&[&alsa_name], &order, rate);
+                }
+                return Self::open_alsa(&[&alsa_name, &plughw], &order, rate);
+            }
+            Self::open_pulse("Audio Input", &[Some(name)], &order, rate)
         }
 
         fn open_pulse(
             stream_label: &str,
             devices: &[Option<&str>],
             channel_order: &[u8],
+            sample_rate: u32,
         ) -> Option<Self> {
             let api = load_pulse_simple()?;
             let app_name = CString::new("Audio Capture").ok()?;
@@ -468,7 +513,7 @@ mod linux_impl {
                 for &ch in channel_order {
                     let ss = PaSampleSpec {
                         format: PA_SAMPLE_S16LE,
-                        rate: 48_000,
+                        rate: sample_rate,
                         channels: ch,
                     };
                     let frame_bytes = (ch as usize) * 2;
@@ -504,7 +549,7 @@ mod linux_impl {
                         LinuxAudioBackend::PulseAudio
                     };
                     let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
-                        (48_000 / 4) * usize::from(ch),
+                        (sample_rate as usize / 4) * usize::from(ch),
                         usize::from(ch),
                     )));
                     let stop = Arc::new(AtomicBool::new(false));
@@ -539,13 +584,14 @@ mod linux_impl {
                         backend,
                         device_label: dev_opt.unwrap_or("default").to_owned(),
                         channels: u16::from(ch),
+                        sample_rate,
                     });
                 }
             }
             None
         }
 
-        fn open_alsa(devices: &[&str], channel_order: &[u8]) -> Option<Self> {
+        fn open_alsa(devices: &[&str], channel_order: &[u8], sample_rate: u32) -> Option<Self> {
             let api = load_alsa()?;
             for &dev in devices {
                 let Ok(dev_c) = CString::new(dev) else {
@@ -573,7 +619,7 @@ mod linux_impl {
                             SND_PCM_FORMAT_S16_LE,
                             SND_PCM_ACCESS_RW_INTERLEAVED,
                             channels,
-                            48_000,
+                            sample_rate,
                             1,
                             20_000,
                         )
@@ -584,7 +630,7 @@ mod linux_impl {
                         continue;
                     }
                     let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
-                        (48_000 / 4) * usize::from(ch),
+                        (sample_rate as usize / 4) * usize::from(ch),
                         usize::from(ch),
                     )));
                     let stop = Arc::new(AtomicBool::new(false));
@@ -641,6 +687,7 @@ mod linux_impl {
                         backend: LinuxAudioBackend::Alsa,
                         device_label: dev.to_owned(),
                         channels: u16::from(ch),
+                        sample_rate,
                     });
                 }
             }
@@ -662,14 +709,25 @@ mod linux_impl {
             self.channels
         }
 
-        /// Drain all captured 48 kHz multichannel PCM16 bytes since the last call.
-        pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
+        /// Native capture rate in Hz the backend was opened at.
+        pub fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        /// Drain every captured multichannel PCM16 byte since the last call at the
+        /// backend's native rate. Returns `(channels, pcm_le_bytes)`.
+        pub fn read_multichannel_pcm(&self) -> (u16, Vec<u8>) {
             let bytes = self
                 .ring
                 .lock()
                 .map(|mut guard| guard.drain_le_bytes())
                 .unwrap_or_default();
             (self.channels, bytes)
+        }
+
+        /// Drain all captured 48 kHz multichannel PCM16 bytes since the last call.
+        pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
+            self.read_multichannel_pcm()
         }
 
         /// Drain all captured 48 kHz stereo PCM16 bytes since the last call
@@ -712,7 +770,9 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{pipewire_daemon_active, probe_linux_audio_stack, LinuxAudioCapture};
+pub use linux_impl::{
+    is_alsa_device_name, pipewire_daemon_active, probe_linux_audio_stack, LinuxAudioCapture,
+};
 
 #[cfg(test)]
 mod tests {

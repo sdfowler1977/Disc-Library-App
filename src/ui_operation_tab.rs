@@ -4875,6 +4875,74 @@ fn audio_track_lines(lines: &mut Vec<String>, response: &OperationValue) {
     }
 }
 
+fn format_audio_input_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(devices) = response["devices"].as_array() else {
+        let device = response["device"].as_str().unwrap_or("");
+        let backend = response["backend"].as_str().unwrap_or("");
+        if !device.is_empty() {
+            push_wrapped(&mut lines, format!("{device}  ·  {backend}"));
+        }
+        let rate = response["sample_rate"].as_u64().unwrap_or(0);
+        let channels = response["channels"].as_u64().unwrap_or(0);
+        if rate > 0 {
+            push_wrapped(
+                &mut lines,
+                format!("{rate} Hz  ·  {channels} channel(s)"),
+            );
+        }
+        let frames = response["frames"].as_u64().unwrap_or(0);
+        let duration = response["duration_ms"].as_u64().unwrap_or(0);
+        if frames > 0 {
+            push_wrapped(&mut lines, format!("{frames} frame(s)  ·  {duration} ms"));
+        }
+        let peak = response["peak"].as_f64().unwrap_or(0.0);
+        let rms = response["rms_db"].as_f64().unwrap_or(0.0);
+        push_wrapped(&mut lines, format!("peak {peak:.3}  ·  rms {rms:.1} dB"));
+        if let Some(output) = response["output"].as_str() {
+            if !output.is_empty() {
+                push_wrapped(&mut lines, output);
+            }
+        }
+        return lines;
+    };
+    let count = devices.len();
+    if count == 0 {
+        push_wrapped(
+            &mut lines,
+            "No audio input device is present on this machine",
+        );
+        return lines;
+    }
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{count} audio input device{} available",
+            if count == 1 { "" } else { "s" }
+        ),
+    );
+    for device in devices {
+        let name = device["name"].as_str().unwrap_or("");
+        let id = device["id"].as_str().unwrap_or("");
+        let backend = device["backend"].as_str().unwrap_or("");
+        let channels = device["channels"].as_u64().unwrap_or(0);
+        let rate = device["sample_rate"].as_u64().unwrap_or(0);
+        let marker = if device["is_default"] == true {
+            "  ·  default"
+        } else {
+            ""
+        };
+        push_wrapped(
+            &mut lines,
+            format!("{name}  ·  {backend}  ·  {channels} ch  ·  {rate} Hz{marker}"),
+        );
+        if id != name {
+            push_wrapped(&mut lines, format!("id {id}"));
+        }
+    }
+    lines
+}
+
 fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if report["action"] == "keymap" {
@@ -5022,6 +5090,17 @@ fn operation_result_lines(
             let lines = format_per_app_audio_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "audio_input_capture" {
+            let lines = format_audio_input_lines(resp);
+            if !lines.is_empty() {
+                let title = if resp["devices"].is_array() {
+                    "Devices"
+                } else {
+                    "Details"
+                };
+                return Some((lines, title));
             }
         }
         if kind == "layout_scaling" {
@@ -5230,6 +5309,7 @@ fn operation_result_lines(
                 | "codec_widgets"
                 | "library_catalog"
                 | "per_app_audio"
+                | "audio_input_capture"
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
@@ -5517,6 +5597,31 @@ impl OperationPanel {
                         _ => true,
                     },
                     "stop" | "status" => key == "label",
+                    _ => false,
+                }
+            });
+        } else if self.kind == "audio_input_capture" {
+            // Each action carries its own field set, and the engine
+            // refuses a request that names a field the action does not
+            // accept. The panel shows and sends exactly one set.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "list_devices" => false,
+                    "capture" => matches!(
+                        key,
+                        "device"
+                            | "sample_rate"
+                            | "channels"
+                            | "gain_db"
+                            | "duration_ms"
+                            | "output"
+                            | "overwrite"
+                    ),
+                    "probe" => matches!(
+                        key,
+                        "device" | "sample_rate" | "channels" | "gain_db" | "duration_ms"
+                    ),
                     _ => false,
                 }
             });
@@ -5921,6 +6026,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "library_catalog"
                 | "per_app_audio"
+                | "audio_input_capture"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "radio_hub"
@@ -6841,6 +6947,8 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
+            } else if value == "audio_input_capture" {
+                "list_devices"
             } else if value == "memory_budget"
                 || value == "library_catalog"
                 || value == "per_app_audio"
@@ -7096,6 +7204,35 @@ impl App {
                 let mute = settings.get_bool("capture.mute_speakers_while_recording")
                     .map_err(|e| e.to_string())?;
                 self.operation.bool_defaults.insert("mute_speakers".into(), mute);
+            }
+            if value == "audio_input_capture" {
+                // The panel opens on the device list. The saved capture
+                // preferences fill the fields the operator has not typed
+                // over, so the form shows what a capture would use.
+                let settings = crate::engine_cli::runtime_settings()?;
+                let fields = &mut self.operation.fields;
+                let device = settings
+                    .get_text("capture.audio_input_device")
+                    .map_err(|e| e.to_string())?;
+                if !device.trim().is_empty() {
+                    fields.insert("device".into(), device.trim().to_owned());
+                }
+                let sample_rate = settings
+                    .get_int("capture.audio_input_sample_rate_hz")
+                    .map_err(|e| e.to_string())?;
+                if sample_rate > 0 {
+                    fields.insert("sample_rate".into(), sample_rate.to_string());
+                }
+                let channels = settings
+                    .get_int("capture.audio_input_channels")
+                    .map_err(|e| e.to_string())?;
+                if channels > 0 {
+                    fields.insert("channels".into(), channels.to_string());
+                }
+                let gain = settings
+                    .get_float("capture.audio_input_gain_db")
+                    .map_err(|e| e.to_string())?;
+                fields.insert("gain_db".into(), format!("{gain:.1}"));
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "dvd_remote" {
@@ -8197,6 +8334,9 @@ impl App {
                 ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
                 ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
                 ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
+                ("audio_input_capture", "list_devices") => "Run the operation to list the microphones and line-in devices this machine offers.",
+                ("audio_input_capture", "capture") => "Choose a device and an output file. The capture runs on the studio clock.",
+                ("audio_input_capture", "probe") => "Measure the level of the chosen device without writing a file.",
                 ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
                 _ => "Choose an operation. Run it now or add a step for the next render or recording.",
             },
@@ -8276,6 +8416,9 @@ impl App {
                 ("per_app_audio", "list_sessions") => "Sessions",
                 ("per_app_audio", "start") => "Start",
                 ("per_app_audio", "stop") => "Stop",
+                ("audio_input_capture", "list_devices") => "Devices",
+                ("audio_input_capture", "capture") => "Capture",
+                ("audio_input_capture", "probe") => "Probe",
                 ("dvd_nav", "play") => "Play DVD",
                 ("dvd_nav", "next_chapter") => "Next chapter",
                 ("dvd_nav", "previous_chapter") => "Previous chapter",
@@ -8738,6 +8881,16 @@ impl App {
                         "denominator" => "Rate denominator", "width" => "Width (pixels)", "height" => "Height (pixels)",
                         "fade_in_ms" => "Sound fade in (ms)", "fade_out_ms" => "Sound fade out (ms)", other => other,
                     }.to_owned()
+                } else if self.operation.kind == "audio_input_capture" {
+                    match key {
+                        "device" => "Input device".to_owned(),
+                        "sample_rate" => "Sample rate (Hz)".to_owned(),
+                        "channels" => "Channels".to_owned(),
+                        "gain_db" => "Input gain (dB)".to_owned(),
+                        "duration_ms" => "Capture length (ms)".to_owned(),
+                        "output" => "WAVE output".to_owned(),
+                        other => other.replace('_', " "),
+                    }
                 } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
@@ -10358,6 +10511,54 @@ mod operation_tests {
         app.action("op:action:list_sessions").unwrap();
         let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(value, serde_json::json!({"action":"list_sessions"}));
+    }
+
+    #[test]
+    fn the_audio_input_capture_form_scopes_its_fields_to_the_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("audio-input-capture-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_input_capture").unwrap();
+        app.draw(&mut canvas);
+        // The panel opens on the device list, which carries no fields.
+        assert_eq!(app.operation.action, "list_devices");
+        let listed: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(listed, serde_json::json!({"action": "list_devices"}));
+        app.action("op:action:capture").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "device",
+            "sample_rate",
+            "channels",
+            "gain_db",
+            "duration_ms",
+            "output",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{key}")),
+                "the capture form carries {key}"
+            );
+        }
+        app.action("op:field:output").unwrap();
+        app.input("room.wav");
+        app.action("op:field:device").unwrap();
+        app.input("hw:1,0");
+        let capture: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(capture["action"], "capture");
+        assert_eq!(capture["output"], "room.wav");
+        assert_eq!(capture["device"], "hw:1,0");
+        // The probe measures the device, so it carries no output field even
+        // though the capture left one behind.
+        app.action("op:action:probe").unwrap();
+        let probe: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(probe["action"], "probe");
+        assert_eq!(probe["device"], "hw:1,0");
+        assert!(
+            probe.get("output").is_none(),
+            "the probe carries no output field: {probe}"
+        );
     }
 
     #[test]

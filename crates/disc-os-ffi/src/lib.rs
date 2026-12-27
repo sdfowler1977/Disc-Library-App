@@ -2,6 +2,7 @@
 //! are isolated in this crate with explicit SAFETY invariants.
 
 pub mod accel;
+pub mod audio_input;
 pub mod capture_devices;
 pub mod compute;
 pub mod drives;

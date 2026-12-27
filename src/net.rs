@@ -903,6 +903,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" => &["action"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
+        "audio_input_capture" => &["action"],
         _ => &[],
     };
     for &key in folded {
