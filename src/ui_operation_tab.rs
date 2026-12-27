@@ -4640,6 +4640,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "desktop_audio_loopback"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5366,7 +5367,7 @@ impl App {
                 "status"
             } else if value == "captions" {
                 "report"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" || value == "desktop_audio_loopback" {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"

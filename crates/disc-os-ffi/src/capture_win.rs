@@ -96,6 +96,13 @@ const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+const IID_IPROPERTYSTORE: G = g(0x886d8eeb8cf244468d02cdba1dbdc9b9);
+// EDataFlow / ERole / device-state values for endpoint enumeration.
+const EDATAFLOW_RENDER: u32 = 0;
+const EROLE_CONSOLE: u32 = 0;
+const DEVICE_STATE_ACTIVE: u32 = 1;
+const STGM_READ: u32 = 0;
+const VT_BSTR: u16 = 8;
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
@@ -157,6 +164,33 @@ struct WaveFormatEx {
     bits_per_sample: u16,
     cb_size: u16,
 }
+
+/// A `PROPVARIANT`. Only the `VT_BSTR` string payload is read here; the union
+/// is represented by a single pointer-sized word.
+#[repr(C)]
+struct PropVariant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: P,
+}
+
+impl PropVariant {
+    const fn empty() -> Self {
+        Self { vt: 0, reserved: [0; 3], value: nil() }
+    }
+}
+
+/// A `PROPERTYKEY`: a format identifier plus a property identifier.
+#[repr(C)]
+struct PropertyKey {
+    fmtid: G,
+    pid: u32,
+}
+
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: g(0xa45c254edf1c4efd802067d14650a0e2),
+    pid: 14,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -313,6 +347,7 @@ extern "system" {
     fn CoUninitialize();
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
     fn CoTaskMemFree(p: *mut u16);
+    fn PropVariantClear(pv: *mut PropVariant) -> i32;
 }
 #[link(name = "mfplat")]
 extern "system" {
@@ -1245,9 +1280,41 @@ impl WasapiLoopback {
             return None;
         }
         let mut device = Com::default();
-        if vcall!(enumerator, 4, u32 => 0, u32 => 0, *mut P => &mut device.0) < 0 {
+        if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0 {
             return None;
         }
+        Self::from_device(&device)
+    }
+
+    /// Open a loopback capture on the render endpoint with this device id.
+    pub fn open_device(id: &str) -> Option<Self> {
+        let mut enumerator = Com::default();
+        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+                0,
+                23,
+                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+                &mut enumerator.0 as *mut P as *mut H,
+            )
+        };
+        if hr < 0 || enumerator.0.is_null() {
+            return None;
+        }
+        // IMMDeviceEnumerator::GetDevice resolves an endpoint by its id string.
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut device = Com::default();
+        if vcall!(enumerator, 4, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
+            || device.0.is_null()
+        {
+            return None;
+        }
+        Self::from_device(&device)
+    }
+
+    /// Build a loopback capture client on an already-resolved render endpoint.
+    fn from_device(device: &Com) -> Option<Self> {
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0 {
             return None;
@@ -1368,6 +1435,127 @@ impl Drop for WasapiLoopback {
     fn drop(&mut self) {
         let _ = vcall!(self.client, 11);
     }
+}
+
+/// One active WASAPI render (output) endpoint.
+pub struct WasapiRenderDevice {
+    /// The device id string usable with [`WasapiLoopback::open_device`].
+    pub id: String,
+    /// A display name for the endpoint.
+    pub name: String,
+    /// Whether this is the system default render endpoint.
+    pub is_default: bool,
+}
+
+/// Read a null-terminated UTF-16 string without taking ownership of the buffer.
+fn wide_view(ptr: *mut u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: ptr points at a null-terminated UTF-16 string.
+    unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+/// Read the device id of a resolved endpoint.
+fn com_device_id(device: &Com) -> String {
+    let mut ptr: *mut u16 = nil();
+    // IMMDevice::GetId is vtable slot 5.
+    if vcall!(device, 5, *mut *mut u16 => &mut ptr) < 0 || ptr.is_null() {
+        return String::new();
+    }
+    let id = wide_view(ptr);
+    // SAFETY: GetId allocated the buffer with CoTaskMemAlloc; free it exactly once.
+    unsafe { CoTaskMemFree(ptr) };
+    id
+}
+
+/// Read the friendly name of a resolved endpoint. The returned string borrows the
+/// variant payload, which the caller clears.
+fn com_device_name(device: &Com, variant: &mut PropVariant) -> String {
+    let mut store = Com::default();
+    // IMMDevice::OpenPropertyStore is vtable slot 4; STGM_READ = 0.
+    if vcall!(device, 4, u32 => STGM_READ, *mut P => &mut store.0) < 0 || store.0.is_null() {
+        return String::new();
+    }
+    // IPropertyStore::GetValue is vtable slot 4.
+    if vcall!(store, 4, *const PropertyKey => &PKEY_DEVICE_FRIENDLY_NAME, *mut PropVariant => variant) < 0 {
+        return String::new();
+    }
+    if variant.vt == VT_BSTR {
+        wide_view(variant.value as *mut u16)
+    } else {
+        String::new()
+    }
+}
+
+/// List the active WASAPI render endpoints, flagging the system default.
+pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
+    let mut enumerator = Com::default();
+    // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+            0,
+            23,
+            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+            &mut enumerator.0 as *mut P as *mut H,
+        )
+    };
+    ck(hr, "CoCreateInstance(MMDeviceEnumerator)")?;
+    if enumerator.0.is_null() {
+        return Err("MMDeviceEnumerator unavailable".into());
+    }
+    let default_id = {
+        let mut device = Com::default();
+        if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0
+            || device.0.is_null()
+        {
+            String::new()
+        } else {
+            com_device_id(&device)
+        }
+    };
+    // IMMDeviceEnumerator::EnumAudioEndpoints is vtable slot 3.
+    let mut collection = Com::default();
+    ck(
+        vcall!(enumerator, 3, u32 => EDATAFLOW_RENDER, u32 => DEVICE_STATE_ACTIVE, *mut P => &mut collection.0),
+        "EnumAudioEndpoints",
+    )?;
+    if collection.0.is_null() {
+        return Ok(Vec::new());
+    }
+    // IMMDeviceCollection::GetCount is vtable slot 3.
+    let mut count: u32 = 0;
+    ck(vcall!(collection, 3, *mut u32 => &mut count), "GetCount")?;
+    let mut devices = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        // IMMDeviceCollection::Item is vtable slot 4.
+        let mut device = Com::default();
+        if vcall!(collection, 4, u32 => index, *mut P => &mut device.0) < 0 || device.0.is_null() {
+            continue;
+        }
+        let id = com_device_id(&device);
+        if id.is_empty() {
+            continue;
+        }
+        let mut variant = PropVariant::empty();
+        let friendly = com_device_name(&device, &mut variant);
+        // SAFETY: the variant owns any payload GetValue allocated.
+        unsafe { PropVariantClear(&mut variant) };
+        let name = if friendly.is_empty() { id.clone() } else { friendly };
+        devices.push(WasapiRenderDevice {
+            is_default: !default_id.is_empty() && id == default_id,
+            id,
+            name,
+        });
+    }
+    Ok(devices)
 }
 
 /// Real Windows WASAPI default microphone capture (`eCapture` endpoint, shared mode,

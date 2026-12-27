@@ -4939,6 +4939,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "desktop_audio_loopback"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -6300,6 +6301,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "desktop_audio_loopback" => crate::desktop_audio_loopback::operation(&x),
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),

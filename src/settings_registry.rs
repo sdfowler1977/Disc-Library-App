@@ -3737,6 +3737,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "desktop_audio_loopback",
+        "Desktop audio loopback capture (list, start, stop, status; device, device_name, output, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, label)",
+        r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
