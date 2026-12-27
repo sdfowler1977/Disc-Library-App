@@ -18,7 +18,7 @@ use crate::media_pipeline::{
     aac_lc::{self, AacLcStreamDecoder},
     ac3::{self, Ac3StreamDecoder},
     dv,
-    h264::BaselineH264Decoder,
+    h264::{self, AnnexBH264StreamDecoder, BaselineH264Decoder},
     legacy::Legacy,
     mp2::{self, Mp2Decoder},
     mp4::{self, PcmDepth},
@@ -26,7 +26,7 @@ use crate::media_pipeline::{
     prores,
     ps::{EsKind, PsDemuxer},
     source::{detect, probe as probe_media, SourceKind},
-    transport::{self, Codec as TsCodec},
+    transport::{Codec as TsCodec, TsDemuxer},
 };
 
 use super::cfr::{AudioTrackInfo, FrameRate, SourceTiming};
@@ -270,6 +270,9 @@ pub(crate) struct AviAudioStreamInfo {
 pub(crate) struct AviIndex {
     width: u32,
     height: u32,
+    top_down: bool,
+    bit_count: u16,
+    bitfields: Option<[u32; 3]>,
     video_fourcc: String,
     video_chunks: Vec<AviChunkSpan>,
     audio_streams: Vec<AviAudioStreamInfo>,
@@ -286,6 +289,20 @@ fn le32(b: &[u8], at: usize) -> u32 {
     b.get(at..at + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .unwrap_or(0)
+}
+
+fn extract_dib_mask(word: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = (mask >> shift).count_ones();
+    if bits == 0 || bits >= 32 {
+        return 0;
+    }
+    let max_val = (1u32 << bits) - 1;
+    let raw = (word & mask) >> shift;
+    ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)) as u8
 }
 
 fn read_exact_at(file: &mut File, offset: u64, len: usize) -> R<Vec<u8>> {
@@ -317,6 +334,9 @@ impl AviIndex {
 
         let mut width = 0u32;
         let mut height = 0u32;
+        let mut video_top_down = false;
+        let mut video_bit_count = 0u16;
+        let mut video_bitfields: Option<[u32; 3]> = None;
         let mut fps_num = 25u32;
         let mut fps_den = 1u32;
         let mut video_stream_idx: Option<usize> = None;
@@ -392,15 +412,36 @@ impl AviIndex {
                                         }
                                     } else if &stid == b"strf" {
                                         if &kind == b"vids" && stsize >= 40 {
-                                            let bmi = read_exact_at(&mut file, ststart, 40)?;
+                                            let bmi_len = (stsize as usize).min(52);
+                                            let bmi = read_exact_at(&mut file, ststart, bmi_len)?;
                                             let bw = le32(&bmi, 4);
-                                            let bh = (le32(&bmi, 8) as i32).unsigned_abs();
+                                            let signed_bh = le32(&bmi, 8) as i32;
+                                            let bh = signed_bh.unsigned_abs();
                                             if bw > 0 && bh > 0 {
                                                 width = bw;
                                                 height = bh;
+                                                video_top_down = signed_bh < 0;
                                             }
-                                            let comp = &bmi[16..20];
-                                            if comp != [0, 0, 0, 0] {
+                                            let bc = le16(&bmi, 14);
+                                            if bc > 0 {
+                                                video_bit_count = bc;
+                                            }
+                                            let comp_u32 = le32(&bmi, 16);
+                                            if comp_u32 == 0 {
+                                                if video_fourcc.trim().is_empty() {
+                                                    video_fourcc = "DIB ".to_owned();
+                                                }
+                                            } else if comp_u32 == 3 {
+                                                video_fourcc = "DIB ".to_owned();
+                                                if bmi.len() >= 52 {
+                                                    video_bitfields = Some([
+                                                        le32(&bmi, 40),
+                                                        le32(&bmi, 44),
+                                                        le32(&bmi, 48),
+                                                    ]);
+                                                }
+                                            } else {
+                                                let comp = &bmi[16..20];
                                                 let cstr = String::from_utf8_lossy(comp)
                                                     .trim_end_matches('\0')
                                                     .to_owned();
@@ -512,6 +553,9 @@ impl AviIndex {
         Ok(Self {
             width,
             height,
+            top_down: video_top_down,
+            bit_count: video_bit_count,
+            bitfields: video_bitfields,
             video_fourcc,
             video_chunks,
             audio_streams,
@@ -1178,31 +1222,32 @@ impl PsIndex {
 }
 
 // ---------------------------------------------------------------------------
-// 5. MPEG Transport Stream (.ts / .m2ts)
+// 5. MPEG Transport Stream (.ts / .m2ts) — file-backed streaming
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-enum TsVideoPayload {
-    Mpeg2(Vec<u8>),
-    H264(Vec<u8>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsVideoCodec {
+    Mpeg2,
+    H264,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TsAudioTrack {
+    pid: u16,
     codec: TsCodec,
     codec_name: &'static str,
     sample_rate: u32,
     channels: u16,
     language: [u8; 3],
     name: String,
-    aac_config: [u8; 2],
-    aac_frames: Vec<Vec<u8>>,
-    raw_bytes: Vec<u8>,
+    first_pts_90k: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TsIndex {
-    video: TsVideoPayload,
+    video_pid: u16,
+    video_codec: TsVideoCodec,
+    h264_max_reorder: usize,
     audio_tracks: Vec<TsAudioTrack>,
     timing: SourceTiming,
 }
@@ -1261,172 +1306,782 @@ fn split_adts_aac(data: &[u8]) -> Option<(u32, u16, [u8; 2], Vec<Vec<u8>>)> {
     }
 }
 
+fn probe_adts_header(data: &[u8]) -> Option<(u32, u16)> {
+    let mut pos = 0usize;
+    while pos + 7 <= data.len() {
+        if data[pos] != 0xFF || (data[pos + 1] & 0xF0) != 0xF0 {
+            pos += 1;
+            continue;
+        }
+        let no_crc = (data[pos + 1] & 1) != 0;
+        let hdr_len = if no_crc { 7 } else { 9 };
+        let freq_idx = ((data[pos + 2] >> 2) & 0x0F) as usize;
+        let chan_cfg = ((data[pos + 2] & 1) << 2) | (data[pos + 3] >> 6);
+        let frame_len = ((usize::from(data[pos + 3] & 3)) << 11)
+            | (usize::from(data[pos + 4]) << 3)
+            | usize::from(data[pos + 5] >> 5);
+        if frame_len < hdr_len || freq_idx >= ADTS_RATES.len() {
+            pos += 1;
+            continue;
+        }
+        let rate = ADTS_RATES[freq_idx];
+        let channels = match chan_cfg {
+            1 => 1,
+            2 => 2,
+            6 => 6,
+            c if c > 0 => u16::from(c),
+            _ => 2,
+        };
+        return Some((rate, channels));
+    }
+    None
+}
+
+fn pop_next_adts_frame(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos + 7 <= pending.len() {
+        if pending[pos] != 0xFF || (pending[pos + 1] & 0xF0) != 0xF0 {
+            pos += 1;
+            continue;
+        }
+        let no_crc = (pending[pos + 1] & 1) != 0;
+        let hdr_len = if no_crc { 7 } else { 9 };
+        let freq_idx = ((pending[pos + 2] >> 2) & 0x0F) as usize;
+        let frame_len = ((usize::from(pending[pos + 3] & 3)) << 11)
+            | (usize::from(pending[pos + 4]) << 3)
+            | usize::from(pending[pos + 5] >> 5);
+        if frame_len < hdr_len || freq_idx >= ADTS_RATES.len() {
+            pos += 1;
+            continue;
+        }
+        if pos + frame_len > pending.len() {
+            if pos > 0 {
+                pending.drain(..pos);
+            }
+            return None;
+        }
+        let mut raw = pending[pos + hdr_len..pos + frame_len].to_vec();
+        let _ = mp4::clean_aac_sample(&mut raw);
+        pending.drain(..pos + frame_len);
+        return Some(raw);
+    }
+    if pos > 0 {
+        pending.drain(..pos);
+    }
+    None
+}
+
+const TS_PTS_MOD: u64 = 1u64 << 33;
+const TS_PTS_HALF: u64 = 1u64 << 32;
+
+fn unwrap_ts_pts(raw: u64, reference: u64) -> u64 {
+    let ref_mod = reference & (TS_PTS_MOD - 1);
+    let diff = raw.wrapping_sub(ref_mod) & (TS_PTS_MOD - 1);
+    if diff < TS_PTS_HALF {
+        reference.saturating_add(diff)
+    } else {
+        reference.saturating_sub(TS_PTS_MOD - diff)
+    }
+}
+
+fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            return Some((i, 4));
+        }
+        if data[i..i + 3] == [0, 0, 1] {
+            return Some((i, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+struct H264TsScanner {
+    buf: Vec<u8>,
+    pts_marks: Vec<(usize, u64)>,
+    sps: Option<h264::H264SpsSummary>,
+    cur_has_vcl: bool,
+    cur_au_pts: Option<u64>,
+    cur_au_is_field: bool,
+    pending_field: bool,
+    pending_field_pts: Option<u64>,
+    frame_pts: Vec<Option<u64>>,
+}
+
+impl H264TsScanner {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pts_marks: Vec::new(),
+            sps: None,
+            cur_has_vcl: false,
+            cur_au_pts: None,
+            cur_au_is_field: false,
+            pending_field: false,
+            pending_field_pts: None,
+            frame_pts: Vec::new(),
+        }
+    }
+
+    fn flush_au(&mut self) {
+        if !self.cur_has_vcl {
+            return;
+        }
+        if self.cur_au_is_field {
+            if self.pending_field {
+                self.frame_pts.push(self.pending_field_pts.or(self.cur_au_pts));
+                self.pending_field = false;
+                self.pending_field_pts = None;
+            } else {
+                self.pending_field = true;
+                self.pending_field_pts = self.cur_au_pts;
+            }
+        } else {
+            if self.pending_field {
+                self.frame_pts.push(self.pending_field_pts.take());
+                self.pending_field = false;
+            }
+            self.frame_pts.push(self.cur_au_pts);
+        }
+        self.cur_has_vcl = false;
+        self.cur_au_pts = None;
+        self.cur_au_is_field = false;
+    }
+
+    fn take_pts_up_to(&mut self, offset: usize) -> Option<u64> {
+        let mut pts = None;
+        let mut keep_from = 0usize;
+        for (idx, &(mark_off, p)) in self.pts_marks.iter().enumerate() {
+            if mark_off <= offset {
+                if pts.is_none() {
+                    pts = Some(p);
+                }
+                keep_from = idx + 1;
+            } else {
+                break;
+            }
+        }
+        if keep_from > 0 {
+            self.pts_marks.drain(..keep_from);
+        }
+        pts
+    }
+
+    fn feed_nal(&mut self, nal: &[u8], nal_pts: Option<u64>) {
+        if nal.is_empty() {
+            return;
+        }
+        let nt = nal[0] & 0x1F;
+        let (frame_mbs_only, frame_num_bits) = self
+            .sps
+            .map_or((true, 4), |s| (s.frame_mbs_only, s.frame_num_bits));
+        let (first_mb_zero, is_field) = if matches!(nt, 1 | 5) {
+            h264::inspect_vcl_nal_header(nal, frame_mbs_only, frame_num_bits)
+        } else {
+            (false, false)
+        };
+        let starts_new_au = match nt {
+            6 | 7 | 8 | 9 => self.cur_has_vcl,
+            1 | 5 => self.cur_has_vcl && first_mb_zero,
+            _ => false,
+        };
+        if starts_new_au {
+            self.flush_au();
+        }
+        if nt == 7 {
+            if let Ok(summary) = h264::inspect_sps_nal(nal) {
+                self.sps = Some(summary);
+            }
+        }
+        if self.cur_au_pts.is_none() {
+            self.cur_au_pts = nal_pts;
+        }
+        if matches!(nt, 1 | 5) {
+            if !self.cur_has_vcl {
+                self.cur_au_is_field = is_field;
+            }
+            self.cur_has_vcl = true;
+        }
+    }
+
+    fn push(&mut self, data: &[u8], pes_pts: Option<u64>) {
+        if let Some(p) = pes_pts {
+            self.pts_marks.push((self.buf.len(), p));
+        }
+        self.buf.extend_from_slice(data);
+        let Some((mut cur_pos, mut cur_sc)) = find_annexb_start_code(&self.buf, 0) else {
+            if self.buf.len() > 3 {
+                let drop_n = self.buf.len() - 3;
+                self.buf.drain(..drop_n);
+                for (off, _) in &mut self.pts_marks {
+                    *off = off.saturating_sub(drop_n);
+                }
+            }
+            return;
+        };
+        let mut ready: Vec<(Vec<u8>, Option<u64>)> = Vec::new();
+        while let Some((next_pos, next_sc)) = find_annexb_start_code(&self.buf, cur_pos + cur_sc) {
+            let nal_pts = self.take_pts_up_to(cur_pos + cur_sc);
+            let start = cur_pos + cur_sc;
+            let mut end = next_pos;
+            while end > start && self.buf[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                ready.push((self.buf[start..end].to_vec(), nal_pts));
+            }
+            cur_pos = next_pos;
+            cur_sc = next_sc;
+        }
+        if cur_pos > 0 {
+            self.buf.drain(..cur_pos);
+            for (off, _) in &mut self.pts_marks {
+                *off = off.saturating_sub(cur_pos);
+            }
+        }
+        for (nal, nal_pts) in ready {
+            self.feed_nal(&nal, nal_pts);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some((pos, sc)) = find_annexb_start_code(&self.buf, 0) {
+            let nal_pts = self.take_pts_up_to(pos + sc);
+            let start = pos + sc;
+            let mut end = self.buf.len();
+            while end > start && self.buf[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                let nal = self.buf[start..end].to_vec();
+                self.buf.clear();
+                self.feed_nal(&nal, nal_pts);
+            }
+        }
+        self.buf.clear();
+        self.flush_au();
+        if self.pending_field {
+            self.frame_pts.push(self.pending_field_pts.take());
+            self.pending_field = false;
+        }
+    }
+}
+
+const TS_STANDARD_RATES: [(u32, u32); 10] = [
+    (24_000, 1_001),
+    (24, 1),
+    (25, 1),
+    (30_000, 1_001),
+    (30, 1),
+    (48, 1),
+    (50, 1),
+    (60_000, 1_001),
+    (60, 1),
+    (120, 1),
+];
+
+fn rate_matches_deltas_90k(rate: FrameRate, deltas: &[u64]) -> bool {
+    if deltas.is_empty() {
+        return true;
+    }
+    let period = 90_000.0 * f64::from(rate.den) / f64::from(rate.num.max(1));
+    deltas
+        .iter()
+        .all(|&d| (d as f64 - period).abs() <= 2.5)
+}
+
+fn build_ts_timing(
+    container: &str,
+    width: u32,
+    height: u32,
+    raw_frame_pts: &[Option<u64>],
+    header_rate: Option<FrameRate>,
+    audio_raw: Vec<(u16, TsCodec, &'static str, u32, u16, [u8; 3], String, Option<u64>)>,
+) -> (SourceTiming, Vec<TsAudioTrack>, usize) {
+    let frames = raw_frame_pts.len();
+    let mut unwrapped: Vec<Option<u64>> = Vec::with_capacity(frames);
+    let mut last_unwrapped: Option<u64> = None;
+    for &opt in raw_frame_pts {
+        let mapped = opt.map(|raw| {
+            let val = match last_unwrapped {
+                Some(prev) => unwrap_ts_pts(raw, prev),
+                None => raw,
+            };
+            last_unwrapped = Some(val);
+            val
+        });
+        unwrapped.push(mapped);
+    }
+
+    let observed_pts: Vec<(u64, usize)> = unwrapped
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.map(|v| (v, i)))
+        .collect();
+    let has_any_pts = !observed_pts.is_empty();
+
+    // Measure max reorder displacement between decode index and display rank.
+    let max_reorder = if observed_pts.len() >= 2 {
+        let mut by_pts = observed_pts.clone();
+        by_pts.sort_by_key(|&(p, i)| (p, i));
+        let mut max_disp = 0usize;
+        for (rank, &(_, dec_pos)) in by_pts.iter().enumerate() {
+            let dec_rank = observed_pts
+                .iter()
+                .position(|&(_, i)| i == dec_pos)
+                .unwrap_or(rank);
+            max_disp = max_disp.max(dec_rank.abs_diff(rank));
+        }
+        max_disp.min(16)
+    } else if has_any_pts {
+        0
+    } else {
+        16
+    };
+
+    // Estimate fallback frame step in 90 kHz ticks.
+    let header_step_90k = header_rate.map(|r| {
+        ((90_000u64 * u64::from(r.den) + u64::from(r.num) / 2) / u64::from(r.num.max(1))).max(1)
+    });
+    let mut sorted_obs: Vec<u64> = observed_pts.iter().map(|&(p, _)| p).collect();
+    sorted_obs.sort_unstable();
+    let mut obs_deltas: Vec<u64> = sorted_obs
+        .windows(2)
+        .filter_map(|w| {
+            let d = w[1].saturating_sub(w[0]);
+            (d > 0).then_some(d)
+        })
+        .collect();
+    obs_deltas.sort_unstable();
+    let median_obs_delta = if obs_deltas.is_empty() {
+        None
+    } else {
+        Some(obs_deltas[obs_deltas.len() / 2])
+    };
+    let default_step_90k = median_obs_delta.or(header_step_90k).unwrap_or(3_600);
+
+    // Fill any missing per-frame PTS by interpolating from neighbors.
+    let mut filled_pts = Vec::with_capacity(frames);
+    if !has_any_pts {
+        for i in 0..frames {
+            filled_pts.push(i as u64 * default_step_90k);
+        }
+    } else {
+        let mut anchor: Option<u64> = None;
+        for (i, &p) in unwrapped.iter().enumerate() {
+            if let Some(v) = p {
+                anchor = Some(v);
+                filled_pts.push(v);
+            } else if let Some(prev) = anchor {
+                let next = prev.saturating_add(default_step_90k);
+                anchor = Some(next);
+                filled_pts.push(next);
+            } else {
+                // Leading frames before first observed PTS.
+                let first_known = observed_pts[0];
+                let back = (first_known.1.saturating_sub(i)) as u64 * default_step_90k;
+                let v = first_known.0.saturating_sub(back);
+                anchor = Some(v);
+                filled_pts.push(v);
+            }
+        }
+        filled_pts.sort_unstable();
+    }
+
+    let video_first_pts_90k = if has_any_pts {
+        filled_pts.first().copied().unwrap_or(0)
+    } else {
+        0
+    };
+
+    // Build audio track metadata with unwrapped 90 kHz start delays.
+    let mut audio_tracks = Vec::with_capacity(audio_raw.len());
+    let mut audio_info = Vec::with_capacity(audio_raw.len());
+    for (pid, codec, codec_name, sample_rate, channels, language, name, raw_audio_pts) in audio_raw
+    {
+        let first_pts_90k = match raw_audio_pts {
+            Some(raw) if has_any_pts => unwrap_ts_pts(raw, video_first_pts_90k),
+            Some(raw) => raw,
+            None => video_first_pts_90k,
+        };
+        let delay_ms = ((u128::from(first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
+        audio_info.push(AudioTrackInfo {
+            name: name.clone(),
+            language: String::from_utf8_lossy(&language).to_string(),
+            codec: codec_name.to_owned(),
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            start_delay_ticks: first_pts_90k,
+            start_delay_timescale: 90_000,
+            start_delay_ms: delay_ms,
+        });
+        audio_tracks.push(TsAudioTrack {
+            pid,
+            codec,
+            codec_name,
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            language,
+            name,
+            first_pts_90k,
+        });
+    }
+
+    // Compute per-frame positive deltas across the sorted presentation timeline.
+    let mut deltas_90k: Vec<u64> = Vec::with_capacity(frames.saturating_sub(1));
+    for w in filled_pts.windows(2) {
+        let d = w[1].saturating_sub(w[0]);
+        if d > 0 {
+            deltas_90k.push(d);
+        }
+    }
+
+    // Determine whether the TS video cadence is constant or variable frame rate.
+    let matched_cfr_rate = if !has_any_pts {
+        Some(header_rate.unwrap_or_else(|| FrameRate::whole(25)))
+    } else if let Some(hr) = header_rate.filter(|&r| rate_matches_deltas_90k(r, &deltas_90k)) {
+        Some(hr)
+    } else if !deltas_90k.is_empty() {
+        let avg_period =
+            deltas_90k.iter().copied().sum::<u64>() as f64 / deltas_90k.len() as f64;
+        TS_STANDARD_RATES
+            .iter()
+            .map(|&(n, d)| FrameRate::new(n, d))
+            .filter(|&r| rate_matches_deltas_90k(r, &deltas_90k))
+            .min_by(|a, b| {
+                let pa = 90_000.0 * f64::from(a.den) / f64::from(a.num);
+                let pb = 90_000.0 * f64::from(b.den) / f64::from(b.num);
+                (pa - avg_period)
+                    .abs()
+                    .partial_cmp(&(pb - avg_period).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| {
+                let min_d = deltas_90k.iter().copied().min().unwrap_or(0);
+                let max_d = deltas_90k.iter().copied().max().unwrap_or(0);
+                if min_d > 0 && max_d.saturating_sub(min_d) <= 2 {
+                    Some(FrameRate::new(90_000, default_step_90k.min(u64::from(u32::MAX)) as u32))
+                } else {
+                    None
+                }
+            })
+    } else {
+        Some(header_rate.unwrap_or_else(|| FrameRate::whole(25)))
+    };
+
+    let timing = if let Some(cfr_rate) = matched_cfr_rate {
+        constant_rate_timing(
+            container,
+            width,
+            height,
+            frames,
+            cfr_rate,
+            video_first_pts_90k,
+            90_000,
+            audio_info,
+        )
+    } else {
+        // Genuine VFR transport stream: preserve exact 90 kHz presentation timestamps.
+        let mut tick_pts = Vec::with_capacity(frames);
+        let mut tick_durations = Vec::with_capacity(frames);
+        let mut durations_ms = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let rel = filled_pts[i].saturating_sub(video_first_pts_90k);
+            let dur = if i + 1 < frames {
+                filled_pts[i + 1]
+                    .saturating_sub(filled_pts[i])
+                    .max(1)
+            } else {
+                default_step_90k.max(1)
+            };
+            tick_pts.push(rel);
+            tick_durations.push(dur);
+            durations_ms.push(((u128::from(dur) * 1_000 + 45_000) / 90_000).max(1) as u64);
+        }
+        let distinct: BTreeSet<u64> = tick_durations.iter().copied().collect();
+        let total_ticks = tick_pts
+            .last()
+            .zip(tick_durations.last())
+            .map(|(&p, &d)| p + d)
+            .unwrap_or(0);
+        let duration_ms = ((u128::from(total_ticks) * 1_000 + 45_000) / 90_000).max(1) as u64;
+        let average_rate = if total_ticks > 0 && frames > 0 {
+            FrameRate::new(
+                (frames as u64)
+                    .saturating_mul(90_000)
+                    .min(u64::from(u32::MAX)) as u32,
+                total_ticks.min(u64::from(u32::MAX)).max(1) as u32,
+            )
+        } else {
+            header_rate.unwrap_or_else(|| FrameRate::whole(25))
+        };
+        let nominal_rate = header_rate.unwrap_or(average_rate);
+        let start_delay_ms =
+            ((u128::from(video_first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
+        SourceTiming {
+            container: container.to_owned(),
+            width,
+            height,
+            frames,
+            variable_frame_rate: distinct.len() > 1,
+            nominal_rate,
+            average_rate,
+            frame_duration_ms: durations_ms.first().copied().unwrap_or(0),
+            distinct_frame_durations: distinct.len(),
+            shortest_frame_ms: durations_ms.iter().copied().min().unwrap_or(0),
+            longest_frame_ms: durations_ms.iter().copied().max().unwrap_or(0),
+            duration_ms,
+            start_delay_ticks: video_first_pts_90k,
+            start_delay_timescale: 90_000,
+            start_delay_ms,
+            audio_tracks: audio_info,
+            tick_timescale: 90_000,
+            tick_pts,
+            tick_durations,
+        }
+    };
+
+    (timing, audio_tracks, max_reorder)
+}
+
 impl TsIndex {
     fn open(path: &Path) -> R<Self> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("premiere_ingest: cannot read TS {}: {e}", path.display()))?;
-        let (pkt_size, _) = transport::packet_layout(&bytes)
-            .ok_or_else(|| format!("premiere_ingest: {} is not an MPEG transport stream", path.display()))?;
-        let container = if pkt_size == 192 { "m2ts" } else { "mpeg-ts" };
-        let tracks = transport::demux(&bytes)?;
+        let mut demux = TsDemuxer::open(path).map_err(|e| {
+            format!(
+                "premiere_ingest: {} is not a valid MPEG transport stream: {e}",
+                path.display()
+            )
+        })?;
+        let container = if demux.packet_size() == 192 {
+            "m2ts"
+        } else {
+            "mpeg-ts"
+        };
 
-        let (video, width, height, frames, rate) =
-            if let Some(v) = tracks.iter().find(|t| t.codec == TsCodec::Video) {
-                let seq = mpeg2::find_sequence_header(&v.bytes).ok_or_else(|| {
-                    "premiere_ingest: transport stream has no MPEG-2 sequence header".to_owned()
-                })?;
-                let count = mpeg2::picture_starts(&v.bytes).len();
-                if count == 0 {
-                    return Err("premiere_ingest: transport stream holds zero MPEG-2 pictures".to_owned());
-                }
-                (
-                    TsVideoPayload::Mpeg2(v.bytes.clone()),
-                    seq.width as u32,
-                    seq.height as u32,
-                    count,
-                    FrameRate::new(seq.frame_rate_num, seq.frame_rate_den),
-                )
-            } else if let Some(v) = tracks.iter().find(|t| t.codec == TsCodec::H264) {
-                let mut dec = BaselineH264Decoder::from_annexb(&v.bytes)?;
-                let w = dec.width() as u32;
-                let h = dec.height() as u32;
-                let decoded_count = dec.decode_annexb_stream(&v.bytes)?.len();
-                if decoded_count == 0 {
-                    return Err("premiere_ingest: transport stream holds zero H.264 pictures".to_owned());
-                }
-                (
-                    TsVideoPayload::H264(v.bytes.clone()),
-                    w,
-                    h,
-                    decoded_count,
-                    FrameRate::whole(25),
-                )
-            } else {
-                return Err(format!(
-                    "premiere_ingest: transport stream {} holds no supported video track (MPEG-2 or H.264)",
-                    path.display()
-                ));
-            };
+        struct TsAudioScan {
+            codec: TsCodec,
+            language: [u8; 3],
+            first_pts: Option<u64>,
+            probe_buf: Vec<u8>,
+        }
 
-        let mut audio_tracks = Vec::new();
-        let mut audio_info = Vec::new();
-        for (idx, tr) in tracks.iter().enumerate() {
-            if tr.bytes.is_empty() {
-                continue;
-            }
-            let lang = tr.language;
-            let name = format!("Audio {}", audio_tracks.len() + 1);
-            let _ = idx;
-            match tr.codec {
-                TsCodec::Ac3 => {
-                    let split = ac3::split_syncframes(&tr.bytes);
-                    if let Some(hdr) = split.frames.first().and_then(|f| ac3::parse_frame_header(f)) {
-                        audio_info.push(AudioTrackInfo {
-                            name: name.clone(),
-                            language: String::from_utf8_lossy(&lang).to_string(),
-                            codec: "ac-3".to_owned(),
-                            sample_rate: hdr.sample_rate.max(1),
-                            channels: hdr.channels.max(1),
-                            start_delay_ticks: 0,
-                            start_delay_timescale: 1_000,
-                            start_delay_ms: 0,
-                        });
-                        audio_tracks.push(TsAudioTrack {
-                            codec: TsCodec::Ac3,
-                            codec_name: "ac-3",
-                            sample_rate: hdr.sample_rate.max(1),
-                            channels: hdr.channels.max(1),
-                            language: lang,
-                            name,
-                            aac_config: [0; 2],
-                            aac_frames: Vec::new(),
-                            raw_bytes: tr.bytes.clone(),
-                        });
+        let mut video_pid: Option<u16> = None;
+        let mut video_codec: Option<TsVideoCodec> = None;
+
+        // Streaming MPEG-2 state
+        let mut mpeg2_seq_buf: Vec<u8> = Vec::new();
+        let mut mpeg2_seq: Option<mpeg2::SequenceInfo> = None;
+        let mut mpeg2_pic_tail: Vec<u8> = Vec::new();
+        let mut mpeg2_pending_pts: Option<u64> = None;
+        let mut mpeg2_frame_pts: Vec<Option<u64>> = Vec::new();
+
+        // Streaming H.264 state
+        let mut h264_scanner = H264TsScanner::new();
+
+        // Streaming audio probe state (bounded to 16 KiB per track)
+        let mut audio_scans: BTreeMap<u16, TsAudioScan> = BTreeMap::new();
+
+        while let Some(chunk) = demux.next_chunk()? {
+            match chunk.codec {
+                TsCodec::Video | TsCodec::H264 => {
+                    let chosen_pid = *video_pid.get_or_insert(chunk.pid);
+                    if chunk.pid != chosen_pid {
+                        continue;
                     }
-                }
-                TsCodec::Aac => {
-                    if let Some((sr, ch, cfg, aac_frames)) = split_adts_aac(&tr.bytes) {
-                        audio_info.push(AudioTrackInfo {
-                            name: name.clone(),
-                            language: String::from_utf8_lossy(&lang).to_string(),
-                            codec: "aac".to_owned(),
-                            sample_rate: sr.max(1),
-                            channels: ch.max(1),
-                            start_delay_ticks: 0,
-                            start_delay_timescale: 1_000,
-                            start_delay_ms: 0,
-                        });
-                        audio_tracks.push(TsAudioTrack {
-                            codec: TsCodec::Aac,
-                            codec_name: "aac",
-                            sample_rate: sr.max(1),
-                            channels: ch.max(1),
-                            language: lang,
-                            name,
-                            aac_config: cfg,
-                            aac_frames,
-                            raw_bytes: Vec::new(),
-                        });
-                    }
-                }
-                TsCodec::MpegAudio => {
-                    let split = mp2::split_syncframes(&tr.bytes);
-                    let mut dec = Mp2Decoder::new();
-                    let mut tmp = Vec::new();
-                    if let Some(hdr) = split.frames.first().and_then(|f| dec.decode_frame(f, &mut tmp).ok()) {
-                        audio_info.push(AudioTrackInfo {
-                            name: name.clone(),
-                            language: String::from_utf8_lossy(&lang).to_string(),
-                            codec: ".mp2".to_owned(),
-                            sample_rate: hdr.sample_rate.max(1),
-                            channels: hdr.channels.max(1),
-                            start_delay_ticks: 0,
-                            start_delay_timescale: 1_000,
-                            start_delay_ms: 0,
-                        });
-                        audio_tracks.push(TsAudioTrack {
-                            codec: TsCodec::MpegAudio,
-                            codec_name: ".mp2",
-                            sample_rate: hdr.sample_rate.max(1),
-                            channels: hdr.channels.max(1),
-                            language: lang,
-                            name,
-                            aac_config: [0; 2],
-                            aac_frames: Vec::new(),
-                            raw_bytes: tr.bytes.clone(),
-                        });
-                    }
-                }
-                TsCodec::Lpcm => {
-                    audio_info.push(AudioTrackInfo {
-                        name: name.clone(),
-                        language: String::from_utf8_lossy(&lang).to_string(),
-                        codec: "pcm".to_owned(),
-                        sample_rate: 48_000,
-                        channels: 2,
-                        start_delay_ticks: 0,
-                        start_delay_timescale: 1_000,
-                        start_delay_ms: 0,
+                    let vc = *video_codec.get_or_insert(if chunk.codec == TsCodec::H264 {
+                        TsVideoCodec::H264
+                    } else {
+                        TsVideoCodec::Mpeg2
                     });
-                    audio_tracks.push(TsAudioTrack {
-                        codec: TsCodec::Lpcm,
-                        codec_name: "pcm",
-                        sample_rate: 48_000,
-                        channels: 2,
-                        language: lang,
-                        name,
-                        aac_config: [0; 2],
-                        aac_frames: Vec::new(),
-                        raw_bytes: tr.bytes.clone(),
+                    match vc {
+                        TsVideoCodec::Mpeg2 => {
+                            if chunk.pes_start && chunk.pts.is_some() {
+                                mpeg2_pending_pts = chunk.pts;
+                            }
+                            if mpeg2_seq.is_none() {
+                                mpeg2_seq_buf.extend_from_slice(&chunk.data);
+                                if let Some(seq) = mpeg2::find_sequence_header(&mpeg2_seq_buf) {
+                                    mpeg2_seq = Some(seq);
+                                    mpeg2_seq_buf.clear();
+                                    mpeg2_seq_buf.shrink_to_fit();
+                                } else if mpeg2_seq_buf.len() > 256 * 1024 {
+                                    mpeg2_seq_buf.drain(..mpeg2_seq_buf.len() - 4096);
+                                }
+                            }
+                            let mut combined =
+                                Vec::with_capacity(mpeg2_pic_tail.len() + chunk.data.len());
+                            combined.extend_from_slice(&mpeg2_pic_tail);
+                            combined.extend_from_slice(&chunk.data);
+                            for w in combined.windows(4) {
+                                if w == [0x00, 0x00, 0x01, 0x00] {
+                                    mpeg2_frame_pts.push(mpeg2_pending_pts.take());
+                                }
+                            }
+                            let keep = combined.len().min(3);
+                            mpeg2_pic_tail.clear();
+                            mpeg2_pic_tail.extend_from_slice(&combined[combined.len() - keep..]);
+                        }
+                        TsVideoCodec::H264 => {
+                            let pes_pts = if chunk.pes_start { chunk.pts } else { None };
+                            h264_scanner.push(&chunk.data, pes_pts);
+                        }
+                    }
+                }
+                TsCodec::Ac3 | TsCodec::Aac | TsCodec::MpegAudio | TsCodec::Lpcm => {
+                    let entry = audio_scans.entry(chunk.pid).or_insert_with(|| TsAudioScan {
+                        codec: chunk.codec,
+                        language: chunk.language,
+                        first_pts: None,
+                        probe_buf: Vec::new(),
                     });
+                    if entry.first_pts.is_none() && chunk.pts.is_some() {
+                        entry.first_pts = chunk.pts;
+                    }
+                    if entry.probe_buf.len() < 16 * 1024 {
+                        let take = (16 * 1024 - entry.probe_buf.len()).min(chunk.data.len());
+                        entry.probe_buf.extend_from_slice(&chunk.data[..take]);
+                    }
                 }
                 _ => {}
             }
         }
 
-        let timing = constant_rate_timing(container, width, height, frames, rate, 0, 1_000, audio_info);
+        let (vpid, vcodec) = match (video_pid, video_codec) {
+            (Some(p), Some(c)) => (p, c),
+            _ => {
+                return Err(format!(
+                    "premiere_ingest: transport stream {} holds no supported video track (MPEG-2 or H.264)",
+                    path.display()
+                ));
+            }
+        };
+
+        let (width, height, header_rate, raw_frame_pts) = match vcodec {
+            TsVideoCodec::Mpeg2 => {
+                let seq = mpeg2_seq.ok_or_else(|| {
+                    "premiere_ingest: transport stream has no MPEG-2 sequence header".to_owned()
+                })?;
+                if mpeg2_frame_pts.is_empty() {
+                    return Err(
+                        "premiere_ingest: transport stream holds zero MPEG-2 pictures".to_owned(),
+                    );
+                }
+                (
+                    seq.width as u32,
+                    seq.height as u32,
+                    Some(FrameRate::new(seq.frame_rate_num, seq.frame_rate_den)),
+                    mpeg2_frame_pts,
+                )
+            }
+            TsVideoCodec::H264 => {
+                h264_scanner.finish();
+                let sps = h264_scanner.sps.ok_or_else(|| {
+                    "premiere_ingest: transport stream has no H.264 SPS header".to_owned()
+                })?;
+                if h264_scanner.frame_pts.is_empty() {
+                    return Err(
+                        "premiere_ingest: transport stream holds zero H.264 pictures".to_owned(),
+                    );
+                }
+                let vui_rate = sps
+                    .timing
+                    .frame_rate()
+                    .map(|(n, d)| FrameRate::new(n, d));
+                (sps.width as u32, sps.height as u32, vui_rate, h264_scanner.frame_pts)
+            }
+        };
+
+        let mut audio_raw = Vec::new();
+        for (pid, scan) in audio_scans {
+            if scan.probe_buf.is_empty() {
+                continue;
+            }
+            let name = format!("Audio {}", audio_raw.len() + 1);
+            match scan.codec {
+                TsCodec::Ac3 => {
+                    let split = ac3::split_syncframes(&scan.probe_buf);
+                    if let Some(hdr) = split
+                        .frames
+                        .first()
+                        .and_then(|f| ac3::parse_frame_header(f))
+                    {
+                        audio_raw.push((
+                            pid,
+                            TsCodec::Ac3,
+                            "ac-3",
+                            hdr.sample_rate.max(1),
+                            hdr.channels.max(1),
+                            scan.language,
+                            name,
+                            scan.first_pts,
+                        ));
+                    }
+                }
+                TsCodec::Aac => {
+                    if let Some((sr, ch)) = probe_adts_header(&scan.probe_buf) {
+                        audio_raw.push((
+                            pid,
+                            TsCodec::Aac,
+                            "aac",
+                            sr.max(1),
+                            ch.max(1),
+                            scan.language,
+                            name,
+                            scan.first_pts,
+                        ));
+                    }
+                }
+                TsCodec::MpegAudio => {
+                    let split = mp2::split_syncframes(&scan.probe_buf);
+                    let mut dec = Mp2Decoder::new();
+                    let mut tmp = Vec::new();
+                    if let Some(hdr) = split
+                        .frames
+                        .first()
+                        .and_then(|f| dec.decode_frame(f, &mut tmp).ok())
+                    {
+                        audio_raw.push((
+                            pid,
+                            TsCodec::MpegAudio,
+                            ".mp2",
+                            hdr.sample_rate.max(1),
+                            hdr.channels.max(1),
+                            scan.language,
+                            name,
+                            scan.first_pts,
+                        ));
+                    }
+                }
+                TsCodec::Lpcm => {
+                    audio_raw.push((
+                        pid,
+                        TsCodec::Lpcm,
+                        "pcm",
+                        48_000,
+                        2,
+                        scan.language,
+                        name,
+                        scan.first_pts,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let (timing, audio_tracks, h264_max_reorder) = build_ts_timing(
+            container,
+            width,
+            height,
+            &raw_frame_pts,
+            header_rate,
+            audio_raw,
+        );
         Ok(Self {
-            video,
+            video_pid: vpid,
+            video_codec: vcodec,
+            h264_max_reorder,
             audio_tracks,
             timing,
         })
@@ -1623,6 +2278,9 @@ enum LegacyVideoState {
     Avi {
         width: usize,
         height: usize,
+        top_down: bool,
+        bit_count: u16,
+        bitfields: Option<[u32; 3]>,
         fourcc_low: String,
         chunks: Vec<AviChunkSpan>,
         next_idx: usize,
@@ -1666,8 +2324,26 @@ enum LegacyVideoState {
         frame_dur_ms: u64,
         buf: Vec<u8>,
     },
-    Buffered {
+    TsMpeg2 {
+        demuxer: TsDemuxer,
+        reader: Mpeg2Reader,
+        finished: bool,
         ready: VecDeque<DecodedMp4VideoFrame>,
+        emitted: usize,
+        tick_timescale: u32,
+        tick_pts: Vec<u64>,
+        tick_durations: Vec<u64>,
+        frame_dur_ms: u64,
+    },
+    TsH264 {
+        demuxer: TsDemuxer,
+        decoder: AnnexBH264StreamDecoder,
+        finished: bool,
+        emitted: usize,
+        tick_timescale: u32,
+        tick_pts: Vec<u64>,
+        tick_durations: Vec<u64>,
+        frame_dur_ms: u64,
     },
     TapeCapture {
         width: usize,
@@ -1689,6 +2365,9 @@ impl LegacyVideoStream {
             LegacyIndex::Avi(avi) => LegacyVideoState::Avi {
                 width: avi.width as usize,
                 height: avi.height as usize,
+                top_down: avi.top_down,
+                bit_count: avi.bit_count,
+                bitfields: avi.bitfields,
                 fourcc_low: avi.video_fourcc.to_ascii_lowercase(),
                 chunks: avi.video_chunks.clone(),
                 next_idx: 0,
@@ -1763,37 +2442,34 @@ impl LegacyVideoStream {
                 buf: vec![0u8; 256 * 1024],
             },
             LegacyIndex::TransportStream(ts) => {
-                let dur = ts.timing.frame_duration_ms.max(1);
-                let mut ready = VecDeque::new();
-                match &ts.video {
-                    TsVideoPayload::Mpeg2(bytes) => {
-                        let mut reader = Mpeg2Reader::new();
-                        reader.push(bytes);
-                        reader.finish();
-                        for (i, f) in reader.next_pictures()?.into_iter().enumerate() {
-                            ready.push_back(DecodedMp4VideoFrame {
-                                y: f.y,
-                                u: f.cb,
-                                v: f.cr,
-                                pts_ms: i as u64 * dur,
-                                duration_ms: dur,
-                            });
-                        }
-                    }
-                    TsVideoPayload::H264(bytes) => {
-                        let mut dec = BaselineH264Decoder::from_annexb(bytes)?;
-                        for (i, f) in dec.decode_annexb_stream(bytes)?.into_iter().enumerate() {
-                            ready.push_back(DecodedMp4VideoFrame {
-                                y: f.y,
-                                u: f.u,
-                                v: f.v,
-                                pts_ms: i as u64 * dur,
-                                duration_ms: dur,
-                            });
-                        }
-                    }
+                let demuxer = TsDemuxer::open(path)?.only_pid(ts.video_pid);
+                let tick_timescale = ts.timing.tick_timescale.max(1);
+                let tick_pts = ts.timing.tick_pts.clone();
+                let tick_durations = ts.timing.tick_durations.clone();
+                let frame_dur_ms = ts.timing.frame_duration_ms.max(1);
+                match ts.video_codec {
+                    TsVideoCodec::Mpeg2 => LegacyVideoState::TsMpeg2 {
+                        demuxer,
+                        reader: Mpeg2Reader::new(),
+                        finished: false,
+                        ready: VecDeque::new(),
+                        emitted: 0,
+                        tick_timescale,
+                        tick_pts,
+                        tick_durations,
+                        frame_dur_ms,
+                    },
+                    TsVideoCodec::H264 => LegacyVideoState::TsH264 {
+                        demuxer,
+                        decoder: AnnexBH264StreamDecoder::new(ts.h264_max_reorder),
+                        finished: false,
+                        emitted: 0,
+                        tick_timescale,
+                        tick_pts,
+                        tick_durations,
+                        frame_dur_ms,
+                    },
                 }
-                LegacyVideoState::Buffered { ready }
             }
             LegacyIndex::TapeCapture(tape) => LegacyVideoState::TapeCapture {
                 width: tape.width,
@@ -1818,6 +2494,9 @@ impl LegacyVideoStream {
             LegacyVideoState::Avi {
                 width,
                 height,
+                top_down,
+                bit_count,
+                bitfields,
                 fourcc_low,
                 chunks,
                 next_idx,
@@ -1910,34 +2589,123 @@ impl LegacyVideoStream {
                         || matches!(fourcc_low.as_str(), "dib" | "dib " | "rgb" | "rgb ")
                     {
                         let (w, h) = (*width, *height);
-                        let stride = (w * 3 + 3) & !3;
+                        let effective_bpp = match *bit_count {
+                            16 | 24 | 32 => *bit_count,
+                            0 => {
+                                if payload.len() >= w * 4 * h {
+                                    32
+                                } else if payload.len() >= ((w * 3 + 3) & !3) * h {
+                                    24
+                                } else if payload.len() >= ((w * 2 + 3) & !3) * h {
+                                    16
+                                } else {
+                                    24
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "premiere_ingest: unsupported uncompressed AVI DIB bit depth {other}"
+                                ));
+                            }
+                        };
+                        let bytes_per_pixel = usize::from(effective_bpp / 8);
+                        let stride = (w * bytes_per_pixel + 3) & !3;
                         if payload.len() < stride * h {
                             return Err("premiere_ingest: truncated uncompressed RGB AVI frame".to_owned());
                         }
                         let mut y = vec![16u8; w * h];
                         let mut u = vec![128u8; (w / 2) * (h / 2)];
                         let mut v = vec![128u8; (w / 2) * (h / 2)];
+                        let read_rgb = |row_off: usize, x: usize| -> (f64, f64, f64) {
+                            let p = row_off + x * bytes_per_pixel;
+                            match effective_bpp {
+                                16 => {
+                                    let word = u32::from(u16::from_le_bytes([
+                                        payload[p],
+                                        payload[p + 1],
+                                    ]));
+                                    let [rm, gm, bm] =
+                                        bitfields.unwrap_or([0x7C00, 0x03E0, 0x001F]);
+                                    (
+                                        f64::from(extract_dib_mask(word, rm)),
+                                        f64::from(extract_dib_mask(word, gm)),
+                                        f64::from(extract_dib_mask(word, bm)),
+                                    )
+                                }
+                                32 => {
+                                    if let Some([rm, gm, bm]) = *bitfields {
+                                        let word = u32::from_le_bytes([
+                                            payload[p],
+                                            payload[p + 1],
+                                            payload[p + 2],
+                                            payload[p + 3],
+                                        ]);
+                                        (
+                                            f64::from(extract_dib_mask(word, rm)),
+                                            f64::from(extract_dib_mask(word, gm)),
+                                            f64::from(extract_dib_mask(word, bm)),
+                                        )
+                                    } else {
+                                        (
+                                            f64::from(payload[p + 2]),
+                                            f64::from(payload[p + 1]),
+                                            f64::from(payload[p]),
+                                        )
+                                    }
+                                }
+                                _ => (
+                                    f64::from(payload[p + 2]),
+                                    f64::from(payload[p + 1]),
+                                    f64::from(payload[p]),
+                                ),
+                            }
+                        };
                         for row in 0..h {
-                            let src_row = (h - 1 - row) * stride;
+                            let src_row = if *top_down {
+                                row * stride
+                            } else {
+                                (h - 1 - row) * stride
+                            };
                             for x in 0..w {
-                                let p = src_row + x * 3;
-                                let b = f64::from(payload[p]);
-                                let g = f64::from(payload[p + 1]);
-                                let r = f64::from(payload[p + 2]);
+                                let (r, g, b) = read_rgb(src_row, x);
                                 y[row * w + x] =
                                     (16.0 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0)
                                         .round()
                                         .clamp(0.0, 255.0) as u8;
-                                if row % 2 == 0 && x % 2 == 0 {
-                                    u[(row / 2) * (w / 2) + (x / 2)] =
-                                        (128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)
-                                            .round()
-                                            .clamp(0.0, 255.0) as u8;
-                                    v[(row / 2) * (w / 2) + (x / 2)] =
-                                        (128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)
-                                            .round()
-                                            .clamp(0.0, 255.0) as u8;
-                                }
+                            }
+                        }
+                        for cy in 0..h / 2 {
+                            let r0 = cy * 2;
+                            let r1 = (r0 + 1).min(h - 1);
+                            let src0 = if *top_down {
+                                r0 * stride
+                            } else {
+                                (h - 1 - r0) * stride
+                            };
+                            let src1 = if *top_down {
+                                r1 * stride
+                            } else {
+                                (h - 1 - r1) * stride
+                            };
+                            for cx in 0..w / 2 {
+                                let x0 = cx * 2;
+                                let x1 = (x0 + 1).min(w - 1);
+                                let (r00, g00, b00) = read_rgb(src0, x0);
+                                let (r01, g01, b01) = read_rgb(src0, x1);
+                                let (r10, g10, b10) = read_rgb(src1, x0);
+                                let (r11, g11, b11) = read_rgb(src1, x1);
+                                let r = (r00 + r01 + r10 + r11) * 0.25;
+                                let g = (g00 + g01 + g10 + g11) * 0.25;
+                                let b = (b00 + b01 + b10 + b11) * 0.25;
+                                let ci = cy * (w / 2) + cx;
+                                u[ci] =
+                                    (128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                v[ci] =
+                                    (128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
                             }
                         }
                         return Ok(Some(DecodedMp4VideoFrame {
@@ -2176,7 +2944,102 @@ impl LegacyVideoStream {
                 }
                 Ok(ready.pop_front())
             }
-            LegacyVideoState::Buffered { ready } => Ok(ready.pop_front()),
+            LegacyVideoState::TsMpeg2 {
+                demuxer,
+                reader,
+                finished,
+                ready,
+                emitted,
+                tick_timescale,
+                tick_pts,
+                tick_durations,
+                frame_dur_ms,
+            } => {
+                let ts_scale = u128::from((*tick_timescale).max(1));
+                while ready.is_empty() {
+                    if *finished {
+                        return Ok(None);
+                    }
+                    match demuxer.next_chunk()? {
+                        Some(chunk) => {
+                            reader.push(&chunk.data);
+                        }
+                        None => {
+                            *finished = true;
+                            reader.finish();
+                        }
+                    }
+                    for f in reader.next_pictures()? {
+                        let idx = *emitted;
+                        *emitted += 1;
+                        let pts_ms = tick_pts
+                            .get(idx)
+                            .map(|&t| ((u128::from(t) * 1_000 + ts_scale / 2) / ts_scale) as u64)
+                            .unwrap_or_else(|| idx as u64 * *frame_dur_ms);
+                        let duration_ms = tick_durations
+                            .get(idx)
+                            .map(|&d| {
+                                (((u128::from(d) * 1_000 + ts_scale / 2) / ts_scale) as u64).max(1)
+                            })
+                            .unwrap_or(*frame_dur_ms);
+                        ready.push_back(DecodedMp4VideoFrame {
+                            y: f.y,
+                            u: f.cb,
+                            v: f.cr,
+                            pts_ms,
+                            duration_ms,
+                        });
+                    }
+                }
+                Ok(ready.pop_front())
+            }
+            LegacyVideoState::TsH264 {
+                demuxer,
+                decoder,
+                finished,
+                emitted,
+                tick_timescale,
+                tick_pts,
+                tick_durations,
+                frame_dur_ms,
+            } => {
+                let ts_scale = u128::from((*tick_timescale).max(1));
+                loop {
+                    if let Some(f) = decoder.next_frame() {
+                        let idx = *emitted;
+                        *emitted += 1;
+                        let pts_ms = tick_pts
+                            .get(idx)
+                            .map(|&t| ((u128::from(t) * 1_000 + ts_scale / 2) / ts_scale) as u64)
+                            .unwrap_or_else(|| idx as u64 * *frame_dur_ms);
+                        let duration_ms = tick_durations
+                            .get(idx)
+                            .map(|&d| {
+                                (((u128::from(d) * 1_000 + ts_scale / 2) / ts_scale) as u64).max(1)
+                            })
+                            .unwrap_or(*frame_dur_ms);
+                        return Ok(Some(DecodedMp4VideoFrame {
+                            y: f.y,
+                            u: f.u,
+                            v: f.v,
+                            pts_ms,
+                            duration_ms,
+                        }));
+                    }
+                    if *finished {
+                        return Ok(None);
+                    }
+                    match demuxer.next_chunk()? {
+                        Some(chunk) => {
+                            decoder.push(&chunk.data)?;
+                        }
+                        None => {
+                            *finished = true;
+                            decoder.finish()?;
+                        }
+                    }
+                }
+            }
             LegacyVideoState::TapeCapture {
                 width,
                 height,
@@ -2312,25 +3175,10 @@ enum LegacyAudioStreamKind {
         decoder: PsAudioDecoder,
         finished: bool,
     },
-    TsAc3 {
-        data: Vec<u8>,
-        offset: usize,
-        decoder: Ac3StreamDecoder,
+    TsTrack {
+        demuxer: TsDemuxer,
+        decoder: TsAudioDecoder,
         finished: bool,
-    },
-    TsAac {
-        frames: Vec<Vec<u8>>,
-        idx: usize,
-        decoder: AacLcStreamDecoder,
-    },
-    TsMp2 {
-        frames: Vec<Vec<u8>>,
-        idx: usize,
-        decoder: Mp2Decoder,
-    },
-    TsLpcm {
-        data: Vec<u8>,
-        offset: usize,
     },
     TapeFloat32 {
         audio_offset: u64,
@@ -2344,6 +3192,21 @@ enum PsAudioDecoder {
     Ac3(Ac3StreamDecoder),
     Mp2 { decoder: Mp2Decoder, pending: Vec<u8> },
     Lpcm { pending_byte: Option<u8> },
+}
+
+enum TsAudioDecoder {
+    Ac3(Ac3StreamDecoder),
+    Aac {
+        decoder: AacLcStreamDecoder,
+        pending: Vec<u8>,
+    },
+    Mp2 {
+        decoder: Mp2Decoder,
+        pending: Vec<u8>,
+    },
+    Lpcm {
+        pending_byte: Option<u8>,
+    },
 }
 
 impl LegacyAudioStream {
@@ -2651,6 +3514,8 @@ impl LegacyAudioStream {
                     .audio_tracks
                     .get(track_idx)
                     .ok_or("premiere_ingest: transport stream audio track out of range")?;
+                let delay_ms =
+                    ((u128::from(tr.first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
                 let meta = AudioTrackMeta {
                     name: tr.name.clone(),
                     language: String::from_utf8_lossy(&tr.language).to_string(),
@@ -2658,46 +3523,38 @@ impl LegacyAudioStream {
                     depth: PcmDepth::Bits16,
                     sample_rate: tr.sample_rate,
                     channels: usize::from(tr.channels),
-                    start_delay_ticks: 0,
-                    start_delay_timescale: 1_000,
+                    start_delay_ticks: tr.first_pts_90k,
+                    start_delay_timescale: 90_000,
                     media_start_ticks: 0,
                     media_timescale: tr.sample_rate,
-                    start_delay_ms: 0,
+                    start_delay_ms: delay_ms,
                     max_packet_bytes: 64 * 1024,
                 };
-                let kind = match tr.codec {
-                    TsCodec::Ac3 => LegacyAudioStreamKind::TsAc3 {
-                        data: tr.raw_bytes.clone(),
-                        offset: 0,
-                        decoder: Ac3StreamDecoder::new(),
-                        finished: false,
+                let demuxer = TsDemuxer::open(path)?.only_pid(tr.pid);
+                let decoder = match tr.codec {
+                    TsCodec::Ac3 => TsAudioDecoder::Ac3(Ac3StreamDecoder::new()),
+                    TsCodec::Aac => TsAudioDecoder::Aac {
+                        decoder: AacLcStreamDecoder::new(
+                            usize::from(tr.channels),
+                            tr.sample_rate,
+                        )?,
+                        pending: Vec::new(),
                     },
-                    TsCodec::Aac => {
-                        let _ = tr.aac_config;
-                        LegacyAudioStreamKind::TsAac {
-                            frames: tr.aac_frames.clone(),
-                            idx: 0,
-                            decoder: AacLcStreamDecoder::new(
-                                usize::from(tr.channels),
-                                tr.sample_rate,
-                            )?,
-                        }
-                    }
-                    TsCodec::MpegAudio => {
-                        let split = mp2::split_syncframes(&tr.raw_bytes);
-                        LegacyAudioStreamKind::TsMp2 {
-                            frames: split.frames,
-                            idx: 0,
-                            decoder: Mp2Decoder::new(),
-                        }
-                    }
-                    TsCodec::Lpcm => LegacyAudioStreamKind::TsLpcm {
-                        data: tr.raw_bytes.clone(),
-                        offset: 0,
+                    TsCodec::MpegAudio => TsAudioDecoder::Mp2 {
+                        decoder: Mp2Decoder::new(),
+                        pending: Vec::new(),
                     },
+                    TsCodec::Lpcm => TsAudioDecoder::Lpcm { pending_byte: None },
                     _ => return Err("premiere_ingest: unsupported TS audio codec".to_owned()),
                 };
-                Ok(Self { meta, kind })
+                Ok(Self {
+                    meta,
+                    kind: LegacyAudioStreamKind::TsTrack {
+                        demuxer,
+                        decoder,
+                        finished: false,
+                    },
+                })
             }
             LegacyIndex::TapeCapture(tape) => Ok(Self {
                 meta: AudioTrackMeta {
@@ -2876,11 +3733,6 @@ impl AudioChunkStream for LegacyAudioStream {
                 frames,
                 idx,
                 decoder,
-            }
-            | LegacyAudioStreamKind::TsAac {
-                frames,
-                idx,
-                decoder,
             } => {
                 if *idx >= frames.len() {
                     return Ok(false);
@@ -3042,50 +3894,99 @@ impl AudioChunkStream for LegacyAudioStream {
                 }
                 Ok(true)
             }
-            LegacyAudioStreamKind::TsAc3 {
-                data,
-                offset,
+            LegacyAudioStreamKind::TsTrack {
+                demuxer,
                 decoder,
                 finished,
             } => {
                 while out.is_empty() {
-                    if *offset < data.len() {
-                        let end = (*offset + 16 * 1024).min(data.len());
-                        decoder.decode_chunk(&data[*offset..end], out)?;
-                        *offset = end;
-                    } else if !*finished {
-                        *finished = true;
-                        decoder.finish()?;
+                    if let TsAudioDecoder::Aac {
+                        decoder: dec,
+                        pending,
+                    } = decoder
+                    {
+                        if let Some(raw_au) = pop_next_adts_frame(pending) {
+                            dec.decode_frame(&raw_au, out)?;
+                            if !out.is_empty() {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    if *finished {
                         return Ok(false);
-                    } else {
-                        return Ok(false);
+                    }
+                    match demuxer.next_chunk()? {
+                        Some(chunk) => match decoder {
+                            TsAudioDecoder::Ac3(dec) => {
+                                dec.decode_chunk(&chunk.data, out)?;
+                            }
+                            TsAudioDecoder::Aac {
+                                decoder: dec,
+                                pending,
+                            } => {
+                                pending.extend_from_slice(&chunk.data);
+                                if let Some(raw_au) = pop_next_adts_frame(pending) {
+                                    dec.decode_frame(&raw_au, out)?;
+                                }
+                            }
+                            TsAudioDecoder::Mp2 {
+                                decoder: dec,
+                                pending,
+                            } => {
+                                pending.extend_from_slice(&chunk.data);
+                                let split = mp2::split_syncframes(pending);
+                                if !split.frames.is_empty() {
+                                    for f in &split.frames {
+                                        let _ = dec.decode_frame(f, out)?;
+                                    }
+                                    pending.drain(..split.consumed);
+                                }
+                            }
+                            TsAudioDecoder::Lpcm { pending_byte } => {
+                                let mut pos = 0usize;
+                                if let Some(hi) = pending_byte.take() {
+                                    if let Some(&lo) = chunk.data.first() {
+                                        out.push(
+                                            f32::from(i16::from_be_bytes([hi, lo])) / 32768.0,
+                                        );
+                                        pos = 1;
+                                    } else {
+                                        *pending_byte = Some(hi);
+                                    }
+                                }
+                                let slice = &chunk.data[pos..];
+                                for pair in slice.chunks_exact(2) {
+                                    out.push(
+                                        f32::from(i16::from_be_bytes([pair[0], pair[1]])) / 32768.0,
+                                    );
+                                }
+                                if slice.len() % 2 == 1 {
+                                    *pending_byte = slice.last().copied();
+                                }
+                            }
+                        },
+                        None => {
+                            *finished = true;
+                            if let TsAudioDecoder::Ac3(dec) = decoder {
+                                dec.finish()?;
+                            }
+                            if let TsAudioDecoder::Aac {
+                                decoder: dec,
+                                pending,
+                            } = decoder
+                            {
+                                if let Some(raw_au) = pop_next_adts_frame(pending) {
+                                    dec.decode_frame(&raw_au, out)?;
+                                    if !out.is_empty() {
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
-            }
-            LegacyAudioStreamKind::TsMp2 {
-                frames,
-                idx,
-                decoder,
-            } => {
-                if *idx >= frames.len() {
-                    return Ok(false);
-                }
-                let _ = decoder.decode_frame(&frames[*idx], out)?;
-                *idx += 1;
-                Ok(!out.is_empty())
-            }
-            LegacyAudioStreamKind::TsLpcm { data, offset } => {
-                if *offset + 2 > data.len() {
-                    return Ok(false);
-                }
-                let max_bytes = STREAM_BLOCK_FRAMES * 4;
-                let end = (*offset + max_bytes).min(data.len() & !1);
-                for pair in data[*offset..end].chunks_exact(2) {
-                    out.push(f32::from(i16::from_be_bytes([pair[0], pair[1]])) / 32768.0);
-                }
-                *offset = end;
-                Ok(!out.is_empty())
             }
             LegacyAudioStreamKind::TapeFloat32 {
                 audio_offset,

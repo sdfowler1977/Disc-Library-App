@@ -194,6 +194,67 @@ impl MkvIndex {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
+
+    /// Infer per-frame video durations (in nanoseconds) in presentation order.
+    ///
+    /// Explicit `BlockDuration` values are always preserved, and inter-frame
+    /// timestamps (`next_pts - pts`) define every non-final frame. A final
+    /// video frame without an explicit `BlockDuration` NEVER inherits the
+    /// overall segment end (which would freeze the final picture whenever an
+    /// audio track extends past the video); instead it uses the video track's
+    /// `DefaultDuration` or the median observed inter-frame video interval.
+    pub fn video_frame_durations_ns(
+        &self,
+        video: &IndexedMkvTrack,
+        ordered_frames: &[IndexedMkvFrame],
+    ) -> Vec<u64> {
+        let n = ordered_frames.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut positive_deltas: Vec<u64> = Vec::with_capacity(n.saturating_sub(1));
+        for w in ordered_frames.windows(2) {
+            let d = w[1].pts_ns.saturating_sub(w[0].pts_ns);
+            if d > 0 {
+                positive_deltas.push(d);
+            }
+        }
+        positive_deltas.sort_unstable();
+        let median_delta_ns = if positive_deltas.is_empty() {
+            None
+        } else {
+            Some(positive_deltas[positive_deltas.len() / 2])
+        };
+        let has_audio = self.audio_tracks().next().is_some();
+        let inferred_final_ns = if video.default_duration_ns > 0 {
+            video.default_duration_ns
+        } else if let Some(med) = median_delta_ns {
+            med
+        } else if !has_audio {
+            self.duration_ns
+                .checked_sub(ordered_frames[n - 1].pts_ns)
+                .filter(|&d| d > 0)
+                .unwrap_or(40_000_000)
+        } else {
+            40_000_000
+        };
+
+        let mut out = Vec::with_capacity(n);
+        for (rank, frame) in ordered_frames.iter().enumerate() {
+            let dur_ns = frame
+                .duration_ns
+                .filter(|&d| d > 0)
+                .or_else(|| {
+                    ordered_frames
+                        .get(rank + 1)
+                        .map(|next| next.pts_ns.saturating_sub(frame.pts_ns))
+                        .filter(|&d| d > 0)
+                })
+                .unwrap_or(inferred_final_ns);
+            out.push(dur_ns);
+        }
+        out
+    }
 }
 
 /// Read one indexed frame's raw payload bytes into `buf`.
@@ -286,34 +347,19 @@ impl MkvVideoStream {
         ordered.sort_by_key(|&(pts, idx)| (pts, idx));
 
         let first_pts = ordered.first().map_or(0, |p| p.0);
-        let default_dur_ns = if video.default_duration_ns > 0 {
-            video.default_duration_ns
-        } else {
-            40_000_000
-        };
+        let ordered_frames: Vec<IndexedMkvFrame> = ordered
+            .iter()
+            .map(|&(_, decode_idx)| frames[decode_idx])
+            .collect();
+        let durations_ns = index.video_frame_durations_ns(video, &ordered_frames);
         let mut decode_to_rank = vec![0usize; frames.len()];
         let mut rank_to_decode = Vec::with_capacity(frames.len());
         let mut display_timings = Vec::with_capacity(frames.len());
-        for (rank, &(pts_ns, decode_idx)) in ordered.iter().enumerate() {
+        for (rank, (&(pts_ns, decode_idx), &dur_ns)) in
+            ordered.iter().zip(&durations_ns).enumerate()
+        {
             decode_to_rank[decode_idx] = rank;
             rank_to_decode.push(decode_idx);
-            let dur_ns = frames[decode_idx]
-                .duration_ns
-                .filter(|&d| d > 0)
-                .or_else(|| {
-                    ordered
-                        .get(rank + 1)
-                        .map(|next| next.0.saturating_sub(pts_ns))
-                        .filter(|&d| d > 0)
-                })
-                .or_else(|| {
-                    if rank + 1 == ordered.len() {
-                        index.duration_ns.checked_sub(pts_ns).filter(|&d| d > 0)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(default_dur_ns);
             let pts_ms = (pts_ns.saturating_sub(first_pts) + 500_000) / 1_000_000;
             let dur_ms = ((dur_ns + 500_000) / 1_000_000).max(1);
             display_timings.push((pts_ms, dur_ms));

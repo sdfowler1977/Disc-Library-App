@@ -338,42 +338,18 @@ pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceT
     let video = index
         .video_track()
         .ok_or_else(|| format!("premiere_ingest: {} holds no picture track", path.display()))?;
-    let mut blocks: Vec<_> = index.track_frames(video.track_number).iter().collect();
+    let mut blocks: Vec<_> = index.track_frames(video.track_number).to_vec();
     blocks.sort_by_key(|block| block.pts_ns);
 
     let first_ns = blocks.first().map(|block| block.pts_ns).unwrap_or(0);
-    let default_dur_ns = if video.default_duration_ns > 0 {
-        video.default_duration_ns
-    } else {
-        40_000_000
-    };
+    let durations_ns = index.video_frame_durations_ns(video, &blocks);
     let mut tick_pts = Vec::with_capacity(blocks.len());
     let mut tick_durations = Vec::with_capacity(blocks.len());
     let mut durations_ms = Vec::with_capacity(blocks.len());
     // Express picture ticks in microseconds (timescale 1_000_000) so sub-ms
     // Matroska timestamp scales (such as NTSC 41.708 ms) stay accurate without
     // overflowing u64 or mis-scaling `plan_constant_rate`.
-    for (idx, block) in blocks.iter().enumerate() {
-        let dur_ns = block
-            .duration_ns
-            .filter(|&d| d > 0)
-            .or_else(|| {
-                blocks
-                    .get(idx + 1)
-                    .map(|next| next.pts_ns.saturating_sub(block.pts_ns))
-                    .filter(|&d| d > 0)
-            })
-            .or_else(|| {
-                if idx + 1 == blocks.len() {
-                    index
-                        .duration_ns
-                        .checked_sub(block.pts_ns)
-                        .filter(|&d| d > 0)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(default_dur_ns);
+    for (block, &dur_ns) in blocks.iter().zip(&durations_ns) {
         let rel_us = (block.pts_ns.saturating_sub(first_ns) + 500) / 1_000;
         let dur_us = ((dur_ns + 500) / 1_000).max(1);
         let dur_ms = ((dur_ns + 500_000) / 1_000_000).max(1);
@@ -387,9 +363,7 @@ pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceT
         .zip(tick_durations.last())
         .map(|(&p, &d)| p + d)
         .unwrap_or(0);
-    let duration_ms = ((total_ticks_us + 500) / 1_000)
-        .max((index.duration_ns + 500_000) / 1_000_000)
-        .max(1);
+    let duration_ms = ((total_ticks_us + 500) / 1_000).max(1);
 
     let mut audio_tracks = Vec::new();
     for track in index.audio_tracks() {

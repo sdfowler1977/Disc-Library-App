@@ -221,6 +221,13 @@ pub fn operation(input: &Value) -> R<Value> {
     }
 }
 
+/// Validate the detector policy without loading media or running an action.
+pub fn validate_policy(input: &Value) -> R<()> {
+    let request: SplitRequest = serde_json::from_value(input.clone())
+        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request).map(|_| ())
+}
+
 /// The fields that may be persisted as saved defaults for
 /// `audio_track_splitter`. Request-specific fields (`action`, `input`,
 /// `output_dir`, `output`, `track_sheet`, `manual_splits`, `tags`) belong

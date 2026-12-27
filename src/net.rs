@@ -170,6 +170,10 @@ pub trait App: Send + Sync + 'static {
     fn tools_for_command(&self, _method: &str, _args: &V) -> Vec<V> {
         self.tools()
     }
+    /// Add operation-specific detail to a rejected request without dispatch.
+    fn operation_error(&self, _name: &str, _request: &V, error: String) -> String {
+        error
+    }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
@@ -230,13 +234,60 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(app_tools);
+    for entry in &mut t {
+        if !entry["inputSchema"]["oneOf"].is_array() {
+            enrich_tool(entry);
+        }
+    }
+    t
+}
+
+pub(crate) const INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS: &[&str] = &["horizontal", "vertical"];
+pub(crate) const INTERCHANGE_FLAT_TIMECODE_FIELDS: &[&str] = &[
+    "timecode_rate",
+    "timecode_hours",
+    "timecode_minutes",
+    "timecode_seconds",
+    "timecode_frames",
+    "timecode_drop_frame",
+    "rate",
+    "drop_frame",
+];
+
+pub(crate) fn interchange_atoms_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    json!([
+        {
+            "description": "Use either pixel_aspect_ratio or flat spacing fields",
+            "not": {
+                "type": "object",
+                "required": ["pixel_aspect_ratio"],
+                "anyOf": any_of(INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS)
+            }
+        },
+        {
+            "description": "Use either timecode or flat timecode fields",
+            "not": {
+                "type": "object",
+                "required": ["timecode"],
+                "anyOf": any_of(INTERCHANGE_FLAT_TIMECODE_FIELDS)
+            }
+        }
+    ])
+}
+
+pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
     let form = FORM.get_or_init(|| serde_json::from_str(
         include_str!("../design/widgets/widget.disc-library.operations.dzv3")
     ).expect("Operations form"));
-    for entry in &mut t {
+    {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
         let fields = &form["controls"][&name];
         let props = &mut entry["inputSchema"]["properties"];
@@ -258,6 +309,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "recording_pause"
                 | "color_scopes"
                 | "streaming_outputs"
+                | "stream_health"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
@@ -268,9 +320,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_route"
                 | "premiere_ingest"
         ) {
-            continue;
+            return;
         }
-        if props.get("input").is_none() { continue; }
+        if props.get("input").is_none() { return; }
         for (key, options) in [("action","actions"), ("role","roles")] {
             if let Some(choices) = fields[options].as_array() {
                 props[key] = json!({"type":"string","enum":choices});
@@ -484,8 +536,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
             _ => {}
         }
+        if name == "interchange_atoms" {
+            entry["inputSchema"]["allOf"] = interchange_atoms_constraints();
+        }
     }
-    t
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
     let dir = root.join("uploads").join(uid(id)?);
@@ -761,66 +815,83 @@ pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "operation_contract/validation.rs"]
+pub(crate) mod validation;
+
+/// The splitter and audiobook reader accept path-valued input. JSON envelopes
+/// must stand alone, and the decoded value is never unwrapped recursively.
+pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
+    let mut request = operation_payload(name, args)?;
+    let folded: &[&str] = match name {
+        "vhs_restore" => &["field_order", "deinterlace"],
+        "vhs_calibration" => &["levels"],
+        "library_catalog" | "whep_studio" => &["action"],
+        _ => &[],
+    };
+    for &key in folded {
+        if let Some(text) = request[key].as_str() {
+            request[key] = V::String(text.trim().to_ascii_lowercase());
+        }
+    }
+    if name == "hotkey_macros" {
+        if let Some(encoded) = request["bindings"].as_str() {
+            check_no_duplicate_keys(encoded.as_bytes())?;
+            let bindings: V = serde_json::from_str(encoded)
+                .map_err(|e| format!("Invalid hotkey_macros.bindings: {e}"))?;
+            if !(bindings.is_object() || bindings.is_array()) {
+                return Err("Expected an object or array in hotkey_macros.bindings".into());
+            }
+            request["bindings"] = bindings;
+        }
+    }
+    Ok(request)
+}
+
+fn operation_payload(name: &str, args: &V) -> R<V> {
+    let object = args.as_object().ok_or("Expected an argument object")?;
+    if name == "premiere_ingest" {
+        if let Some(req) = object.get("request") {
+            if object.len() != 1 {
+                return Err("Use either request or direct operation arguments".into());
+            }
+            let inner = match req {
+                V::Object(_) => req.clone(),
+                V::String(text) => {
+                    check_no_duplicate_keys(text.as_bytes())?;
+                    serde_json::from_str::<serde_json::Map<String, V>>(text)
+                        .map(V::Object)
+                        .map_err(|e| format!("Invalid {name} request: {e}"))?
+                }
+                _ => return Err("Operation request must be a JSON object or JSON text".into()),
+            };
+            if inner.get("request").is_some() {
+                return Err("Nested request wrappers are not supported".into());
+            }
+            return Ok(inner);
+        }
+    }
+    let Some(input) = object.get("input") else { return Ok(args.clone()) };
+    if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest")
+        && input.as_str().is_some_and(|s| !s.trim_start().starts_with('{'))
+    {
+        return Ok(args.clone());
+    }
+    if object.len() != 1 {
+        return Err("Use either input or direct operation arguments".into());
+    }
+    match input {
+        V::Object(_) => Ok(input.clone()),
+        V::String(text) => {
+            check_no_duplicate_keys(text.as_bytes())?;
+            serde_json::from_str::<serde_json::Map<String,V>>(text)
+                .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
+        }
+        _ => Err("Operation input must be a JSON object or JSON text".into()),
+    }
+}
+
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     command_checked(a, k, x).map_err(|(_, message)| message)
-}
-
-/// The operation registry also identifies which commands own a file field
-/// named input. Both tool publication and dispatch use this convention.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OperationRequest {
-    Ingest,
-    Splitter,
-    Fields,
-}
-
-impl OperationRequest {
-    pub(crate) fn registered(name: &str) -> Option<Self> {
-        disc_library::settings_registry::OPERATIONS
-            .iter()
-            .find(|op| op.0 == name)?;
-        Some(match name {
-            "premiere_ingest" => Self::Ingest,
-            "audio_track_splitter" => Self::Splitter,
-            _ => Self::Fields,
-        })
-    }
-
-    /// Accept exactly one layer. The old single-key object is unambiguous.
-    /// Only the splitter historically used JSON text in place of a file path.
-    pub(crate) fn envelope<'a>(self, args: &'a V) -> R<Option<&'a V>> {
-        let obj = args.as_object().ok_or("Expected an argument object")?;
-        let wrapper = if self != Self::Fields && obj.contains_key("request") {
-            obj.get("request")
-        } else {
-            obj.get("input").filter(|value| {
-                self == Self::Fields
-                    || !value.is_string()
-                    || (self == Self::Splitter
-                        && obj.len() == 1
-                        && value
-                            .as_str()
-                            .is_some_and(|s| s.trim_start().starts_with('{')))
-            })
-        };
-        if let Some(value) = wrapper {
-            if obj.len() != 1 {
-                return Err("Use either input or direct operation arguments".into());
-            }
-            if !value.is_object() && !value.is_string() {
-                return Err("Operation input must be a JSON object or JSON text".into());
-            }
-        }
-        Ok(wrapper)
-    }
-
-    pub(crate) fn input(self, args: &V) -> R<String> {
-        Ok(match self.envelope(args)? {
-            Some(V::String(text)) => text.clone(),
-            Some(object) => object.to_string(),
-            None => args.to_string(),
-        })
-    }
 }
 
 fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
@@ -835,62 +906,31 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         .find(|t| t["name"] == schema_name)
         .ok_or((-32602, "Unknown tool".to_owned()))?;
     let schema = &t["inputSchema"];
-    let operation = OperationRequest::registered(k);
-    let mut envelope = operation
-        .map(|kind| kind.envelope(x))
-        .transpose()
-        .map_err(|e| (-32602, e))?
-        .flatten();
-    // Normalize compatibility requests once. The inner ingest fields pass
-    // through the same closed schema as flat arguments before dispatch.
-    let parsed;
-    let x = if operation == Some(OperationRequest::Ingest) && envelope.is_some() {
-        let inner = match envelope.take() {
-            Some(V::String(text)) => {
-                check_no_duplicate_keys(text.as_bytes()).map_err(|e| (-32602, e))?;
-                parsed = serde_json::from_str::<V>(text).map_err(|e| (-32602, e.to_string()))?;
-                &parsed
-            }
-            Some(object) => object,
-            None => unreachable!(),
-        };
-        if inner.get("request").is_some() {
-            return Err((-32602, "Nested request wrappers are not supported".into()));
-        }
-        inner
-    } else {
-        x
-    };
     let args = x
         .as_object()
         .ok_or((-32602, "Expected an argument object".to_owned()))?;
-    if envelope.is_none() {
-        for r in schema["required"].as_array().unwrap() {
-            if x[r.as_str().unwrap()].is_null() {
-                return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
-            }
+    let is_operation = disc_library::settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == k);
+    if is_operation {
+        let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+        let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        let contract = if direct.is_object() { direct } else { schema };
+        validation::validate(contract, &request, k)
+            .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+        return a.dispatch(k, &request).map_err(|e| (-32603, e));
+    }
+    for r in schema["required"].as_array().unwrap() {
+        if x[r.as_str().unwrap()].is_null() {
+            return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
         }
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
-        if envelope.is_some() || schema["additionalProperties"] == true {
+        if schema["additionalProperties"] == true {
             continue;
         }
-        let strict_vhs_op = matches!(
-            k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake"
-        );
-        if strict_vhs_op && key != "input" {
-            if d.is_null() {
-                return Err((-32602, format!("Unknown {k} field {key:?}")));
-            }
-            if v.is_null() {
-                return Err((-32602, format!("{key} must not be null")));
-            }
-            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                return Err((-32602, format!("{key} must not be empty")));
-            }
-        } else if d.is_null() {
+        if d.is_null() {
             return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
         let ok = matches_schema_type(d, v);
@@ -903,16 +943,6 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                         .is_some())
         });
         if !ok || !enum_ok {
-            if k == "dvd_remote" && ok && !enum_ok {
-                let field = if key == "keymap" {
-                    "keymap mode"
-                } else if key == "window" {
-                    "window mode"
-                } else {
-                    "dvd_remote action"
-                };
-                return Err((-32602, format!("Unknown {field} {v}")));
-            }
             if d["enum"].is_array() {
                 let shown: String = v.to_string().chars().take(80).collect();
                 return Err((-32602, format!("Invalid {key}: {shown}")));

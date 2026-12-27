@@ -9740,6 +9740,62 @@ impl H264TimingInfo {
     }
 }
 
+/// Lightweight summary of an H.264 SPS NAL unit for streaming container indexing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H264SpsSummary {
+    pub width: usize,
+    pub height: usize,
+    pub frame_mbs_only: bool,
+    pub frame_num_bits: u32,
+    pub timing: H264TimingInfo,
+}
+
+/// Inspect an SPS NAL unit without instantiating a full decoder.
+pub fn inspect_sps_nal(sps_nal: &[u8]) -> Result<H264SpsSummary, String> {
+    if sps_nal.is_empty() || (sps_nal[0] & 0x1F) != 7 {
+        return Err("H.264 NAL unit is not an SPS".into());
+    }
+    let rbsp = ebsp_to_rbsp(sps_nal);
+    let sps = parse_sps_rbsp(&rbsp)?;
+    Ok(H264SpsSummary {
+        width: sps.width,
+        height: sps.height,
+        frame_mbs_only: sps.frame_mbs_only,
+        frame_num_bits: sps.frame_num_bits,
+        timing: H264TimingInfo {
+            timing_info_present: sps.vui_timing_present,
+            num_units_in_tick: sps.vui_num_units_in_tick,
+            time_scale: sps.vui_time_scale,
+            fixed_frame_rate: sps.vui_fixed_frame_rate,
+        },
+    })
+}
+
+/// Inspect the leading fields of a VCL slice NAL unit (type 1 or 5) without
+/// decoding macroblocks. Returns `(first_mb_in_slice_is_zero, is_field_pic)`.
+pub fn inspect_vcl_nal_header(
+    nal: &[u8],
+    frame_mbs_only: bool,
+    frame_num_bits: u32,
+) -> (bool, bool) {
+    if nal.is_empty() {
+        return (false, false);
+    }
+    let rbsp = ebsp_to_rbsp(&nal[..nal.len().min(24)]);
+    let mut br = BitReader::new(&rbsp);
+    let first_mb = br.read_ue().unwrap_or(1);
+    let starts_new = first_mb == 0;
+    if frame_mbs_only || !starts_new {
+        return (starts_new, false);
+    }
+    let _slice_type = br.read_ue();
+    let _pps_id = br.read_ue();
+    let bits = frame_num_bits.clamp(4, 16) as u8;
+    let _frame_num = br.read_bits(bits);
+    let field_pic_flag = br.read_bit().unwrap_or(0) != 0;
+    (starts_new, field_pic_flag)
+}
+
 /// Parse ITU-T H.264 Annex E VUI timing information from an SPS NAL unit.
 pub fn parse_sps_timing_info(sps_nal: &[u8]) -> Option<H264TimingInfo> {
     if sps_nal.is_empty() || (sps_nal[0] & 0x1F) != 7 {
@@ -16431,6 +16487,219 @@ impl BaselineH264Decoder {
         }
         flush_gop(&mut gop, &mut out);
         Ok(out)
+    }
+}
+
+/// Streaming Annex-B H.264 decoder that accepts arbitrary byte chunks, decodes
+/// one Access Unit at a time, and emits display-ordered frames in bounded
+/// O(DPB) memory.
+pub struct AnnexBH264StreamDecoder {
+    decoder: BaselineH264Decoder,
+    has_sps: bool,
+    has_pps: bool,
+    buf: Vec<u8>,
+    cur_au: Vec<Vec<u8>>,
+    cur_has_vcl: bool,
+    held_half_field: Option<(DecodedYuvFrame, i32, bool)>,
+    gop: Vec<(i32, usize, DecodedYuvFrame)>,
+    next_seq: usize,
+    ready: std::collections::VecDeque<DecodedYuvFrame>,
+    max_reorder: usize,
+    finished: bool,
+}
+
+impl AnnexBH264StreamDecoder {
+    /// Create a streaming decoder with a bounded POC reorder window (`0` for
+    /// monotonic IPPP/Baseline streams, up to `16` for B-frame streams).
+    pub fn new(max_reorder: usize) -> Self {
+        Self {
+            decoder: BaselineH264Decoder::empty(),
+            has_sps: false,
+            has_pps: false,
+            buf: Vec::new(),
+            cur_au: Vec::new(),
+            cur_has_vcl: false,
+            held_half_field: None,
+            gop: Vec::new(),
+            next_seq: 0,
+            ready: std::collections::VecDeque::new(),
+            max_reorder: max_reorder.min(16),
+            finished: false,
+        }
+    }
+
+    fn flush_gop(&mut self) {
+        self.gop.sort_by_key(|(poc, seq, _)| (*poc, *seq));
+        for (_, _, f) in self.gop.drain(..) {
+            self.ready.push_back(f);
+        }
+    }
+
+    fn push_gop_frame(&mut self, frame: DecodedYuvFrame, poc: i32, is_idr: bool) {
+        if is_idr && !self.gop.is_empty() {
+            self.flush_gop();
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.gop.push((poc, seq, frame));
+        while self.gop.len() > self.max_reorder {
+            if let Some((min_idx, _)) = self
+                .gop
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (p, s, _))| (*p, *s))
+            {
+                let (_, _, f) = self.gop.remove(min_idx);
+                self.ready.push_back(f);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn decode_current_au(&mut self) -> Result<(), String> {
+        if !self.cur_has_vcl {
+            self.cur_au.clear();
+            return Ok(());
+        }
+        if !self.has_sps || !self.has_pps {
+            return Err("H.264 Annex-B stream missing SPS or PPS before picture data".into());
+        }
+        let refs: Vec<&[u8]> = self.cur_au.iter().map(Vec::as_slice).collect();
+        let (frame, poc, is_idr) = self.decoder.decode_nal_list(&refs)?;
+        self.cur_au.clear();
+        self.cur_has_vcl = false;
+        if self.decoder.pending_field_frame.is_some() {
+            if let Some((hf, hpoc, hidr)) = self.held_half_field.replace((frame, poc, is_idr)) {
+                self.push_gop_frame(hf, hpoc, hidr);
+            }
+        } else {
+            self.held_half_field = None;
+            self.push_gop_frame(frame, poc, is_idr);
+        }
+        Ok(())
+    }
+
+    fn feed_nal(&mut self, nal: Vec<u8>) -> Result<(), String> {
+        if nal.is_empty() {
+            return Ok(());
+        }
+        let nt = nal[0] & 0x1F;
+        let starts_new_au = match nt {
+            6 | 7 | 8 | 9 => self.cur_has_vcl,
+            1 | 5 => {
+                if !self.cur_has_vcl {
+                    false
+                } else {
+                    let rbsp = ebsp_to_rbsp(&nal[..nal.len().min(16)]);
+                    let mut br = BitReader::new(&rbsp);
+                    br.read_ue().unwrap_or(1) == 0
+                }
+            }
+            _ => false,
+        };
+        if starts_new_au {
+            self.decode_current_au()?;
+        }
+        match nt {
+            7 => {
+                self.decoder.ingest_param_nal(&nal)?;
+                self.has_sps = true;
+            }
+            8 => {
+                self.decoder.ingest_param_nal(&nal)?;
+                self.has_pps = true;
+            }
+            1 | 5 => {
+                self.cur_has_vcl = true;
+            }
+            _ => {}
+        }
+        if matches!(nt, 1 | 5 | 6 | 7 | 8) {
+            self.cur_au.push(nal);
+        }
+        Ok(())
+    }
+
+    fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut i = from;
+        while i + 3 <= data.len() {
+            if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+                return Some((i, 4));
+            }
+            if data[i..i + 3] == [0, 0, 1] {
+                return Some((i, 3));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Push the next chunk of Annex-B bytes and decode any completed Access Units.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.finished || data.is_empty() {
+            return Ok(());
+        }
+        self.buf.extend_from_slice(data);
+        let Some((mut cur_pos, mut cur_sc)) = Self::find_start_code(&self.buf, 0) else {
+            if self.buf.len() > 3 {
+                let keep = self.buf.len() - 3;
+                self.buf.drain(..keep);
+            }
+            return Ok(());
+        };
+        let mut complete_nals: Vec<Vec<u8>> = Vec::new();
+        while let Some((next_pos, next_sc)) = Self::find_start_code(&self.buf, cur_pos + cur_sc) {
+            let start = cur_pos + cur_sc;
+            let mut end = next_pos;
+            while end > start && self.buf[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                complete_nals.push(self.buf[start..end].to_vec());
+            }
+            cur_pos = next_pos;
+            cur_sc = next_sc;
+        }
+        if cur_pos > 0 {
+            self.buf.drain(..cur_pos);
+        }
+        for nal in complete_nals {
+            self.feed_nal(nal)?;
+        }
+        Ok(())
+    }
+
+    /// Signal end of stream and flush any final Access Unit and buffered reorder frames.
+    pub fn finish(&mut self) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if let Some((pos, sc)) = Self::find_start_code(&self.buf, 0) {
+            let start = pos + sc;
+            let mut end = self.buf.len();
+            while end > start && self.buf[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                let nal = self.buf[start..end].to_vec();
+                self.buf.clear();
+                self.feed_nal(nal)?;
+            }
+        }
+        self.buf.clear();
+        self.decode_current_au()?;
+        if let Some((hf, hpoc, hidr)) = self.held_half_field.take() {
+            self.push_gop_frame(hf, hpoc, hidr);
+        }
+        self.flush_gop();
+        Ok(())
+    }
+
+    /// Pop the next display-ordered decoded frame if one is ready.
+    pub fn next_frame(&mut self) -> Option<DecodedYuvFrame> {
+        self.ready.pop_front()
     }
 }
 

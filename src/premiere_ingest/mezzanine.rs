@@ -73,7 +73,9 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     let policy = crate::memory_budget::system_policy_for(mode);
 
     let kind = detect_ingest_kind(&input)?;
-    let (timing, mut source) = match kind {
+    // Phase 1: lightweight container index and timing analysis (no full video
+    // decoding or picture buffer allocation yet).
+    let (timing, prepared) = match kind {
         IngestSourceKind::Mp4 => {
             let mut tracks = read_tracks(&input)?;
             let (timing, timeline) = cfr::analyze_mp4(&input, &tracks)?;
@@ -82,22 +84,24 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
                 .position(Mp4Track::is_video)
                 .ok_or("Missing picture track")?;
             let video_track = tracks.remove(index);
-            let file =
-                File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
-            let stream = video_stream(&input, file, video_track, timeline, None)?;
-            (timing, OpenedSource::Mp4 { stream, audio_tracks: tracks })
+            (
+                timing,
+                PreparedSource::Mp4 {
+                    video_track,
+                    audio_tracks: tracks,
+                    timeline,
+                },
+            )
         }
         IngestSourceKind::Matroska => {
             let index = MkvIndex::open(&input)?;
             let timing = cfr::analyze_matroska_index(&input, &index)?;
-            let stream = MkvVideoStream::open(&input, &index)?;
-            (timing, OpenedSource::Matroska { stream, index })
+            (timing, PreparedSource::Matroska { index })
         }
         legacy => {
             let index = LegacyIndex::open(&input, legacy)?;
             let timing = index.timing();
-            let stream = LegacyVideoStream::open(&input, &index)?;
-            (timing, OpenedSource::Legacy { stream, index })
+            (timing, PreparedSource::Legacy { index })
         }
     };
 
@@ -116,29 +120,29 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         None
     };
     distinct_paths(&input, &output)?;
-    let mut primary = Rendition::new(&output, &timing, rate, codec, options.scale_divisor)?;
-    let (width, height) = (primary.width, primary.height);
-    let mut linked = if let Some(path) = request.proxy_output.as_deref() {
+    let primary_divisor = options.scale_divisor.max(1);
+    let width = (timing.width / primary_divisor) & !1;
+    let height = (timing.height / primary_divisor) & !1;
+    if width < 16 || height < 16 {
+        return Err("premiere_ingest: the picture is too small for this scale".into());
+    }
+    let linked_spec = if let Some(path) = request.proxy_output.as_deref() {
         let path = Path::new(path);
         distinct_paths(&input, path)?;
         distinct_paths(&output, path)?;
         let scale = super::proxy::resolve_scale(request.proxy_scale.as_deref())?.unwrap_or(4);
-        Some(Rendition::new(
-            path,
-            &timing,
-            rate,
-            MezzanineCodec::ProRes(ProResProfile::Proxy),
-            scale,
-        )?)
+        let pw = (timing.width / scale.max(1)) & !1;
+        let ph = (timing.height / scale.max(1)) & !1;
+        if pw < 16 || ph < 16 {
+            return Err("premiere_ingest: the picture is too small for this scale".into());
+        }
+        Some((path.to_path_buf(), scale))
     } else {
         None
     };
 
-    let mut avc = if codec == MezzanineCodec::H264 {
-        Some(Avc::new(&mut primary, &output, rate, rate_control, mode)?)
-    } else {
-        None
-    };
+    // Phase 2: reserve the video frame budget BEFORE opening the video decoder
+    // stream or allocating picture/encoder buffers (YOLO lifts all caps).
     let source_size = (timing.width as usize, timing.height as usize);
     let unique_runs = plan.mapping.chunk_by(|a, b| a == b).count().max(1);
     let effective_workers = workers.clamp(1, unique_runs);
@@ -149,6 +153,28 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         effective_workers,
     )?;
     let active_workers = batch_frames.clamp(1, effective_workers);
+
+    // Phase 3: open streaming video decoder, create output renditions, and
+    // stream-encode bounded batches.
+    let mut source = prepared.open_stream(&input)?;
+    let mut primary = Rendition::new(&output, &timing, rate, codec, primary_divisor)?;
+    let mut linked = if let Some((path, scale)) = linked_spec.as_ref() {
+        Some(Rendition::new(
+            path,
+            &timing,
+            rate,
+            MezzanineCodec::ProRes(ProResProfile::Proxy),
+            *scale,
+        )?)
+    } else {
+        None
+    };
+
+    let mut avc = if codec == MezzanineCodec::H264 {
+        Some(Avc::new(&mut primary, &output, rate, rate_control, mode)?)
+    } else {
+        None
+    };
     for_each_batch(&mut source, &plan, batch_frames, |frames, runs| {
         if let Some(proxy) = &mut linked {
             proxy.write_intra(source_size, frames, runs, active_workers)?;
@@ -400,6 +426,48 @@ impl Rendition {
             }
         }
         Ok(())
+    }
+}
+
+enum PreparedSource {
+    Mp4 {
+        video_track: Mp4Track,
+        audio_tracks: Vec<Mp4Track>,
+        timeline: crate::media_pipeline::mp4::PresentationTimeline,
+    },
+    Matroska {
+        index: MkvIndex,
+    },
+    Legacy {
+        index: LegacyIndex,
+    },
+}
+
+impl PreparedSource {
+    fn open_stream(self, input: &Path) -> R<OpenedSource> {
+        match self {
+            Self::Mp4 {
+                video_track,
+                audio_tracks,
+                timeline,
+            } => {
+                let file = File::open(input)
+                    .map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
+                let stream = video_stream(input, file, video_track, timeline, None)?;
+                Ok(OpenedSource::Mp4 {
+                    stream,
+                    audio_tracks,
+                })
+            }
+            Self::Matroska { index } => {
+                let stream = MkvVideoStream::open(input, &index)?;
+                Ok(OpenedSource::Matroska { stream, index })
+            }
+            Self::Legacy { index } => {
+                let stream = LegacyVideoStream::open(input, &index)?;
+                Ok(OpenedSource::Legacy { stream, index })
+            }
+        }
     }
 }
 

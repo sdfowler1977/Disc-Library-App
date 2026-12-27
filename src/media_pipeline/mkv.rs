@@ -2172,6 +2172,7 @@ pub fn write_mkv(
         mux_order_ms: u64,
         seq: usize,
         pts_ms: u64,
+        explicit_duration_ms: Option<u64>,
         keyframe: bool,
         data: Vec<u8>,
     }
@@ -2180,10 +2181,16 @@ pub fn write_mkv(
     if let (Some(v), Some(vnum)) = (video, video_track_num) {
         let is_avc = v.codec_id == "V_MPEG4/ISO/AVC";
         let is_hevc = v.codec_id == "V_MPEGH/ISO/HEVC";
+        let default_dur_ms = if v.fps.0 > 0 && v.fps.1 > 0 {
+            Some(((1_000u64 * u64::from(v.fps.1)) + u64::from(v.fps.0) / 2) / u64::from(v.fps.0))
+        } else {
+            None
+        };
+        let last_idx = v.packets.len().saturating_sub(1);
         // Monotonic decode clock for interleaving with audio so video packet
         // order is strictly preserved even when PTS carries B-frame reordering.
         let mut dts_ms = 0u64;
-        for pkt in &v.packets {
+        for (pkt_idx, pkt) in v.packets.iter().enumerate() {
             let cleaned = if is_avc {
                 super::h264::strip_non_playback_sei(&pkt.data)
             } else if is_hevc {
@@ -2191,12 +2198,24 @@ pub fn write_mkv(
             } else {
                 pkt.data.clone()
             };
+            // Preserve explicit BlockDuration on the final video frame when its
+            // duration differs from the track's DefaultDuration so VFR tails do
+            // not depend on guessing from the overall segment end.
+            let explicit_duration_ms = if pkt_idx == last_idx
+                && pkt.duration_ms > 0
+                && default_dur_ms.is_none_or(|d| d != pkt.duration_ms)
+            {
+                Some(pkt.duration_ms)
+            } else {
+                None
+            };
             timeline.push(TaggedPacket {
                 track_num: vnum,
                 is_video: true,
                 mux_order_ms: dts_ms,
                 seq,
                 pts_ms: pkt.timestamp_ms,
+                explicit_duration_ms,
                 keyframe: pkt.keyframe,
                 data: cleaned,
             });
@@ -2215,6 +2234,7 @@ pub fn write_mkv(
                 mux_order_ms: order_ms,
                 seq,
                 pts_ms: pkt.timestamp_ms,
+                explicit_duration_ms: None,
                 keyframe: pkt.keyframe,
                 data: pkt.data.clone(),
             });
@@ -2247,12 +2267,27 @@ pub fn write_mkv(
         }
         let base = cluster_base.unwrap_or(0);
         let delta = (ts as i128 - base as i128).clamp(i128::from(i16::MIN), i128::from(i16::MAX));
-        cluster_body.extend_from_slice(&build_simple_block(
-            tp.track_num,
-            delta as i16,
-            tp.keyframe,
-            &tp.data,
-        ));
+        if let Some(dur_ms) = tp.explicit_duration_ms {
+            let mut block_payload = Vec::with_capacity(4 + tp.data.len());
+            block_payload.extend_from_slice(&encode_vint_size(tp.track_num));
+            block_payload.extend_from_slice(&(delta as i16).to_be_bytes());
+            block_payload.push(0x00); // Block flags (no lacing)
+            block_payload.extend_from_slice(&tp.data);
+            let mut group_body = Vec::new();
+            group_body.extend_from_slice(&elem(0xA1, &block_payload)); // Block
+            group_body.extend_from_slice(&elem_uint(0x9B, dur_ms)); // BlockDuration
+            if !tp.keyframe {
+                group_body.extend_from_slice(&elem(0xFB, &[0xFF])); // ReferenceBlock (-1)
+            }
+            cluster_body.extend_from_slice(&elem(0xA0, &group_body)); // BlockGroup
+        } else {
+            cluster_body.extend_from_slice(&build_simple_block(
+                tp.track_num,
+                delta as i16,
+                tp.keyframe,
+                &tp.data,
+            ));
+        }
     }
     if !cluster_body.is_empty() {
         clusters_bytes.extend_from_slice(&elem(0x1F43_B675, &cluster_body));

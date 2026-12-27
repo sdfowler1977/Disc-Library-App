@@ -1033,7 +1033,9 @@ fn flat_mcp_ingest_and_cli_use_the_same_request() {
         .iter()
         .find(|tool| tool["name"] == "premiere_ingest")
         .unwrap()["inputSchema"];
-    assert_eq!(schema["properties"]["input"]["type"], "string");
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert_eq!(schema["properties"]["input"]["type"], json!(["string", "object"]));
+    assert_eq!(direct["properties"]["input"]["type"], json!("string"));
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!(premiere_ingest::ACTIONS)
@@ -1042,13 +1044,17 @@ fn flat_mcp_ingest_and_cli_use_the_same_request() {
         .as_object()
         .unwrap()
     {
-        assert_eq!(&schema["properties"][field], definition);
+        assert_eq!(&direct["properties"][field], definition, "direct.{field}");
+        if field != "input" {
+            assert_eq!(&schema["properties"][field], definition, "top.{field}");
+        }
     }
     let analyze = json!({"action": "analyze", "input": source});
     for args in [
         analyze.clone(),
         json!({"input":source}),
         json!({"input":analyze}),
+        json!({"input":analyze.to_string()}),
         json!({"request":analyze}),
         json!({"request":analyze.to_string()}),
     ] {
@@ -1086,7 +1092,7 @@ fn flat_mcp_ingest_and_cli_use_the_same_request() {
         json!({"request":{"request":analyze}}),
         json!({"input":source, "action":"analyze", "unexpected":true}),
         json!({"input":source, "action":"analyze", "output":dest}),
-        json!({"input":"{\"action\":\"status\"}"}),
+        json!({"input":"{\"action\":\"status\"}","action":"analyze"}),
     ] {
         let rejected = call(port, &key, "premiere_ingest", args);
         assert_eq!(rejected["result"]["isError"], true, "{rejected}");
@@ -2582,4 +2588,799 @@ fn legacy_intake_formats_work_end_to_end_in_premiere_ingest() {
     }))
     .expect_err("probe-only Bink refuses render truthfully");
     assert!(bik_refused.contains("no built-in picture decoder"), "{bik_refused}");
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for TS/M2TS streaming, cadence/PTS/offset, MKV final frame
+// duration, and AVI uncompressed DIB orientation & bit depth.
+// ---------------------------------------------------------------------------
+
+fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
+    let p = pts_90k & ((1u64 << 33) - 1);
+    [
+        0x21 | (((p >> 30) as u8 & 0x07) << 1),
+        ((p >> 22) & 0xFF) as u8,
+        0x01 | (((p >> 15) as u8 & 0x7F) << 1),
+        ((p >> 7) & 0xFF) as u8,
+        0x01 | (((p as u8) & 0x7F) << 1),
+    ]
+}
+
+fn push_ts_packets(
+    out: &mut Vec<u8>,
+    m2ts: bool,
+    pid: u16,
+    cc: &mut u8,
+    mut payload: &[u8],
+    first_pusi: bool,
+) {
+    let mut is_first = first_pusi;
+    while !payload.is_empty() || is_first {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = ((pid >> 8) as u8 & 0x1F) | if is_first { 0x40 } else { 0 };
+        pkt[2] = (pid & 0xFF) as u8;
+        let take = payload.len().min(184);
+        if take == 184 {
+            pkt[3] = 0x10 | (*cc & 0x0F);
+            pkt[4..188].copy_from_slice(&payload[..184]);
+            payload = &payload[184..];
+        } else {
+            let pad = 184 - take;
+            pkt[3] = 0x30 | (*cc & 0x0F);
+            pkt[4] = (pad - 1) as u8;
+            if pad >= 2 {
+                pkt[5] = 0x00;
+            }
+            let start = 4 + pad;
+            pkt[start..start + take].copy_from_slice(&payload[..take]);
+            payload = &payload[take..];
+        }
+        *cc = (*cc + 1) & 0x0F;
+        is_first = false;
+        if m2ts {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        out.extend_from_slice(&pkt);
+    }
+}
+
+fn build_mpeg_ts_file(
+    path: &Path,
+    m2ts: bool,
+    video_stream_type: u8,
+    video_units: &[(Option<u64>, Vec<u8>)],
+    audio_stream_type: u8,
+    audio_units: &[(Option<u64>, Vec<u8>)],
+) {
+    let mut out = Vec::new();
+    let mut cc_pat = 0u8;
+    let mut cc_pmt = 0u8;
+    let mut cc_vid = 0u8;
+    let mut cc_aud = 0u8;
+
+    // PAT: program 1 -> PMT PID 0x0100
+    let pat = [
+        0x00, // pointer_field
+        0x00, 0xB0, 0x0D, // table_id=0, section_len=13
+        0x00, 0x01, 0xC1, 0x00, 0x00, // tsid=1, current=1
+        0x00, 0x01, 0xE1, 0x00, // prog=1 -> PID 0x0100
+        0x00, 0x00, 0x00, 0x00, // CRC placeholder
+    ];
+    push_ts_packets(&mut out, m2ts, 0x0000, &mut cc_pat, &pat, true);
+
+    // PMT: PCR=0x0101, video PID=0x0101, optional audio PID=0x0102 with ISO 639 lang "eng"
+    let mut pmt_body = vec![
+        0x00, 0x01, 0xC1, 0x00, 0x00, // prog=1, current=1
+        0xE1, 0x01, // PCR PID 0x0101
+        0xF0, 0x00, // program_info_len=0
+        video_stream_type, 0xE1, 0x01, 0xF0, 0x00,
+    ];
+    if !audio_units.is_empty() {
+        pmt_body.extend_from_slice(&[
+            audio_stream_type,
+            0xE1,
+            0x02,
+            0xF0,
+            0x06,
+            0x0A,
+            0x04,
+            b'e',
+            b'n',
+            b'g',
+            0x00,
+        ]);
+    }
+    pmt_body.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+    let sec_len = pmt_body.len() as u16;
+    let mut pmt = vec![
+        0x00, // pointer_field
+        0x02,
+        0xB0 | ((sec_len >> 8) as u8 & 0x0F),
+        (sec_len & 0xFF) as u8,
+    ];
+    pmt.extend_from_slice(&pmt_body);
+    push_ts_packets(&mut out, m2ts, 0x0100, &mut cc_pmt, &pmt, true);
+
+    let emit_pes = |out: &mut Vec<u8>,
+                    pid: u16,
+                    stream_id: u8,
+                    cc: &mut u8,
+                    pts: Option<u64>,
+                    data: &[u8]| {
+        let mut pes = Vec::with_capacity(14 + data.len());
+        pes.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+        let opt_len = if pts.is_some() { 5usize } else { 0 };
+        let body_len = 3 + opt_len + data.len();
+        let pes_len = if body_len <= 0xFFFF { body_len as u16 } else { 0 };
+        pes.extend_from_slice(&pes_len.to_be_bytes());
+        pes.push(0x80);
+        pes.push(if pts.is_some() { 0x80 } else { 0x00 });
+        pes.push(opt_len as u8);
+        if let Some(p) = pts {
+            pes.extend_from_slice(&encode_pes_pts(p));
+        }
+        pes.extend_from_slice(data);
+        push_ts_packets(out, m2ts, pid, cc, &pes, true);
+    };
+
+    let max_len = video_units.len().max(audio_units.len());
+    for i in 0..max_len {
+        if let Some((pts, data)) = video_units.get(i) {
+            emit_pes(&mut out, 0x0101, 0xE0, &mut cc_vid, *pts, data);
+        }
+        if let Some((pts, data)) = audio_units.get(i) {
+            let sid = if audio_stream_type == 0x81 { 0xBD } else { 0xC0 };
+            emit_pes(&mut out, 0x0102, sid, &mut cc_aud, *pts, data);
+        }
+    }
+    fs::write(path, &out).expect("write MPEG-TS");
+}
+
+fn avcc_sample_to_annexb(sample: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len() + 16);
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes(sample[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + len > sample.len() {
+            break;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&sample[pos..pos + len]);
+        pos += len;
+    }
+    out
+}
+
+fn wrap_adts_frame(raw_aac: &[u8], sample_rate_idx: u8, channels: u8) -> Vec<u8> {
+    let frame_len = raw_aac.len() + 7;
+    let mut out = Vec::with_capacity(frame_len);
+    out.push(0xFF);
+    out.push(0xF1); // MPEG-4, Layer 0, no CRC
+    out.push(((1u8) << 6) | ((sample_rate_idx & 0x0F) << 2) | ((channels >> 2) & 0x01));
+    out.push(((channels & 0x03) << 6) | (((frame_len >> 11) & 0x03) as u8));
+    out.push(((frame_len >> 3) & 0xFF) as u8);
+    out.push((((frame_len & 0x07) as u8) << 5) | 0x1F);
+    out.push(0xFC);
+    out.extend_from_slice(raw_aac);
+    out
+}
+
+#[test]
+fn h264_transport_stream_preserves_frame_cadence_pts_and_audio_offset() {
+    use disc_library::media_pipeline::aac_lc::encode_aac_lc_frame;
+
+    let dir = scratch("ts-cadence-pts-offset");
+    let ts_path = dir.join("ntsc_2997_delayed_audio.ts");
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new_rational(WIDTH, HEIGHT, 30_000, 1_001, 2_000);
+    config.keyframe_interval = 30;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    // 10 frames at 29.97 fps (3003 ticks/frame in 90 kHz), starting at PTS = 90_000 (1000 ms).
+    let base_video_pts = 90_000u64;
+    let mut video_units = Vec::new();
+    for i in 0..10usize {
+        let (y, u, v) = picture(i);
+        let pts_90k = base_video_pts + (i as u64 * 90_000 * 1_001 + 15_000) / 30_000;
+        let pts_us = (pts_90k * 1_000_000) / 90_000;
+        let (coded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, i == 0);
+        let mut au = Vec::new();
+        if i == 0 {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(encoder.sps_nal());
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(encoder.pps_nal());
+        }
+        au.extend_from_slice(&avcc_sample_to_annexb(&coded.avcc_sample));
+        video_units.push((Some(pts_90k), au));
+    }
+
+    // Audio starts 100 ms AFTER video: PTS = 99_000 (1100 ms -> +4800 samples leading silence).
+    let base_audio_pts = base_video_pts + 9_000;
+    let aac_pcm: Vec<i16> = tone(SAMPLE_RATE, 400, 440.0, 0.0)
+        .into_iter()
+        .flat_map(|s| {
+            let v = (s * 24_000.0).round() as i16;
+            [v, -v]
+        })
+        .collect();
+    let mut history = vec![[0.0; 1024]; 2];
+    let mut audio_units = Vec::new();
+    for (idx, chunk) in aac_pcm.chunks_exact(1024 * 2).enumerate() {
+        let raw = encode_aac_lc_frame(chunk, &mut history, 2, SAMPLE_RATE, 192);
+        let adts = wrap_adts_frame(&raw, 3, 2); // freq_idx=3 => 48000 Hz, 2ch
+        let pts_90k = base_audio_pts + (idx as u64 * 1024 * 90_000) / u64::from(SAMPLE_RATE);
+        audio_units.push((Some(pts_90k), adts));
+    }
+
+    build_mpeg_ts_file(&ts_path, false, 0x1B, &video_units, 0x0F, &audio_units);
+
+    let analysis = run(json!({"action": "analyze", "input": ts_path}));
+    assert_eq!(analysis["container"], json!("mpeg-ts"));
+    assert_eq!(analysis["frames"], json!(10));
+    assert_eq!(
+        analysis["nominal_frame_rate"],
+        json!("30000/1001"),
+        "H.264 TS must preserve 29.97 fps cadence, not hardcode 25 fps: {analysis}"
+    );
+    assert_eq!(analysis["average_frame_rate"], json!("30000/1001"), "{analysis}");
+    assert_eq!(analysis["variable_frame_rate"], json!(false), "{analysis}");
+    assert_eq!(analysis["start_delay_ms"], json!(1000), "{analysis}");
+    assert_eq!(
+        analysis["audio_tracks"][0]["start_delay_ms"],
+        json!(1100),
+        "TS audio start delay must reflect PES PTS offset, not zero: {analysis}"
+    );
+
+    let out_mov = dir.join("ntsc_out.mov");
+    let stems_dir = dir.join("ntsc_stems");
+    let rendered = run(json!({
+        "action": "render",
+        "input": ts_path,
+        "output": out_mov,
+        "output_dir": stems_dir,
+        "codec": "prores_422",
+    }));
+    assert_eq!(rendered["frame_rate"], json!("30000/1001"));
+    assert_eq!(rendered["output_frames"], json!(10));
+    assert_eq!(video_track(&out_mov).sizes.len(), 10);
+
+    // Check WAV stem carries ~100 ms (4800 samples) of leading silence before the tone starts.
+    let stem_path = PathBuf::from(rendered["stems"]["files"][0]["file"].as_str().unwrap());
+    let wav = fs::read(&stem_path).expect("read TS WAV stem");
+    let data_pos = wav
+        .windows(4)
+        .position(|w| w == b"data")
+        .expect("WAV data chunk")
+        + 8;
+    let pcm = &wav[data_pos..];
+    let sample_at = |frame: usize| -> f32 {
+        let off = frame * 2 * 3;
+        let b = &pcm[off..off + 3];
+        let v = ((i32::from(b[2] as i8)) << 16) | (i32::from(b[1]) << 8) | i32::from(b[0]);
+        v as f32 / 8_388_608.0
+    };
+    let leading_peak = (0..4_500).map(|i| sample_at(i).abs()).fold(0.0f32, f32::max);
+    let tone_peak = (5_500..10_000).map(|i| sample_at(i).abs()).fold(0.0f32, f32::max);
+    assert!(
+        leading_peak < 1e-4,
+        "first ~100 ms of delayed audio stem must be silent, got peak {leading_peak}"
+    );
+    assert!(
+        tone_peak > 0.05,
+        "delayed audio tone must arrive after the +100 ms offset, got peak {tone_peak}"
+    );
+
+    // 2. Variable-frame-rate H.264 TS with audio starting BEFORE video (negative A/V offset).
+    let vfr_ts = dir.join("vfr_early_audio.ts");
+    let mut vfr_cfg = H264EncoderConfig::new(WIDTH, HEIGHT, 30, 2_000);
+    vfr_cfg.keyframe_interval = 30;
+    let mut vfr_enc = RealH264Encoder::with_config(vfr_cfg);
+    // 6 frames at 90 kHz PTS: [90000, 93000, 99000, 102000, 108000, 111000] (alternating 33ms / 67ms).
+    let vfr_pts = [90_000u64, 93_000, 99_000, 102_000, 108_000, 111_000];
+    let mut vfr_video_units = Vec::new();
+    for (i, &pts_90k) in vfr_pts.iter().enumerate() {
+        let (y, u, v) = picture(i);
+        let (coded, _) = vfr_enc.encode_yuv420p(&topology, &y, &u, &v, pts_90k * 1_000 / 90, i == 0);
+        let mut au = Vec::new();
+        if i == 0 {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(vfr_enc.sps_nal());
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(vfr_enc.pps_nal());
+        }
+        au.extend_from_slice(&avcc_sample_to_annexb(&coded.avcc_sample));
+        vfr_video_units.push((Some(pts_90k), au));
+    }
+    // Audio starts 50 ms BEFORE video (PTS = 85_500 = 950 ms).
+    let early_audio_pts = 85_500u64;
+    let mut early_history = vec![[0.0; 1024]; 2];
+    let mut early_audio_units = Vec::new();
+    for (idx, chunk) in aac_pcm.chunks_exact(1024 * 2).enumerate() {
+        let raw = encode_aac_lc_frame(chunk, &mut early_history, 2, SAMPLE_RATE, 192);
+        let adts = wrap_adts_frame(&raw, 3, 2);
+        let pts_90k = early_audio_pts + (idx as u64 * 1024 * 90_000) / u64::from(SAMPLE_RATE);
+        early_audio_units.push((Some(pts_90k), adts));
+    }
+    build_mpeg_ts_file(&vfr_ts, false, 0x1B, &vfr_video_units, 0x0F, &early_audio_units);
+    let vfr_info = run(json!({"action": "analyze", "input": vfr_ts}));
+    assert_eq!(vfr_info["frames"], json!(6));
+    assert_eq!(vfr_info["variable_frame_rate"], json!(true), "{vfr_info}");
+    assert_eq!(vfr_info["start_delay_ms"], json!(1000), "{vfr_info}");
+    assert_eq!(vfr_info["audio_tracks"][0]["start_delay_ms"], json!(950), "{vfr_info}");
+    let vfr_out = dir.join("vfr_locked.mov");
+    let vfr_rendered = run(json!({
+        "action": "render",
+        "input": vfr_ts,
+        "output": vfr_out,
+        "codec": "prores_422",
+        "frame_rate": "30",
+    }));
+    assert!(
+        vfr_rendered["output_frames"].as_u64().unwrap_or(0) >= 8,
+        "VFR TS locked to 30 fps should duplicate held 67ms frames: {vfr_rendered}"
+    );
+    assert_eq!(audio_tracks(&vfr_out).len(), 1);
+}
+
+#[test]
+fn transport_stream_streams_m2ts_and_reserves_budget_before_decoding() {
+    use disc_library::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    use disc_library::memory_budget::{self, BudgetConfig, ResourceMode};
+
+    let dir = scratch("ts-stream-budget");
+    let m2ts_path = dir.join("clip.m2ts");
+    let video_es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 160,
+        height: 128,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 8,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 4,
+    });
+    let audio_ac3 = generate_ac3_stream(12, Ac3Role::Main);
+    let video_units: Vec<(Option<u64>, Vec<u8>)> = video_es
+        .chunks(4096)
+        .enumerate()
+        .map(|(i, c)| (if i == 0 { Some(90_000) } else { None }, c.to_vec()))
+        .collect();
+    let audio_units: Vec<(Option<u64>, Vec<u8>)> = audio_ac3
+        .chunks(2048)
+        .enumerate()
+        .map(|(i, c)| (if i == 0 { Some(90_000) } else { None }, c.to_vec()))
+        .collect();
+    build_mpeg_ts_file(&m2ts_path, true, 0x02, &video_units, 0x81, &audio_units);
+
+    // 1. Analyze + render M2TS end-to-end
+    let analysis = run(json!({"action": "analyze", "input": m2ts_path}));
+    assert_eq!(analysis["container"], json!("m2ts"));
+    assert_eq!(analysis["frames"], json!(8));
+    let out_mov = dir.join("m2ts_out.mov");
+    let rendered = run(json!({
+        "action": "render",
+        "input": m2ts_path,
+        "output": out_mov,
+        "codec": "prores_422",
+        "workers": 2,
+    }));
+    assert_eq!(rendered["output_frames"], json!(8));
+    assert_eq!(audio_tracks(&out_mov).len(), 1);
+
+    // 2. Verify resource budget reservation runs BEFORE opening/decoding video
+    //    (using an impossibly tiny Standard ceiling that cannot fit even 1 frame).
+    let prev = memory_budget::shared_config();
+    memory_budget::set_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: memory_budget::Ceiling::Bytes(1_024),
+        reserve: None,
+    });
+    let tiny_err = premiere_ingest::operation(&json!({
+        "action": "render",
+        "input": m2ts_path,
+        "output": dir.join("should_refuse.mov"),
+        "codec": "prores_422",
+        "resource_mode": "standard",
+    }));
+    // YOLO mode must still succeed uncapped even when Standard limit is tiny!
+    let yolo_out = dir.join("yolo_m2ts.mov");
+    let yolo_ok = premiere_ingest::operation(&json!({
+        "action": "render",
+        "input": m2ts_path,
+        "output": yolo_out,
+        "codec": "prores_422",
+        "resource_mode": "yolo",
+        "workers": 3,
+    }));
+    memory_budget::set_shared_config(prev);
+
+    let err_msg = tiny_err.expect_err("tiny Standard budget must refuse before decoding");
+    assert!(
+        err_msg.contains("memory ceiling") || err_msg.contains("memory budget"),
+        "unexpected budget error: {err_msg}"
+    );
+    assert!(
+        !dir.join("should_refuse.mov").exists(),
+        "refused render must not create an output file before budget check"
+    );
+    let yolo_report = yolo_ok.expect("YOLO mode remains uncapped");
+    assert_eq!(yolo_report["output_frames"], json!(8));
+    assert_eq!(yolo_report["workers"], json!(3));
+
+    // 3. Prove H.264 TS indexing does NOT decode pixels and render reserves
+    //    the frame budget BEFORE decoding: construct an H.264 TS whose SPS/PPS
+    //    and frame 0 are real, while frame 1 has a valid VCL NAL header (first_mb=0)
+    //    followed by intentionally corrupt slice payload bytes. Under a tiny
+    //    Standard ceiling, `analyze` succeeds via streaming NAL/PTS scan and
+    //    `render` refuses at budget reservation (not with a video decode error).
+    let corrupt_ts = dir.join("h264_budget_before_decode.ts");
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new_rational(WIDTH, HEIGHT, 24_000, 1_001, 2_000);
+    cfg.keyframe_interval = 24;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let (y0, u0, v0) = picture(0);
+    let (coded0, _) = enc.encode_yuv420p(&topology, &y0, &u0, &v0, 0, true);
+    let mut au0 = Vec::new();
+    au0.extend_from_slice(&[0, 0, 0, 1]);
+    au0.extend_from_slice(enc.sps_nal());
+    au0.extend_from_slice(&[0, 0, 0, 1]);
+    au0.extend_from_slice(enc.pps_nal());
+    au0.extend_from_slice(&avcc_sample_to_annexb(&coded0.avcc_sample));
+    // Frame 1: Annex-B start code + non-IDR VCL header (0x41) + first_mb=0 (0x80...) + corrupt tail
+    let au1 = vec![0, 0, 0, 1, 0x41, 0x9A, 0x00, 0x00, 0xFF, 0xFF, 0xFF];
+    build_mpeg_ts_file(
+        &corrupt_ts,
+        false,
+        0x1B,
+        &[(Some(90_000), au0), (Some(93_754), au1)],
+        0x0F,
+        &[],
+    );
+    let corrupt_info = run(json!({"action": "analyze", "input": corrupt_ts}));
+    assert_eq!(corrupt_info["frames"], json!(2));
+    assert_eq!(corrupt_info["nominal_frame_rate"], json!("24000/1001"));
+
+    let prev2 = memory_budget::shared_config();
+    memory_budget::set_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: memory_budget::Ceiling::Bytes(1_024),
+        reserve: None,
+    });
+    let budget_first_err = premiere_ingest::operation(&json!({
+        "action": "render",
+        "input": corrupt_ts,
+        "output": dir.join("corrupt_refused.mov"),
+        "codec": "prores_422",
+        "resource_mode": "standard",
+    }))
+    .expect_err("tiny Standard budget must refuse BEFORE decoding H.264 TS");
+    memory_budget::set_shared_config(prev2);
+    assert!(
+        budget_first_err.contains("memory ceiling") || budget_first_err.contains("memory budget"),
+        "expected budget refusal before H.264 decode, got: {budget_first_err}"
+    );
+    assert!(!dir.join("corrupt_refused.mov").exists());
+}
+
+#[test]
+fn matroska_final_video_frame_without_duration_does_not_freeze_to_audio_end() {
+    use disc_library::media_pipeline::mkv::{write_mkv, MkvAudioTrack, MkvPacket, MkvVideoTrack};
+
+    let dir = scratch("mkv-longer-audio");
+    let source = dir.join("short_video_long_audio.mkv");
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, 25, 2_000);
+    config.keyframe_interval = 25;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    // 10 CFR video frames at 25 fps = 400 ms total (pts 0..=360 ms).
+    let mut video_packets = Vec::new();
+    for i in 0..10usize {
+        let (y, u, v) = picture(i);
+        let ts_ms = i as u64 * 40;
+        let (coded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, ts_ms * 1_000, i == 0);
+        video_packets.push(MkvPacket {
+            timestamp_ms: ts_ms,
+            duration_ms: 40,
+            keyframe: coded.keyframe,
+            data: coded.avcc_sample,
+        });
+    }
+
+    // Audio is 2000 ms (5x longer than video!), so Segment Duration = 2000 ms.
+    let pcm_samples = tone(SAMPLE_RATE, 2_000, 440.0, 0.0);
+    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 4);
+    for s in &pcm_samples {
+        let q = (*s * 30_000.0).round() as i16;
+        pcm_bytes.extend_from_slice(&q.to_le_bytes());
+        pcm_bytes.extend_from_slice(&(-q).to_le_bytes());
+    }
+    let audio_track = MkvAudioTrack {
+        codec_id: "A_PCM/INT/LIT".to_owned(),
+        codec_private: Vec::new(),
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        bit_depth: 16,
+        language: *b"eng",
+        name: "Long Audio".to_owned(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: vec![MkvPacket {
+            timestamp_ms: 0,
+            duration_ms: 2_000,
+            keyframe: true,
+            data: pcm_bytes,
+        }],
+    };
+    let video_track_spec = MkvVideoTrack {
+        codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        codec_private: encoder.avcc_record(),
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        fps: (25, 1),
+        packets: video_packets,
+    };
+    write_mkv(&source, Some(&video_track_spec), &[audio_track]).expect("write mkv");
+
+    let analysis = run(json!({"action": "analyze", "input": source}));
+    assert_eq!(analysis["frames"], json!(10));
+    assert_eq!(
+        analysis["variable_frame_rate"],
+        json!(false),
+        "CFR video with longer audio must not become VFR with a 1640 ms final frame: {analysis}"
+    );
+    assert_eq!(
+        analysis["longest_frame_ms"],
+        json!(40),
+        "final video frame must infer 40 ms, not stretch to audio end: {analysis}"
+    );
+    assert_eq!(analysis["duration_ms"], json!(400), "{analysis}");
+
+    let plan = run(json!({"action": "plan", "input": source, "frame_rate": "25"}));
+    assert_eq!(
+        plan["output_frames"],
+        json!(10),
+        "CFR plan must not emit a 1.6s frozen tail: {plan}"
+    );
+    assert_eq!(plan["duplicated_frames"], json!(0), "{plan}");
+
+    let out_mov = dir.join("no_frozen_tail.mov");
+    let rendered = run(json!({
+        "action": "render",
+        "input": source,
+        "output": out_mov,
+        "codec": "prores_422",
+        "frame_rate": "25",
+    }));
+    assert_eq!(rendered["output_frames"], json!(10));
+    assert_eq!(video_track(&out_mov).sizes.len(), 10);
+
+    // Also test a Matroska file WITHOUT TrackEntry DefaultDuration (fps=(0,0))
+    // and with longer audio (2000 ms), ensuring median inter-frame video delta
+    // is inferred rather than stretching the final video frame to audio end.
+    let no_default_mkv = dir.join("no_default_dur_long_audio.mkv");
+    let mut enc2 = RealH264Encoder::with_config(H264EncoderConfig::new(WIDTH, HEIGHT, 30, 2_000));
+    let mut vpkts2 = Vec::new();
+    for i in 0..8usize {
+        let (y, u, v) = picture(i);
+        let ts_ms = i as u64 * 33;
+        let (coded, _) = enc2.encode_yuv420p(&topology, &y, &u, &v, ts_ms * 1_000, i == 0);
+        vpkts2.push(MkvPacket {
+            timestamp_ms: ts_ms,
+            duration_ms: 0, // omit explicit BlockDuration on final frame
+            keyframe: coded.keyframe,
+            data: coded.avcc_sample,
+        });
+    }
+    let long_audio2 = MkvAudioTrack {
+        codec_id: "A_PCM/INT/LIT".to_owned(),
+        codec_private: Vec::new(),
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        bit_depth: 16,
+        language: *b"eng",
+        name: "Long Audio 2".to_owned(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: vec![MkvPacket {
+            timestamp_ms: 0,
+            duration_ms: 2_000,
+            keyframe: true,
+            data: vec![0u8; (SAMPLE_RATE as usize * 2) * 4],
+        }],
+    };
+    let vtrack2 = MkvVideoTrack {
+        codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        codec_private: enc2.avcc_record(),
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        fps: (0, 0), // omit DefaultDuration
+        packets: vpkts2,
+    };
+    write_mkv(&no_default_mkv, Some(&vtrack2), &[long_audio2]).expect("write mkv without DefaultDuration");
+    let info2 = run(json!({"action": "analyze", "input": no_default_mkv}));
+    assert_eq!(info2["frames"], json!(8));
+    assert_eq!(
+        info2["longest_frame_ms"],
+        json!(33),
+        "MKV without DefaultDuration must infer final frame from video cadence, not 2000ms audio end: {info2}"
+    );
+    assert_eq!(info2["duration_ms"], json!(264), "{info2}");
+}
+
+fn build_avi_uncompressed_dib(
+    path: &Path,
+    width: usize,
+    height: usize,
+    top_down: bool,
+    bit_count: u16,
+    bitfields: Option<[u32; 3]>,
+) {
+    let bytes_per_pixel = usize::from(bit_count / 8);
+    let stride = (width * bytes_per_pixel + 3) & !3;
+    // Top half of the picture is bright white/yellow (R=248, G=248, B=248),
+    // bottom half is dark blue (R=0, G=0, B=32) so orientation flips luma by >180.
+    let mut frame = vec![0u8; stride * height];
+    for visual_y in 0..height {
+        let is_top = visual_y < height / 2;
+        let (r, g, b) = if is_top {
+            (248u8, 248u8, 248u8)
+        } else {
+            (0u8, 0u8, 32u8)
+        };
+        let stored_row = if top_down { visual_y } else { height - 1 - visual_y };
+        let row_off = stored_row * stride;
+        for x in 0..width {
+            let p = row_off + x * bytes_per_pixel;
+            match bit_count {
+                16 => {
+                    let word: u16 = if bitfields == Some([0xF800, 0x07E0, 0x001F]) {
+                        (((u16::from(r) >> 3) & 0x1F) << 11)
+                            | (((u16::from(g) >> 2) & 0x3F) << 5)
+                            | ((u16::from(b) >> 3) & 0x1F)
+                    } else {
+                        // Standard BI_RGB 16-bit is RGB555
+                        (((u16::from(r) >> 3) & 0x1F) << 10)
+                            | (((u16::from(g) >> 3) & 0x1F) << 5)
+                            | ((u16::from(b) >> 3) & 0x1F)
+                    };
+                    frame[p..p + 2].copy_from_slice(&word.to_le_bytes());
+                }
+                24 => {
+                    frame[p] = b;
+                    frame[p + 1] = g;
+                    frame[p + 2] = r;
+                }
+                32 => {
+                    frame[p] = b;
+                    frame[p + 1] = g;
+                    frame[p + 2] = r;
+                    frame[p + 3] = 255;
+                }
+                _ => panic!("unsupported bit_count {bit_count}"),
+            }
+        }
+    }
+
+    let mut movi_body = Vec::new();
+    movi_body.extend_from_slice(b"movi");
+    for _ in 0..2 {
+        movi_body.extend_from_slice(b"00db");
+        movi_body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        movi_body.extend_from_slice(&frame);
+        if frame.len() % 2 == 1 {
+            movi_body.push(0);
+        }
+    }
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&(width as u32).to_le_bytes());
+    avih[36..40].copy_from_slice(&(height as u32).to_le_bytes());
+
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"DIB ");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+    let signed_h: i32 = if top_down { -(height as i32) } else { height as i32 };
+    v_strf[8..12].copy_from_slice(&signed_h.to_le_bytes());
+    v_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v_strf[14..16].copy_from_slice(&bit_count.to_le_bytes());
+    let bi_compression: u32 = if bitfields.is_some() { 3 } else { 0 };
+    v_strf[16..20].copy_from_slice(&bi_compression.to_le_bytes());
+    if let Some(masks) = bitfields {
+        for m in masks {
+            v_strf.extend_from_slice(&m.to_le_bytes());
+        }
+    }
+
+    let mut v_strl = Vec::new();
+    v_strl.extend_from_slice(b"strl");
+    v_strl.extend_from_slice(b"strh");
+    v_strl.extend_from_slice(&(v_strh.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strh);
+    v_strl.extend_from_slice(b"strf");
+    v_strl.extend_from_slice(&(v_strf.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strf);
+
+    let mut hdrl = Vec::new();
+    hdrl.extend_from_slice(b"hdrl");
+    hdrl.extend_from_slice(b"avih");
+    hdrl.extend_from_slice(&(avih.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&avih);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(v_strl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&v_strl);
+
+    let mut riff = Vec::new();
+    riff.extend_from_slice(b"RIFF");
+    riff.extend_from_slice(&0u32.to_le_bytes());
+    riff.extend_from_slice(b"AVI ");
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&hdrl);
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(movi_body.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&movi_body);
+    let riff_size = (riff.len() - 8) as u32;
+    riff[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    fs::write(path, &riff).expect("write DIB AVI");
+}
+
+#[test]
+fn avi_uncompressed_dib_decodes_top_down_bottom_up_and_16_24_32_bit() {
+    let dir = scratch("avi-dib-variants");
+    let cases: &[(&str, bool, u16, Option<[u32; 3]>)] = &[
+        ("bottom_up_24", false, 24, None),
+        ("top_down_24", true, 24, None),
+        ("bottom_up_32", false, 32, None),
+        ("top_down_32", true, 32, None),
+        ("bottom_up_16_rgb555", false, 16, None),
+        ("top_down_16_rgb565", true, 16, Some([0xF800, 0x07E0, 0x001F])),
+    ];
+
+    for &(label, top_down, bit_count, bitfields) in cases {
+        let avi = dir.join(format!("{label}.avi"));
+        let mov = dir.join(format!("{label}.mov"));
+        build_avi_uncompressed_dib(&avi, 64, 64, top_down, bit_count, bitfields);
+        let report = run(json!({
+            "action": "render",
+            "input": avi,
+            "output": mov,
+            "codec": "prores_422",
+            "frame_rate": "25",
+        }));
+        assert_eq!(report["output_frames"], json!(2), "{label}");
+
+        let frame_bytes = first_sample(&mov, &video_track(&mov));
+        let dec = decode_prores_frame(&frame_bytes)
+            .unwrap_or_else(|e| panic!("{label}: ProRes decode failed: {e}"));
+        let (y, _, _) = dec.to_yuv420p_8bit();
+        let ys = y.as_slice();
+        let top_avg: f64 = (4..24)
+            .flat_map(|r| (8..56).map(move |c| f64::from(ys[r * 64 + c])))
+            .sum::<f64>()
+            / (20.0 * 48.0);
+        let bot_avg: f64 = (40..60)
+            .flat_map(|r| (8..56).map(move |c| f64::from(ys[r * 64 + c])))
+            .sum::<f64>()
+            / (20.0 * 48.0);
+        assert!(
+            top_avg > 190.0 && bot_avg < 60.0,
+            "{label}: expected bright top (>190) and dark bottom (<60), got top={top_avg:.1}, bottom={bot_avg:.1}"
+        );
+    }
 }
