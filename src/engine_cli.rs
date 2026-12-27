@@ -1582,6 +1582,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "video_stabilizer" => {
+            crate::video_stabilizer::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -5501,6 +5504,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "video_stabilizer" {
+        crate::video_stabilizer::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5710,6 +5716,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "video_stabilizer"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5775,7 +5782,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "video_stabilizer") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6429,6 +6436,11 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "video_stabilizer" => {
+            sync_memory_budget_settings()?;
+            register_stabilizer_host();
+            crate::video_stabilizer::operation(&x)
+        }
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
@@ -6477,6 +6489,103 @@ mod scope_movie;
 fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
     let _ = crate::color_scopes::MOVIE_WRITER.set(scope_movie::render);
+}
+
+/// Reads a source path into a decoded stabilisation clip. This is the host
+/// service the video stabilisation operation runs through; the module itself
+/// stays free of the media stack so it can be compiled into a test harness.
+fn read_stabilized_clip(path: &Path) -> R<crate::video_stabilizer::StabilizationClip> {
+    let clip = crate::footage::read(path)?;
+    let audio = clip
+        .audio
+        .iter()
+        .map(|track| crate::video_stabilizer::HostAudioTrack {
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+            samples: track.samples.clone(),
+            language: track.language,
+            name: track.name.clone(),
+        })
+        .collect();
+    Ok(crate::video_stabilizer::StabilizationClip {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        frames: clip.frames,
+        audio,
+    })
+}
+
+/// Encodes and writes a stabilised program to the destination path through the
+/// real H.264 encoder and the audio/container muxer. A video-only source
+/// carries a silent track, so the written program always has one audio stream.
+fn write_stabilized_program(
+    output: &Path,
+    video: &crate::video_stabilizer::StabilizedVideo,
+    tracks: &[crate::video_stabilizer::HostAudioTrack],
+    bitrate_kbps: u32,
+    audio_bitrate_kbps: u32,
+) -> R<()> {
+    let fps_f = (f64::from(video.fps.0.max(1)) / f64::from(video.fps.1.max(1)))
+        .round()
+        .max(1.0) as u32;
+    let mut encoder = crate::media_pipeline::h264::RealH264Encoder::new(
+        video.width,
+        video.height,
+        fps_f,
+        bitrate_kbps,
+    );
+    let topology = crate::media_pipeline::active_topology(false);
+    let mut samples = Vec::with_capacity(video.frames.len());
+    let mut keyframes = Vec::with_capacity(video.frames.len());
+    for (idx, rgb) in video.frames.iter().enumerate() {
+        let (y, u, v) =
+            crate::media_pipeline::color::rgb24_to_yuv420p(rgb, video.width, video.height)?;
+        let time_us = (idx as u64).saturating_mul(1_000_000) / u64::from(fps_f.max(1));
+        let (encoded, _) =
+            encoder.try_encode_yuv420p(&topology, &y, &u, &v, time_us, idx == 0)?;
+        samples.push(encoded.avcc_sample);
+        keyframes.push(encoded.keyframe);
+    }
+    let program = crate::audio_io::MediaProgram {
+        video_compressed: Some(crate::audio_io::CompressedVideo {
+            sample_fourcc: *b"avc1",
+            config_fourcc: *b"avcC",
+            mkv_codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            config_record: encoder.avcc_record(),
+            width: video.width as u32,
+            height: video.height as u32,
+            timescale: fps_f.saturating_mul(1000),
+            fps: (fps_f, 1),
+            samples,
+            durations: vec![1000u32; video.frames.len()],
+            keyframes,
+            composition_offsets: vec![0i32; video.frames.len()],
+            pts_ms: None,
+        }),
+        video_decoded: None,
+        audio: tracks
+            .iter()
+            .map(|track| {
+                let mut sound = crate::audio_mastering::Soundtrack::new(
+                    track.sample_rate,
+                    track.channels,
+                    track.samples.clone(),
+                );
+                sound.language = track.language;
+                sound.name = track.name.clone();
+                sound
+            })
+            .collect(),
+    };
+    crate::audio_io::write_media(output, &program, None, audio_bitrate_kbps)?;
+    Ok(())
+}
+
+/// Registers the host media services the video stabilisation operation runs
+/// through.
+fn register_stabilizer_host() {
+    crate::video_stabilizer::register_host(read_stabilized_clip, write_stabilized_program);
 }
 
 pub(crate) fn color_preview(

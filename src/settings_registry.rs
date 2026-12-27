@@ -4291,6 +4291,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "video_stabilizer",
+        "Two-pass video stabilisation over MP4/MOV/MKV/AVI footage with phase-correlation and block-matching motion estimation, configurable smoothing, crop, zoom and mirror borders, and rolling-shutter scanline compensation (source, output, smoothing_window, strength, max_shift, border, rolling_shutter, readout_ms, estimator, block_size, search_range, estimator_scale, workers, bitrate_kbps, audio_bitrate_kbps)",
+        r#"{"smoothing_window":31,"strength":1.0,"max_shift":24.0,"border":"crop","rolling_shutter":false,"readout_ms":16.0,"estimator":"both","block_size":32,"search_range":16,"estimator_scale":1,"workers":0,"bitrate_kbps":4000,"audio_bitrate_kbps":0}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;

@@ -2604,6 +2604,63 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["frames"].as_u64().unwrap_or(0);
+    let fps_num = response["fps_num"].as_u64().unwrap_or(0);
+    let fps_den = response["fps_den"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let rate = if fps_den == 0 {
+        fps_num as f64
+    } else {
+        fps_num as f64 / fps_den as f64
+    };
+    lines.push(format!(
+        "Stabilised {w}x{h} · {count} pictures · {rate:.3} fps · {elapsed} ms"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let motion = &response["motion"];
+    lines.push(format!(
+        "Motion: {} pairs measured · mean {:.1} px · max {:.1} px",
+        motion["pairs_measured"].as_u64().unwrap_or(0),
+        motion["mean_shift_px"].as_f64().unwrap_or(0.0),
+        motion["max_shift_px"].as_f64().unwrap_or(0.0),
+    ));
+    let correction = &response["correction"];
+    lines.push(format!(
+        "Correction: {} frames moved · mean {:.1} px · max {:.1} px",
+        correction["applied"].as_u64().unwrap_or(0),
+        correction["mean_px"].as_f64().unwrap_or(0.0),
+        correction["max_px"].as_f64().unwrap_or(0.0),
+    ));
+    let mix = &response["estimator_mix"];
+    let border = response["border"].as_str().unwrap_or("crop");
+    let shutter = if response["rolling_shutter"].as_bool().unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    lines.push(format!(
+        "Estimators: {} phase · {} block · border {border} · rolling shutter {shutter}",
+        mix["phase"].as_u64().unwrap_or(0),
+        mix["block"].as_u64().unwrap_or(0),
+    ));
+    let audio_tracks = response["audio_tracks"].as_u64().unwrap_or(0);
+    if audio_tracks == 0 {
+        lines.push("Audio: silent track synthesised".to_owned());
+    } else {
+        lines.push(format!(
+            "Audio: {audio_tracks} track{} preserved",
+            if audio_tracks == 1 { "" } else { "s" }
+        ));
+    }
+    lines
+}
+
 fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let count = response["sources"].as_u64().unwrap_or(0);
@@ -4405,6 +4462,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "video_stabilizer" {
+            let lines = format_video_stabilizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -4490,6 +4553,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "color_scopes"
+                | "video_stabilizer"
                 | "streaming_outputs"
                 | "recording_pause"
                 | "scene_collections"
@@ -6038,6 +6102,24 @@ impl App {
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [("chroma_alignment", true), ("clicks", true), ("dc", true)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "video_stabilizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("rolling_shutter", false)] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
                     {
@@ -7811,6 +7893,7 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "video_stabilizer"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"

@@ -6694,6 +6694,7 @@ impl App for Desktop {
                             | "scene_collections"
                             | "whep_studio"
                             | "color_scopes"
+                            | "video_stabilizer"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());
