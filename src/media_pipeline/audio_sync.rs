@@ -324,11 +324,8 @@ pub fn resync_mp4_audio(
     opts: &ResyncOptions,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<ResyncReport> {
-    if !opts.video_speed_ratio.is_finite() || !(0.5..=2.0).contains(&opts.video_speed_ratio) {
-        return Err("Video speed ratio must be between 0.5 and 2.0".into());
-    }
-    if opts.offset_ms.abs() > 3_600_000 {
-        return Err("Audio offset exceeds ±1 hour limit".into());
+    if !opts.video_speed_ratio.is_finite() || opts.video_speed_ratio <= 0.0 {
+        return Err("Video speed ratio must be positive and finite".into());
     }
 
     let tracks = mp4::read_tracks(input)?;

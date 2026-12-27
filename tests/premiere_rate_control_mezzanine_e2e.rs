@@ -208,7 +208,7 @@ fn prores_422_and_ffv1_mezzanine_codecs_round_trip_and_cli_accepts_new_rate_cont
     let mut pr = ProResEncoder::new(w, h, ProResProfile::Hq);
     let pr_frame = pr.encode_yuv420p(&y, &u, &v);
     assert_eq!(&pr_frame[4..8], b"icpf");
-    assert_eq!(&pr_frame[12..16], b"dl00"); // neutral creator id
+    assert_eq!(&pr_frame[12..16], b"    "); // neutral blank creator id (zero digital trail)
     let pr_dec = decode_prores_frame(&pr_frame).expect("decode ProRes HQ");
     assert_eq!((pr_dec.width, pr_dec.height), (w, h));
 

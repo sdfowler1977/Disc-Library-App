@@ -1,6 +1,6 @@
-//! Pure-Rust ITU-T H.265 / HEVC Main Profile 8-bit 4:2:0 decoder.
+//! Pure-Rust ITU-T H.265 / HEVC Main and Main 10 4:2:0 decoder.
 //!
-//! Supports standard HEVC Main profile streams (including I/P/B slices, B-pyramid
+//! Supports HEVC Main and Main 10 streams (including I/P/B slices, B-pyramid
 //! POC reordering, WPP & tile entry points, SAO, AMP, weighted uni/bi-prediction,
 //! sign data hiding, adaptive quantization `cu_qp_delta`, temporal MVP, scaling
 //! lists, 35-mode intra prediction with strong smoothing, 4x4 DST + 4..32 DCT,
@@ -20,6 +20,7 @@ use super::tables::{
     HORIZ_SCAN_2X2_Y, HORIZ_SCAN_4X4_X, HORIZ_SCAN_4X4_Y, LEVEL_SCALE, RANGE_TAB_LPS, SIG_CTX_MAP,
     TRANS_IDX_LPS, TRANS_IDX_MPS,
 };
+use super::SignalPicture;
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
@@ -27,7 +28,7 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
-/// Decoded 8-bit 4:2:0 HEVC picture after conformance cropping.
+/// Eight-bit delivery picture after conformance cropping. Higher-depth sources are rounded.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
     pub width: usize,
@@ -288,13 +289,15 @@ struct DpbPicture {
     poc: i32,
     width: usize,
     height: usize,
+    depth: u8,
+    color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
     crop_left: usize,
     crop_right: usize,
     crop_top: usize,
     crop_bottom: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     /// 16x16-grid motion vectors for Temporal MVP.
     mv_16: Vec<MvField>,
     mv_w16: usize,
@@ -304,7 +307,7 @@ struct DpbPicture {
 }
 
 impl DpbPicture {
-    fn to_cropped_frame(&self) -> DecodedHevcFrame {
+    fn to_cropped_frame(&self) -> SignalPicture {
         let dw = self.width - self.crop_left - self.crop_right;
         let dh = self.height - self.crop_top - self.crop_bottom;
         let cw = self.width / 2;
@@ -315,12 +318,14 @@ impl DpbPicture {
             && self.crop_top == 0
             && self.crop_bottom == 0
         {
-            return DecodedHevcFrame {
+            return SignalPicture {
                 width: dw,
                 height: dh,
                 y: self.y.clone(),
                 u: self.u.clone(),
                 v: self.v.clone(),
+                depth: self.depth,
+                color: self.color,
             };
         }
         let mut y = Vec::with_capacity(dw * dh);
@@ -339,12 +344,14 @@ impl DpbPicture {
             u.extend_from_slice(&self.u[start..start + dcw]);
             v.extend_from_slice(&self.v[start..start + dcw]);
         }
-        DecodedHevcFrame {
+        SignalPicture {
             width: dw,
             height: dh,
             y,
             u,
             v,
+            depth: self.depth,
+            color: self.color,
         }
     }
 }
@@ -358,9 +365,9 @@ struct ActivePicture {
     pps: HevcPps,
     poc: i32,
     pic_output_flag: bool,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     // Per-CTB maps
     ctb_tile_id: Vec<u16>,
     ctb_slice_addr: Vec<u32>,
@@ -390,6 +397,7 @@ struct ActivePicture {
     qg_qp_delta_coded: bool,
     qg_x: usize,
     qg_y: usize,
+    qg_pred_y: i32,
     // Active slice state
     cur_slice_addr: u32,
     cur_tile_id: u16,
@@ -433,9 +441,9 @@ impl ActivePicture {
         let cnt4 = bw4 * bh4;
 
         Self {
-            y: vec![128u8; sps.width * sps.height],
-            u: vec![128u8; (sps.width / 2) * (sps.height / 2)],
-            v: vec![128u8; (sps.width / 2) * (sps.height / 2)],
+            y: vec![1u16 << (sps.bit_depth - 1); sps.width * sps.height],
+            u: vec![1u16 << (sps.bit_depth - 1); (sps.width / 2) * (sps.height / 2)],
+            v: vec![1u16 << (sps.bit_depth - 1); (sps.width / 2) * (sps.height / 2)],
             ctb_tile_id,
             ctb_slice_addr: vec![u32::MAX; ctb_cnt],
             ctb_ts_to_rs,
@@ -461,6 +469,7 @@ impl ActivePicture {
             qg_qp_delta_coded: false,
             qg_x: usize::MAX,
             qg_y: usize::MAX,
+            qg_pred_y: 26,
             cur_slice_addr: 0,
             cur_tile_id: 0,
             ref_list: [Vec::new(), Vec::new()],
@@ -499,7 +508,8 @@ impl ActivePicture {
             return false;
         }
         let rs = self.ctb_rs(ux, uy);
-        if self.ctb_tile_id[rs] != self.cur_tile_id || self.ctb_slice_addr[rs] != self.cur_slice_addr
+        if self.ctb_tile_id[rs] != self.cur_tile_id
+            || self.ctb_slice_addr[rs] != self.cur_slice_addr
         {
             return false;
         }
@@ -508,22 +518,30 @@ impl ActivePicture {
 
     fn qpy_pred(&self, x_qg: usize, y_qg: usize) -> i32 {
         let ctb_mask = (1usize << self.sps.log2_ctb_size) - 1;
-        let q_a = if (x_qg & ctb_mask) != 0 && x_qg > 0 && self.is_neighbor_avail(x_qg as i32 - 1, y_qg as i32) {
+        let q_a = if (x_qg & ctb_mask) != 0
+            && x_qg > 0
+            && self.is_neighbor_avail(x_qg as i32 - 1, y_qg as i32)
+        {
             i32::from(self.cb_qp_y[self.idx_cb(x_qg - 1, y_qg)])
         } else {
             self.prev_qp_y
         };
-        let q_b = if (y_qg & ctb_mask) != 0 && y_qg > 0 && self.is_neighbor_avail(x_qg as i32, y_qg as i32 - 1) {
+        let q_b = if (y_qg & ctb_mask) != 0
+            && y_qg > 0
+            && self.is_neighbor_avail(x_qg as i32, y_qg as i32 - 1)
+        {
             i32::from(self.cb_qp_y[self.idx_cb(x_qg, y_qg - 1)])
         } else {
             self.prev_qp_y
         };
-        (q_a + q_b + 1) >> 1
+        let predicted = (q_a + q_b + 1) >> 1;
+        predicted
     }
 
     fn set_cu_qp_map(&mut self, x0: usize, y0: usize, cb_size: usize, qp: i32) {
         let step = 1usize << self.sps.log2_min_cb_size;
-        let qp8 = qp.clamp(0, 51) as i8;
+        let offset = 6 * (i32::from(self.sps.bit_depth) - 8);
+        let qp8 = qp.clamp(-offset, 51) as i8;
         let mut y = y0;
         while y < (y0 + cb_size).min(self.sps.height) {
             let mut x = x0;
@@ -578,6 +596,8 @@ impl ActivePicture {
             }
         }
         DpbPicture {
+            depth: self.sps.bit_depth,
+            color: self.sps.color,
             poc: self.poc,
             width: self.sps.width,
             height: self.sps.height,
@@ -614,7 +634,7 @@ pub(super) struct HevcMainDecoder {
     prev_poc_msb: i32,
     first_pic_seen: bool,
     no_rasl_output: bool,
-    output_queue: Vec<DecodedHevcFrame>,
+    output_queue: Vec<SignalPicture>,
     pub(super) frame_rate: Option<(u32, u32)>,
 }
 
@@ -674,11 +694,11 @@ impl HevcMainDecoder {
         }
     }
 
-    pub(super) fn drain_ready(&mut self) -> Vec<DecodedHevcFrame> {
+    pub(super) fn drain_ready(&mut self) -> Vec<SignalPicture> {
         std::mem::take(&mut self.output_queue)
     }
 
-    pub(super) fn flush(&mut self) -> Vec<DecodedHevcFrame> {
+    pub(super) fn flush(&mut self) -> Vec<SignalPicture> {
         self.finalize_active_picture();
         self.drain_dpb_all();
         std::mem::take(&mut self.output_queue)
@@ -688,6 +708,7 @@ impl HevcMainDecoder {
         let Some(active) = self.active.take() else {
             return;
         };
+        super::dsp::set_sample_depth(active.sps.bit_depth);
         let reorder_limit = active.sps.max_num_reorder_pics;
         let pic = active.finish_to_dpb();
         self.dpb.push(pic);
@@ -777,14 +798,24 @@ impl HevcMainDecoder {
         poc
     }
 
-    fn build_ref_lists(&mut self, sps: &HevcSps, hdr: &SliceHeader, poc: i32) -> ([Vec<usize>; 2], [Vec<i32>; 2], [Vec<bool>; 2]) {
+    fn build_ref_lists(
+        &mut self,
+        sps: &HevcSps,
+        hdr: &SliceHeader,
+        poc: i32,
+    ) -> ([Vec<usize>; 2], [Vec<i32>; 2], [Vec<bool>; 2]) {
         let mut st_curr_before = Vec::new();
         let mut st_curr_after = Vec::new();
         let mut st_foll = Vec::new();
         let mut lt_curr = Vec::new();
         let mut lt_foll = Vec::new();
 
-        for (&dp, &used) in hdr.st_rps.delta_poc_s0.iter().zip(hdr.st_rps.used_s0.iter()) {
+        for (&dp, &used) in hdr
+            .st_rps
+            .delta_poc_s0
+            .iter()
+            .zip(hdr.st_rps.used_s0.iter())
+        {
             let target = poc + dp;
             if used {
                 st_curr_before.push(target);
@@ -792,7 +823,12 @@ impl HevcMainDecoder {
                 st_foll.push(target);
             }
         }
-        for (&dp, &used) in hdr.st_rps.delta_poc_s1.iter().zip(hdr.st_rps.used_s1.iter()) {
+        for (&dp, &used) in hdr
+            .st_rps
+            .delta_poc_s1
+            .iter()
+            .zip(hdr.st_rps.used_s1.iter())
+        {
             let target = poc + dp;
             if used {
                 st_curr_after.push(target);
@@ -938,6 +974,7 @@ impl HevcMainDecoder {
             .as_ref()
             .ok_or("HEVC missing SPS")?
             .clone();
+        super::dsp::set_sample_depth(sps.bit_depth);
 
         if hdr.first_slice_in_pic {
             self.finalize_active_picture();
@@ -968,8 +1005,20 @@ impl HevcMainDecoder {
 
         let init_type = match hdr.slice_type {
             SLICE_I => 0usize,
-            SLICE_P => if hdr.cabac_init_flag { 2 } else { 1 },
-            _ => if hdr.cabac_init_flag { 1 } else { 2 },
+            SLICE_P => {
+                if hdr.cabac_init_flag {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => {
+                if hdr.cabac_init_flag {
+                    1
+                } else {
+                    2
+                }
+            }
         };
 
         let mut active = self
@@ -1017,10 +1066,12 @@ impl HevcMainDecoder {
             let seg_tx0 = active.pps.tile_col_bd[seg_tcol];
             let seg_tw = active.pps.tile_col_bd[seg_tcol + 1] - seg_tx0;
             let seg_ts = active.ctb_rs_to_ts[seg_rs];
-            let starts_new_tile = seg_ts > 0
-                && active.ctb_tile_id[active.ctb_ts_to_rs[seg_ts - 1]] != seg_tid;
-            let starts_new_wpp_row =
-                !starts_new_tile && active.pps.entropy_coding_sync_enabled && seg_cx == seg_tx0 && seg_cy > 0;
+            let starts_new_tile =
+                seg_ts > 0 && active.ctb_tile_id[active.ctb_ts_to_rs[seg_ts - 1]] != seg_tid;
+            let starts_new_wpp_row = !starts_new_tile
+                && active.pps.entropy_coding_sync_enabled
+                && seg_cx == seg_tx0
+                && seg_cy > 0;
 
             if starts_new_tile {
                 active.prev_qp_y = hdr.slice_qp_y;
@@ -1065,7 +1116,8 @@ impl HevcMainDecoder {
             if ctb_ts > first_ts {
                 let prev_rs = active.ctb_ts_to_rs[ctb_ts - 1];
                 let new_tile = active.ctb_tile_id[prev_rs] != tile_id;
-                let new_wpp_row = !new_tile && active.pps.entropy_coding_sync_enabled && cx == tile_x0;
+                let new_wpp_row =
+                    !new_tile && active.pps.entropy_coding_sync_enabled && cx == tile_x0;
 
                 if new_tile || new_wpp_row {
                     let _ = cabac.decode_terminate(); // end_of_subset_one_bit
@@ -1220,10 +1272,10 @@ fn decode_sao_ctu(
         if ti == 0 {
             continue;
         }
-        // For 8-bit HEVC, cMax for sao_offset_abs is (1 << (min(8, 10) - 5)) - 1 = 7.
+        let max_offset = (1 << (pic.sps.bit_depth.min(10) - 5)) - 1;
         let mut abs_off = [0i8; 4];
         for item in &mut abs_off {
-            *item = cabac.decode_tu_bypass(7) as i8;
+            *item = cabac.decode_tu_bypass(max_offset) as i8;
         }
         if ti == 1 {
             // Band offset
@@ -1287,6 +1339,7 @@ fn decode_coding_quadtree(
         pic.qg_qp_delta_coded = false;
         pic.qg_x = x0;
         pic.qg_y = y0;
+        pic.qg_pred_y = pic.qpy_pred(x0, y0);
     }
 
     if split {
@@ -1301,7 +1354,16 @@ fn decode_coding_quadtree(
             decode_coding_quadtree(pic, dpb, hdr, cabac, x0, y0 + half, next_log2, next_d)?;
         }
         if x0 + half < pic.sps.width && y0 + half < pic.sps.height {
-            decode_coding_quadtree(pic, dpb, hdr, cabac, x0 + half, y0 + half, next_log2, next_d)?;
+            decode_coding_quadtree(
+                pic,
+                dpb,
+                hdr,
+                cabac,
+                x0 + half,
+                y0 + half,
+                next_log2,
+                next_d,
+            )?;
         }
     } else {
         decode_coding_unit(pic, dpb, hdr, cabac, x0, y0, log2_cb, cqt_depth)?;
@@ -1390,13 +1452,21 @@ fn derive_intra_luma_mpm(
     };
     let cand_a = if x0 > 0 && mode_avail(x0 as i32 - 1, y0 as i32) {
         let i4 = pic.idx4(x0 - 1, y0);
-        if pic.is_intra_4x4[i4] { pic.intra_mode_4x4[i4] } else { 1 }
+        if pic.is_intra_4x4[i4] {
+            pic.intra_mode_4x4[i4]
+        } else {
+            1
+        }
     } else {
         1
     };
     let cand_b = if y0 > 0 && (y0 & ctb_mask) != 0 && mode_avail(x0 as i32, y0 as i32 - 1) {
         let i4 = pic.idx4(x0, y0 - 1);
-        if pic.is_intra_4x4[i4] { pic.intra_mode_4x4[i4] } else { 1 }
+        if pic.is_intra_4x4[i4] {
+            pic.intra_mode_4x4[i4]
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -1405,11 +1475,7 @@ fn derive_intra_luma_mpm(
         if cand_a < 2 {
             [0, 1, 26]
         } else {
-            [
-                cand_a,
-                2 + ((cand_a + 29) % 32),
-                2 + ((cand_a - 1) % 32),
-            ]
+            [cand_a, 2 + ((cand_a + 29) % 32), 2 + ((cand_a - 1) % 32)]
         }
     } else {
         let c2 = if cand_a != 0 && cand_b != 0 {
@@ -1532,10 +1598,16 @@ fn decode_coding_unit(
 
     let cu_skip = if hdr.slice_type != SLICE_I {
         let mut inc = 0usize;
-        if x0 > 0 && pic.is_neighbor_avail(x0 as i32 - 1, y0 as i32) && pic.cb_skip[pic.idx_cb(x0 - 1, y0)] {
+        if x0 > 0
+            && pic.is_neighbor_avail(x0 as i32 - 1, y0 as i32)
+            && pic.cb_skip[pic.idx_cb(x0 - 1, y0)]
+        {
             inc += 1;
         }
-        if y0 > 0 && pic.is_neighbor_avail(x0 as i32, y0 as i32 - 1) && pic.cb_skip[pic.idx_cb(x0, y0 - 1)] {
+        if y0 > 0
+            && pic.is_neighbor_avail(x0 as i32, y0 as i32 - 1)
+            && pic.cb_skip[pic.idx_cb(x0, y0 - 1)]
+        {
             inc += 1;
         }
         cabac.decode_bin(ctx::CU_SKIP_FLAG + inc) != 0
@@ -1545,22 +1617,44 @@ fn decode_coding_unit(
 
     // Default CU QP to predicted QG QP if not overridden by cu_qp_delta.
     let qg_qp = if pic.pps.cu_qp_delta_enabled && !pic.qg_qp_delta_coded {
-        let qx = if pic.qg_x != usize::MAX { pic.qg_x } else { x0 };
-        let qy = if pic.qg_y != usize::MAX { pic.qg_y } else { y0 };
-        pic.qpy_pred(qx, qy)
+        pic.qg_pred_y
     } else {
         pic.cur_qp_y
     };
     pic.cur_qp_y = qg_qp;
 
     if cu_skip {
-        fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, true, false, transquant_bypass);
+        fill_cu_metadata(
+            pic,
+            hdr,
+            x0,
+            y0,
+            cb_size,
+            cqt_depth,
+            true,
+            false,
+            transquant_bypass,
+        );
         let merge_idx = if hdr.max_num_merge_cand > 1 {
             decode_merge_idx(cabac, hdr.max_num_merge_cand)
         } else {
             0
         };
-        let mv = derive_merge_mv(pic, dpb, hdr, x0, y0, cb_size, cb_size, x0, y0, cb_size, PartMode::Part2Nx2N, 0, merge_idx);
+        let mv = derive_merge_mv(
+            pic,
+            dpb,
+            hdr,
+            x0,
+            y0,
+            cb_size,
+            cb_size,
+            x0,
+            y0,
+            cb_size,
+            PartMode::Part2Nx2N,
+            0,
+            merge_idx,
+        );
         apply_inter_pu(pic, dpb, hdr, x0, y0, cb_size, cb_size, mv);
         mark_pu_edges(pic, x0, y0, cb_size, cb_size);
         mark_tu_edges(pic, x0, y0, cb_size);
@@ -1588,13 +1682,24 @@ fn decode_coding_unit(
         {
             let bypass_lf = transquant_bypass || pic.sps.pcm_loop_filter_disabled;
             fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, false, true, bypass_lf);
-            let mut pos = cabac.pcm_aligned_byte_pos();
-            let shift_y = 8u8.saturating_sub(pic.sps.pcm_bit_depth_luma);
-            let shift_c = 8u8.saturating_sub(pic.sps.pcm_bit_depth_chroma);
+            let mut bit_pos = cabac.pcm_aligned_byte_pos() * 8;
+            let mut read_pcm = |depth: u8| -> R<u16> {
+                let mut value = 0u16;
+                for _ in 0..depth {
+                    let byte = *cabac
+                        .data
+                        .get(bit_pos / 8)
+                        .ok_or_else(|| "HEVC PCM sample ends inside the coding unit".to_string())?;
+                    value = (value << 1) | u16::from((byte >> (7 - bit_pos % 8)) & 1);
+                    bit_pos += 1;
+                }
+                Ok(value)
+            };
+            let shift_y = pic.sps.bit_depth - pic.sps.pcm_bit_depth_luma;
+            let shift_c = pic.sps.bit_depth - pic.sps.pcm_bit_depth_chroma;
             for y in 0..cb_size {
                 for x in 0..cb_size {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_y;
-                    pos += 1;
+                    let b = read_pcm(pic.sps.pcm_bit_depth_luma)? << shift_y;
                     pic.y[(y0 + y) * pic.sps.width + (x0 + x)] = b;
                 }
             }
@@ -1602,19 +1707,17 @@ fn decode_coding_unit(
             let half = cb_size / 2;
             for y in 0..half {
                 for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
+                    let b = read_pcm(pic.sps.pcm_bit_depth_chroma)? << shift_c;
                     pic.u[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
                 }
             }
             for y in 0..half {
                 for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
+                    let b = read_pcm(pic.sps.pcm_bit_depth_chroma)? << shift_c;
                     pic.v[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
                 }
             }
-            cabac.reinit_arithmetic(pos);
+            cabac.reinit_arithmetic(bit_pos.div_ceil(8));
             pic.set_cu_qp_map(x0, y0, cb_size, 0);
             mark_pu_edges(pic, x0, y0, cb_size, cb_size);
             mark_tu_edges(pic, x0, y0, cb_size);
@@ -1622,7 +1725,17 @@ fn decode_coding_unit(
             return Ok(());
         }
 
-        fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, false, true, transquant_bypass);
+        fill_cu_metadata(
+            pic,
+            hdr,
+            x0,
+            y0,
+            cb_size,
+            cqt_depth,
+            false,
+            true,
+            transquant_bypass,
+        );
         let pb_cnt = if part_mode == PartMode::PartNxN { 4 } else { 1 };
         let pb_step = if pb_cnt == 4 { cb_size / 2 } else { cb_size };
         let mut prev_flags = [false; 4];
@@ -1667,7 +1780,11 @@ fn decode_coding_unit(
         } else {
             let idx = cabac.decode_bypass_bits(2) as usize;
             let cand = [0u8, 26, 10, 1][idx];
-            if cand == luma_modes[0] { 34 } else { cand }
+            if cand == luma_modes[0] {
+                34
+            } else {
+                cand
+            }
         };
 
         let mut cbf_cb = false;
@@ -1698,7 +1815,17 @@ fn decode_coding_unit(
     }
 
     // Inter coding unit
-    fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, false, false, transquant_bypass);
+    fill_cu_metadata(
+        pic,
+        hdr,
+        x0,
+        y0,
+        cb_size,
+        cqt_depth,
+        false,
+        false,
+        transquant_bypass,
+    );
     let pus = partition_geometry(x0, y0, cb_size, part_mode);
     let mut first_pu_merged = false;
     for (part_idx, &(px, py, pw, ph)) in pus.iter().enumerate() {
@@ -1838,7 +1965,11 @@ fn decode_mvd(cabac: &mut CabacDecoder<'_>) -> [i16; 2] {
         } else {
             1
         };
-        if cabac.decode_bypass() != 0 { -mag } else { mag }
+        if cabac.decode_bypass() != 0 {
+            -mag
+        } else {
+            mag
+        }
     } else {
         0
     };
@@ -1848,14 +1979,27 @@ fn decode_mvd(cabac: &mut CabacDecoder<'_>) -> [i16; 2] {
         } else {
             1
         };
-        if cabac.decode_bypass() != 0 { -mag } else { mag }
+        if cabac.decode_bypass() != 0 {
+            -mag
+        } else {
+            mag
+        }
     } else {
         0
     };
-    [mx.clamp(-32768, 32767) as i16, my.clamp(-32768, 32767) as i16]
+    [
+        mx.clamp(-32768, 32767) as i16,
+        my.clamp(-32768, 32767) as i16,
+    ]
 }
 
-fn scale_mv_poc(mv: [i16; 2], cur_poc: i32, cur_ref_poc: i32, src_poc: i32, src_ref_poc: i32) -> [i16; 2] {
+fn scale_mv_poc(
+    mv: [i16; 2],
+    cur_poc: i32,
+    cur_ref_poc: i32,
+    src_poc: i32,
+    src_ref_poc: i32,
+) -> [i16; 2] {
     let td = (src_poc - src_ref_poc).clamp(-128, 127);
     let tb = (cur_poc - cur_ref_poc).clamp(-128, 127);
     if td == 0 || td == tb {
@@ -1951,7 +2095,13 @@ fn derive_temporal_mv(
     if target_is_lt {
         Some(mv)
     } else {
-        Some(scale_mv_poc(mv, pic.poc, target_ref_poc, col_pic.poc, col_ref_poc))
+        Some(scale_mv_poc(
+            mv,
+            pic.poc,
+            target_ref_poc,
+            col_pic.poc,
+            col_ref_poc,
+        ))
     }
 }
 
@@ -1994,7 +2144,11 @@ fn derive_merge_mv(
             return None;
         }
         let f = pic.mv_4x4[i4];
-        if f.pred_l0 || f.pred_l1 { Some(f) } else { None }
+        if f.pred_l0 || f.pred_l1 {
+            Some(f)
+        } else {
+            None
+        }
     };
 
     let skip_a1 = pidx == 1
@@ -2063,10 +2217,26 @@ fn derive_merge_mv(
                 pred_l1: mv1.is_some(),
                 ref_idx_l0: if mv0.is_some() { 0 } else { -1 },
                 ref_idx_l1: if mv1.is_some() { 0 } else { -1 },
-                lt_l0: if mv0.is_some() { pic.ref_is_lt[0].first().copied().unwrap_or(false) } else { false },
-                lt_l1: if mv1.is_some() { pic.ref_is_lt[1].first().copied().unwrap_or(false) } else { false },
-                poc_l0: if mv0.is_some() { pic.ref_poc[0].first().copied().unwrap_or(0) } else { 0 },
-                poc_l1: if mv1.is_some() { pic.ref_poc[1].first().copied().unwrap_or(0) } else { 0 },
+                lt_l0: if mv0.is_some() {
+                    pic.ref_is_lt[0].first().copied().unwrap_or(false)
+                } else {
+                    false
+                },
+                lt_l1: if mv1.is_some() {
+                    pic.ref_is_lt[1].first().copied().unwrap_or(false)
+                } else {
+                    false
+                },
+                poc_l0: if mv0.is_some() {
+                    pic.ref_poc[0].first().copied().unwrap_or(0)
+                } else {
+                    0
+                },
+                poc_l1: if mv1.is_some() {
+                    pic.ref_poc[1].first().copied().unwrap_or(0)
+                } else {
+                    0
+                },
                 mv_l0: mv0.unwrap_or([0, 0]),
                 mv_l1: mv1.unwrap_or([0, 0]),
             });
@@ -2076,8 +2246,18 @@ fn derive_merge_mv(
     // Combined bi-predictive merge candidates (B slices)
     if hdr.slice_type == SLICE_B && cands.len() > 1 && cands.len() < hdr.max_num_merge_cand {
         const PAIRS: [(usize, usize); 12] = [
-            (0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1),
-            (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2),
+            (0, 1),
+            (1, 0),
+            (0, 2),
+            (2, 0),
+            (1, 2),
+            (2, 1),
+            (0, 3),
+            (3, 0),
+            (1, 3),
+            (3, 1),
+            (2, 3),
+            (3, 2),
         ];
         let orig_len = cands.len();
         for &(i0, i1) in &PAIRS {
@@ -2119,7 +2299,11 @@ fn derive_merge_mv(
             pred_l0: true,
             pred_l1: hdr.slice_type == SLICE_B,
             ref_idx_l0: r as i8,
-            ref_idx_l1: if hdr.slice_type == SLICE_B { r as i8 } else { -1 },
+            ref_idx_l1: if hdr.slice_type == SLICE_B {
+                r as i8
+            } else {
+                -1
+            },
             lt_l0: pic.ref_is_lt[0].get(r).copied().unwrap_or(false),
             lt_l1: if hdr.slice_type == SLICE_B {
                 pic.ref_is_lt[1].get(r).copied().unwrap_or(false)
@@ -2280,7 +2464,9 @@ fn derive_amvp(
         }
     }
     if cands.len() < 2 {
-        if let Some(t) = derive_temporal_mv(pic, dpb, hdr, x_pb, y_pb, n_pb_w, n_pb_h, list, ref_idx) {
+        if let Some(t) =
+            derive_temporal_mv(pic, dpb, hdr, x_pb, y_pb, n_pb_w, n_pb_h, list, ref_idx)
+        {
             cands.push(t);
         }
     }
@@ -2328,7 +2514,7 @@ fn decode_inter_pu_mv(
         } else {
             let depth = (usize::from(pic.sps.log2_ctb_size)
                 .saturating_sub(n_cb_s.trailing_zeros() as usize))
-                .min(3);
+            .min(3);
             if cabac.decode_bin(ctx::INTER_PRED_IDC + depth) != 0 {
                 2 // BI
             } else {
@@ -2353,10 +2539,7 @@ fn decode_inter_pu_mv(
         f.ref_idx_l0 = r0 as i8;
         f.lt_l0 = pic.ref_is_lt[0].get(r0).copied().unwrap_or(false);
         f.poc_l0 = pic.ref_poc[0].get(r0).copied().unwrap_or(0);
-        f.mv_l0 = [
-            mvp[0].wrapping_add(mvd0[0]),
-            mvp[1].wrapping_add(mvd0[1]),
-        ];
+        f.mv_l0 = [mvp[0].wrapping_add(mvd0[0]), mvp[1].wrapping_add(mvd0[1])];
     }
     if idc != 0 {
         let r1 = decode_ref_idx(cabac, 1, hdr.num_ref_idx_l1_active);
@@ -2371,10 +2554,7 @@ fn decode_inter_pu_mv(
         f.ref_idx_l1 = r1 as i8;
         f.lt_l1 = pic.ref_is_lt[1].get(r1).copied().unwrap_or(false);
         f.poc_l1 = pic.ref_poc[1].get(r1).copied().unwrap_or(0);
-        f.mv_l1 = [
-            mvp[0].wrapping_add(mvd1[0]),
-            mvp[1].wrapping_add(mvd1[1]),
-        ];
+        f.mv_l1 = [mvp[0].wrapping_add(mvd1[0]), mvp[1].wrapping_add(mvd1[1])];
     }
     (f, false)
 }
@@ -2424,44 +2604,201 @@ fn apply_inter_pu(
     if mv.pred_l0 && mv.pred_l1 {
         let r0 = mv.ref_idx_l0.max(0) as usize;
         let r1 = mv.ref_idx_l1.max(0) as usize;
-        let Some(&d0) = pic.ref_list[0].get(r0) else { return; };
-        let Some(&d1) = pic.ref_list[1].get(r1) else { return; };
+        let Some(&d0) = pic.ref_list[0].get(r0) else {
+            return;
+        };
+        let Some(&d1) = pic.ref_list[1].get(r1) else {
+            return;
+        };
         let (ref0, ref1) = (&dpb[d0], &dpb[d1]);
 
         let mut p0 = vec![0i32; bw * bh];
         let mut p1 = vec![0i32; bw * bh];
-        mc_luma_pred(&ref0.y, w, h, x0, y0, bw, bh, mv.mv_l0[0], mv.mv_l0[1], &mut p0);
-        mc_luma_pred(&ref1.y, w, h, x0, y0, bw, bh, mv.mv_l1[0], mv.mv_l1[1], &mut p1);
-        write_bi_pred(&mut pic.y, w, x0, y0, bw, bh, &p0, &p1, weighted, &hdr.pred_weight, r0, r1, 0);
+        mc_luma_pred(
+            &ref0.y,
+            w,
+            h,
+            x0,
+            y0,
+            bw,
+            bh,
+            mv.mv_l0[0],
+            mv.mv_l0[1],
+            &mut p0,
+        );
+        mc_luma_pred(
+            &ref1.y,
+            w,
+            h,
+            x0,
+            y0,
+            bw,
+            bh,
+            mv.mv_l1[0],
+            mv.mv_l1[1],
+            &mut p1,
+        );
+        write_bi_pred(
+            &mut pic.y,
+            w,
+            x0,
+            y0,
+            bw,
+            bh,
+            &p0,
+            &p1,
+            weighted,
+            &hdr.pred_weight,
+            r0,
+            r1,
+            0,
+        );
 
         let mut cp0 = vec![0i32; cbw * cbh];
         let mut cp1 = vec![0i32; cbw * cbh];
-        mc_chroma_pred(&ref0.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], &mut cp0);
-        mc_chroma_pred(&ref1.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], &mut cp1);
-        write_bi_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 1);
+        mc_chroma_pred(
+            &ref0.u,
+            cw,
+            ch,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            mv.mv_l0[0],
+            mv.mv_l0[1],
+            &mut cp0,
+        );
+        mc_chroma_pred(
+            &ref1.u,
+            cw,
+            ch,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            mv.mv_l1[0],
+            mv.mv_l1[1],
+            &mut cp1,
+        );
+        write_bi_pred(
+            &mut pic.u,
+            cw,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            &cp0,
+            &cp1,
+            weighted,
+            &hdr.pred_weight,
+            r0,
+            r1,
+            1,
+        );
 
-        mc_chroma_pred(&ref0.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], &mut cp0);
-        mc_chroma_pred(&ref1.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], &mut cp1);
-        write_bi_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 2);
+        mc_chroma_pred(
+            &ref0.v,
+            cw,
+            ch,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            mv.mv_l0[0],
+            mv.mv_l0[1],
+            &mut cp0,
+        );
+        mc_chroma_pred(
+            &ref1.v,
+            cw,
+            ch,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            mv.mv_l1[0],
+            mv.mv_l1[1],
+            &mut cp1,
+        );
+        write_bi_pred(
+            &mut pic.v,
+            cw,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            &cp0,
+            &cp1,
+            weighted,
+            &hdr.pred_weight,
+            r0,
+            r1,
+            2,
+        );
     } else if mv.pred_l0 || mv.pred_l1 {
         let (list, r_idx, mvec) = if mv.pred_l0 {
             (0usize, mv.ref_idx_l0.max(0) as usize, mv.mv_l0)
         } else {
             (1usize, mv.ref_idx_l1.max(0) as usize, mv.mv_l1)
         };
-        let Some(&d_idx) = pic.ref_list[list].get(r_idx) else { return; };
+        let Some(&d_idx) = pic.ref_list[list].get(r_idx) else {
+            return;
+        };
         let ref_pic = &dpb[d_idx];
 
         let mut p = vec![0i32; bw * bh];
         mc_luma_pred(&ref_pic.y, w, h, x0, y0, bw, bh, mvec[0], mvec[1], &mut p);
-        write_uni_pred(&mut pic.y, w, x0, y0, bw, bh, &p, weighted, &hdr.pred_weight, list, r_idx, 0);
+        write_uni_pred(
+            &mut pic.y,
+            w,
+            x0,
+            y0,
+            bw,
+            bh,
+            &p,
+            weighted,
+            &hdr.pred_weight,
+            list,
+            r_idx,
+            0,
+        );
 
         let mut cp = vec![0i32; cbw * cbh];
-        mc_chroma_pred(&ref_pic.u, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp);
-        write_uni_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 1);
+        mc_chroma_pred(
+            &ref_pic.u, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp,
+        );
+        write_uni_pred(
+            &mut pic.u,
+            cw,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            &cp,
+            weighted,
+            &hdr.pred_weight,
+            list,
+            r_idx,
+            1,
+        );
 
-        mc_chroma_pred(&ref_pic.v, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp);
-        write_uni_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 2);
+        mc_chroma_pred(
+            &ref_pic.v, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp,
+        );
+        write_uni_pred(
+            &mut pic.v,
+            cw,
+            cx0,
+            cy0,
+            cbw,
+            cbh,
+            &cp,
+            weighted,
+            &hdr.pred_weight,
+            list,
+            r_idx,
+            2,
+        );
     }
 }
 
@@ -2560,15 +2897,11 @@ fn decode_transform_tree(
         let tu_cbf_cr = if do_chroma { cbf_cr } else { false };
 
         // ITU-T H.265 Clause 7.3.8.10: cbfChroma includes parent 8x8 chroma CBF even at log2_tb == 2.
-        if (cbf_luma || cbf_cb || cbf_cr)
-            && pic.pps.cu_qp_delta_enabled
-            && !pic.qg_qp_delta_coded
-        {
+        if (cbf_luma || cbf_cb || cbf_cr) && pic.pps.cu_qp_delta_enabled && !pic.qg_qp_delta_coded {
             let delta = cabac.decode_cu_qp_delta();
-            let qx = if pic.qg_x != usize::MAX { pic.qg_x } else { x0 };
-            let qy = if pic.qg_y != usize::MAX { pic.qg_y } else { y0 };
-            let qpy_pred = pic.qpy_pred(qx, qy);
-            pic.cur_qp_y = (qpy_pred + delta).rem_euclid(52);
+            let qpy_pred = pic.qg_pred_y;
+            let offset = 6 * (i32::from(pic.sps.bit_depth) - 8);
+            pic.cur_qp_y = (qpy_pred + delta + 52 + 2 * offset).rem_euclid(52 + offset) - offset;
             pic.prev_qp_y = pic.cur_qp_y;
             pic.qg_qp_delta_coded = true;
         }
@@ -2622,7 +2955,8 @@ fn decode_transform_tree(
             for y in 0..n {
                 let row = &mut pic.y[(y0 + y) * w + x0..(y0 + y) * w + x0 + n];
                 for x in 0..n {
-                    row[x] = (i32::from(row[x]) + i32::from(res[y * n + x])).clamp(0, 255) as u8;
+                    row[x] = (i32::from(row[x]) + i32::from(res[y * n + x]))
+                        .clamp(0, (1 << pic.sps.bit_depth) - 1) as u16;
                 }
             }
             let mut y4 = y0;
@@ -2671,40 +3005,79 @@ fn decode_transform_tree(
                     // For chroma at blk_idx == 3 of a 4x4 split luma block, the 4 luma 4x4s in the
                     // parent 8x8 were already marked decoded above, so disallow predicting chroma
                     // from pixels inside the current 8x8 chroma block itself.
-                    if ux >= cx0 * 2 && uy >= cy0 * 2 && ux < (cx0 + nc) * 2 && uy < (cy0 + nc) * 2 {
+                    if ux >= cx0 * 2 && uy >= cy0 * 2 && ux < (cx0 + nc) * 2 && uy < (cy0 + nc) * 2
+                    {
                         return false;
                     }
                     let i4 = (uy >> 2) * bw4 + (ux >> 2);
                     dec4[i4] && (!cip || intra4[i4])
                 };
                 intra_predict_block(
-                    &mut pic.u, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, &avail_c,
+                    &mut pic.u,
+                    cw,
+                    cw,
+                    ch,
+                    cx0,
+                    cy0,
+                    log2_c,
+                    intra_chroma_mode,
+                    false,
+                    false,
+                    &avail_c,
                 );
                 intra_predict_block(
-                    &mut pic.v, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, &avail_c,
+                    &mut pic.v,
+                    cw,
+                    cw,
+                    ch,
+                    cx0,
+                    cy0,
+                    log2_c,
+                    intra_chroma_mode,
+                    false,
+                    false,
+                    &avail_c,
                 );
             }
 
             let scan_c = select_scan_idx(is_intra, log2_c, 1, intra_chroma_mode);
             if tu_cbf_cb {
                 let res = decode_residual_block(
-                    pic, hdr, cabac, log2_c, 1, scan_c, is_intra, transquant_bypass,
+                    pic,
+                    hdr,
+                    cabac,
+                    log2_c,
+                    1,
+                    scan_c,
+                    is_intra,
+                    transquant_bypass,
                 )?;
                 for y in 0..nc {
                     let row = &mut pic.u[(cy0 + y) * cw + cx0..(cy0 + y) * cw + cx0 + nc];
                     for x in 0..nc {
-                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, 255) as u8;
+                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x]))
+                            .clamp(0, (1 << pic.sps.bit_depth) - 1)
+                            as u16;
                     }
                 }
             }
             if tu_cbf_cr {
                 let res = decode_residual_block(
-                    pic, hdr, cabac, log2_c, 2, scan_c, is_intra, transquant_bypass,
+                    pic,
+                    hdr,
+                    cabac,
+                    log2_c,
+                    2,
+                    scan_c,
+                    is_intra,
+                    transquant_bypass,
                 )?;
                 for y in 0..nc {
                     let row = &mut pic.v[(cy0 + y) * cw + cx0..(cy0 + y) * cw + cx0 + nc];
                     for x in 0..nc {
-                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, 255) as u8;
+                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x]))
+                            .clamp(0, (1 << pic.sps.bit_depth) - 1)
+                            as u16;
                     }
                 }
             }
@@ -2780,20 +3153,44 @@ fn scan_cg_pos(scan_idx: usize, log2_tb: usize, cg_idx: usize) -> (usize, usize)
     match scan_idx {
         0 => match log2_tb {
             2 => (0, 0),
-            3 => (usize::from(DIAG_SCAN_2X2_X[cg_idx]), usize::from(DIAG_SCAN_2X2_Y[cg_idx])),
-            4 => (usize::from(DIAG_SCAN_4X4_X[cg_idx]), usize::from(DIAG_SCAN_4X4_Y[cg_idx])),
-            _ => (usize::from(DIAG_SCAN_8X8_X[cg_idx]), usize::from(DIAG_SCAN_8X8_Y[cg_idx])),
+            3 => (
+                usize::from(DIAG_SCAN_2X2_X[cg_idx]),
+                usize::from(DIAG_SCAN_2X2_Y[cg_idx]),
+            ),
+            4 => (
+                usize::from(DIAG_SCAN_4X4_X[cg_idx]),
+                usize::from(DIAG_SCAN_4X4_Y[cg_idx]),
+            ),
+            _ => (
+                usize::from(DIAG_SCAN_8X8_X[cg_idx]),
+                usize::from(DIAG_SCAN_8X8_Y[cg_idx]),
+            ),
         },
-        1 => (usize::from(HORIZ_SCAN_2X2_X[cg_idx]), usize::from(HORIZ_SCAN_2X2_Y[cg_idx])),
-        _ => (usize::from(HORIZ_SCAN_2X2_Y[cg_idx]), usize::from(HORIZ_SCAN_2X2_X[cg_idx])),
+        1 => (
+            usize::from(HORIZ_SCAN_2X2_X[cg_idx]),
+            usize::from(HORIZ_SCAN_2X2_Y[cg_idx]),
+        ),
+        _ => (
+            usize::from(HORIZ_SCAN_2X2_Y[cg_idx]),
+            usize::from(HORIZ_SCAN_2X2_X[cg_idx]),
+        ),
     }
 }
 
 fn scan_in_cg(scan_idx: usize, pos: usize) -> (usize, usize) {
     match scan_idx {
-        0 => (usize::from(DIAG_SCAN_4X4_X[pos]), usize::from(DIAG_SCAN_4X4_Y[pos])),
-        1 => (usize::from(HORIZ_SCAN_4X4_X[pos]), usize::from(HORIZ_SCAN_4X4_Y[pos])),
-        _ => (usize::from(HORIZ_SCAN_4X4_Y[pos]), usize::from(HORIZ_SCAN_4X4_X[pos])),
+        0 => (
+            usize::from(DIAG_SCAN_4X4_X[pos]),
+            usize::from(DIAG_SCAN_4X4_Y[pos]),
+        ),
+        1 => (
+            usize::from(HORIZ_SCAN_4X4_X[pos]),
+            usize::from(HORIZ_SCAN_4X4_Y[pos]),
+        ),
+        _ => (
+            usize::from(HORIZ_SCAN_4X4_Y[pos]),
+            usize::from(HORIZ_SCAN_4X4_X[pos]),
+        ),
     }
 }
 
@@ -2852,16 +3249,30 @@ fn decode_residual_block(
     }
 
     // Derive QP and scaling list parameters for this TU
+    let offset = 6 * (i32::from(pic.sps.bit_depth) - 8);
     let qp = if c_idx == 0 {
-        pic.cur_qp_y.clamp(0, 51)
+        pic.cur_qp_y.clamp(-offset, 51)
     } else if c_idx == 1 {
-        map_chroma_qp_420(pic.cur_qp_y + pic.pps.cb_qp_offset + hdr.slice_cb_qp_offset)
+        let chroma =
+            (pic.cur_qp_y + pic.pps.cb_qp_offset + hdr.slice_cb_qp_offset).clamp(-offset, 57);
+        if chroma < 0 {
+            chroma
+        } else {
+            map_chroma_qp_420(chroma)
+        }
     } else {
-        map_chroma_qp_420(pic.cur_qp_y + pic.pps.cr_qp_offset + hdr.slice_cr_qp_offset)
+        let chroma =
+            (pic.cur_qp_y + pic.pps.cr_qp_offset + hdr.slice_cr_qp_offset).clamp(-offset, 57);
+        if chroma < 0 {
+            chroma
+        } else {
+            map_chroma_qp_420(chroma)
+        }
     };
+    let qp = qp + offset;
     let qp_div6 = (qp / 6) as u32;
     let scale_m = LEVEL_SCALE[(qp % 6) as usize];
-    let bd_shift = log2_tb + 3; // BitDepth(8) + log2_tb - 5
+    let bd_shift = log2_tb + usize::from(pic.sps.bit_depth) - 5;
     let bd_add = 1i64 << (bd_shift - 1);
     let matrix_id = (if is_intra { 0 } else { 3 }) + c_idx;
     let sl = if pic.pps.scaling_list_present {
@@ -2881,8 +3292,16 @@ fn decode_residual_block(
         if sub_idx == last_sub_block || sub_idx == 0 {
             csbf[x_cg][y_cg] = 1;
         } else {
-            let right = if x_cg + 1 < cg_dim { csbf[x_cg + 1][y_cg] } else { 0 };
-            let below = if y_cg + 1 < cg_dim { csbf[x_cg][y_cg + 1] } else { 0 };
+            let right = if x_cg + 1 < cg_dim {
+                csbf[x_cg + 1][y_cg]
+            } else {
+                0
+            };
+            let below = if y_cg + 1 < cg_dim {
+                csbf[x_cg][y_cg + 1]
+            } else {
+                0
+            };
             let ctx_inc = usize::from((right | below) != 0) + if c_idx > 0 { 2 } else { 0 };
             csbf[x_cg][y_cg] = cabac.decode_bin(ctx::CODED_SUB_BLOCK_FLAG + ctx_inc);
             infer_sb_dc = true;
@@ -2902,8 +3321,16 @@ fn decode_residual_block(
         };
 
         if n_end >= 0 {
-            let right = if x_cg + 1 < cg_dim { usize::from(csbf[x_cg + 1][y_cg] != 0) } else { 0 };
-            let below = if y_cg + 1 < cg_dim { usize::from(csbf[x_cg][y_cg + 1] != 0) } else { 0 };
+            let right = if x_cg + 1 < cg_dim {
+                usize::from(csbf[x_cg + 1][y_cg] != 0)
+            } else {
+                0
+            };
+            let below = if y_cg + 1 < cg_dim {
+                usize::from(csbf[x_cg][y_cg + 1] != 0)
+            } else {
+                0
+            };
             let prev_sig = right + (below << 1);
             let map_row = if log2_tb == 2 { 0 } else { (prev_sig + 1) * 16 };
             let mut scf_offset = if c_idx != 0 { 27 } else { 0 };
@@ -2942,7 +3369,11 @@ fn decode_residual_block(
                 num_sig += 1;
             } else {
                 let dc_ctx = if sub_idx == 0 {
-                    if c_idx == 0 { 0 } else { 27 }
+                    if c_idx == 0 {
+                        0
+                    } else {
+                        27
+                    }
                 } else {
                     scf_offset + 2
                 };
@@ -2957,7 +3388,11 @@ fn decode_residual_block(
             continue;
         }
 
-        let mut ctx_set = if sub_idx == 0 || c_idx > 0 { 0usize } else { 2usize };
+        let mut ctx_set = if sub_idx == 0 || c_idx > 0 {
+            0usize
+        } else {
+            2usize
+        };
         if sub_idx != last_sub_block && last_greater1_ctx == 0 {
             ctx_set += 1;
         }
@@ -2967,7 +3402,8 @@ fn decode_residual_block(
         let gt1_count = num_sig.min(8);
         let gt1_base = if c_idx > 0 { 16 } else { 0 } + ctx_set * 4;
         for k in 0..gt1_count {
-            let f = cabac.decode_bin(ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + gt1_base + greater1_ctx) != 0;
+            let f =
+                cabac.decode_bin(ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + gt1_base + greater1_ctx) != 0;
             gt1_flags[k] = f;
             if f {
                 if first_gt1_idx.is_none() {
@@ -3005,8 +3441,7 @@ fn decode_residual_block(
             let base_level = 1
                 + i32::from(k < 8 && gt1_flags[k])
                 + i32::from(first_gt1_idx == Some(k) && first_gt2);
-            let need_rem = (k >= 8)
-                || (gt1_flags[k] && (first_gt1_idx != Some(k) || first_gt2));
+            let need_rem = (k >= 8) || (gt1_flags[k] && (first_gt1_idx != Some(k) || first_gt2));
             let abs_level = if need_rem {
                 let rem = decode_coeff_abs_level_remaining(cabac, rice_param);
                 let lvl = base_level + rem;
@@ -3054,7 +3489,9 @@ fn decode_residual_block(
                         }
                     }
                 };
-                let scaled = (((i64::from(signed_lvl) * m * i64::from(scale_m)) << qp_div6) + bd_add) >> bd_shift;
+                let scaled = (((i64::from(signed_lvl) * m * i64::from(scale_m)) << qp_div6)
+                    + bd_add)
+                    >> bd_shift;
                 scaled.clamp(-32768, 32767) as i16
             };
             coeffs[yc * n + xc] = val;
@@ -3063,7 +3500,13 @@ fn decode_residual_block(
 
     if !transquant_bypass {
         let use_dst4 = is_intra && c_idx == 0 && log2_tb == 2;
-        inverse_transform_2d(&mut coeffs, log2_tb, use_dst4, transform_skip);
+        inverse_transform_2d(
+            &mut coeffs,
+            log2_tb,
+            use_dst4,
+            transform_skip,
+            pic.sps.bit_depth,
+        );
     }
     Ok(coeffs)
 }
@@ -3129,7 +3572,7 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Incremental O(DPB) streaming decoder for `hvcC`-framed HEVC Main Profile 8-bit 4:2:0 MP4 streams.
+/// Incremental O(DPB) streaming decoder for `hvcC`-framed HEVC Main and Main 10 streams.
 pub struct HvccStreamDecoder {
     dec: HevcMainDecoder,
     len_size: usize,
@@ -3151,6 +3594,14 @@ impl HvccStreamDecoder {
     }
 
     pub fn push_sample(&mut self, sample: &[u8]) -> R<Vec<DecodedHevcFrame>> {
+        Ok(self
+            .push_signal(sample)?
+            .into_iter()
+            .map(signal_to_legacy)
+            .collect())
+    }
+
+    pub(crate) fn push_signal(&mut self, sample: &[u8]) -> R<Vec<SignalPicture>> {
         for nal in split_length_prefixed_nals(sample, self.len_size)? {
             self.dec.feed_nal(nal)?;
         }
@@ -3158,11 +3609,37 @@ impl HvccStreamDecoder {
     }
 
     pub fn flush(&mut self) -> Vec<DecodedHevcFrame> {
+        self.flush_signal()
+            .into_iter()
+            .map(signal_to_legacy)
+            .collect()
+    }
+
+    pub(crate) fn flush_signal(&mut self) -> Vec<SignalPicture> {
         self.dec.flush()
     }
 }
 
-/// Decode `hvcC`-framed HEVC Main Profile 8-bit 4:2:0 samples into display-ordered YUV420p frames.
+fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
+    let shift = frame.depth.saturating_sub(8);
+    let to_byte = |v: u16| -> u8 {
+        if shift == 0 {
+            v.min(255) as u8
+        } else {
+            let round = 1u32 << (shift - 1);
+            ((u32::from(v) + round) >> shift).min(255) as u8
+        }
+    };
+    DecodedHevcFrame {
+        width: frame.width,
+        height: frame.height,
+        y: frame.y.into_iter().map(to_byte).collect(),
+        u: frame.u.into_iter().map(to_byte).collect(),
+        v: frame.v.into_iter().map(to_byte).collect(),
+    }
+}
+
+/// Decode `hvcC`-framed HEVC samples into display-ordered eight-bit YUV420p frames.
 pub fn decode_hvcc_samples_yuv420p(
     configuration: &[u8],
     samples: &[Vec<u8>],
@@ -3179,7 +3656,7 @@ pub fn decode_hvcc_samples_yuv420p(
     Ok((first.width, first.height, frames))
 }
 
-/// Decode an Annex-B HEVC Main Profile 8-bit 4:2:0 stream into display-ordered YUV420p frames
+/// Decode an Annex-B HEVC stream into display-ordered eight-bit YUV420p frames
 /// plus optional VUI frame rate.
 pub fn decode_annexb_yuv420p(
     data: &[u8],
@@ -3193,10 +3670,35 @@ pub fn decode_annexb_yuv420p(
         dec.feed_nal(nal)?;
     }
     let fr = dec.frame_rate;
-    let frames = dec.flush();
+    let frames = dec
+        .flush()
+        .into_iter()
+        .map(signal_to_legacy)
+        .collect::<Vec<_>>();
     let first = frames
         .first()
         .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;
     Ok((first.width, first.height, fr, frames))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_to_legacy_preserves_ten_bit_limited_range_endpoints() {
+        let frame = SignalPicture {
+            width: 4,
+            height: 2,
+            y: vec![0, 64, 512, 940, 960, 1020, 1022, 1023],
+            u: vec![64, 512],
+            v: vec![960, 1023],
+            depth: 10,
+            color: (Some(9), Some(16), Some(9), Some(false)),
+        };
+        let legacy = signal_to_legacy(frame);
+        assert_eq!(legacy.y, vec![0, 16, 128, 235, 240, 255, 255, 255]);
+        assert_eq!(legacy.u, vec![16, 128]);
+        assert_eq!(legacy.v, vec![240, 255]);
+    }
+}

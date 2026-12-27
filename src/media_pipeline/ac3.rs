@@ -1439,6 +1439,75 @@ pub struct Ac3Pcm {
     pub planes: Vec<Vec<i16>>,
 }
 
+/// Streaming AC-3 syncframe decoder retaining only IMDCT overlap carry state.
+pub struct Ac3PcmDecoder {
+    carry: [[f64; BINS]; 6],
+    sample_rate: Option<u32>,
+    channels: Option<usize>,
+}
+
+impl Ac3PcmDecoder {
+    pub fn new() -> Self {
+        Self {
+            carry: [[0.0; BINS]; 6],
+            sample_rate: None,
+            channels: None,
+        }
+    }
+
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> Option<usize> {
+        self.channels
+    }
+
+    /// Decode one or more complete AC-3 syncframes in `stream`, appending
+    /// interleaved normalized `f32` samples matching `decode_pcm` precision.
+    pub fn decode_syncframes_f32(
+        &mut self,
+        stream: &[u8],
+        out_interleaved: &mut Vec<f32>,
+    ) -> Result<(u32, usize), String> {
+        let mut decoded_any = false;
+        visit_frames(stream, |info, frame, switches| {
+            let channels = info.channels as usize;
+            if let (Some(sr), Some(ch)) = (self.sample_rate, self.channels) {
+                if ch != channels || sr != info.sample_rate {
+                    return Err("AC-3: PCM format changed within the stream".into());
+                }
+            } else {
+                self.sample_rate = Some(info.sample_rate);
+                self.channels = Some(channels);
+            }
+            decoded_any = true;
+            let mut block_out = [[0.0f64; BINS]; 6];
+            for (block, flags) in switches.iter().enumerate() {
+                for ch in 0..channels {
+                    let out = imdct(&frame.coeffs[block][ch], flags[ch]);
+                    for i in 0..BINS {
+                        block_out[ch][i] = 2.0 * (self.carry[ch][i] + out[i]);
+                    }
+                    self.carry[ch].copy_from_slice(&out[BINS..]);
+                }
+                out_interleaved.reserve(BINS * channels);
+                for i in 0..BINS {
+                    for ch in 0..channels {
+                        let q = (block_out[ch][i] * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                        out_interleaved.push(f32::from(q) / 32768.0);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if !decoded_any {
+            return Err("AC-3: no frames to decode".into());
+        }
+        Ok((self.sample_rate.unwrap(), self.channels.unwrap()))
+    }
+}
+
 /// Decodes an AC-3 elementary stream into sound.
 ///
 /// The frames are decoded, transformed back into time samples and the

@@ -48,6 +48,20 @@ pub struct Profile {
     pub audio_offset_ms: i64,
     pub drift_ppm: i32,
     pub stems: Vec<Stem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bit_depth: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_size_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipass: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_threshold: Option<u32>,
 }
 
 impl Default for Profile {
@@ -67,6 +81,13 @@ impl Default for Profile {
             audio_offset_ms: 0,
             drift_ppm: 0,
             stems: vec![],
+            audio_codec: None,
+            audio_bit_depth: None,
+            audio_bitrate_kbps: None,
+            audio_sample_rate: None,
+            buffer_size_kbps: None,
+            multipass: None,
+            scene_threshold: None,
         }
     }
 }
@@ -138,43 +159,91 @@ impl Profile {
             "cbr" if avc && self.max_kbps == self.target_kbps => {}
             _ => return Err("Use intra for mezzanine codecs, or VBR, CQP, CRF or CBR (equal target and maximum) for H.264".into()),
         }
-        if !(64..=1_000_000).contains(&self.target_kbps)
-            || !(64..=1_000_000).contains(&self.max_kbps)
+        if self.target_kbps == 0
+            || self.max_kbps == 0
             || self.quantizer > 51
-            || !(1..=10000).contains(&self.keyframe_interval)
+            || self.keyframe_interval == 0
         {
             return Err(
-                "Bitrates must be 64–1000000 kbps, quantizer 0–51 and keyframe interval 1–10000"
+                "Bitrates and keyframe interval must be positive, and quantizer must be 0–51"
                     .into(),
             );
+        }
+        if let Some(ref ac) = self.audio_codec {
+            if !matches!(
+                ac.trim().to_ascii_lowercase().as_str(),
+                "auto" | "aac" | "pcm" | "flac" | "ac3"
+            ) {
+                return Err(format!("Unsupported audio_codec {ac:?}"));
+            }
+        }
+        if let Some(depth) = self.audio_bit_depth {
+            if !matches!(depth, 16 | 24) {
+                return Err("audio_bit_depth must be 16 or 24".into());
+            }
+        }
+        if self.audio_bitrate_kbps == Some(0)
+            || self.audio_sample_rate == Some(0)
+            || self.buffer_size_kbps == Some(0)
+        {
+            return Err(
+                "audio_bitrate_kbps, audio_sample_rate and buffer_size_kbps must be positive"
+                    .into(),
+            );
+        }
+        if let Some(ref mp) = self.multipass {
+            if !matches!(
+                mp.trim().to_ascii_lowercase().as_str(),
+                "full_res" | "quarter_res" | "two_pass"
+            ) {
+                return Err(format!("Unsupported multipass mode {mp:?}"));
+            }
+        }
+        if let Some(th) = self.scene_threshold {
+            if !(1..=255).contains(&th) {
+                return Err("scene_threshold must be 1–255".into());
+            }
         }
         if let Some(fps) = self.cfr {
             ingest::Clock::new(fps, self.drop_frame)?;
         }
-        if self.audio_offset_ms.unsigned_abs() > 3_600_000
-            || self.drift_ppm.unsigned_abs() > 100_000
-        {
-            return Err("Audio correction exceeds one hour or 100000 ppm".into());
+        if self.drift_ppm <= -1_000_000 {
+            return Err("Audio drift must be greater than -1000000 ppm (positive playback clock)".into());
         }
         let mut names = std::collections::HashSet::new();
         for stem in &self.stems {
             check_text(&stem.name)?;
             if stem.track == 0
                 || stem.channels.contains(&0)
-                || stem.channels.len() > self.max_channels()
-                || stem.offset_ms.unsigned_abs() > 3_600_000
                 || !names.insert(stem.name.to_lowercase())
             {
-                return Err(format!("Invalid stem {:?}: use unique names, one-based track/channels and up to {} channels",stem.name,self.max_channels()));
+                return Err(format!(
+                    "Invalid stem {:?}: use unique names and one-based track/channel numbers",
+                    stem.name
+                ));
             }
         }
         Ok(())
     }
-    fn max_channels(&self) -> usize {
-        if self.container == "mp4" {
-            6
-        } else {
-            8
+    pub(crate) fn resolved_audio_codec(&self) -> RecordingAudioCodec {
+        match self
+            .audio_codec
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("pcm") => RecordingAudioCodec::Pcm,
+            Some("aac") => RecordingAudioCodec::Aac,
+            Some("flac") => RecordingAudioCodec::Flac,
+            Some("ac3") => RecordingAudioCodec::Ac3,
+            _ => {
+                if self.container == "mp4" {
+                    RecordingAudioCodec::Aac
+                } else {
+                    RecordingAudioCodec::Pcm
+                }
+            }
         }
     }
     fn options(&self, w: usize, h: usize, clock: ingest::Clock) -> R<ContainerEncodeOptions> {
@@ -191,12 +260,20 @@ impl Profile {
         o.rate_control = self.rate_control.clone();
         o.max_bitrate_kbps =
             (!matches!(self.rate_control.as_str(), "cqp" | "intra")).then_some(self.max_kbps);
+        o.buffer_size_kbps = self.buffer_size_kbps;
         o.qp_crf = self.quantizer;
         o.keyframe_interval_frames = self.keyframe_interval;
         o.two_pass = self.rate_control == "vbr_2pass";
-        if self.container != "mp4" {
-            o.audio_codec = RecordingAudioCodec::Pcm;
-            o.audio_bit_depth = 24;
+        if let Some(ref mp) = self.multipass {
+            o.multipass = mp.clone();
+        }
+        o.audio_codec = self.resolved_audio_codec();
+        o.audio_bit_depth = self.audio_bit_depth.unwrap_or(24);
+        if let Some(abr) = self.audio_bitrate_kbps {
+            o.audio_bitrate_kbps = abr;
+        }
+        if let Some(sr) = self.audio_sample_rate {
+            o.target_sample_rate_hz = Some(sr);
         }
         Ok(o)
     }
@@ -252,15 +329,22 @@ pub fn properties() -> Value {
         "codec":{"type":"string","enum":["h264","h264_intra","prores_proxy","prores_lt","prores_422","prores_hq","dnxhr_hq","ffv1"]},
         "container":{"type":"string","enum":["mp4","mov","mkv"]},
         "rate_control":{"type":"string","enum":["intra","cqp","crf","cbr","vbr_1pass","vbr_2pass"]},
-        "target_kbps":{"type":"integer","minimum":64,"maximum":1000000},
-        "max_kbps":{"type":"integer","minimum":64,"maximum":1000000},
+        "target_kbps":{"type":"integer","minimum":1},
+        "max_kbps":{"type":"integer","minimum":1},
         "quantizer":{"type":"integer","minimum":0,"maximum":51},
-        "keyframe_interval":{"type":"integer","minimum":1,"maximum":10000},
+        "keyframe_interval":{"type":"integer","minimum":1},
         "cfr":{"type":["array","null"],"minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}},
         "drop_frame":{"type":["boolean","null"]},
         "detect_scenes":{"type":"boolean"},"sidecars":{"type":"boolean"},
         "audio_offset_ms":{"type":"integer"},"drift_ppm":{"type":"integer"},
-        "stems":{"type":"array","items":stem}
+        "stems":{"type":"array","items":stem},
+        "audio_codec":{"type":["string","null"],"enum":["auto","aac","pcm","flac","ac3",null]},
+        "audio_bit_depth":{"type":["integer","null"],"enum":[16,24,null]},
+        "audio_bitrate_kbps":{"type":["integer","null"],"minimum":1},
+        "audio_sample_rate":{"type":["integer","null"],"minimum":1},
+        "buffer_size_kbps":{"type":["integer","null"],"minimum":1},
+        "multipass":{"type":["string","null"],"enum":["full_res","quarter_res","two_pass",null]},
+        "scene_threshold":{"type":["integer","null"],"minimum":1,"maximum":255}
     });
     json!({
         "input":{"type":["object","string"]},
@@ -456,10 +540,22 @@ mod tests {
             json!({"stems":[{"name":"Mic","track":1},{"name":"mic","track":2}]}),
             json!({"stems":[{"name":"Mic","track":1,"channels":[0]}]}),
             json!({"memory_budget":"yolo"}),
-            json!({"drift_ppm":100001}),
+            json!({"drift_ppm":-1000000}),
         ] {
             let request = json!({"action":"validate","overrides":fields});
             assert!(operation(&request, |_, _| Ok(())).is_err(), "{fields}");
+        }
+        // Uncapped operational parameters are accepted when mathematically valid.
+        for fields in [
+            json!({"codec":"h264","container":"mp4","rate_control":"vbr_1pass","target_kbps":2_500_000,"max_kbps":4_000_000,"keyframe_interval":25000}),
+            json!({"cfr":[240,1]}),
+            json!({"cfr":[25000,1001]}),
+            json!({"audio_offset_ms":7_200_000,"drift_ppm":250_000}),
+            json!({"stems":[{"name":"Ambisonics","track":1,"channels":[1,2,3,4,5,6,7,8,9,10,11,12],"offset_ms":-7_200_000}]}),
+            json!({"audio_codec":"pcm","audio_bit_depth":24,"audio_sample_rate":192000,"scene_threshold":30,"buffer_size_kbps":500000}),
+        ] {
+            let request = json!({"action":"validate","overrides":fields});
+            assert!(operation(&request, |_, _| Ok(())).is_ok(), "{fields}");
         }
         assert!(profile_file("../escape").is_err());
         assert!(save("EDIT", &Profile::default()).is_err());

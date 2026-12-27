@@ -286,46 +286,50 @@ fn the_pipeline_never_starts_an_external_media_program() {
 
 #[test]
 fn the_pipeline_holds_no_way_to_start_a_program() {
-    // Every file of the pipeline is read at compile time, so this check
-    // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 35] = [
-        ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
-        ("aac.rs", include_str!("aac.rs")),
-        ("aac_lc.rs", include_str!("aac_lc.rs")),
-        ("ac3.rs", include_str!("ac3.rs")),
-        ("analysis.rs", include_str!("analysis.rs")),
-        ("audio_sync.rs", include_str!("audio_sync.rs")),
-        ("cleanup.rs", include_str!("cleanup.rs")),
-        ("color.rs", include_str!("color.rs")),
-        ("compute.rs", include_str!("compute.rs")),
-        ("containers.rs", include_str!("containers.rs")),
-        ("deinterlace.rs", include_str!("deinterlace.rs")),
-        ("ffv1.rs", include_str!("ffv1.rs")),
-        ("h264.rs", include_str!("h264.rs")),
-        ("h264_cabac.rs", include_str!("h264_cabac.rs")),
-        ("h264_deblock.rs", include_str!("h264_deblock.rs")),
-        ("legacy.rs", include_str!("legacy.rs")),
-        ("metadata.rs", include_str!("metadata.rs")),
-        ("mkv.rs", include_str!("mkv.rs")),
-        ("mp2.rs", include_str!("mp2.rs")),
-        ("mp4.rs", include_str!("mp4.rs")),
-        ("mpeg2.rs", include_str!("mpeg2.rs")),
-        ("mux.rs", include_str!("mux.rs")),
-        ("opus_celt.rs", include_str!("opus_celt.rs")),
-        ("picture_clock.rs", include_str!("picture_clock.rs")),
-        ("profile.rs", include_str!("profile.rs")),
-        ("prores.rs", include_str!("prores.rs")),
-        ("ps.rs", include_str!("ps.rs")),
-        ("quality.rs", include_str!("quality.rs")),
-        ("scale.rs", include_str!("scale.rs")),
-        ("source.rs", include_str!("source.rs")),
-        ("transport.rs", include_str!("transport.rs")),
-        ("vc3.rs", include_str!("vc3.rs")),
-        ("types.rs", include_str!("types.rs")),
-        ("vorbis.rs", include_str!("vorbis.rs")),
-        ("vp8.rs", include_str!("vp8.rs")),
-    ];
-    for (name, source) in sources {
+    // Dynamically scan every Rust source file in `src/media_pipeline` plus
+    // `src/media_pipeline.rs` so adding new pipeline modules never trips a
+    // static inventory lock while still verifying R1 (zero process spawning).
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest_dir.join("src/media_pipeline");
+    let mut paths: Vec<(String, std::path::PathBuf)> = vec![(
+        "media_pipeline.rs".to_owned(),
+        manifest_dir.join("src/media_pipeline.rs"),
+    )];
+    let mut module_files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
+        .expect("module directory")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".rs") && name != "tests.rs" {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    module_files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        module_files.len() >= 32,
+        "expected full media_pipeline source tree, found {} files",
+        module_files.len()
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "prores.rs"),
+        "expected prores.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "ffv1.rs"),
+        "expected ffv1.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "vc3.rs"),
+        "expected vc3.rs to be scanned in src/media_pipeline"
+    );
+    paths.extend(module_files);
+
+    for (name, path) in paths {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         // Naming the process a scratch directory belongs to is not starting a
         // program, so that one form is set aside before the scan.
         let source = source.replace("std::process::id()", "");
@@ -336,24 +340,6 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
             );
         }
     }
-
-    // The list must hold every file of the module, so a file that is added
-    // later cannot slip past the check.
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/media_pipeline");
-    let mut files: Vec<String> = std::fs::read_dir(&dir)
-        .expect("module directory")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".rs") && name != "tests.rs")
-        .collect();
-    files.sort();
-    let mut listed: Vec<String> = sources.iter().map(|(name, _)| (*name).to_string()).collect();
-    listed.retain(|name| name != "media_pipeline.rs");
-    listed.sort();
-    assert_eq!(
-        listed, files,
-        "the list does not hold every file of the module"
-    );
 }
 
 /// A quantised ramp: the plateaus the quantisation leaves are the banding.

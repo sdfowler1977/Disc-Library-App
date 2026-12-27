@@ -20,10 +20,14 @@ pub(super) fn source_rate(scale: u32, durations: &[u32]) -> R<(u32, u32)> {
     if delta == 0 || scale == 0 {
         return Err("Missing sample clock".into());
     }
-    if let Ok(clock) = Clock::new((scale, delta), None) {
-        return Ok(clock.fps);
+    // Check whether adjacent ticks (+/-1 around modal delta) express a fractional
+    // rate like 24000/1001 on a 90 kHz clock ([3754, 3754, 3753, 3754]).
+    let has_neighbor = counts
+        .keys()
+        .any(|&d| d != delta && d.abs_diff(delta) == 1);
+    if !has_neighbor {
+        return Ok(Clock::new((scale, delta), None)?.fps);
     }
-    // Some devices alternate durations by a tick to express fractional rates.
     let mut sum = 0u128;
     let mut count = 0u128;
     for (&d, &n) in &counts {
@@ -32,15 +36,36 @@ pub(super) fn source_rate(scale: u32, durations: &[u32]) -> R<(u32, u32)> {
             count += n as u128;
         }
     }
-    let target = (u128::from(scale) * count) as f64 / sum as f64;
-    let mut closest = (target.round().clamp(1., 120.) as u32, 1);
-    let error = |(n, d): (u32, u32)| (f64::from(n) / f64::from(d) - target).abs();
-    for n in [24000, 30000, 60000, 120000] {
-        if error((n, 1001)) < error(closest) {
-            closest = (n, 1001);
+    let num = u128::from(scale) * count;
+    let target = num as f64 / sum as f64;
+    let int_rate = target.round().max(1.0);
+    let ntsc_base = (target * 1.001).round().max(1.0);
+    let mut best: Option<(f64, (u32, u32))> = None;
+    if int_rate <= f64::from(u32::MAX) {
+        let cand = (int_rate as u32, 1u32);
+        let err = (f64::from(cand.0) - target).abs();
+        if err <= 5e-3 {
+            best = Some((err, cand));
         }
     }
-    Ok(closest)
+    let ntsc_num = ntsc_base * 1000.0;
+    if ntsc_num <= f64::from(u32::MAX) {
+        let cand = (ntsc_num as u32, 1001u32);
+        let err = (f64::from(cand.0) / 1001.0 - target).abs();
+        if err <= 5e-3 && best.is_none_or(|(b_err, _)| err < b_err) {
+            best = Some((err, cand));
+        }
+    }
+    if let Some((_, rate)) = best {
+        return Ok(Clock::new(rate, None)?.fps);
+    }
+    let (mut a, mut b) = (num, sum);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let rn = u32::try_from(num / a).unwrap_or(scale);
+    let rd = u32::try_from(sum / a).unwrap_or(delta);
+    Ok(Clock::new((rn, rd), None)?.fps)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,14 +84,17 @@ impl Clock {
             (a, b) = (b, a % b);
         }
         let fps = (n / a, d / a);
-        let nominal = match fps {
-            (v, 1) if v <= 120 => v,
-            (24000 | 30000 | 60000 | 120000, 1001) => fps.0 / 1000,
-            _ => return Err(format!("Choose integer CFR or an NTSC rate for {n}/{d}")),
-        };
-        let can_drop = matches!(fps, (30000 | 60000, 1001));
+        let nominal = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1))
+            .max(1)
+            .min(u64::from(u32::MAX)) as u32;
+        // SMPTE drop-frame timecode is defined for 30000*k / 1001 cadences
+        // (29.97, 59.94, 119.88, ...), skipping 2*k frame labels per non-10th minute.
+        let can_drop = fps.1 == 1001 && fps.0 % 30000 == 0;
         if drop == Some(true) && !can_drop {
-            return Err("Drop-frame requires 30000/1001 or 60000/1001".into());
+            return Err(
+                "Drop-frame timecode requires a 30000*k/1001 cadence (e.g. 30000/1001 or 60000/1001)"
+                    .into(),
+            );
         }
         Ok(Self {
             fps,
@@ -88,11 +116,11 @@ impl Clock {
             / u128::from(self.fps.0)) as u64
     }
     fn tc(self, frame: u64) -> String {
-        let rate = u64::from(self.nominal);
+        let rate = u128::from(self.nominal.max(1));
         let skip = if self.drop { rate / 15 } else { 0 };
         let minute = rate * 60 - skip;
         let ten = minute * 10 + skip;
-        let count = frame % (ten * 144);
+        let count = u128::from(frame) % (ten * 144);
         let label =
             count + 9 * skip * (count / ten) + skip * ((count % ten).saturating_sub(skip) / minute);
         let sep = if self.drop { ';' } else { ':' };
@@ -352,5 +380,14 @@ mod tests {
         assert_eq!(c.tc(86400), "01:00:00:00");
         assert_eq!(c.frame(3603600, 1000).unwrap(), 86400);
         assert!(Clock::new((24, 1), Some(true)).is_err());
+        // High and non-standard positive rational frame rates are accepted without fixed caps.
+        let high = Clock::new((240, 1), None).unwrap();
+        assert_eq!(high.fps, (240, 1));
+        assert_eq!(high.tc(240), "00:00:01:00");
+        let custom = Clock::new((25000, 1001), None).unwrap();
+        assert_eq!(custom.fps, (25000, 1001));
+        let hfr_ntsc = Clock::new((120000, 1001), None).unwrap();
+        assert_eq!(hfr_ntsc.fps, (120000, 1001));
+        assert!(hfr_ntsc.drop);
     }
 }

@@ -1902,44 +1902,47 @@ pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
     Ok((rate, channels))
 }
 
-pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
-    decode_audio_with_rate(samples, channels, 48_000)
+/// Streaming AAC-LC packet decoder retaining only filterbank overlap state per channel.
+pub struct AacLcDecoder {
+    channels: usize,
+    layout: &'static [usize],
+    swb_long: &'static [usize],
+    swb_short: &'static [usize],
+    tns_max_long: usize,
+    tns_max_short: usize,
+    states: Vec<ChannelState>,
+    rng: u32,
 }
 
-pub fn decode_audio_with_rate(
-    samples: &[Vec<u8>],
-    channels: usize,
-    sample_rate: u32,
-) -> Result<Vec<f32>, String> {
-    let layout: &[usize] = match channels {
-        1 => &[0],
-        2 => &[0, 1],
-        3 => &[2, 0, 1],
-        4 => &[2, 0, 1, 3],
-        5 => &[2, 0, 1, 3, 4],
-        6 => &[2, 0, 1, 4, 5, 3],
-        7 => &[2, 0, 1, 4, 5, 6, 3],
-        8 => &[2, 0, 1, 6, 7, 4, 5, 3],
-        _ => return Err("Unsupported AAC channel layout".into()),
-    };
-    if samples.is_empty() {
-        return Err("Empty AAC track".into());
+impl AacLcDecoder {
+    pub fn new(channels: usize, sample_rate: u32) -> Result<Self, String> {
+        let layout: &'static [usize] = match channels {
+            1 => &[0],
+            2 => &[0, 1],
+            3 => &[2, 0, 1],
+            4 => &[2, 0, 1, 3],
+            5 => &[2, 0, 1, 3, 4],
+            6 => &[2, 0, 1, 4, 5, 3],
+            7 => &[2, 0, 1, 4, 5, 6, 3],
+            8 => &[2, 0, 1, 6, 7, 4, 5, 3],
+            _ => return Err("Unsupported AAC channel layout".into()),
+        };
+        let (swb_long, swb_short, tns_max_long, tns_max_short) = swb_tables_for_rate(sample_rate);
+        Ok(Self {
+            channels,
+            layout,
+            swb_long,
+            swb_short,
+            tns_max_long,
+            tns_max_short,
+            states: vec![ChannelState::default(); channels],
+            rng: 0x1234_5678,
+        })
     }
-    let (swb_long, swb_short, tns_max_long, tns_max_short) = swb_tables_for_rate(sample_rate);
-    let mut states = vec![ChannelState::default(); channels];
-    let mut rng = 0x1234_5678u32;
-    let stride = 1024 * channels;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(
-            samples
-                .len()
-                .checked_mul(stride)
-                .ok_or("AAC length overflow")?,
-        )
-        .map_err(|_| "Unable to allocate AAC samples")?;
 
-    for bytes in samples {
+    pub fn decode_packet_into(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
+        let channels = self.channels;
+        let stride = 1024 * channels;
         let mut reader = AudioBits { bytes, bit: 0 };
         let offset = output.len();
         output.resize(offset + stride, 0.0);
@@ -1951,13 +1954,30 @@ pub fn decode_audio_with_rate(
                 6 => reader.skip_fill()?,
                 5 => reader.skip_pce()?,
                 4 => reader.skip_dse()?,
-                2 => skip_cce(&mut reader, swb_long, swb_short, &mut rng)?,
+                2 => skip_cce(&mut reader, self.swb_long, self.swb_short, &mut self.rng)?,
                 0 | 3 => {
                     let _tag = reader.take(4)?;
-                    let mut ch = read_ics(&mut reader, None, swb_long, swb_short, &mut rng)?;
-                    apply_tns(&mut ch, swb_long, swb_short, tns_max_long, tns_max_short);
-                    let dst = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
-                    filterbank(&ch, &mut states[dst], &mut output[offset + dst..], channels);
+                    let mut ch = read_ics(
+                        &mut reader,
+                        None,
+                        self.swb_long,
+                        self.swb_short,
+                        &mut self.rng,
+                    )?;
+                    apply_tns(
+                        &mut ch,
+                        self.swb_long,
+                        self.swb_short,
+                        self.tns_max_long,
+                        self.tns_max_short,
+                    );
+                    let dst = *self.layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                    filterbank(
+                        &ch,
+                        &mut self.states[dst],
+                        &mut output[offset + dst..],
+                        channels,
+                    );
                     ch_idx += 1;
                 }
                 1 => {
@@ -1967,10 +1987,12 @@ pub fn decode_audio_with_rate(
                     let mut ms_mode = 0u32;
                     let mut ms_used = [[false; 64]; 8];
                     if common {
-                        let info = read_ics_info(&mut reader, swb_long, swb_short)?;
+                        let info = read_ics_info(&mut reader, self.swb_long, self.swb_short)?;
                         ms_mode = reader.take(2)?;
                         if ms_mode == 1 {
-                            for (g, ms_row) in ms_used.iter_mut().enumerate().take(info.num_window_groups) {
+                            for (g, ms_row) in
+                                ms_used.iter_mut().enumerate().take(info.num_window_groups)
+                            {
                                 for slot in ms_row.iter_mut().take(info.max_sfb) {
                                     *slot = reader.take(1)? != 0;
                                 }
@@ -1986,21 +2008,25 @@ pub fn decode_audio_with_rate(
                     let mut left = read_ics(
                         &mut reader,
                         shared_info.as_ref(),
-                        swb_long,
-                        swb_short,
-                        &mut rng,
+                        self.swb_long,
+                        self.swb_short,
+                        &mut self.rng,
                     )?;
                     let mut right = read_ics(
                         &mut reader,
                         shared_info.as_ref(),
-                        swb_long,
-                        swb_short,
-                        &mut rng,
+                        self.swb_long,
+                        self.swb_short,
+                        &mut self.rng,
                     )?;
 
                     if common {
                         let is_short = left.info.window_sequence == 2;
-                        let swb = if is_short { swb_short } else { swb_long };
+                        let swb = if is_short {
+                            self.swb_short
+                        } else {
+                            self.swb_long
+                        };
                         let win_size = if is_short { 128 } else { 1024 };
                         let mut win_start = 0usize;
                         for g in 0..left.info.num_window_groups {
@@ -2042,12 +2068,34 @@ pub fn decode_audio_with_rate(
                         }
                     }
 
-                    apply_tns(&mut left, swb_long, swb_short, tns_max_long, tns_max_short);
-                    apply_tns(&mut right, swb_long, swb_short, tns_max_long, tns_max_short);
-                    let dst_l = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
-                    let dst_r = *layout.get(ch_idx + 1).ok_or("Excess AAC channels")?;
-                    filterbank(&left, &mut states[dst_l], &mut output[offset + dst_l..], channels);
-                    filterbank(&right, &mut states[dst_r], &mut output[offset + dst_r..], channels);
+                    apply_tns(
+                        &mut left,
+                        self.swb_long,
+                        self.swb_short,
+                        self.tns_max_long,
+                        self.tns_max_short,
+                    );
+                    apply_tns(
+                        &mut right,
+                        self.swb_long,
+                        self.swb_short,
+                        self.tns_max_long,
+                        self.tns_max_short,
+                    );
+                    let dst_l = *self.layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                    let dst_r = *self.layout.get(ch_idx + 1).ok_or("Excess AAC channels")?;
+                    filterbank(
+                        &left,
+                        &mut self.states[dst_l],
+                        &mut output[offset + dst_l..],
+                        channels,
+                    );
+                    filterbank(
+                        &right,
+                        &mut self.states[dst_r],
+                        &mut output[offset + dst_r..],
+                        channels,
+                    );
                     ch_idx += 2;
                 }
                 other => return Err(format!("Unsupported AAC element {other}")),
@@ -2062,6 +2110,36 @@ pub fn decode_audio_with_rate(
                 return Err("Incomplete AAC channel layout".into());
             }
         }
+        Ok(())
+    }
+}
+
+pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+    decode_audio_with_rate(samples, channels, 48_000)
+}
+
+pub fn decode_audio_with_rate(
+    samples: &[Vec<u8>],
+    channels: usize,
+    sample_rate: u32,
+) -> Result<Vec<f32>, String> {
+    if samples.is_empty() {
+        return Err("Empty AAC track".into());
+    }
+    let mut decoder = AacLcDecoder::new(channels, sample_rate)?;
+    let stride = 1024 * channels;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(
+            samples
+                .len()
+                .checked_mul(stride)
+                .ok_or("AAC length overflow")?,
+        )
+        .map_err(|_| "Unable to allocate AAC samples")?;
+
+    for bytes in samples {
+        decoder.decode_packet_into(bytes, &mut output)?;
     }
     Ok(output)
 }

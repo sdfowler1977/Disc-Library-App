@@ -155,7 +155,10 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (width, height, fps, frames) = if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+        if !matches!(
+            video.codec.as_str(),
+            "avc1" | "avc3" | "hvc1" | "hev1" | "AVdh" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
+        ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
         if video.timescale == 0
@@ -174,6 +177,49 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
             let (width, height, pictures) = crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
             if width != video.width as usize || height != video.height as usize {
                 return Err("HEVC picture dimensions differ from the track".into());
+            }
+            pictures
+        } else if video.codec == "AVdh" {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = crate::media_pipeline::vc3::decode_frame(&sample)?;
+                if frame.width != video.width as usize || frame.height != video.height as usize {
+                    return Err("DNxHR picture dimensions differ from the track".into());
+                }
+                let (y, u, v) = frame.to_yuv420p_8bit();
+                pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
+            }
+            pictures
+        } else if matches!(video.codec.as_str(), "apco" | "apcs" | "apcn" | "apch") {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                if frame.width != video.width as usize || frame.height != video.height as usize {
+                    return Err("ProRes picture dimensions differ from the track".into());
+                }
+                let (y, u, v) = frame.to_yuv420p_8bit();
+                pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
+            }
+            pictures
+        } else if video.codec == "FFV1" {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
+                    &video.avcc_record,
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                )?;
+                pictures.push(color::yuv420p_to_rgb24(
+                    &y,
+                    &u,
+                    &v,
+                    video.width as usize,
+                    video.height as usize,
+                )?);
             }
             pictures
         } else {

@@ -328,3 +328,107 @@ fn conversion_profiles_isolate_bad_files_and_preserve_existing_outputs() {
     .unwrap();
     assert_eq!(u.len(), 768);
 }
+
+#[test]
+fn conversion_profiles_reads_back_dnxhr_avdh_and_streams_mkv_and_uncapped_settings() {
+    let d = Scratch::new("dnxhr-readback-uncapped");
+    let src = d.0.join("source.mp4");
+    movie(&src);
+
+    // 1. Produce a DNxHR HQ (`AVdh`) MOV and read it back as a conversion input
+    //    with automatic scene detection enabled.
+    let dnxhr = d.0.join("mezzanine.mov");
+    let r1 = d.action(json!({
+        "action": "apply",
+        "source": src,
+        "output": dnxhr,
+        "overrides": {"codec": "dnxhr_hq", "container": "mov", "sidecars": false}
+    }));
+    assert_eq!(r1["frames"], 9);
+    let dnx_tracks = mp4::read_tracks(&dnxhr).unwrap();
+    assert_eq!(dnx_tracks[0].codec, "AVdh");
+
+    let roundtrip = d.0.join("from_dnxhr.mp4");
+    let r2 = d.action(json!({
+        "action": "apply",
+        "profile": "share",
+        "source": dnxhr,
+        "output": roundtrip,
+        "overrides": {
+            "rate_control": "vbr_1pass",
+            "target_kbps": 1_500_000,
+            "max_kbps": 2_000_000,
+            "keyframe_interval": 25_000,
+            "sidecars": true,
+            "detect_scenes": true,
+            "scene_threshold": 40
+        }
+    }));
+    assert_eq!(r2["frames"], 9);
+    assert_eq!(r2["scene_detection_applied"], true);
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(roundtrip.with_extension("ingest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "scene" && m["frame"] == 5),
+        "DNxHR AVdh readback must decode real scene cut: {manifest}"
+    );
+    let rt_tracks = mp4::read_tracks(&roundtrip).unwrap();
+    assert_eq!(rt_tracks[0].sizes.len(), 9);
+    assert_eq!(rt_tracks.len(), 2);
+
+    // 2. High CFR (> 120 fps), > 8 routed channels (10-ch stem), > 1 hr offset, > 100k ppm drift.
+    let uncapped_mov = d.0.join("uncapped.mov");
+    let r3 = d.action(json!({
+        "action": "apply",
+        "source": dnxhr,
+        "output": uncapped_mov,
+        "overrides": {
+            "codec": "prores_proxy",
+            "container": "mov",
+            "cfr": [240, 1],
+            "audio_offset_ms": 4_000_000,
+            "drift_ppm": 150_000,
+            "audio_codec": "pcm",
+            "audio_bit_depth": 16,
+            "audio_sample_rate": 96_000,
+            "sidecars": false,
+            "stems": [{
+                "name": "TenChannel",
+                "track": 1,
+                "channels": [1, 2, 1, 2, 1, 2, 1, 2, 1, 2],
+                "offset_ms": -4_000_000
+            }]
+        }
+    }));
+    assert!(r3["frames"].as_u64().unwrap() >= 60, "{r3}");
+    let uncapped_tracks = mp4::read_tracks(&uncapped_mov).unwrap();
+    assert_eq!(uncapped_tracks[0].timescale, 240);
+    assert_eq!(uncapped_tracks[1].channels, 10);
+    assert_eq!(uncapped_tracks[1].sample_rate, 96_000);
+
+    // 3. Stream FFV1 MKV archive back into MP4 without whole-file footage loading.
+    let archive = d.0.join("archive.mkv");
+    d.action(json!({
+        "action": "apply",
+        "source": src,
+        "output": archive,
+        "profile": "archive"
+    }));
+    let from_mkv = d.0.join("from_mkv.mp4");
+    let r4 = d.action(json!({
+        "action": "apply",
+        "profile": "share",
+        "source": archive,
+        "output": from_mkv,
+        "overrides": {"rate_control": "crf", "quantizer": 20, "cfr": [25000, 1001]}
+    }));
+    assert!(r4["frames"].as_u64().unwrap() >= 1, "{r4}");
+    let mkv_rt_tracks = mp4::read_tracks(&from_mkv).unwrap();
+    assert_eq!((mkv_rt_tracks[0].timescale, mkv_rt_tracks[0].sample_delta), (25000, 1001));
+}

@@ -3,8 +3,9 @@
 //! More workers change neither the budget nor the order of the indices.
 use super::{
     compute::ComputeTopology,
-    prores::{dct_cos_table, fdct8x8},
+    prores::{dct_cos_table, fdct8x8, idct8x8},
 };
+use std::sync::OnceLock;
 
 // Tables D.3, E.7–E.9. The amplitude alphabet has four canonical VLC
 // sub-tables, selected by the presence of preceding zeros and high bits.
@@ -149,11 +150,13 @@ pub struct Encoder {
 }
 impl Encoder {
     pub fn new(width: usize, height: usize) -> Result<Self, String> {
-        if !(16..=16384).contains(&width)
-            || !(16..=16384).contains(&height)
+        if width < 16
+            || height < 16
+            || width > usize::from(u16::MAX)
+            || height > usize::from(u16::MAX)
             || (width | height) & 1 != 0
         {
-            return Err("DNxHR requires even dimensions from 16 through 16384".into());
+            return Err("DNxHR requires even dimensions from 16 through 65534".into());
         }
         Ok(Self {
             width,
@@ -292,6 +295,409 @@ impl Encoder {
     }
 }
 
+/// Decoded 8-bit 4:2:2 picture from a SMPTE ST 2019-1 VC-3 / DNxHR HQ (`AVdh`) frame.
+#[derive(Clone, Debug)]
+pub struct DecodedVc3Frame {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+}
+
+impl DecodedVc3Frame {
+    /// Downsample decoded 8-bit 4:2:2 planes to 8-bit planar YUV420p.
+    pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let cw = self.width / 2;
+        let ch = self.height / 2;
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for row in 0..ch {
+            let r0 = (row * 2).min(self.height.saturating_sub(1));
+            let r1 = (row * 2 + 1).min(self.height.saturating_sub(1));
+            for col in 0..cw {
+                let c0 = u16::from(self.cb[r0 * cw + col]);
+                let c1 = u16::from(self.cb[r1 * cw + col]);
+                u.push(((c0 + c1 + 1) >> 1) as u8);
+                let d0 = u16::from(self.cr[r0 * cw + col]);
+                let d1 = u16::from(self.cr[r1 * cw + col]);
+                v.push(((d0 + d1 + 1) >> 1) as u8);
+            }
+        }
+        (self.y.clone(), u, v)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DcEntry {
+    n: u8,
+    len: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RunEntry {
+    run: u8,
+    len: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AcEntry {
+    /// `0` = EOB; `1..=64` = amplitude base level.
+    level: u8,
+    /// Bit 0 = run follows, Bit 1 = extended 4-bit index follows.
+    flags: u8,
+    len: u8,
+}
+
+struct Vc3DecodeTables {
+    dc: [DcEntry; 64],
+    zeros: [RunEntry; 1024],
+    ac: Box<[AcEntry]>,
+    cos: [[f64; 8]; 8],
+}
+
+fn decode_tables() -> &'static Vc3DecodeTables {
+    static TABLES: OnceLock<Vc3DecodeTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut dc = [DcEntry::default(); 64];
+        for (n, &(code, len)) in DC.iter().enumerate() {
+            let shift = 6 - len;
+            let start = (code as usize) << shift;
+            let span = 1usize << shift;
+            for slot in &mut dc[start..start + span] {
+                *slot = DcEntry {
+                    n: n as u8,
+                    len: len as u8,
+                };
+            }
+        }
+        let mut zeros_tbl = [RunEntry::default(); 1024];
+        for run in 1..=62u32 {
+            let (code, len) = zeros(run);
+            let shift = 10 - len;
+            let start = (code as usize) << shift;
+            let span = 1usize << shift;
+            for slot in &mut zeros_tbl[start..start + span] {
+                *slot = RunEntry {
+                    run: run as u8,
+                    len: len as u8,
+                };
+            }
+        }
+        let mut ac = vec![AcEntry::default(); 65536].into_boxed_slice();
+        {
+            let ac_slice: &mut [AcEntry] = &mut ac;
+            // EOB = (0b1011, 4)
+            let eob_start = (0b1011usize) << 12;
+            for slot in &mut ac_slice[eob_start..eob_start + (1 << 12)] {
+                *slot = AcEntry {
+                    level: 0,
+                    flags: 0,
+                    len: 4,
+                };
+            }
+            for extended in [false, true] {
+                for run in [false, true] {
+                    let flags = u8::from(run) | (u8::from(extended) << 1);
+                    for level in 1..=64u32 {
+                        let (code, len) = amplitude(level, run, extended);
+                        let shift = 16 - len;
+                        let start = (code as usize) << shift;
+                        let span = 1usize << shift;
+                        for slot in &mut ac_slice[start..start + span] {
+                            *slot = AcEntry {
+                                level: level as u8,
+                                flags,
+                                len: len as u8,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Vc3DecodeTables {
+            dc,
+            zeros: zeros_tbl,
+            ac,
+            cos: dct_cos_table(),
+        }
+    })
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    total_bits: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            bit_pos: 0,
+            total_bits: data.len().saturating_mul(8),
+        }
+    }
+
+    fn peek(&self, count: u32) -> u32 {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = self.bit_pos & 7;
+        let mut word = 0u32;
+        for i in 0..4 {
+            word <<= 8;
+            if let Some(&b) = self.data.get(byte_idx + i) {
+                word |= u32::from(b);
+            }
+        }
+        let aligned = word << bit_off;
+        aligned >> (32 - count)
+    }
+
+    fn skip(&mut self, count: u32) -> Result<(), String> {
+        let next = self
+            .bit_pos
+            .checked_add(count as usize)
+            .ok_or("DNxHR bitstream offset overflow")?;
+        if next > self.total_bits {
+            return Err("Truncated DNxHR scan line".into());
+        }
+        self.bit_pos = next;
+        Ok(())
+    }
+
+    fn get(&mut self, count: u32) -> Result<u32, String> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let val = self.peek(count);
+        self.skip(count)?;
+        Ok(val)
+    }
+}
+
+fn decode_block(
+    br: &mut BitReader<'_>,
+    tbl: &Vc3DecodeTables,
+    predictor: &mut i32,
+    q: u32,
+    chroma: bool,
+) -> Result<[i32; 64], String> {
+    let mut coeffs = [0i32; 64];
+    let dc_entry = tbl.dc[br.peek(6) as usize];
+    if dc_entry.len == 0 {
+        return Err("Invalid DNxHR DC VLC codeword".into());
+    }
+    br.skip(u32::from(dc_entry.len))?;
+    let n = u32::from(dc_entry.n);
+    let d = if n == 0 {
+        0
+    } else {
+        let raw = br.get(n)?;
+        if (raw >> (n - 1)) != 0 {
+            raw as i32
+        } else {
+            (raw as i32) - ((1i32 << n) - 1)
+        }
+    };
+    let dc = predictor
+        .checked_add(d)
+        .ok_or("DNxHR DC predictor overflow")?;
+    *predictor = dc;
+    coeffs[0] = dc.saturating_mul(8);
+
+    let weights = &WEIGHT[usize::from(chroma)];
+    let mut idx = 1usize;
+    loop {
+        let entry = tbl.ac[br.peek(16) as usize];
+        if entry.len == 0 {
+            return Err("Invalid DNxHR AC VLC codeword".into());
+        }
+        br.skip(u32::from(entry.len))?;
+        if entry.level == 0 {
+            break;
+        }
+        let neg = br.get(1)? != 0;
+        let extended = (entry.flags & 2) != 0;
+        let run_follows = (entry.flags & 1) != 0;
+        let index = if extended { br.get(4)? } else { 0 };
+        let a = (index << 6) + u32::from(entry.level);
+        if run_follows {
+            let run_entry = tbl.zeros[br.peek(10) as usize];
+            if run_entry.len == 0 {
+                return Err("Invalid DNxHR zero-run VLC codeword".into());
+            }
+            br.skip(u32::from(run_entry.len))?;
+            idx += usize::from(run_entry.run);
+        }
+        if idx >= 64 {
+            return Err("DNxHR AC coefficient index out of bounds".into());
+        }
+        let pos = SCAN[idx];
+        let mag = ((2 * u64::from(a) + 1) * u64::from(q) * u64::from(weights[pos]) / 8) as i32;
+        coeffs[pos] = if neg { -mag } else { mag };
+        idx += 1;
+    }
+    Ok(coeffs)
+}
+
+fn decode_row(
+    slice: &[u8],
+    width: usize,
+    row_height: usize,
+    tbl: &Vc3DecodeTables,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let cw = width / 2;
+    let mut y_row = vec![0u8; width * row_height];
+    let mut cb_row = vec![128u8; cw * row_height];
+    let mut cr_row = vec![128u8; cw * row_height];
+    let mut br = BitReader::new(slice);
+    let mut pred = [0i32; 3];
+    for x in (0..width).step_by(16) {
+        let q_field = br.get(12)?;
+        let q = q_field >> 1;
+        if q == 0 {
+            return Err("Invalid DNxHR macroblock quantizer scale 0".into());
+        }
+        for dy in [0usize, 8usize] {
+            for (p, dx) in [(0usize, 0usize), (0, 8), (1, 0), (2, 0)] {
+                let coeffs = decode_block(&mut br, tbl, &mut pred[p], q, p != 0)?;
+                let pixels = idct8x8(&coeffs, &tbl.cos);
+                let shift = usize::from(p != 0);
+                let stride = width >> shift;
+                let dst = match p {
+                    0 => &mut y_row,
+                    1 => &mut cb_row,
+                    _ => &mut cr_row,
+                };
+                for j in 0..8 {
+                    let ly = dy + j;
+                    if ly >= row_height {
+                        break;
+                    }
+                    let base_x = (x >> shift) + dx;
+                    for i in 0..8 {
+                        let col = base_x + i;
+                        if col >= stride {
+                            break;
+                        }
+                        dst[ly * stride + col] = (pixels[j * 8 + i] + 128).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+    Ok((y_row, cb_row, cr_row))
+}
+
+/// Decode one SMPTE ST 2019-1 VC-3 / DNxHR HQ (CID 1272, `AVdh`) frame into
+/// 8-bit 4:2:2 planar buffers using the multicore CPU baseline.
+pub fn decode_frame(data: &[u8]) -> Result<DecodedVc3Frame, String> {
+    if data.len() < 0x174 {
+        return Err("Truncated DNxHR frame header".into());
+    }
+    if &data[data.len() - 4..] != &0x600dc0deu32.to_be_bytes() {
+        return Err("Missing DNxHR end-of-frame marker".into());
+    }
+    let header = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+    let height = usize::from(u16::from_be_bytes(data[24..26].try_into().unwrap()));
+    let width = usize::from(u16::from_be_bytes(data[26..28].try_into().unwrap()));
+    let cid = u32::from_be_bytes(data[40..44].try_into().unwrap());
+    if cid != 1272 {
+        return Err(format!("Unsupported DNxHR compression ID {cid} (expected 1272 HQ)"));
+    }
+    if width < 16 || height < 16 || (width | height) & 1 != 0 {
+        return Err(format!("Invalid DNxHR picture dimensions {width}x{height}"));
+    }
+    let rows = usize::from(u16::from_be_bytes(data[0x16c..0x16e].try_into().unwrap()));
+    let expected_rows = height.div_ceil(16);
+    if rows != expected_rows {
+        return Err(format!(
+            "DNxHR scan-line count {rows} does not match height {height}"
+        ));
+    }
+    let table_end = 0x170usize
+        .checked_add(rows.checked_mul(4).ok_or("DNxHR row table overflow")?)
+        .ok_or("DNxHR row table overflow")?;
+    if header < table_end || header > data.len() - 4 {
+        return Err("Invalid DNxHR header size".into());
+    }
+    let payload = &data[header..data.len() - 4];
+    let mut offsets = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let start = 0x170 + i * 4;
+        let off = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+        if off > payload.len() {
+            return Err("DNxHR row offset exceeds frame payload".into());
+        }
+        if let Some(&prev) = offsets.last() {
+            if off < prev {
+                return Err("DNxHR row offsets are not monotonic".into());
+            }
+        }
+        offsets.push(off);
+    }
+
+    let tbl = decode_tables();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let workers = cores.min(rows.max(1));
+    let mut decoded_rows: Vec<Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>> =
+        (0..rows).map(|_| Ok((Vec::new(), Vec::new(), Vec::new()))).collect();
+
+    if workers <= 1 || rows < 2 {
+        for r in 0..rows {
+            let start = offsets[r];
+            let end = if r + 1 < rows {
+                offsets[r + 1]
+            } else {
+                payload.len()
+            };
+            let row_h = (height - r * 16).min(16);
+            decoded_rows[r] = decode_row(&payload[start..end], width, row_h, tbl);
+        }
+    } else {
+        let group = rows.div_ceil(workers);
+        std::thread::scope(|s| {
+            for (chunk_idx, chunk) in decoded_rows.chunks_mut(group).enumerate() {
+                let offsets_ref = &offsets;
+                s.spawn(move || {
+                    for (j, slot) in chunk.iter_mut().enumerate() {
+                        let r = chunk_idx * group + j;
+                        let start = offsets_ref[r];
+                        let end = if r + 1 < rows {
+                            offsets_ref[r + 1]
+                        } else {
+                            payload.len()
+                        };
+                        let row_h = (height - r * 16).min(16);
+                        *slot = decode_row(&payload[start..end], width, row_h, tbl);
+                    }
+                });
+            }
+        });
+    }
+
+    let cw = width / 2;
+    let mut y = Vec::with_capacity(width * height);
+    let mut cb = Vec::with_capacity(cw * height);
+    let mut cr = Vec::with_capacity(cw * height);
+    for row_res in decoded_rows {
+        let (ry, rcb, rcr) = row_res?;
+        y.extend_from_slice(&ry);
+        cb.extend_from_slice(&rcb);
+        cr.extend_from_slice(&rcr);
+    }
+    Ok(DecodedVc3Frame {
+        width,
+        height,
+        y,
+        cb,
+        cr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::types::MemoryPolicy;
@@ -346,5 +752,63 @@ mod tests {
                 &c
             )
             .is_err());
+
+        // Verify decode_frame round-trip fidelity on padded non-multiple-of-16 dimensions.
+        let decoded = decode_frame(&frame).expect("decode DNxHR HQ frame");
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        let (dy, du, dv) = decoded.to_yuv420p_8bit();
+        assert_eq!(dy.len(), w * h);
+        assert_eq!(du.len(), (w / 2) * (h / 2));
+        assert_eq!(dv.len(), (w / 2) * (h / 2));
+        let mse: f64 = y
+            .iter()
+            .zip(&dy)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (y.len() as f64);
+        assert!(mse < 150.0, "DNxHR round-trip textured luma MSE too high: {mse:.2}");
+        assert!(du.iter().all(|&v| v.abs_diff(128) <= 4));
+        assert!(dv.iter().all(|&v| v.abs_diff(128) <= 4));
+
+        // Verify near-exact fidelity on natural smooth/gradient content (q = 1).
+        let smooth_y: Vec<u8> = (0..h)
+            .flat_map(|row| (0..w).map(move |col| (24 + (row * 180 / h) + (col * 40 / w)) as u8))
+            .collect();
+        let smooth_u: Vec<u8> = vec![96; w * h / 4];
+        let smooth_v: Vec<u8> = vec![164; w * h / 4];
+        let smooth_frame = encoder
+            .encode(
+                &ComputeTopology::discover(MemoryPolicy::Standard, false),
+                &smooth_y,
+                &smooth_u,
+                &smooth_v,
+            )
+            .unwrap();
+        let smooth_dec = decode_frame(&smooth_frame).unwrap();
+        let (sy, su, sv) = smooth_dec.to_yuv420p_8bit();
+        let smooth_mse: f64 = smooth_y
+            .iter()
+            .zip(&sy)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (smooth_y.len() as f64);
+        assert!(
+            smooth_mse < 2.0,
+            "DNxHR round-trip smooth luma MSE too high: {smooth_mse:.2}"
+        );
+        assert!(su.iter().all(|&v| v.abs_diff(96) <= 2));
+        assert!(sv.iter().all(|&v| v.abs_diff(164) <= 2));
+
+        // Corrupt EOF marker and truncated payload are cleanly rejected.
+        let mut corrupt = frame.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        assert!(decode_frame(&corrupt).is_err());
+        assert!(decode_frame(&frame[..64]).is_err());
     }
 }
