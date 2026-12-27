@@ -486,7 +486,7 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
-        self.step_with_audio_pts(pts_ms, audio.map(|chunk| (pts_ms, chunk)))
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), &[])
     }
 
     /// Render the active scene at `pts_ms` while stamping any scheduled audio
@@ -495,6 +495,24 @@ impl StudioSession {
         &mut self,
         pts_ms: u64,
         audio: Option<(u64, &AudioChunk)>,
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio, &[])
+    }
+
+    pub(crate) fn step_with_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<&AudioChunk>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), stems)
+    }
+
+    fn step_with_audio_pts_and_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
+        stems: &[&[f32]],
     ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
@@ -597,7 +615,7 @@ impl StudioSession {
 
         let mut audio_scheduled = false;
         if let Some((audio_pts_ms, chunk)) = audio {
-            sent += self.flush_audio(audio_pts_ms, chunk)?;
+            sent += self.flush_audio_with_stems(audio_pts_ms, chunk, stems)?;
             audio_scheduled = true;
         }
         self.frames += 1;
@@ -612,6 +630,15 @@ impl StudioSession {
     /// Schedule and emit a standalone audio block (used both during `step` and
     /// when draining buffered lookahead DSP frames before `finish()`).
     pub fn flush_audio(&mut self, audio_pts_ms: u64, chunk: &AudioChunk) -> R<usize> {
+        self.flush_audio_with_stems(audio_pts_ms, chunk, &[])
+    }
+
+    fn flush_audio_with_stems(
+        &mut self,
+        audio_pts_ms: u64,
+        chunk: &AudioChunk,
+        stems: &[&[f32]],
+    ) -> R<usize> {
         if chunk.samples.is_empty() {
             return Ok(0);
         }
@@ -631,7 +658,11 @@ impl StudioSession {
         };
         let mut sent = 0;
         for sink in self.sinks.iter_mut() {
-            sink.write_packet(&packet)?;
+            if stems.is_empty() {
+                sink.write_packet(&packet)?;
+            } else {
+                sink.write_bundle(&packet, stems)?;
+            }
             sent += 1;
         }
         Ok(sent)

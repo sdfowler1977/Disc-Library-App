@@ -1903,6 +1903,57 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "per_app_audio" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The per-app audio operation needs an action: list_sessions, start, stop or status."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The per-app audio action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "list_sessions" => &["action"],
+                "stop" | "status" => &["action", "label"],
+                "start" => &[
+                    "action",
+                    "pid",
+                    "window",
+                    "executable",
+                    "match_priority",
+                    "label",
+                    "overwrite",
+                    "bitrate_kbps",
+                    "bit_depth",
+                    "sample_rate",
+                    "channels",
+                    "channel_layout",
+                    "channel_map",
+                    "mode",
+                    "audio_source",
+                    "format",
+                    "output",
+                    "mute_speakers",
+                    "duration_ms",
+                ],
+                other => {
+                    return Err(format!(
+                        "The per-app audio operation has no {other} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "per_app_audio",
+                allowed,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -5121,12 +5172,14 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_pause"
             | "color_scopes"
             | "captions"
+            | "timecode_slate"
             | "streaming_outputs"
             | "stream_health"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "per_app_audio"
             | "broadcast_capture"
     ) {
         return Err("Expected a JSON object".into());
@@ -5652,6 +5705,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "timecode_slate" {
+        crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5683,6 +5739,11 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("timecode_slate.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::timecode_slate::validate_defaults(&Value::Object(map))?;
     }
     if let Some(field) = key.strip_prefix("time_remap.") {
         let mut map = serde_json::Map::new();
@@ -5860,6 +5921,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" =>
             validate_strict_operation_fields(name, fields),
+        "per_app_audio" => crate::per_app_audio::validate_request(request),
         "time_remap" => {
             let mut normalized = fields.clone();
             if let Some(source) = normalized.remove("source_path") {
@@ -5891,14 +5953,70 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
     // Report unknown keys even when an action-specific validator would
     // otherwise stop at a missing discriminator.
-    if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
+    if matches!(name, "library_catalog" | "streaming_outputs" | "per_app_audio")
+        && !explicit.contains_key("action")
+    {
         crate::operation_contract::check(name, request, false)?;
+    }
+    if name == "per_app_audio"
+        && explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("start"))
+    {
+        // The saved capture preferences fill the request fields the caller
+        // omits; a field the request names itself is left alone. This runs
+        // before the GUI merge drains the request, so the check holds on
+        // both the CLI and the served paths.
+        for (field, key) in [
+            ("mode", "capture.per_app_audio_mode"),
+            ("bit_depth", "capture.per_app_audio_bit_depth"),
+            ("bitrate_kbps", "capture.per_app_audio_bitrate_kbps"),
+            ("format", "capture.per_app_audio_format"),
+            ("mute_speakers", "capture.mute_speakers_while_recording"),
+            ("audio_source", "capture.audio_source"),
+            ("sample_rate", "capture.per_app_audio_sample_rate_hz"),
+            ("channel_layout", "capture.per_app_audio_channel_layout"),
+            ("channels", "capture.per_app_audio_channels"),
+        ] {
+            if explicit.contains_key(field) {
+                continue;
+            }
+            if field == "channel_layout"
+                && (explicit.contains_key("channels") || explicit.contains_key("channel_map"))
+            {
+                continue;
+            }
+            if field == "channels"
+                && (explicit.contains_key("channel_layout") || explicit.contains_key("channel_map"))
+            {
+                continue;
+            }
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            if origin == Origin::BuiltInDefault {
+                continue;
+            }
+            if matches!(field, "sample_rate" | "channels") && saved.as_int() == Some(0) {
+                continue;
+            }
+            if field == "channel_layout" && saved.as_text() == Some("source") {
+                continue;
+            }
+            // A legacy saved exclusion meant PID-only. Never broaden a saved recording.
+            let value = if field == "mode" && saved.as_text() == Some("exclude_tree") {
+                json!("single_pid")
+            } else {
+                saved.to_json()
+            };
+            fields.insert(field.into(), value);
+        }
     }
     if matches!(
         name,
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
+            | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
             | "radio_hub"
@@ -5908,6 +6026,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "recording_pause"
             | "color_scopes"
             | "captions"
+            | "timecode_slate"
             | "streaming_outputs"
             | "stream_health"
             | "live_chapter_markers"
@@ -5944,6 +6063,20 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The timecode burn-in reads a different set of fields for each action,
+    // so the fields the action does not read are dropped before the defaults
+    // and the saved settings are merged in.
+    let timecode_slate_allowed = if name == "timecode_slate" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        let allowed = crate::timecode_slate::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -5995,7 +6128,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6035,6 +6168,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "memory_budget"
                 | "library_catalog"
                 | "restore_presets"
+                | "per_app_audio"
                 | "audio_track_splitter"
         ) {
             let allowed_saved: &[&str] = match name {
@@ -6053,6 +6187,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "per_app_audio" => &[],
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -6068,6 +6203,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = color_scopes_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
@@ -6103,6 +6241,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "dvd_remote" => Some("dvd_remote."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
+        "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "broadcast_capture" => Some("broadcast_capture."),
@@ -6165,6 +6304,14 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     continue;
                 }
             }
+            // Each timecode action reads its own fields, so a saved overlay
+            // setting that the action does not read is left out rather than
+            // carried into a request the action would refuse.
+            if let Some(allowed) = &timecode_slate_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             let value = match overrides::studio_environment(key)? {
                 Some((variable, raw)) => {
@@ -6218,6 +6365,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                         || name == "output_projector"
                         || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
+                        || (name == "timecode_slate" && field == "quality")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
                     continue
@@ -6679,6 +6827,7 @@ pub(crate) fn run_operation(
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" => sound::operation(name, &x),
@@ -6736,6 +6885,7 @@ pub(crate) fn run_operation(
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
