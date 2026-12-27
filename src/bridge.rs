@@ -5888,6 +5888,28 @@ impl Desktop {
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });
+            } else if name == "scene_cut" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["analyze", "export"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "max_frames": {"type": "integer", "minimum": 0},
+                    "histogram_bins": {"type": "integer", "minimum": 4, "maximum": 256},
+                    "block_size": {"type": "integer", "minimum": 0},
+                    "block_delta": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "adaptive_window": {"type": "integer", "minimum": 0},
+                    "cut_margin_percent": {"type": "integer", "minimum": 0},
+                    "cut_gap_frames": {"type": "integer", "minimum": 0},
+                    "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_min_frames": {"type": "integer", "minimum": 0},
+                    "freeze_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "freeze_min_frames": {"type": "integer", "minimum": 0}
+                });
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore" | "legacy_intake"
@@ -6597,6 +6619,7 @@ impl App for Desktop {
                             | "restore_presets"
                             | "live_chapter_markers"
                             | "scene_collections"
+                            | "scene_cut"
                             | "whep_studio"
                             | "color_scopes"
                     ) =>

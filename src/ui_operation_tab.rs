@@ -2194,6 +2194,85 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one scene-cut scan: what was measured, every cut with
+/// the evidence behind it, the chapters, the black and freeze runs, and the
+/// files one export wrote.
+fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = response["source"].as_str().unwrap_or("");
+    if !source.is_empty() {
+        push_wrapped(&mut lines, format!("Analyzed: {source}"));
+    }
+    let rate = response["frame_rate"].as_array();
+    let numerator = rate.and_then(|rate| rate.first()).and_then(OperationValue::as_u64);
+    let denominator = rate.and_then(|rate| rate.get(1)).and_then(OperationValue::as_u64);
+    let summary = format!(
+        "{} frames  ·  {}x{}  ·  {}/{} fps",
+        response["frames"].as_u64().unwrap_or(0),
+        response["width"].as_u64().unwrap_or(0),
+        response["height"].as_u64().unwrap_or(0),
+        numerator.unwrap_or(0),
+        denominator.unwrap_or(0),
+    );
+    push_wrapped(&mut lines, summary);
+    if let Some(cuts) = response["cuts"].as_array() {
+        for cut in cuts {
+            let index = cut["index"].as_u64().unwrap_or(0);
+            let frame = cut["frame"].as_u64().unwrap_or(0);
+            let timecode = cut["timecode"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Cut {index}: frame {frame}  ·  {timecode}"),
+            );
+            let luma_delta = cut["luma_delta_hundredths"].as_i64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Cut {index} evidence: distance {}  ·  luma delta {:.2}  ·  changed blocks {}%",
+                    cut["histogram_distance"].as_u64().unwrap_or(0),
+                    luma_delta as f64 / 100.0,
+                    cut["block_change_percent"].as_f64().unwrap_or(0.0),
+                ),
+            );
+        }
+    }
+    for (key, label) in [
+        ("chapters", "Chapter"),
+        ("black_runs", "Black"),
+        ("freeze_runs", "Freeze"),
+    ] {
+        let Some(runs) = response[key].as_array() else {
+            continue;
+        };
+        for run in runs {
+            let index = run["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{label} {index}: frames {}-{}  ·  {} - {}",
+                    run["first_frame"].as_u64().unwrap_or(0),
+                    run["last_frame"].as_u64().unwrap_or(0),
+                    run["start_timecode"].as_str().unwrap_or(""),
+                    run["end_timecode"].as_str().unwrap_or(""),
+                ),
+            );
+        }
+    }
+    if let Some(exports) = response["exports"].as_array() {
+        for file in exports {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrote {}  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -4327,6 +4406,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "scene_cut" {
+            let lines = format_scene_cut_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Cut list"));
+            }
+        }
         if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
@@ -4882,6 +4967,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "scene_cut" {
+            if let Ok(allowed) = crate::scene_cut::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -5242,6 +5335,12 @@ impl OperationPanel {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "scene_cut"
+                && !crate::scene_cut::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -5718,6 +5817,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "scene_cut" {
+                "analyze"
             } else {
                 "render"
             };

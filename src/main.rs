@@ -50,6 +50,7 @@ mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
+mod scene_cut;
 mod scene_qc;
 mod smart_crop;
 mod series;
