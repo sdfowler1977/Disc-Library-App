@@ -44,6 +44,27 @@ impl App {
             if value.is_empty() { MUTED } else { WHITE },
             0,
         );
+        if editing
+            && !self.pb_open
+            && !self.hk_open
+            && (key != "capedit:" || (!self.is_professional() && self.capture.is_none()))
+        {
+            self.record_text_caret(
+                c,
+                x,
+                y,
+                w,
+                h,
+                x + 8,
+                y,
+                (w - 16).max(20),
+                h,
+                value,
+                font_size,
+                false,
+                false,
+            );
+        }
     }
 
     /// A compact button for the Capture monitor picker's 16–20px rows so
@@ -1804,6 +1825,23 @@ impl App {
             if value.is_empty() { MUTED } else { WHITE },
             0,
         );
+        if active {
+            self.record_text_caret(
+                c,
+                x,
+                y,
+                w,
+                h,
+                x + 10,
+                y,
+                (w - 20).max(20),
+                h,
+                value,
+                font_size,
+                false,
+                false,
+            );
+        }
     }
 
     fn draw_playbook_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
@@ -2505,14 +2543,29 @@ impl App {
         c.txt(
             x,
             t + 16,
-            span - 220,
+            span - 332,
             decl.root_title("MIDI Control"),
             22,
             true,
             WHITE,
         );
-        self.btn(c, right - 92, t + 14, 92, 32, "midi:close", "Close", 0);
+        let catalog_label = if self.midi_catalog_open {
+            "Bindings".to_owned()
+        } else {
+            decl.action_label("midi_actions", "Catalog").to_owned()
+        };
+        self.btn(
+            c,
+            right - 316,
+            t + 14,
+            104,
+            32,
+            "midi:action:midi_actions",
+            &catalog_label,
+            if self.midi_catalog_open { 2 } else { 0 },
+        );
         self.btn(c, right - 204, t + 14, 104, 32, "midi:reload", "Reload", 0);
+        self.btn(c, right - 92, t + 14, 92, 32, "midi:close", "Close", 0);
 
         let half = (span - 16) / 2;
         let dev_y = t + 54;
@@ -2574,31 +2627,78 @@ impl App {
         c.txt(x, dev_y + 46, span, &ports_summary, 11, false, MUTED);
 
         let field_y = t + 118;
-        c.txt(x, field_y, half, "Trigger", 12, true, WHITE);
+        c.txt(
+            x,
+            field_y,
+            half,
+            &format!("Trigger ({} kinds)", self.midi_catalog_triggers.len()),
+            12,
+            true,
+            WHITE,
+        );
         let trigger = self.midi_trigger_buf.clone();
+        self.btn(c, x, field_y + 16, 26, 28, "midi:trigger_prev", "<", 0);
         self.studio_field(
             c,
-            x,
+            x + 30,
             field_y + 16,
-            half,
+            half - 60,
             28,
             "midi:edit:trigger",
             self.midi_editing == "trigger",
             &trigger,
             "note:36",
         );
-        c.txt(x + half + 16, field_y, half, "Target action", 12, true, WHITE);
+        self.btn(
+            c,
+            x + half - 26,
+            field_y + 16,
+            26,
+            28,
+            "midi:trigger_next",
+            ">",
+            0,
+        );
+        c.txt(
+            x + half + 16,
+            field_y,
+            half,
+            &format!("Target action ({} catalog)", self.midi_catalog_actions.len()),
+            12,
+            true,
+            WHITE,
+        );
         let target = self.midi_target_buf.clone();
-        self.studio_field(
+        self.btn(
             c,
             x + half + 16,
             field_y + 16,
-            half,
+            26,
+            28,
+            "midi:catalog_action_prev",
+            "<",
+            0,
+        );
+        self.studio_field(
+            c,
+            x + half + 46,
+            field_y + 16,
+            half - 60,
             28,
             "midi:edit:target",
             self.midi_editing == "target",
             &target,
             "toggle_recording",
+        );
+        self.btn(
+            c,
+            x + half + 16 + half - 26,
+            field_y + 16,
+            26,
+            28,
+            "midi:catalog_action_next",
+            ">",
+            0,
         );
 
         let button_y = t + 172;
@@ -2663,84 +2763,161 @@ impl App {
         let list_top = t + 288;
         let row_step = 30;
         let visible = ((bottom - 56 - list_top).max(row_step) / row_step).max(1) as usize;
-        let bindings = self.midi_bindings.clone();
-        let max_scroll = bindings.len().saturating_sub(visible);
-        self.midi_scroll = self.midi_scroll.min(max_scroll);
-        if bindings.len() > visible {
-            self.btn(
-                c,
-                right - 62,
-                profile_y - 6,
-                28,
-                26,
-                if self.midi_scroll > 0 {
-                    "midi:scroll_prev"
-                } else {
-                    ""
-                },
-                "<",
-                0,
+        if self.midi_catalog_open {
+            let mut rows: Vec<(String, String, String)> = Vec::with_capacity(
+                self.midi_catalog_actions.len() + self.midi_catalog_triggers.len(),
             );
-            self.btn(
-                c,
-                right - 28,
-                profile_y - 6,
-                28,
-                26,
-                if self.midi_scroll + visible < bindings.len() {
-                    "midi:scroll_next"
-                } else {
-                    ""
-                },
-                ">",
-                0,
-            );
-        }
-        let learn_suffix = match (&self.midi_learning, self.midi_listener.is_some()) {
-            (Some(target), true) => format!("   /   Listening ({target})"),
-            (Some(target), false) => format!("   /   Learn armed ({target})"),
-            (None, _) => String::new(),
-        };
-        c.txt(
-            x,
-            list_top - 20,
-            span,
-            &format!(
-                "Bindings ({})   /   Profiles ({})   /   Active: {}{}",
-                bindings.len(),
-                self.midi_profiles.len(),
-                if self.midi_active.is_empty() {
-                    "none"
-                } else {
-                    &self.midi_active
-                },
-                learn_suffix,
-            ),
-            12,
-            true,
-            CYAN,
-        );
-        if bindings.is_empty() {
+            for (idx, (kind, detail)) in self.midi_catalog_actions.iter().enumerate() {
+                rows.push((
+                    format!("midi:pick_action:{idx}"),
+                    format!("action: {kind}"),
+                    detail.clone(),
+                ));
+            }
+            for (idx, (template, detail)) in self.midi_catalog_triggers.iter().enumerate() {
+                rows.push((
+                    format!("midi:pick_trigger:{idx}"),
+                    format!("trigger: {template}"),
+                    detail.clone(),
+                ));
+            }
+            let max_scroll = rows.len().saturating_sub(visible);
+            self.midi_catalog_scroll = self.midi_catalog_scroll.min(max_scroll);
+            if rows.len() > visible {
+                self.btn(
+                    c,
+                    right - 62,
+                    profile_y - 6,
+                    28,
+                    26,
+                    if self.midi_catalog_scroll > 0 {
+                        "midi:catalog_scroll_prev"
+                    } else {
+                        ""
+                    },
+                    "<",
+                    0,
+                );
+                self.btn(
+                    c,
+                    right - 28,
+                    profile_y - 6,
+                    28,
+                    26,
+                    if self.midi_catalog_scroll + visible < rows.len() {
+                        "midi:catalog_scroll_next"
+                    } else {
+                        ""
+                    },
+                    ">",
+                    0,
+                );
+            }
             c.txt(
                 x,
-                list_top + 6,
+                list_top - 20,
                 span,
-                "No bindings yet. Bind a trigger to a target action.",
-                13,
-                false,
-                MUTED,
+                &format!(
+                    "Catalog ({} actions   /   {} trigger kinds) — click a row to populate",
+                    self.midi_catalog_actions.len(),
+                    self.midi_catalog_triggers.len(),
+                ),
+                12,
+                true,
+                CYAN,
             );
-        } else {
-            for (row, (trigger, action)) in bindings
+            for (row, (hit_action, left_label, detail)) in rows
                 .iter()
-                .skip(self.midi_scroll)
+                .skip(self.midi_catalog_scroll)
                 .take(visible)
                 .enumerate()
             {
                 let y = list_top + row as i32 * row_step;
                 c.panel(x, y, span, row_step - 4, 8, FIELD, 0x22354a);
-                c.txt(x + 10, y + 4, 240, trigger, 13, true, CYAN);
-                c.txt(x + 260, y + 4, span - 270, action, 13, false, WHITE);
+                let _ = self.hit(c, x, y, span, row_step - 4, hit_action);
+                c.txt(x + 10, y + 4, 240, left_label, 13, true, CYAN);
+                c.txt(x + 260, y + 4, span - 270, detail, 13, false, WHITE);
+            }
+        } else {
+            let bindings = self.midi_bindings.clone();
+            let max_scroll = bindings.len().saturating_sub(visible);
+            self.midi_scroll = self.midi_scroll.min(max_scroll);
+            if bindings.len() > visible {
+                self.btn(
+                    c,
+                    right - 62,
+                    profile_y - 6,
+                    28,
+                    26,
+                    if self.midi_scroll > 0 {
+                        "midi:scroll_prev"
+                    } else {
+                        ""
+                    },
+                    "<",
+                    0,
+                );
+                self.btn(
+                    c,
+                    right - 28,
+                    profile_y - 6,
+                    28,
+                    26,
+                    if self.midi_scroll + visible < bindings.len() {
+                        "midi:scroll_next"
+                    } else {
+                        ""
+                    },
+                    ">",
+                    0,
+                );
+            }
+            let learn_suffix = match (&self.midi_learning, self.midi_listener.is_some()) {
+                (Some(target), true) => format!("   /   Listening ({target})"),
+                (Some(target), false) => format!("   /   Learn armed ({target})"),
+                (None, _) => String::new(),
+            };
+            c.txt(
+                x,
+                list_top - 20,
+                span,
+                &format!(
+                    "Bindings ({})   /   Profiles ({})   /   Active: {}{}",
+                    bindings.len(),
+                    self.midi_profiles.len(),
+                    if self.midi_active.is_empty() {
+                        "none"
+                    } else {
+                        &self.midi_active
+                    },
+                    learn_suffix,
+                ),
+                12,
+                true,
+                CYAN,
+            );
+            if bindings.is_empty() {
+                c.txt(
+                    x,
+                    list_top + 6,
+                    span,
+                    "No bindings yet. Bind a trigger to a target action.",
+                    13,
+                    false,
+                    MUTED,
+                );
+            } else {
+                for (row, (trigger, action)) in bindings
+                    .iter()
+                    .skip(self.midi_scroll)
+                    .take(visible)
+                    .enumerate()
+                {
+                    let y = list_top + row as i32 * row_step;
+                    c.panel(x, y, span, row_step - 4, 8, FIELD, 0x22354a);
+                    c.txt(x + 10, y + 4, 240, trigger, 13, true, CYAN);
+                    c.txt(x + 260, y + 4, span - 270, action, 13, false, WHITE);
+                }
             }
         }
         let note = self.midi_note.clone();
@@ -3659,22 +3836,93 @@ impl App {
             "close" => {
                 self.stop_midi_listener();
                 self.midi_open = false;
+                self.midi_catalog_open = false;
                 self.midi_editing.clear();
             }
             "reload" => {
                 self.refresh_midi_state();
-                self.midi_note = "Reloaded MIDI ports and saved control-surface mapping.".into();
+                self.midi_note = "Reloaded MIDI ports, action catalog, and saved mapping.".into();
             }
             "input_prev" => self.step_midi_port(false, -1)?,
             "input_next" => self.step_midi_port(false, 1)?,
             "output_prev" => self.step_midi_port(true, -1)?,
             "output_next" => self.step_midi_port(true, 1)?,
+            "trigger_prev" => {
+                if !self.midi_catalog_triggers.is_empty() {
+                    self.midi_catalog_trigger_idx = self
+                        .midi_catalog_trigger_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.midi_catalog_triggers.len() - 1);
+                    let (template, detail) =
+                        self.midi_catalog_triggers[self.midi_catalog_trigger_idx].clone();
+                    self.midi_trigger_buf = template;
+                    self.midi_note = format!("Trigger template: {detail}");
+                }
+            }
+            "trigger_next" => {
+                if !self.midi_catalog_triggers.is_empty() {
+                    self.midi_catalog_trigger_idx =
+                        (self.midi_catalog_trigger_idx + 1) % self.midi_catalog_triggers.len();
+                    let (template, detail) =
+                        self.midi_catalog_triggers[self.midi_catalog_trigger_idx].clone();
+                    self.midi_trigger_buf = template;
+                    self.midi_note = format!("Trigger template: {detail}");
+                }
+            }
+            "catalog_action_prev" => {
+                if !self.midi_catalog_actions.is_empty() {
+                    self.midi_catalog_action_idx = self
+                        .midi_catalog_action_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.midi_catalog_actions.len() - 1);
+                    let (kind, detail) =
+                        self.midi_catalog_actions[self.midi_catalog_action_idx].clone();
+                    self.midi_target_buf = kind.clone();
+                    self.midi_note = format!("Target action {kind}: {detail}");
+                }
+            }
+            "catalog_action_next" => {
+                if !self.midi_catalog_actions.is_empty() {
+                    self.midi_catalog_action_idx =
+                        (self.midi_catalog_action_idx + 1) % self.midi_catalog_actions.len();
+                    let (kind, detail) =
+                        self.midi_catalog_actions[self.midi_catalog_action_idx].clone();
+                    self.midi_target_buf = kind.clone();
+                    self.midi_note = format!("Target action {kind}: {detail}");
+                }
+            }
             "learn_cancel" => {
                 self.stop_midi_listener();
                 self.run_midi(serde_json::json!({ "action": "learn_cancel" }), "Cancelled MIDI learn.")?;
             }
             "scroll_prev" => self.midi_scroll = self.midi_scroll.saturating_sub(1),
             "scroll_next" => self.midi_scroll = self.midi_scroll.saturating_add(1),
+            "catalog_scroll_prev" => {
+                self.midi_catalog_scroll = self.midi_catalog_scroll.saturating_sub(1);
+            }
+            "catalog_scroll_next" => {
+                self.midi_catalog_scroll = self.midi_catalog_scroll.saturating_add(1);
+            }
+            _ if action.starts_with("pick_action:") => {
+                if let Ok(idx) = action["pick_action:".len()..].parse::<usize>() {
+                    if let Some((kind, detail)) = self.midi_catalog_actions.get(idx).cloned() {
+                        self.midi_catalog_action_idx = idx;
+                        self.midi_target_buf = kind.clone();
+                        self.midi_catalog_open = false;
+                        self.midi_note = format!("Selected target action {kind} ({detail}).");
+                    }
+                }
+            }
+            _ if action.starts_with("pick_trigger:") => {
+                if let Ok(idx) = action["pick_trigger:".len()..].parse::<usize>() {
+                    if let Some((template, detail)) = self.midi_catalog_triggers.get(idx).cloned() {
+                        self.midi_catalog_trigger_idx = idx;
+                        self.midi_trigger_buf = template.clone();
+                        self.midi_catalog_open = false;
+                        self.midi_note = format!("Selected trigger {template} ({detail}).");
+                    }
+                }
+            }
             "profile_prev" => {
                 if !self.midi_profiles.is_empty() {
                     self.midi_profile_idx = self
@@ -3701,6 +3949,28 @@ impl App {
                 ) else {
                     return Ok(());
                 };
+                if command == "midi_actions" {
+                    match self.mcp.run_midi_control(&request) {
+                        Ok(response) => {
+                            let (actions, triggers) = parse_midi_catalog(&response);
+                            self.midi_catalog_actions = actions;
+                            self.midi_catalog_triggers = triggers;
+                            self.midi_catalog_open = !self.midi_catalog_open;
+                            self.midi_catalog_scroll = 0;
+                            self.midi_note = format!(
+                                "{} ({} actions, {} trigger kinds).",
+                                midi_command_note(command),
+                                self.midi_catalog_actions.len(),
+                                self.midi_catalog_triggers.len(),
+                            );
+                        }
+                        Err(error) => {
+                            self.midi_note = error.clone();
+                            return Err(error);
+                        }
+                    }
+                    return Ok(());
+                }
                 self.run_midi(request, midi_command_note(command))?;
                 if command == "midi_learn" {
                     self.start_midi_learn_listener();
@@ -3793,8 +4063,106 @@ pub(crate) fn midi_request_for(
             "action": "feedback",
             "enabled": !feedback,
         })),
+        "midi_actions" => Some(serde_json::json!({
+            "action": "actions",
+        })),
         _ => None,
     }
+}
+
+/// Parses the JSON answer of `midi_control` `"actions"` into ordered
+/// `(action_kind, argument_summary)` and `(trigger_template, description)`
+/// lists for the MIDI control surface panel.
+pub(crate) fn parse_midi_catalog(
+    response: &serde_json::Value,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut actions = Vec::new();
+    if let Some(list) = response.get("actions").and_then(serde_json::Value::as_array) {
+        for item in list {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(kind) = obj.get("kind").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let params: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|key| *key != "kind")
+                .collect();
+            let detail = if params.is_empty() {
+                "no arguments".to_owned()
+            } else {
+                format!("args: {}", params.join(", "))
+            };
+            actions.push((kind.to_owned(), detail));
+        }
+    }
+    let mut triggers = Vec::new();
+    if let Some(map) = response
+        .get("triggers")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (kind, spec) in map {
+            let (template, detail) = match kind.as_str() {
+                "note" => (
+                    "note:36".to_owned(),
+                    format!(
+                        "note {} (ch {})",
+                        spec["note"].as_str().unwrap_or("0-127"),
+                        spec["channel"].as_str().unwrap_or("1-16")
+                    ),
+                ),
+                "cc" => (
+                    "cc:74".to_owned(),
+                    format!(
+                        "controller {} (ch {})",
+                        spec["controller"].as_str().unwrap_or("0-127"),
+                        spec["channel"].as_str().unwrap_or("1-16")
+                    ),
+                ),
+                "prog" => (
+                    "prog:0".to_owned(),
+                    format!(
+                        "program {} (ch {})",
+                        spec["program"].as_str().unwrap_or("0-127"),
+                        spec["channel"].as_str().unwrap_or("1-16")
+                    ),
+                ),
+                "bend" => (
+                    "bend:*".to_owned(),
+                    format!(
+                        "pitch bend {} (ch {})",
+                        spec["value"].as_str().unwrap_or("0-16383"),
+                        spec["channel"].as_str().unwrap_or("1-16")
+                    ),
+                ),
+                "press" => (
+                    "press:*".to_owned(),
+                    format!(
+                        "pressure {} (ch {})",
+                        spec["value"].as_str().unwrap_or("0-127"),
+                        spec["channel"].as_str().unwrap_or("1-16")
+                    ),
+                ),
+                "sys" => {
+                    let events = spec["events"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    ("sys:start".to_owned(), format!("system: {events}"))
+                }
+                other => (format!("{other}:*"), format!("{other} trigger")),
+            };
+            triggers.push((template, detail));
+        }
+    }
+    (actions, triggers)
 }
 
 /// The line the panel prints when a command ran.
@@ -3806,6 +4174,7 @@ pub(crate) fn midi_command_note(command: &str) -> &'static str {
         "midi_profile_save" => "Saved the profile.",
         "midi_profile_activate" => "Activated the profile.",
         "midi_feedback_toggle" => "Switched the feedback switch.",
+        "midi_actions" => "Loaded the MIDI action and trigger catalog",
         _ => "",
     }
 }

@@ -1699,6 +1699,7 @@ pub fn operation(request: &Value, context: &mut OperationContext<'_>) -> Result<
         "devices" => Ok(devices()),
         "state" => Ok(MidiControl::load(context.path)?.to_json()),
         "profiles" => Ok(profiles(&MidiControl::load(context.path)?)),
+        "actions" => Ok(actions()),
         "profile_save" => profile_save(request, context),
         "profile_delete" => profile_delete(request, context),
         "profile_activate" => profile_activate(request, context),
@@ -1713,6 +1714,14 @@ pub fn operation(request: &Value, context: &mut OperationContext<'_>) -> Result<
         "listen" => listen(request, context),
         other => Err(format!("Unknown action {other}")),
     }
+}
+
+/// The actions and triggers the mapping offers.
+fn actions() -> Value {
+    json!({
+        "actions": action_catalog(),
+        "triggers": trigger_catalog(),
+    })
 }
 
 /// The ports the host publishes.
@@ -3061,6 +3070,57 @@ mod tests {
         )
         .expect_err("output write errors must be surfaced, not discarded");
         assert!(err.contains("output disconnected"), "{err}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn actions_operation_returns_wired_action_and_trigger_catalogs() {
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-actions-catalog-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            profile: None,
+            sink: &mut recorder,
+        };
+        let result = operation(&json!({ "action": "actions" }), &mut context)
+            .expect("actions operation succeeds");
+        assert_eq!(result["actions"], action_catalog());
+        assert_eq!(result["triggers"], trigger_catalog());
+        let actions = result["actions"].as_array().expect("actions array");
+        assert_eq!(actions.len(), MidiAction::catalog().len());
+        for entry in actions {
+            let kind = entry["kind"].as_str().expect("action kind");
+            assert!(
+                MidiAction::from_text(kind).is_ok(),
+                "catalog action {kind} must parse through MidiAction::from_text"
+            );
+            assert!(
+                MidiAction::from_json(entry).is_ok(),
+                "catalog action {entry} must round-trip through MidiAction::from_json"
+            );
+        }
+        let triggers = result["triggers"].as_object().expect("triggers object");
+        for kind in ["note", "cc", "prog", "bend", "press", "sys"] {
+            assert!(triggers.contains_key(kind), "missing trigger kind {kind}");
+        }
+        let events = triggers["sys"]["events"].as_array().expect("system events");
+        assert!(!events.is_empty());
+        for event in events {
+            let name = event.as_str().expect("system event name");
+            assert!(
+                SystemEvent::from_name(name).is_some(),
+                "catalog system event {name} must parse through SystemEvent::from_name"
+            );
+        }
         let _ = fs::remove_dir_all(&directory);
     }
 }

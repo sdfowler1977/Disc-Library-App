@@ -478,4 +478,24 @@ fn midi_panel_port_formatting_and_profile_save_preserve_bindings() {
         1,
         "GUI profile save must preserve existing bindings: {resaved}"
     );
+
+    // Exercise the GUI catalog request and parser through the host operation path.
+    let actions_req =
+        crate::ui::midi_request_for("midi_actions", "Live", "", "", true).expect("actions request");
+    assert_eq!(actions_req["action"], "actions");
+    let catalog = crate::midi_control_operation::operation(&actions_req).expect("actions catalog");
+    assert_eq!(
+        catalog["actions"],
+        disc_library::midi_control::action_catalog()
+    );
+    assert_eq!(
+        catalog["triggers"],
+        disc_library::midi_control::trigger_catalog()
+    );
+    let (actions, triggers) = crate::ui::parse_midi_catalog(&catalog);
+    assert_eq!(actions.len(), disc_library::midi_control::MidiAction::catalog().len());
+    assert_eq!(triggers.len(), 6);
+    assert!(actions.iter().any(|(kind, _)| kind == "toggle_recording"));
+    assert!(actions.iter().any(|(kind, _)| kind == "library_report"));
+    assert!(actions.iter().any(|(kind, _)| kind == "activate_profile"));
 }

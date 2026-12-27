@@ -1436,7 +1436,7 @@ pub fn hotkey_macros_actions() -> [&'static str; 5] {
 }
 
 /// The actions the MIDI control surface exposes, in declaration order.
-pub fn midi_control_actions() -> [&'static str; 6] {
+pub fn midi_control_actions() -> [&'static str; 7] {
     [
         "midi_bind",
         "midi_learn",
@@ -1444,6 +1444,7 @@ pub fn midi_control_actions() -> [&'static str; 6] {
         "midi_profile_save",
         "midi_profile_activate",
         "midi_feedback_toggle",
+        "midi_actions",
     ]
 }
 

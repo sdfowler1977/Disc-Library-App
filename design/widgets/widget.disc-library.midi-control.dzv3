@@ -38,6 +38,7 @@
     "affordances": [
       "list_devices",
       "list_profiles",
+      "list_actions",
       "bind_trigger",
       "unbind_trigger",
       "learn_trigger",
@@ -67,7 +68,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:adb4099ff23a4e21194cfab307b5bc66e4248af2b03f9afc696dbc7e074e4d59",
+  "content_digest": "sha256:e4a830bf936d4400e17bdd17a3c30624b657676daa24ed80f14c838a316dd66f",
   "data_contracts": [
     "capture.midi.bindings",
     "capture.midi.profiles"
@@ -706,6 +707,45 @@
         },
         "slot": "actions",
         "stable_id": "3e0f9dc4-3a6d-4f2b-9c11-77d4a4e9b0c2",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.midi-control.actions.catalog",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 104,
+          "order": 9,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "midi_actions",
+          "enabled": true,
+          "icon": "controls",
+          "label": "Catalog",
+          "summary": "Browse the actions and trigger kinds the control-surface mapping supports.",
+          "title": "Catalog",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Browse the actions and trigger kinds the control-surface mapping supports.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Browse action catalog",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "8f3c6a12-4d9e-4b71-9a25-6c0e8b14d3f7",
         "type": "component.v3.control.button",
         "widget_class": "button"
       }

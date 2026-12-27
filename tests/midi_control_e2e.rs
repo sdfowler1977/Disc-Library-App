@@ -772,3 +772,126 @@ fn windows_device_names_and_mcp_strict_midi_contract_work_end_to_end() {
     );
     assert_eq!(bad["isError"], true, "{bad}");
 }
+
+#[test]
+fn actions_command_exposes_catalog_over_cli_and_replays_catalog_entry_on_real_smf() {
+    let space = workspace("actions-cli");
+    let data = space.join("data");
+
+    // Positional CLI form advertised in usage: `--midi-control actions`.
+    let by_arg = control(&data, "actions", json!({}));
+    assert_eq!(
+        by_arg["actions"],
+        disc_library::midi_control::action_catalog(),
+        "{by_arg}"
+    );
+    assert_eq!(
+        by_arg["triggers"],
+        disc_library::midi_control::trigger_catalog(),
+        "{by_arg}"
+    );
+
+    // JSON-body CLI form: `--midi-control '{"action":"actions"}'`.
+    let raw = run_cli(
+        &data,
+        &[
+            "--midi-control".to_owned(),
+            r#"{"action":"actions"}"#.to_owned(),
+        ],
+    );
+    assert!(
+        raw.status.success(),
+        "JSON-body actions failed: {}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let by_json: Value = serde_json::from_slice(&raw.stdout).expect("valid JSON");
+    assert_eq!(by_json, by_arg);
+
+    // Scoped failure: unknown extra field is refused locally without breaking subsequent calls.
+    let err = control_error(&data, "actions", json!({"unexpected": true}));
+    assert!(err.contains("unexpected"), "{err}");
+
+    // Discover a real action and trigger kind from the catalog output, bind them,
+    // and replay the real Standard MIDI File fixture end to end.
+    let discovered_action = by_arg["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .find_map(|entry| {
+            let kind = entry["kind"].as_str()?;
+            (kind == "library_report").then_some(kind.to_owned())
+        })
+        .expect("catalog exposes library_report");
+    let discovered_trigger_kind = by_arg["triggers"]["note"]["kind"]
+        .as_str()
+        .expect("catalog exposes note trigger kind");
+    assert_eq!(discovered_trigger_kind, "note");
+
+    control(&data, "profile_save", json!({"name": "CatalogLive"}));
+    control(
+        &data,
+        "bind",
+        json!({
+            "profile": "CatalogLive",
+            "trigger": format!("{discovered_trigger_kind}:40@2"),
+            "target": discovered_action,
+        }),
+    );
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    let fired = replay["fired"].as_array().expect("fired actions");
+    assert_eq!(fired.len(), 1, "{replay}");
+    assert_eq!(fired[0]["action"]["kind"], "library_report", "{replay}");
+    assert!(fired[0]["result"].is_object(), "{replay}");
+}
+
+#[test]
+fn actions_command_is_advertised_and_callable_over_mcp_rpc() {
+    let space = workspace("actions-mcp");
+    let data = space.join("data");
+    let server = Serve::start(&data);
+
+    // Verify `tools/list` advertises `"actions"` in the `midi_control` inputSchema enum.
+    let tools = server.request("tools/list", json!({}));
+    let midi_tool = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "midi_control")
+        .expect("midi_control tool present");
+    let action_enum = midi_tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("midi_control action enum");
+    assert!(
+        action_enum.iter().any(|value| value == "actions"),
+        "midi_control MCP schema must advertise 'actions': {action_enum:?}"
+    );
+
+    // Invoke `midi_control` with `{"action": "actions"}` over MCP JSON-RPC.
+    let reply = server.call("midi_control", json!({"action": "actions"}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    let structured = &reply["structuredContent"];
+    assert_eq!(
+        structured["actions"],
+        disc_library::midi_control::action_catalog(),
+        "{reply}"
+    );
+    assert_eq!(
+        structured["triggers"],
+        disc_library::midi_control::trigger_catalog(),
+        "{reply}"
+    );
+
+    // Scoped failure on unknown field must stay local and not affect subsequent calls.
+    let bad = server.call(
+        "midi_control",
+        json!({"action": "actions", "unknown_field": 1}),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    let after = server.call("midi_control", json!({"action": "actions"}));
+    assert_eq!(after["isError"], false, "{after}");
+    assert_eq!(after["structuredContent"], *structured);
+}
