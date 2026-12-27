@@ -47,6 +47,7 @@ mod dvd_reader;
 pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
+mod per_app_audio;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
@@ -55,6 +56,7 @@ mod smart_crop;
 mod series;
 mod subtitles_chapters;
 mod series_planner;
+mod timecode_slate;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod temporal_vsr;
 #[allow(dead_code)] mod vsr_engine;
@@ -68,6 +70,7 @@ mod detail;
 mod detail_reconstruct;
 mod dlna;
 mod engine_cli;
+mod operation_contract;
 mod streaming_backend;
 mod disc;
 mod bdmv_reader;
@@ -128,8 +131,8 @@ mod queue_device;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
+use disc_library::{streaming_outputs, stream_health, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -143,6 +146,10 @@ fn main() {
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
+    a = match engine_cli::configure_and_strip_window_backend_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
@@ -163,7 +170,9 @@ fn main() {
             overrides::set_cli_override("serve_port", "--serve", &p.to_string());
         }
         let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
-        if let Err(e) = bridge::headless(port.map(u64::from)) {
+        let served = bridge::headless(port.map(u64::from));
+        let recordings = per_app_audio::shutdown();
+        if let Err(e) = served.and(recordings) {
             eprintln!("{e}");
             std::process::exit(1)
         }
