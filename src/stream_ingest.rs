@@ -1817,73 +1817,128 @@ fn ingest_rist(
         }
         crate::transport_rist::RistRole::Rendezvous => (addr, Some(addr)),
     };
-    let mut receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, rist_cfg.clone())?;
-
     validate_safe_directory_root(&config.library_root, "library_root")?;
     let path = plan_organized_output(&config.library_root, &config.title, 0, "ts");
-    let mut file = open_exclusive_new_file(&path, "RIST stream capture")?;
+    validate_safe_new_output_path(&path, "RIST stream capture")?;
+
+    let mut receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, rist_cfg.clone())?;
+
+    let mut file: Option<File> = None;
     let mut bytes_written = 0u64;
     let mut packets = 0usize;
     let deadline = Instant::now() + config.timeout;
     let mut idle_since: Option<Instant> = None;
+    let mut stopped = false;
 
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-        if config.max_bytes.is_some_and(|m| bytes_written as usize >= m) {
+    let write_payload = |payload: &[u8],
+                         file: &mut Option<File>,
+                         bytes_written: &mut u64,
+                         packets: &mut usize|
+     -> R<bool> {
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        if config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m)
+        {
+            return Ok(true);
+        }
+        check_mpegts_scrambling(payload)?;
+        let out = match file.as_mut() {
+            Some(f) => f,
+            None => {
+                let f = open_exclusive_new_file(&path, "RIST stream capture")?;
+                file.insert(f)
+            }
+        };
+        if let Err(e) = out.write_all(payload) {
+            if *bytes_written == 0 {
+                file.take();
+                let _ = fs::remove_file(&path);
+            }
+            return Err(format!("Write RIST TS: {e}"));
+        }
+        *bytes_written += payload.len() as u64;
+        *packets += 1;
+        Ok(config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m))
+    };
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
             break;
         }
-        if config.max_segments.is_some_and(|m| packets >= m) {
+        if Instant::now() >= deadline {
             break;
         }
-        let rtp_packets = receiver.receive_rtp(Duration::from_millis(25))?;
+        if config.max_bytes.is_some_and(|m| bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| packets >= m)
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(25));
+        let rtp_packets = receiver.receive_rtp(wait)?;
         if rtp_packets.is_empty() {
-            if receiver.peer_sent_bye() {
-                for tail in receiver.flush_rtp() {
-                    if !tail.payload.is_empty() {
-                        check_mpegts_scrambling(&tail.payload)?;
-                        file.write_all(&tail.payload)
-                            .map_err(|e| format!("Write RIST TS: {e}"))?;
-                        bytes_written += tail.payload.len() as u64;
-                        packets += 1;
-                    }
-                }
+            if receiver.peer_sent_bye() || receiver.peer_disconnected() {
                 break;
             }
             if bytes_written > 0 {
                 let started_idle = idle_since.get_or_insert_with(Instant::now);
                 let settle = Duration::from_millis((u64::from(rist_cfg.buffer_ms) * 2).max(250));
                 if started_idle.elapsed() >= settle {
-                    for tail in receiver.flush_rtp() {
-                        if !tail.payload.is_empty() {
-                            check_mpegts_scrambling(&tail.payload)?;
-                            file.write_all(&tail.payload)
-                                .map_err(|e| format!("Write RIST TS: {e}"))?;
-                            bytes_written += tail.payload.len() as u64;
-                            packets += 1;
-                        }
-                    }
                     break;
                 }
             }
             continue;
         }
         idle_since = None;
+        let mut limit_reached = false;
         for pkt in rtp_packets {
-            if pkt.payload.is_empty() {
-                continue;
-            }
-            check_mpegts_scrambling(&pkt.payload)?;
-            file.write_all(&pkt.payload)
-                .map_err(|e| format!("Write RIST TS: {e}"))?;
-            bytes_written += pkt.payload.len() as u64;
-            packets += 1;
-            if config.max_bytes.is_some_and(|m| bytes_written as usize >= m)
-                || config.max_segments.is_some_and(|m| packets >= m)
-            {
+            if write_payload(&pkt.payload, &mut file, &mut bytes_written, &mut packets)? {
+                limit_reached = true;
                 break;
             }
         }
+        if limit_reached {
+            break;
+        }
     }
-    file.flush().map_err(|e| format!("Flush RIST TS: {e}"))?;
+
+    for tail in receiver.flush_rtp() {
+        if write_payload(&tail.payload, &mut file, &mut bytes_written, &mut packets)? {
+            break;
+        }
+    }
+
+    if bytes_written == 0 || packets == 0 {
+        if file.take().is_some() {
+            let _ = fs::remove_file(&path);
+        }
+        let stats = receiver.stats();
+        let reason = if stats.auth_failures > 0 {
+            format!(
+                "RIST ingest ended without receiving media ({} authentication/decryption failure(s))",
+                stats.auth_failures
+            )
+        } else if receiver.peer_sent_bye() {
+            "RIST ingest ended without receiving media (peer sent RTCP BYE)".to_string()
+        } else if receiver.peer_disconnected() {
+            "RIST ingest ended without receiving media (peer disconnected)".to_string()
+        } else if stopped {
+            "RIST ingest stopped before receiving media".to_string()
+        } else if config.max_bytes == Some(0) || config.max_segments == Some(0) {
+            "RIST ingest ended without receiving media (capture limit is zero)".to_string()
+        } else {
+            "RIST ingest timed out without receiving media".to_string()
+        };
+        return Err(reason);
+    }
+
+    if let Some(mut out) = file {
+        out.flush().map_err(|e| format!("Flush RIST TS: {e}"))?;
+    }
 
     let variant = format!(
         "RIST {} ({})",

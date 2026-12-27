@@ -583,6 +583,369 @@ fn stream_ingest_captures_mpegts_over_rist_with_rtcp_nack_recovery() {
     assert!(sender.stats().retransmitted_packets >= 2);
 }
 
+fn build_mpegts_packet(index: u8) -> Vec<u8> {
+    let mut ts = vec![0xFFu8; 188];
+    ts[0] = 0x47; // MPEG-TS sync byte
+    ts[1] = 0x40; // PUSI=1, PID=0x0010
+    ts[2] = 0x10;
+    ts[3] = 0x10 | (index & 0x0F); // unscrambled (TSC=00), payload only, continuity counter
+    ts[4] = index;
+    ts
+}
+
+fn wait_for_main_listener(sender: &mut RistSender, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let _ = sender.send_keepalive();
+        let _ = sender.pump();
+        if sender.stats().keepalives_received > 0 || sender.stats().rtcp_received > 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for RIST Main Profile listener handshake");
+}
+
+#[test]
+fn stream_ingest_rist_errors_without_publishing_empty_output_when_no_media_arrives() {
+    let scratch = Scratch::new("ingest-rist-empty");
+    let lib_root = scratch.0.join("library");
+    fs::create_dir_all(&lib_root).unwrap();
+
+    // 1. Timeout with no sender must return a scoped error and publish no output file.
+    let timeout_port = reserve_even_udp_port();
+    let timeout_url = format!("rist://127.0.0.1:{timeout_port}?profile=main&buffer=40");
+    let expected_silent = stream_ingest::plan_organized_output(&lib_root, "Silent Feed", 0, "ts");
+    let mut timeout_cfg = StreamIngestConfig::new(lib_root.clone(), "Silent Feed");
+    timeout_cfg.timeout = Duration::from_millis(120);
+    timeout_cfg.episode_auto_split = false;
+    let stop = AtomicBool::new(false);
+    let err = stream_ingest::capture_stream(&timeout_url, &timeout_cfg, &stop)
+        .expect_err("silent RIST ingest must return an error instead of publishing empty output");
+    assert!(
+        err.contains("without receiving media"),
+        "unexpected timeout error: {err}"
+    );
+    assert!(
+        !expected_silent.exists(),
+        "empty RIST output must not be published on timeout: {}",
+        expected_silent.display()
+    );
+
+    // 2. Stopping before any media arrives must return a scoped error and publish no output file.
+    let stop_port = reserve_even_udp_port();
+    let stop_url = format!("rist://127.0.0.1:{stop_port}?profile=simple&buffer=40");
+    let expected_stopped = stream_ingest::plan_organized_output(&lib_root, "Stopped Feed", 0, "ts");
+    let mut stop_cfg = StreamIngestConfig::new(lib_root.clone(), "Stopped Feed");
+    stop_cfg.timeout = Duration::from_secs(2);
+    stop_cfg.episode_auto_split = false;
+    let pre_stopped = AtomicBool::new(true);
+    let stop_err = stream_ingest::capture_stream(&stop_url, &stop_cfg, &pre_stopped)
+        .expect_err("stopped RIST ingest with no media must return an error");
+    assert!(
+        stop_err.contains("before receiving media"),
+        "unexpected stop error: {stop_err}"
+    );
+    assert!(
+        !expected_stopped.exists(),
+        "empty RIST output must not be published when stopped before media: {}",
+        expected_stopped.display()
+    );
+
+    // 3. Peer sending RTCP BYE without transmitting media must error without publishing empty output.
+    let bye_port = reserve_even_udp_port();
+    let bye_addr: std::net::SocketAddr = format!("127.0.0.1:{bye_port}").parse().unwrap();
+    let bye_url = format!("rist://127.0.0.1:{bye_port}?profile=main&buffer=40");
+    let expected_bye = stream_ingest::plan_organized_output(&lib_root, "Bye Only Feed", 0, "ts");
+    let lib_bye = lib_root.clone();
+    let bye_stop = Arc::new(AtomicBool::new(false));
+    let bye_stop_bg = bye_stop.clone();
+    let bye_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_bye, "Bye Only Feed");
+        cfg.timeout = Duration::from_secs(5);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&bye_url, &cfg, &bye_stop_bg)
+    });
+    let mut bye_tx_cfg = RistConfig::default();
+    bye_tx_cfg.profile = RistProfile::Main;
+    bye_tx_cfg.buffer_ms = 40;
+    let mut bye_sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(bye_addr),
+        bye_tx_cfg,
+    )
+    .unwrap();
+    wait_for_main_listener(&mut bye_sender, Duration::from_secs(2));
+    // Even an empty-payload RTP packet followed by RTCP BYE must not publish an empty file.
+    bye_sender
+        .send_rtp_payload(RTP_PT_MPEG_TS, 3_000, false, &[])
+        .unwrap();
+    bye_sender.drain(Duration::from_millis(20)).unwrap();
+    let bye_err = bye_handle
+        .join()
+        .expect("bye ingest thread")
+        .expect_err("BYE-only RIST ingest must return an error");
+    assert!(
+        bye_err.contains("RTCP BYE") && bye_err.contains("without receiving media"),
+        "unexpected BYE-only error: {bye_err}"
+    );
+    assert!(
+        !expected_bye.exists(),
+        "empty RIST output must not be published on BYE without media: {}",
+        expected_bye.display()
+    );
+
+    // 4. Mismatched PSK passphrase (authentication failures, zero media) must error, redact secrets,
+    //    and publish no output file.
+    let auth_port = reserve_even_udp_port();
+    let auth_addr: std::net::SocketAddr = format!("127.0.0.1:{auth_port}").parse().unwrap();
+    let rx_secret = "rist-rx-secret-never-leak";
+    let tx_secret = "rist-wrong-tx-secret-never-leak";
+    let auth_url = format!(
+        "rist://127.0.0.1:{auth_port}?profile=main&buffer=40&encryption=aes128&secret={rx_secret}"
+    );
+    let expected_auth = stream_ingest::plan_organized_output(&lib_root, "Auth Fail Feed", 0, "ts");
+    let lib_auth = lib_root.clone();
+    let auth_stop = Arc::new(AtomicBool::new(false));
+    let auth_stop_bg = auth_stop.clone();
+    let auth_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_auth, "Auth Fail Feed");
+        cfg.timeout = Duration::from_millis(500);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&auth_url, &cfg, &auth_stop_bg)
+    });
+    let mut bad_tx_cfg = RistConfig::default();
+    bad_tx_cfg.profile = RistProfile::Main;
+    bad_tx_cfg.encryption = RistEncryption::Aes128;
+    bad_tx_cfg.passphrase = tx_secret.to_string();
+    bad_tx_cfg.buffer_ms = 40;
+    let mut bad_sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(auth_addr),
+        bad_tx_cfg,
+    )
+    .unwrap();
+    for i in 1..=10u8 {
+        let ts_pkt = build_mpegts_packet(i);
+        bad_sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, i == 10, &ts_pkt)
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+    }
+    let auth_err = auth_handle
+        .join()
+        .expect("auth-fail ingest thread")
+        .expect_err("wrong-passphrase RIST ingest must return an error");
+    assert!(
+        auth_err.contains("authentication/decryption failure"),
+        "unexpected auth-failure error: {auth_err}"
+    );
+    assert!(
+        !auth_err.contains(rx_secret) && !auth_err.contains(tx_secret),
+        "auth-failure error must never leak secrets: {auth_err}"
+    );
+    assert!(
+        !expected_auth.exists(),
+        "empty RIST output must not be published on auth failure: {}",
+        expected_auth.display()
+    );
+
+    // 5. Scoped failure isolation: retrying the same title ("Silent Feed") once media actually
+    //    streams must succeed cleanly because the failed attempt did not leave an empty file behind.
+    let retry_port = reserve_even_udp_port();
+    let retry_addr: std::net::SocketAddr = format!("127.0.0.1:{retry_port}").parse().unwrap();
+    let retry_url = format!("rist://127.0.0.1:{retry_port}?profile=main&buffer=40");
+    let lib_retry = lib_root.clone();
+    let retry_stop = Arc::new(AtomicBool::new(false));
+    let retry_stop_bg = retry_stop.clone();
+    let retry_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_retry, "Silent Feed");
+        cfg.timeout = Duration::from_secs(5);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&retry_url, &cfg, &retry_stop_bg)
+    });
+    let mut retry_tx_cfg = RistConfig::default();
+    retry_tx_cfg.profile = RistProfile::Main;
+    retry_tx_cfg.buffer_ms = 40;
+    let mut retry_sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(retry_addr),
+        retry_tx_cfg,
+    )
+    .unwrap();
+    wait_for_main_listener(&mut retry_sender, Duration::from_secs(2));
+    let mut expected_retry_bytes = Vec::new();
+    for i in 1..=4u8 {
+        let ts = build_mpegts_packet(i);
+        expected_retry_bytes.extend_from_slice(&ts);
+        retry_sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, i == 4, &ts)
+            .unwrap();
+        thread::sleep(Duration::from_millis(8));
+    }
+    retry_sender.drain(Duration::from_millis(120)).unwrap();
+    let summary = retry_handle
+        .join()
+        .expect("retry ingest thread")
+        .expect("retry after empty ingest failure must succeed");
+    assert_eq!(summary.protocol, stream_ingest::StreamProtocol::Rist);
+    assert_eq!(summary.output_files, vec![expected_silent.clone()]);
+    assert_eq!(summary.segments_captured, 4);
+    assert_eq!(summary.bytes_written, expected_retry_bytes.len() as u64);
+    assert_eq!(fs::read(&expected_silent).unwrap(), expected_retry_bytes);
+}
+
+#[test]
+fn stream_ingest_rist_preserves_partial_capture_containing_media() {
+    let scratch = Scratch::new("ingest-rist-partial");
+    let lib_root = scratch.0.join("library");
+    fs::create_dir_all(&lib_root).unwrap();
+
+    // 1. Mid-stream stop before peer sends RTCP BYE must preserve all received media.
+    let stop_port = reserve_even_udp_port();
+    let stop_addr: std::net::SocketAddr = format!("127.0.0.1:{stop_port}").parse().unwrap();
+    let stop_url = format!("rist://127.0.0.1:{stop_port}?profile=main&buffer=80");
+    let lib_stop = lib_root.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_flag.clone();
+    let stop_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_stop, "Partial Stop Feed");
+        cfg.timeout = Duration::from_secs(5);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&stop_url, &cfg, &stop_bg)
+    });
+    let mut tx_cfg = RistConfig::default();
+    tx_cfg.profile = RistProfile::Main;
+    tx_cfg.buffer_ms = 80;
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(stop_addr),
+        tx_cfg,
+    )
+    .unwrap();
+    wait_for_main_listener(&mut sender, Duration::from_secs(2));
+    let mut expected_partial = Vec::new();
+    for i in 1..=4u8 {
+        let ts = build_mpegts_packet(i);
+        expected_partial.extend_from_slice(&ts);
+        sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, false, &ts)
+            .unwrap();
+        thread::sleep(Duration::from_millis(8));
+    }
+    // Wait briefly so packets enter the receiver, then stop without sending RTCP BYE.
+    thread::sleep(Duration::from_millis(120));
+    stop_flag.store(true, Ordering::Relaxed);
+    let summary = stop_handle
+        .join()
+        .expect("partial stop ingest thread")
+        .expect("partial RIST capture stopped mid-stream must be preserved");
+    assert_eq!(summary.protocol, stream_ingest::StreamProtocol::Rist);
+    assert_eq!(summary.output_files.len(), 1);
+    assert_eq!(summary.segments_captured, 4);
+    assert_eq!(summary.bytes_written, expected_partial.len() as u64);
+    assert_eq!(fs::read(&summary.output_files[0]).unwrap(), expected_partial);
+
+    // 2. Timeout expiring while partial media is still buffered in the jitter buffer (no BYE)
+    //    must flush and preserve the received media rather than discarding it.
+    let buf_port = reserve_even_udp_port();
+    let buf_addr: std::net::SocketAddr = format!("127.0.0.1:{buf_port}").parse().unwrap();
+    let buf_url = format!("rist://127.0.0.1:{buf_port}?profile=main&buffer=1200");
+    let lib_buf = lib_root.clone();
+    let buf_stop = Arc::new(AtomicBool::new(false));
+    let buf_stop_bg = buf_stop.clone();
+    let buf_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_buf, "Partial Buffered Timeout Feed");
+        cfg.timeout = Duration::from_millis(500);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&buf_url, &cfg, &buf_stop_bg)
+    });
+    let mut buf_tx_cfg = RistConfig::default();
+    buf_tx_cfg.profile = RistProfile::Main;
+    buf_tx_cfg.buffer_ms = 1200;
+    let mut buf_sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(buf_addr),
+        buf_tx_cfg,
+    )
+    .unwrap();
+    wait_for_main_listener(&mut buf_sender, Duration::from_millis(400));
+    let mut expected_buffered = Vec::new();
+    for i in 1..=3u8 {
+        let ts = build_mpegts_packet(i + 10);
+        expected_buffered.extend_from_slice(&ts);
+        buf_sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, false, &ts)
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let buffered_summary = buf_handle
+        .join()
+        .expect("partial buffered timeout ingest thread")
+        .expect("partial RIST capture buffered at timeout must be flushed and preserved");
+    assert_eq!(buffered_summary.protocol, stream_ingest::StreamProtocol::Rist);
+    assert_eq!(buffered_summary.output_files.len(), 1);
+    assert_eq!(buffered_summary.segments_captured, 3);
+    assert_eq!(buffered_summary.bytes_written, expected_buffered.len() as u64);
+    assert_eq!(
+        fs::read(&buffered_summary.output_files[0]).unwrap(),
+        expected_buffered
+    );
+
+    // 3. Main Profile peer disconnect (`D=1`) after partial media (no RTCP BYE) must flush
+    //    and preserve the partial capture promptly.
+    let disc_port = reserve_even_udp_port();
+    let disc_addr: std::net::SocketAddr = format!("127.0.0.1:{disc_port}").parse().unwrap();
+    let disc_url = format!("rist://127.0.0.1:{disc_port}?profile=main&buffer=80");
+    let lib_disc = lib_root.clone();
+    let disc_stop = Arc::new(AtomicBool::new(false));
+    let disc_stop_bg = disc_stop.clone();
+    let disc_handle = thread::spawn(move || {
+        let mut cfg = StreamIngestConfig::new(lib_disc, "Partial Disconnect Feed");
+        cfg.timeout = Duration::from_secs(5);
+        cfg.episode_auto_split = false;
+        stream_ingest::capture_stream(&disc_url, &cfg, &disc_stop_bg)
+    });
+    let mut disc_tx_cfg = RistConfig::default();
+    disc_tx_cfg.profile = RistProfile::Main;
+    disc_tx_cfg.buffer_ms = 80;
+    let mut disc_sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(disc_addr),
+        disc_tx_cfg,
+    )
+    .unwrap();
+    wait_for_main_listener(&mut disc_sender, Duration::from_secs(2));
+    let mut expected_disc = Vec::new();
+    for i in 1..=3u8 {
+        let ts = build_mpegts_packet(i + 20);
+        expected_disc.extend_from_slice(&ts);
+        disc_sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, false, &ts)
+            .unwrap();
+        thread::sleep(Duration::from_millis(8));
+    }
+    let _ = disc_sender.send_disconnect();
+    let disc_summary = disc_handle
+        .join()
+        .expect("partial disconnect ingest thread")
+        .expect("partial RIST capture ending with disconnect must be preserved");
+    assert_eq!(disc_summary.protocol, stream_ingest::StreamProtocol::Rist);
+    assert_eq!(disc_summary.output_files.len(), 1);
+    assert_eq!(disc_summary.segments_captured, 3);
+    assert_eq!(disc_summary.bytes_written, expected_disc.len() as u64);
+    assert_eq!(
+        fs::read(&disc_summary.output_files[0]).unwrap(),
+        expected_disc
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. RPC / MCP (`--serve`), Settings (`rist.*`), and Operations Widget Contract
 // ---------------------------------------------------------------------------
