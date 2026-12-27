@@ -639,6 +639,12 @@ pub trait PacketSink {
     /// recording pause or ad-skip) so any side-band queues paired with that
     /// packet (e.g. isolated secondary audio tracks) are discarded identically.
     fn discard_dropped_packet(&mut self, _kind: PacketKind) {}
+    /// Live measured wire telemetry counters from a network transport sink,
+    /// preserving unavailable metrics as `None` and distinguishing receiver
+    /// measurements from local estimates.
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        None
+    }
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of

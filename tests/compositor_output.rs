@@ -1381,3 +1381,111 @@ fn png_and_bmp_sources_enforce_memory_budget_cancel_cleanly_and_keep_yolo_uncapp
         assert!(!session.0.join(format!("{prefix}_cancelled.ppm")).exists());
     }
 }
+
+#[test]
+fn compositor_compute_report_separates_executed_engine_from_available_isa() {
+    let session = Session::new();
+    let status = response(
+        session
+            .command()
+            .args(["--studio-compositor", "status"])
+            .output()
+            .unwrap(),
+    );
+    let host_isa = status["compute"]["available_cpu_isa"]
+        .as_str()
+        .expect("status reports available_cpu_isa");
+    assert!(!host_isa.is_empty());
+    assert_eq!(status["compute"]["cpu_isa"], host_isa);
+
+    // Produce a real PNG source plate first so both test renders process real decoded media.
+    let mut plate = request("real_plate.png");
+    plate["width"] = json!(32);
+    plate["height"] = json!(32);
+    plate["sources"]["s"] = json!({"color": "#c06040"});
+    session.render(&plate);
+    assert!(session.read("real_plate.png").starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 1. Scalar-only render (opaque plate + scalar 3x3 sharpen -> PPM):
+    //    no SIMD kernel runs, so engine MUST be "cpu", simd_used MUST be false,
+    //    cpu_isa MUST be "scalar", and available_cpu_isa MUST list host_isa separately.
+    let mut scalar_req = request("scalar_sharpen.ppm");
+    scalar_req["width"] = json!(32);
+    scalar_req["height"] = json!(32);
+    scalar_req["accelerator"] = json!("cpu");
+    scalar_req["show"]["scenes"][0]["sources"][0]["filters"] =
+        json!([{"kind": "sharpen", "amount": 0.4}]);
+    scalar_req["sources"]["s"] = json!({"image": "real_plate.png"});
+    let scalar_rep = session.render(&scalar_req);
+    let scalar_comp = &scalar_rep["compute"];
+    assert_eq!(scalar_comp["engine"], "cpu", "scalar render mislabeled: {scalar_comp}");
+    assert_eq!(scalar_comp["simd_used"], false, "{scalar_comp}");
+    assert_eq!(scalar_comp["cpu_isa"], "scalar", "{scalar_comp}");
+    assert!(scalar_comp["simd_kernel_used"].is_null(), "{scalar_comp}");
+    assert_eq!(scalar_comp["available_cpu_isa"], host_isa, "{scalar_comp}");
+    let scalar_fallbacks = scalar_comp["fallbacks"].as_array().unwrap();
+    assert!(!scalar_fallbacks.is_empty(), "{scalar_comp}");
+    for fb in scalar_fallbacks {
+        assert_eq!(fb["executed"], "cpu", "scalar fallback must not claim cpu_simd: {fb}");
+    }
+    let scalar_ppm = session.read("scalar_sharpen.ppm");
+    assert_eq!(scalar_ppm.len(), 13 + 32 * 32 * 3);
+    assert!(scalar_ppm.ends_with(&[0xc0, 0x60, 0x40]));
+
+    // 2. SIMD matrix render (real PNG plate + saturation color matrix -> PPM):
+    //    when host_isa != "scalar", a real SIMD/matrix kernel runs, so engine MUST be
+    //    "cpu_simd" and cpu_isa/simd_kernel_used MUST record the executed tier.
+    let mut matrix_req = request("simd_matrix.ppm");
+    matrix_req["width"] = json!(32);
+    matrix_req["height"] = json!(32);
+    matrix_req["accelerator"] = json!("cpu");
+    matrix_req["show"]["scenes"][0]["sources"][0]["filters"] = json!([{
+        "kind": "color_correction",
+        "brightness": 0.0,
+        "contrast": 1.0,
+        "saturation": 1.5,
+        "gamma": 1.0,
+        "hue_degrees": 0.0
+    }]);
+    matrix_req["sources"]["s"] = json!({"image": "real_plate.png"});
+    let matrix_rep = session.render(&matrix_req);
+    let matrix_comp = &matrix_rep["compute"];
+    assert_eq!(matrix_comp["available_cpu_isa"], host_isa, "{matrix_comp}");
+    if host_isa != "scalar" {
+        assert_eq!(matrix_comp["engine"], "cpu_simd", "{matrix_comp}");
+        assert_eq!(matrix_comp["simd_used"], true, "{matrix_comp}");
+        assert_ne!(matrix_comp["cpu_isa"], "scalar", "{matrix_comp}");
+        assert_eq!(matrix_comp["simd_kernel_used"], matrix_comp["cpu_isa"], "{matrix_comp}");
+    } else {
+        assert_eq!(matrix_comp["engine"], "cpu", "{matrix_comp}");
+        assert_eq!(matrix_comp["simd_used"], false, "{matrix_comp}");
+        assert_eq!(matrix_comp["cpu_isa"], "scalar", "{matrix_comp}");
+    }
+    let matrix_ppm = session.read("simd_matrix.ppm");
+    assert_eq!(matrix_ppm.len(), 13 + 32 * 32 * 3);
+    assert_ne!(matrix_ppm, scalar_ppm, "saturation matrix must transform real pixels");
+
+    // 3. Semi-transparent Normal blend on real PNG plate exercises the SIMD blend kernel.
+    let mut blend_req = request("simd_blend.ppm");
+    blend_req["width"] = json!(32);
+    blend_req["height"] = json!(32);
+    blend_req["accelerator"] = json!("cpu");
+    blend_req["show"]["scenes"][0]["sources"][0]["opacity"] = json!(0.5);
+    blend_req["sources"]["s"] = json!({"image": "real_plate.png"});
+    let blend_rep = session.render(&blend_req);
+    let blend_comp = &blend_rep["compute"];
+    assert_eq!(blend_comp["available_cpu_isa"], host_isa, "{blend_comp}");
+    if host_isa != "scalar" {
+        assert_eq!(blend_comp["engine"], "cpu_simd", "{blend_comp}");
+        assert_eq!(blend_comp["simd_used"], true, "{blend_comp}");
+        assert_ne!(blend_comp["cpu_isa"], "scalar", "{blend_comp}");
+        assert_eq!(blend_comp["simd_kernel_used"], blend_comp["cpu_isa"], "{blend_comp}");
+    } else {
+        assert_eq!(blend_comp["engine"], "cpu", "{blend_comp}");
+        assert_eq!(blend_comp["simd_used"], false, "{blend_comp}");
+    }
+    let blend_ppm = session.read("simd_blend.ppm");
+    assert_eq!(blend_ppm.len(), 13 + 32 * 32 * 3);
+    // 50% opacity of (0xc0, 0x60, 0x40) over opaque black canvas -> (0x60, 0x30, 0x20).
+    assert!(blend_ppm.ends_with(&[0x60, 0x30, 0x20]));
+}

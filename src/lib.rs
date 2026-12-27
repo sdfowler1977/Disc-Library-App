@@ -11,6 +11,7 @@ pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod stream_health;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -158,6 +159,15 @@ pub fn dispatch_shortcut(
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
+    } else if input["profile"].is_object() {
+        Engine::new(Profile::from_json(&input["profile"])?)?
+    } else if input["bindings"].is_array() {
+        let mut document = Profile::default().to_json();
+        document["bindings"] = input["bindings"].clone();
+        if let Some(macros) = input.get("macros") {
+            document["macros"] = macros.clone();
+        }
+        Engine::new(Profile::from_json(&document)?)?
     } else {
         let mut profile = Profile::default();
         for (key, operation) in input["bindings"].as_object().ok_or("Provide bindings or a profile")? {

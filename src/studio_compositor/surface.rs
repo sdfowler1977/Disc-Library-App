@@ -14,7 +14,7 @@ use crate::overrides;
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -241,10 +241,26 @@ fn quantize_f32_to_u16_scalar(src: &[Pixel], dst: &mut [[u16; 4]]) {
 }
 
 /// Porter-Duff Source-Over (`BlendMode::Normal`) pixel blend using SIMD 4-lane
-/// vector arithmetic on `[f32; 4]`.
+/// vector arithmetic on `[f32; 4]`, returning the kernel tier actually executed.
 #[inline]
-fn blend_normal_pixel(dst: &mut Pixel, src: Pixel, opacity: f32) {
-    disc_os_ffi::simd::blend_normal_pixel(dst, src, opacity);
+fn blend_normal_pixel(dst: &mut Pixel, src: Pixel, opacity: f32) -> &'static str {
+    disc_os_ffi::simd::blend_normal_pixel_tier(dst, src, opacity)
+}
+
+fn simd_tier_rank(tier: &str) -> u8 {
+    match tier {
+        "scalar" => 0,
+        "sse2" => 1,
+        "sse4.1" | "neon" => 2,
+        "avx2" => 3,
+        "avx2+fma" | "sve" => 4,
+        "sve2" => 5,
+        "avx512f" => 6,
+        "sme" => 7,
+        "sme2" => 8,
+        "amx-bf16" => 9,
+        _ => 1,
+    }
 }
 
 /// Apply an affine 4x4 RGBA color matrix using runtime-dispatched matrix/SIMD
@@ -341,7 +357,10 @@ impl AcceleratorFallback {
 pub struct ComputeReport {
     pub engine: String,
     pub requested_accelerator: String,
+    pub simd_used: bool,
     pub cpu_isa: &'static str,
+    pub available_cpu_isa: &'static str,
+    pub simd_kernel_used: Option<&'static str>,
     pub matrix_kernel_used: Option<&'static str>,
     pub workers: usize,
     pub worker_budget: usize,
@@ -364,7 +383,10 @@ impl ComputeReport {
         json!({
             "engine": self.engine,
             "requested_accelerator": self.requested_accelerator,
+            "simd_used": self.simd_used,
             "cpu_isa": self.cpu_isa,
+            "available_cpu_isa": self.available_cpu_isa,
+            "simd_kernel_used": self.simd_kernel_used,
             "matrix_kernel_used": self.matrix_kernel_used,
             "cpu_topology": {
                 "arch": caps.arch,
@@ -509,6 +531,7 @@ struct ComputeTelemetry {
     total_transfer_bytes: u64,
     accelerator_us: u64,
     cpu_us: u64,
+    simd_kernel_used: Option<&'static str>,
     matrix_kernel_used: Option<&'static str>,
     probed_report: Option<disc_os_ffi::compute::Report>,
 }
@@ -615,16 +638,29 @@ impl<'a> Render<'a> {
         &self.accelerator_policy
     }
 
-    fn record_simd(&self, isa: &str) {
+    fn record_simd(&self, isa: &'static str) {
         if isa != "scalar" {
             self.simd_used.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = self.telemetry.lock() {
+                let replace = guard
+                    .simd_kernel_used
+                    .is_none_or(|prev| simd_tier_rank(isa) > simd_tier_rank(prev));
+                if replace {
+                    guard.simd_kernel_used = Some(isa);
+                }
+            }
         }
     }
 
     fn record_matrix_kernel(&self, tier: &'static str) {
         self.record_simd(tier);
         if let Ok(mut guard) = self.telemetry.lock() {
-            guard.matrix_kernel_used = Some(tier);
+            let replace = guard
+                .matrix_kernel_used
+                .is_none_or(|prev| simd_tier_rank(tier) > simd_tier_rank(prev));
+            if replace {
+                guard.matrix_kernel_used = Some(tier);
+            }
         }
     }
 
@@ -639,11 +675,7 @@ impl<'a> Render<'a> {
             guard.fallbacks.push(AcceleratorFallback {
                 operator: operator.into(),
                 requested: self.accelerator_policy.clone(),
-                executed: if detected_cpu_isa() != "scalar" {
-                    format!("cpu_simd({})", detected_cpu_isa())
-                } else {
-                    "cpu".into()
-                },
+                executed: "cpu".into(),
                 reason: reason.into(),
             });
         }
@@ -804,7 +836,14 @@ impl<'a> Render<'a> {
             }
         }
 
-        let cpu_isa = detected_cpu_isa();
+        let available_cpu_isa = detected_cpu_isa();
+        let simd_used = self.simd_used.load(Ordering::Relaxed);
+        let simd_kernel_used = if simd_used {
+            guard.simd_kernel_used
+        } else {
+            None
+        };
+        let cpu_isa = simd_kernel_used.unwrap_or("scalar");
         // A shared adapter does not make a separate discrete execution free.
         let unified = if guard.executions.is_empty() {
             host_unified && devices.iter().all(|device| device.unified)
@@ -820,7 +859,7 @@ impl<'a> Render<'a> {
             (true, false) => "gpu".to_string(),
             (false, true) => "npu".to_string(),
             (false, false) => {
-                if self.simd_used.load(Ordering::Relaxed) || cpu_isa != "scalar" {
+                if simd_used {
                     "cpu_simd".to_string()
                 } else {
                     "cpu".to_string()
@@ -847,7 +886,10 @@ impl<'a> Render<'a> {
         ComputeReport {
             engine,
             requested_accelerator: self.accelerator_policy.clone(),
+            simd_used,
             cpu_isa,
+            available_cpu_isa,
+            simd_kernel_used,
             matrix_kernel_used: guard.matrix_kernel_used,
             workers: self.workers(),
             worker_budget: self.cores,
@@ -1291,13 +1333,20 @@ impl Surface {
             memory.grow(actual_bytes - memory.bytes() as usize)?;
         }
         out.resize(len, [0u16; 4]);
-        let isa = quantize_rgba_f32_to_u16_span(&self.pixels[..0], &mut out[..0]);
-        work.record_simd(isa);
+        let used = Mutex::new("scalar");
         let src = &self.pixels;
         work.tiles_slices(&mut out, 256, |start, dst_slice| {
             let end = start + dst_slice.len();
-            quantize_rgba_f32_to_u16_span(&src[start..end], dst_slice);
+            let tier = quantize_rgba_f32_to_u16_span(&src[start..end], dst_slice);
+            if tier != "scalar" {
+                if let Ok(mut g) = used.lock() {
+                    if simd_tier_rank(tier) > simd_tier_rank(*g) {
+                        *g = tier;
+                    }
+                }
+            }
         })?;
+        work.record_simd(*used.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(ReservedBuffer::new(out, memory))
     }
 
@@ -1316,18 +1365,25 @@ impl Surface {
             memory.grow(actual_bytes - memory.bytes() as usize)?;
         }
         out.resize(len, 0);
-        let isa = detected_cpu_isa();
-        work.record_simd(isa);
+        let used = Mutex::new("scalar");
         let src = &self.pixels;
         let (dst_pixels, remainder) = out.as_chunks_mut::<4>();
         debug_assert!(remainder.is_empty());
         work.tiles_slices(dst_pixels, 256, |px_start, dst_slice| {
-            quantize_rgba_f32_to_u8_span(
+            let tier = quantize_rgba_f32_to_u8_span(
                 &src[px_start..px_start + dst_slice.len()],
                 dst_slice,
                 bgra,
             );
+            if tier != "scalar" {
+                if let Ok(mut g) = used.lock() {
+                    if simd_tier_rank(tier) > simd_tier_rank(*g) {
+                        *g = tier;
+                    }
+                }
+            }
         })?;
+        work.record_simd(*used.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(ReservedBuffer::new(out, memory))
     }
 
@@ -1340,11 +1396,13 @@ impl Surface {
         bias: [f32; 4],
     ) -> R<&'static str> {
         let exact = work.high_precision_output;
-        let used = std::sync::Mutex::new("scalar");
+        let used = Mutex::new("scalar");
         work.tiles_slices(&mut self.pixels, 256, |_, slice| {
             let tier = apply_color_matrix_4x4_span(slice, matrix, bias, exact);
             if let Ok(mut g) = used.lock() {
-                *g = tier;
+                if simd_tier_rank(tier) > simd_tier_rank(*g) {
+                    *g = tier;
+                }
             }
         })?;
         let tier = *used.lock().unwrap_or_else(|e| e.into_inner());
@@ -1816,9 +1874,9 @@ impl Surface {
         if !(0.0..=1.0).contains(&opacity) {
             return Err("Invalid layer opacity".into());
         }
-        if mode == BlendMode::Normal {
-            work.record_simd(detected_cpu_isa());
-        }
+        // Track whether a SIMD blend kernel actually ran on at least one pixel:
+        // 0 = none/scalar, 1 = sse2, 2 = neon.
+        let blend_simd = AtomicU8::new(0);
         work.tiles(&mut self.pixels, |i, dst| {
             let sx = (i % width) as i64 - x;
             let sy = (i / width) as i64 - y;
@@ -1827,7 +1885,15 @@ impl Surface {
             }
             let p = src.at(sx as usize, sy as usize);
             if mode == BlendMode::Normal {
-                blend_normal_pixel(dst, p, opacity);
+                match blend_normal_pixel(dst, p, opacity) {
+                    "sse2" => {
+                        blend_simd.store(1, Ordering::Relaxed);
+                    }
+                    "neon" => {
+                        blend_simd.store(2, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 return;
             }
             let a = p[3] * opacity;
@@ -1845,7 +1911,13 @@ impl Surface {
                 dst[c] = (a * p[c] * (1. - b) + b * dst[c] * (1. - a) + a * b * mix) / alpha;
             }
             dst[3] = alpha;
-        })
+        })?;
+        match blend_simd.load(Ordering::Relaxed) {
+            1 => work.record_simd("sse2"),
+            2 => work.record_simd("neon"),
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -2119,7 +2191,14 @@ mod tests {
             .unwrap();
         let report = render.compute_report(std::mem::size_of_val(surface.pixels.as_slice()));
         let doc = report.to_json();
-        assert!(doc["engine"].as_str().unwrap().starts_with("cpu"));
+        assert_eq!(
+            doc["engine"], "cpu",
+            "scalar sharpen with no SIMD kernel must report engine=cpu, got: {doc}"
+        );
+        assert_eq!(doc["simd_used"], false);
+        assert_eq!(doc["cpu_isa"], "scalar");
+        assert_eq!(doc["available_cpu_isa"], detected_cpu_isa());
+        assert!(doc["simd_kernel_used"].is_null());
         let (devices, unified) = discover_compute_devices();
         assert_eq!(unified, memory_budget::measure().unified && devices.iter().skip(1).all(|d| d.unified));
         assert_eq!(devices[0].unified, unified);
@@ -2129,8 +2208,108 @@ mod tests {
         assert_eq!(doc["worker_budget"], 2);
         assert!(doc["devices_discovered"].as_array().unwrap().iter().any(|d| d["id"] == "cpu"));
         assert!(doc["device_executions"].as_array().unwrap().is_empty());
-        assert!(!doc["fallbacks"].as_array().unwrap().is_empty());
+        let fallbacks = doc["fallbacks"].as_array().unwrap();
+        assert!(!fallbacks.is_empty());
+        assert_eq!(fallbacks[0]["executed"], "cpu");
         assert_eq!(doc["residency"]["system_bytes"].as_u64(), Some(32 * 32 * 16));
+    }
+
+    #[test]
+    fn compute_report_distinguishes_recorded_simd_execution_from_available_isa() {
+        let _shared_lock = crate::memory_budget::TEST_SHARED_BUDGET_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host_isa = detected_cpu_isa();
+
+        // 1. Scalar-only render (no SIMD kernel executes):
+        //    opaque Normal blend copies directly, Multiply uses scalar channel math,
+        //    and Sharpen runs the scalar 3x3 filter. Even on SIMD-capable CPUs,
+        //    engine must be "cpu", simd_used must be false, executed cpu_isa must be
+        //    "scalar", and available_cpu_isa must report the host ISA separately.
+        let scalar_render = Render::with_options(None, Some("cpu"), Some(2), false, false);
+        let mut base = Surface::new(&scalar_render, 32, 32, [0.2, 0.4, 0.6, 1.0]).unwrap();
+        let opaque_top = Surface::new(&scalar_render, 16, 16, [0.8, 0.2, 0.1, 1.0]).unwrap();
+        base.blend(&scalar_render, &opaque_top, 0, 0, BlendMode::Normal, 1.0)
+            .unwrap();
+        base.blend(&scalar_render, &opaque_top, 8, 8, BlendMode::Multiply, 0.5)
+            .unwrap();
+        base.filters(&scalar_render, &[Filter::Sharpen { amount: 0.3 }])
+            .unwrap();
+        let scalar_report =
+            scalar_render.compute_report(std::mem::size_of_val(base.pixels.as_slice()));
+        let scalar_doc = scalar_report.to_json();
+        assert_eq!(scalar_report.engine, "cpu");
+        assert!(!scalar_report.simd_used);
+        assert_eq!(scalar_report.cpu_isa, "scalar");
+        assert_eq!(scalar_report.available_cpu_isa, host_isa);
+        assert_eq!(scalar_report.simd_kernel_used, None);
+        assert_eq!(scalar_doc["engine"], "cpu");
+        assert_eq!(scalar_doc["simd_used"], false);
+        assert_eq!(scalar_doc["cpu_isa"], "scalar");
+        assert_eq!(scalar_doc["available_cpu_isa"], host_isa);
+        assert!(scalar_doc["simd_kernel_used"].is_null());
+        for fb in scalar_doc["fallbacks"].as_array().unwrap() {
+            assert_eq!(fb["executed"], "cpu", "scalar fallback must report cpu: {fb}");
+        }
+
+        // 2. Semi-transparent Normal blend actually executes the SIMD blend kernel
+        //    (SSE2 on x86_64, NEON on aarch64) when supported by the host CPU.
+        let blend_render = Render::with_options(None, Some("cpu"), Some(2), false, false);
+        let mut blend_base = Surface::new(&blend_render, 32, 32, [0.2, 0.4, 0.6, 1.0]).unwrap();
+        let trans_top = Surface::new(&blend_render, 16, 16, [0.9, 0.1, 0.3, 0.5]).unwrap();
+        blend_base
+            .blend(&blend_render, &trans_top, 4, 4, BlendMode::Normal, 0.5)
+            .unwrap();
+        let blend_report =
+            blend_render.compute_report(std::mem::size_of_val(blend_base.pixels.as_slice()));
+        assert_eq!(blend_report.available_cpu_isa, host_isa);
+        if host_isa != "scalar" {
+            assert_eq!(blend_report.engine, "cpu_simd");
+            assert!(blend_report.simd_used);
+            assert_ne!(blend_report.cpu_isa, "scalar");
+            assert_eq!(blend_report.simd_kernel_used, Some(blend_report.cpu_isa));
+        } else {
+            assert_eq!(blend_report.engine, "cpu");
+            assert!(!blend_report.simd_used);
+            assert_eq!(blend_report.cpu_isa, "scalar");
+            assert_eq!(blend_report.simd_kernel_used, None);
+        }
+
+        // 3. Quantization (bytes/rgba16) and color matrix execute SIMD kernels and
+        //    record the actual executed tier while still reporting available_cpu_isa.
+        let quant_render = Render::with_options(None, Some("cpu"), Some(2), false, false);
+        let mut quant_surface =
+            Surface::new(&quant_render, 32, 32, [0.4, 0.6, 0.8, 1.0]).unwrap();
+        let _u8_buf = quant_surface.bytes(&quant_render, false).unwrap();
+        let _u16_buf = quant_surface.rgba16(&quant_render).unwrap();
+        let matrix = [
+            [1.1, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.9, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let matrix_tier = quant_surface
+            .apply_color_matrix(&quant_render, &matrix, [0.0; 4])
+            .unwrap();
+        let quant_report =
+            quant_render.compute_report(std::mem::size_of_val(quant_surface.pixels.as_slice()));
+        let quant_doc = quant_report.to_json();
+        assert_eq!(quant_report.available_cpu_isa, host_isa);
+        assert_eq!(quant_report.matrix_kernel_used, Some(matrix_tier));
+        if host_isa != "scalar" {
+            assert_eq!(quant_report.engine, "cpu_simd");
+            assert!(quant_report.simd_used);
+            assert_ne!(quant_report.cpu_isa, "scalar");
+            assert_eq!(quant_doc["engine"], "cpu_simd");
+            assert_eq!(quant_doc["simd_used"], true);
+            assert_eq!(quant_doc["simd_kernel_used"], quant_report.cpu_isa);
+            assert_eq!(quant_doc["available_cpu_isa"], host_isa);
+        } else {
+            assert_eq!(quant_report.engine, "cpu");
+            assert!(!quant_report.simd_used);
+            assert_eq!(quant_report.cpu_isa, "scalar");
+        }
     }
 
     #[test]

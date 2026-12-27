@@ -207,6 +207,7 @@ fn status_report() -> Value {
         "compute": {
             "cpu_cores": disc_library::memory_budget::host_cpu_cores(),
             "cpu_isa": surface::detected_cpu_isa(),
+            "available_cpu_isa": surface::detected_cpu_isa(),
             "cpu_topology": {
                 "arch": caps.arch,
                 "tier": caps.tier,

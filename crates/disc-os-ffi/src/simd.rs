@@ -417,14 +417,17 @@ pub fn quantize_rgba_f32_to_u8_span(
     bgra: bool,
 ) -> &'static str {
     debug_assert_eq!(src.len(), dst.len());
+    if src.is_empty() {
+        return "scalar";
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if src.len() >= 4 && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: AVX-512F availability verified at runtime above.
             unsafe { quantize_f32_to_u8_avx512f(src, dst, bgra) };
             return "avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if src.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime above.
             unsafe { quantize_f32_to_u8_avx2(src, dst, bgra) };
             return if std::arch::is_x86_feature_detected!("fma") {
@@ -579,14 +582,17 @@ unsafe fn quantize_f32_to_u8_neon(src: &[[f32; 4]], dst: &mut [[u8; 4]], bgra: b
 /// using runtime-dispatched AVX-512F / AVX2 / SSE2 / NEON.
 pub fn quantize_rgba_f32_to_u16_span(src: &[[f32; 4]], dst: &mut [[u16; 4]]) -> &'static str {
     debug_assert_eq!(src.len(), dst.len());
+    if src.is_empty() {
+        return "scalar";
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if src.len() >= 4 && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: AVX-512F availability verified at runtime above.
             unsafe { quantize_f32_to_u16_avx512f(src, dst) };
             return "avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if src.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime above.
             unsafe { quantize_f32_to_u16_avx2(src, dst) };
             return if std::arch::is_x86_feature_detected!("fma") {
@@ -721,26 +727,33 @@ unsafe fn quantize_f32_to_u16_neon(src: &[[f32; 4]], dst: &mut [[u16; 4]]) {
 
 #[inline]
 pub fn blend_normal_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) {
+    let _ = blend_normal_pixel_tier(dst, src, opacity);
+}
+
+/// Porter-Duff Source-Over pixel blend returning the actual kernel tier
+/// executed (`"sse2"`, `"neon"`, or `"scalar"`).
+#[inline]
+pub fn blend_normal_pixel_tier(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) -> &'static str {
     let a = src[3] * opacity;
     if a == 0.0 {
-        return;
+        return "scalar";
     }
     if a == 1.0 {
         *dst = src;
-        return;
+        return "scalar";
     }
     let b = dst[3];
     let alpha = a + b * (1.0 - a);
     if alpha <= 0.0 {
         *dst = [0.0; 4];
-        return;
+        return "scalar";
     }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("sse2") {
             // SAFETY: SSE2 availability verified at runtime above.
             unsafe { blend_normal_pixel_sse2(dst, src, a, b, alpha) };
-            return;
+            return "sse2";
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -748,7 +761,7 @@ pub fn blend_normal_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) {
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON availability verified at runtime above.
             unsafe { blend_normal_pixel_neon(dst, src, a, b, alpha) };
-            return;
+            return "neon";
         }
     }
     let wa = a / alpha;
@@ -757,6 +770,7 @@ pub fn blend_normal_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) {
         dst[c] = src[c] * wa + dst[c] * wb;
     }
     dst[3] = alpha;
+    "scalar"
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -824,12 +838,13 @@ pub fn apply_color_matrix_4x4_span(
             unsafe { apply_color_matrix_amx_bf16(pixels, matrix, bias) };
             return "amx-bf16";
         }
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if pixels.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: AVX-512F availability verified at runtime above.
             unsafe { apply_color_matrix_avx512f(pixels, matrix, bias) };
             return "avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2")
+        if pixels.len() >= 8
+            && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 and FMA availability verified at runtime above.
