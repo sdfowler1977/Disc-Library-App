@@ -1816,3 +1816,189 @@ fn large_finite_edge_radii_and_resource_policy_workers_work_end_to_end() {
     assert_eq!(yolo_w, requested_workers, "YOLO mode keeps workers uncapped");
     assert!(yolo_w > perf_w, "YOLO must exceed Performance when more workers are requested");
 }
+
+/// Invalid chroma-key defaults are rejected when written through CLI and MCP
+/// settings surfaces without disturbing existing saved defaults or subsequent
+/// real keying runs.
+#[test]
+fn invalid_chroma_key_settings_writes_are_refused_without_corrupting_saved_defaults() {
+    let home = ScratchDir::new("invalid-settings-writes");
+    let xdg = home.join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    let source = home.join("backdrop.ppm");
+    write_ppm(&source, &[KEY, [200, 160, 140]]);
+
+    let valid_defaults =
+        r##"{"space":"chebyshev","key_color":"#00ff00","similarity":0.25,"smoothness":0.15}"##;
+    let seed = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--settings-set", &format!("chroma_key={valid_defaults}")])
+        .output()
+        .expect("seed valid chroma_key defaults");
+    assert!(
+        seed.status.success(),
+        "valid chroma_key defaults write must succeed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let studio_json = home.join("studio.json");
+    let baseline_bytes = fs::read(&studio_json).expect("studio.json persisted");
+
+    let harness = ServeHarness::start(&home);
+    let invalid_cases: &[(&str, &str)] = &[
+        ("nothex key_color", r#"{"key_color":"nothex"}"#),
+        ("short key_color", r##"{"key_color":"#12345"}"##),
+        ("null key_color", r#"{"key_color":null}"#),
+        ("bad key_colors entry", r##"{"key_colors":["#00ff00","bad"]}"##),
+        ("null key_colors", r#"{"key_colors":null}"#),
+        ("inverted clip points", r#"{"clip_black":0.8,"clip_white":0.2}"#),
+        ("disabled with inverted clips", r#"{"enabled":false,"clip_black":0.9,"clip_white":0.1}"#),
+        ("disabled with bad similarity", r#"{"enabled":false,"similarity":1.5}"#),
+        ("out of range similarity", r#"{"similarity":1.5}"#),
+        ("bad spill masked by spill_strength", r#"{"spill":1.4,"spill_strength":0.4}"#),
+        ("negative choke", r#"{"choke":-1}"#),
+        ("negative feather", r#"{"feather":-0.5}"#),
+        ("unknown space", r#"{"space":"cmyk"}"#),
+        ("unknown spill_mode", r#"{"spill_mode":"red"}"#),
+        ("unknown preview", r#"{"preview":"alpha"}"#),
+        ("unknown field", r#"{"bogus":1}"#),
+        ("request-only source", r#"{"source":"a.ppm"}"#),
+        ("request-only output", r#"{"output":"b.png"}"#),
+    ];
+
+    for (label, raw) in invalid_cases {
+        let cli = bin_cmd(&home)
+            .env("XDG_DATA_HOME", &xdg)
+            .args(["--settings-set", &format!("chroma_key={raw}")])
+            .output()
+            .expect("run --settings-set");
+        assert!(
+            !cli.status.success(),
+            "CLI --settings-set must reject {label} ({raw}), stdout={}",
+            String::from_utf8_lossy(&cli.stdout)
+        );
+        assert!(
+            !String::from_utf8_lossy(&cli.stderr).trim().is_empty(),
+            "CLI --settings-set must return a scoped error for {label}"
+        );
+
+        let rpc = harness.call_tool(
+            "settings_set",
+            json!({"key": "chroma_key", "value": raw}),
+        );
+        assert_eq!(
+            rpc["isError"],
+            json!(true),
+            "MCP settings_set must reject {label} ({raw}), got {rpc}"
+        );
+        assert_eq!(
+            fs::read(&studio_json).unwrap(),
+            baseline_bytes,
+            "rejected write ({label}) must not alter studio.json"
+        );
+    }
+
+    // Scoped failure isolation: valid chroma_key runs still inherit the intact
+    // saved defaults and produce real keyed output.
+    let out = home.join("still-works.png");
+    let res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out,
+        }),
+    );
+    assert_eq!(res["key"]["space"], json!("chebyshev"));
+    assert_eq!(res["key"]["key"], json!("#00ff00"));
+    assert_eq!(res["key"]["keyed"], json!(1));
+    assert_eq!(res["key"]["kept"], json!(1));
+    assert!(out.exists());
+}
+
+/// Studio scene files reject out-of-range or non-integer chroma-key colour
+/// channels instead of silently truncating or zeroing them.
+#[test]
+fn a_studio_scene_refuses_invalid_chroma_key_colour_channels_with_scoped_error() {
+    let home = ScratchDir::new("scene-bad-channels");
+    let scene_file = home.join("capture-scenes");
+
+    for (label, color, colours) in [
+        ("overflow > 255", json!([0, 300, 0, 255]), json!([])),
+        ("negative channel", json!([-1, 255, 0, 255]), json!([])),
+        ("float channel", json!([0, 12.5, 0, 255]), json!([])),
+        ("string channel", json!([0, "green", 0, 255]), json!([])),
+        ("overflow in colours list", json!([0, 255, 0, 255]), json!([[0, 0, 256, 255]])),
+    ] {
+        let scene = json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [{
+                "name": "keyed",
+                "width": 64,
+                "height": 48,
+                "layers": [{
+                    "name": "backdrop",
+                    "source": {"kind": "color", "id": ""},
+                    "x": 0,
+                    "y": 0,
+                    "width": 64,
+                    "height": 48,
+                    "visible": true,
+                    "fit": "fill",
+                    "chroma_key": {
+                        "color": color,
+                        "colours": colours
+                    }
+                }]
+            }]
+        });
+        fs::write(&scene_file, serde_json::to_vec_pretty(&scene).unwrap()).unwrap();
+        let out = bin_cmd(&home)
+            .args(["--output-projector", r#"{"action":"targets"}"#])
+            .output()
+            .expect("run --output-projector targets");
+        assert!(
+            out.status.success(),
+            "output-projector targets stays isolated on bad scene ({label}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let targets: Value = serde_json::from_slice(&out.stdout).expect("targets JSON");
+        assert_ne!(
+            targets["scene_catalog"],
+            json!("loaded"),
+            "invalid scene colour channels ({label}) must NOT silently load: {targets}"
+        );
+    }
+
+    // Valid 0..=255 scene loads cleanly right afterwards.
+    let valid_scene = json!({
+        "version": 1,
+        "active": 0,
+        "scenes": [{
+            "name": "keyed",
+            "width": 64,
+            "height": 48,
+            "layers": [{
+                "name": "backdrop",
+                "source": {"kind": "color", "id": ""},
+                "x": 0,
+                "y": 0,
+                "width": 64,
+                "height": 48,
+                "visible": true,
+                "fit": "fill",
+                "chroma_key": {
+                    "color": [0, 255, 0, 255],
+                    "colours": [[255, 0, 0, 255]]
+                }
+            }]
+        }]
+    });
+    fs::write(&scene_file, serde_json::to_vec_pretty(&valid_scene).unwrap()).unwrap();
+    let ok = bin_cmd(&home)
+        .args(["--output-projector", r#"{"action":"targets"}"#])
+        .output()
+        .expect("run --output-projector targets on valid scene");
+    assert!(ok.status.success());
+    let targets: Value = serde_json::from_slice(&ok.stdout).expect("targets JSON");
+    assert_eq!(targets["scene_catalog"], json!("loaded"));
+}

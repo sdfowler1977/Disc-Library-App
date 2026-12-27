@@ -110,6 +110,37 @@ pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()>
     Ok(())
 }
 
+/// Validate persisted `chroma_key` saved defaults before writing to or reading
+/// from `studio.json`. Every control is checked even when `enabled` is false so
+/// turning the keyer back on never uncovers invalid saved defaults.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let fields = input
+        .as_object()
+        .ok_or("The chroma key defaults must be a JSON object")?;
+    for field in ["source", "output"] {
+        if fields.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    validate_request_object(fields)?;
+    if let Some(value) = fields.get("key_color") {
+        let text = value.as_str().ok_or("The key colour must be text")?;
+        let _ = KeyColor::parse(text)?;
+    }
+    if let Some(value) = fields.get("key_colors") {
+        let list = value.as_array().ok_or("The key colours must be a list")?;
+        for entry in list {
+            let text = entry.as_str().ok_or("A key colour must be text")?;
+            let _ = KeyColor::parse(text)?;
+        }
+    }
+    let mut settings = Settings::from_json(input)?;
+    settings.enabled = true;
+    settings.validate()
+}
+
 /// The colour space a key distance is measured in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySpace {
@@ -402,8 +433,24 @@ impl Settings {
         settings.clip_white = share(request, "clip_white", settings.clip_white)?;
         settings.shadow = share(request, "shadow", settings.shadow)?;
         settings.highlight = share(request, "highlight", settings.highlight)?;
-        settings.spill.strength = share(request, "spill", settings.spill.strength)?;
-        settings.spill.strength = share(request, "spill_strength", settings.spill.strength)?;
+        if request.get("spill").is_some() {
+            let value = share(request, "spill", settings.spill.strength)?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "spill carries {value}, which is outside the 0 to 1 shares"
+                ));
+            }
+            settings.spill.strength = value;
+        }
+        if request.get("spill_strength").is_some() {
+            let value = share(request, "spill_strength", settings.spill.strength)?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "spill_strength carries {value}, which is outside the 0 to 1 shares"
+                ));
+            }
+            settings.spill.strength = value;
+        }
         if let Some(value) = request.get("spill_mode") {
             let text = value
                 .as_str()
@@ -1747,5 +1794,51 @@ mod tests {
             ..Settings::default()
         };
         assert!(high.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_defaults_accepts_valid_and_refuses_invalid_saved_defaults() {
+        assert!(validate_defaults(&json!({})).is_ok());
+        assert!(validate_defaults(&json!({
+            "enabled": false,
+            "space": "ycbcr",
+            "key_color": "#00ff00",
+            "key_colors": ["#00ff00", "0000ff"],
+            "similarity": 0.25,
+            "smoothness": 0.15,
+            "clip_black": 0.1,
+            "clip_white": 0.9,
+            "shadow": 0.2,
+            "highlight": 0.3,
+            "choke": 1.5,
+            "feather": 2.0,
+            "spill": 0.5,
+            "spill_mode": "auto",
+            "preview": "matte",
+            "invert": true,
+            "workers": 2048
+        }))
+        .is_ok());
+
+        for (label, bad) in [
+            ("non-object", json!("raw")),
+            ("request source", json!({"source": "in.ppm"})),
+            ("request output", json!({"output": "out.png"})),
+            ("unknown field", json!({"bogus": 1})),
+            ("bad key_color", json!({"key_color": "nothex"})),
+            ("null key_color", json!({"key_color": null})),
+            ("bad key_colors entry", json!({"key_colors": ["#00ff00", "#12345"]})),
+            ("null key_colors", json!({"key_colors": null})),
+            ("clip inversion", json!({"clip_black": 0.8, "clip_white": 0.2})),
+            ("disabled with clip inversion", json!({"enabled": false, "clip_black": 0.9, "clip_white": 0.1})),
+            ("disabled with bad similarity", json!({"enabled": false, "similarity": 1.5})),
+            ("bad spill masked by spill_strength", json!({"spill": 1.5, "spill_strength": 0.2})),
+            ("negative choke", json!({"choke": -0.1})),
+            ("unknown space", json!({"space": "cmyk"})),
+        ] {
+            let err = validate_defaults(&bad)
+                .expect_err(&format!("{label} ({bad}) must be refused"));
+            assert!(!err.is_empty(), "{label} error must be non-empty");
+        }
     }
 }

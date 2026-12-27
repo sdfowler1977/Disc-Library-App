@@ -5413,7 +5413,7 @@ impl Desktop {
         Ok(result)
     }
 
-    fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
+    fn build_tools(&self, include_discovered_devices: bool, method: Option<&str>) -> Vec<V> {
         let discovered = include_discovered_devices.then(device_ids);
         let fallback_cpu = || vec![json!("cpu")];
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
@@ -5548,6 +5548,14 @@ impl Desktop {
             }
         }
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
+            if method.is_some_and(|k| k != name && k != "get_capabilities") { continue; }
+            tools.push(crate::operation_contract::tool(name, description, defaults));
+        }
+        tools
+    }
+}
+
+pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
             if name == "network_delivery" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -6095,7 +6103,7 @@ impl Desktop {
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
@@ -6110,18 +6118,46 @@ impl Desktop {
                     "data_dir": {"type": "string"},
                     "id": {"type": "string"},
                     "station_id": {"type": "string"},
+                    "station_name": {"type": "string"},
+                    "stations": {"type": "array", "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "station_id": {"type": "string"},
+                            "station_name": {"type": "string"},
+                            "stream_url": {"type": "string"},
+                            "genre": {"type": "string", "minLength": 0}
+                        }
+                    }},
                     "name": {"type": "string"},
                     "stream_url": {"type": "string"},
-                    "genre": {"type": "string"},
-                    "country": {"type": "string"},
-                    "query": {"type": "string"},
+                    "genre": {"type": "string", "minLength": 0},
+                    "country": {"type": "string", "minLength": 0},
+                    "language": {"type": "string", "minLength": 0},
+                    "codec": {"type": "string"},
+                    "query": {"type": "string", "minLength": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "min_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "favorite": {"type": "boolean"},
+                    "favorites_only": {"type": "boolean"},
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
+                    "max_bytes": {"type": "integer", "minimum": 0},
+                    "min_track_bytes": {"type": "integer", "minimum": 0},
+                    "duration_seconds": {"type": "integer", "minimum": 0},
+                    "ad_keywords": {"type": "array", "items": {"type": "string"}},
+                    "artist": {"type": "string", "minLength": 0},
+                    "title": {"type": "string", "minLength": 0},
+                    "wishlist_dir": {"type": "string"},
+                    "max_matches": {"type": "integer", "minimum": 0},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "recurrence": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                    "enabled": {"type": "boolean"},
                     "split_songs": {"type": "boolean"},
                     "skip_ads": {"type": "boolean"}
                 });
             } else if name == "podcast_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
@@ -6138,22 +6174,36 @@ impl Desktop {
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
                     "auto_download": {"type": "boolean"},
+                    "refresh_interval_minutes": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "force": {"type": "boolean"},
                     "keep_latest": {"type": "integer", "minimum": 1}
                 });
             } else if name == "audiobook_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
                         "enum": ["status", "analyze_chapters", "split", "package_m4b"]
                     },
+                    "data_dir": {"type": "string"},
                     "source": {"type": "string"},
                     "output": {"type": "string"},
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string"},
                     "book_title": {"type": "string"},
+                    "album": {"type": "string"},
                     "author": {"type": "string"},
+                    "artist": {"type": "string"},
                     "narrator": {"type": "string"},
+                    "chapters": {"type": "array", "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "title": {"type": "string", "minLength": 0},
+                            "start_ms": {"type": "integer", "minimum": 0},
+                            "end_ms": {"type": ["integer", "null"], "minimum": 0}
+                        }
+                    }},
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
                 });
@@ -6545,14 +6595,90 @@ impl Desktop {
                 );
                 props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "stream_health" {
+                // The stream health tool is strict on the wire: the engine
+                // refuses a field or an action this schema does not declare,
+                // and every level the adaptive bitrate ladder moves against
+                // is a number an operator sets, not a cap this tool hides.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::stream_health::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "destination": {"type": "string", "minLength": 1},
+                    "protocol": {"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]},
+                    "url": {"type": "string"},
+                    "rungs": {
+                        "oneOf": [
+                            {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
+                            {"type": "string", "minLength": 1}
+                        ]
+                    },
+                    "rungs_per_step": {"type": "integer", "minimum": 1},
+                    "ring_capacity": {"type": "integer", "minimum": 0},
+                    "decision_capacity": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "window": {"type": "integer", "minimum": 0},
+                    "thresholds": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_step_down_ms": {"type": "number", "minimum": 0},
+                            "rtt_step_up_ms": {"type": "number", "minimum": 0},
+                            "jitter_step_down_ms": {"type": "number", "minimum": 0},
+                            "jitter_step_up_ms": {"type": "number", "minimum": 0},
+                            "packet_loss_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "packet_loss_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "dropped_frames_step_down": {"type": "integer", "minimum": 0},
+                            "dropped_frames_step_up": {"type": "integer", "minimum": 0},
+                            "send_buffer_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
+                        }
+                    },
+                    "rtt_ms": {"type": "number", "minimum": 0},
+                    "jitter_ms": {"type": "number", "minimum": 0},
+                    "packet_loss_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "bitrate_kbps": {"type": "number", "minimum": 0},
+                    "dropped_frames": {"type": "integer", "minimum": 0},
+                    "send_buffer_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "frames_sent": {"type": "integer", "minimum": 0},
+                    "bytes_sent": {"type": "integer", "minimum": 0},
+                    "measurement_sources": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_ms": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "jitter_ms": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "packet_loss_percent": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "bitrate_kbps": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "dropped_frames": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "send_buffer_percent": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "delivery": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]}
+                        }
+                    },
+                    "recorded_at_ms": {"type": "integer", "minimum": 0},
+                    "rtt_step_down_ms": {"type": "number", "minimum": 0},
+                    "rtt_step_up_ms": {"type": "number", "minimum": 0},
+                    "jitter_step_down_ms": {"type": "number", "minimum": 0},
+                    "jitter_step_up_ms": {"type": "number", "minimum": 0},
+                    "packet_loss_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "packet_loss_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "dropped_frames_step_down": {"type": "integer", "minimum": 0},
+                    "dropped_frames_step_up": {"type": "integer", "minimum": 0},
+                    "send_buffer_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             }
-            tools.push(entry);
-        }
-        tools
-    }
+            entry
 }
 impl App for Desktop {
     fn name(&self) -> &str {
@@ -6595,7 +6721,7 @@ impl App for Desktop {
         crate::ai_providers::answer_cancellable(&registry, Some(&path), goal, context, image, cancel)
     }
     fn tools(&self) -> Vec<V> {
-        self.build_tools(true)
+        self.build_tools(true, None)
     }
     fn tools_for_command(&self, method: &str, args: &V) -> Vec<V> {
         let needs_devices = match method {
@@ -6609,7 +6735,7 @@ impl App for Desktop {
                 .is_some_and(|s| s != "cpu"),
             _ => false,
         };
-        self.build_tools(needs_devices)
+        self.build_tools(needs_devices, Some(method))
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let (id,index)=if let Some((parent,k))=id.rsplit_once("-p"){
@@ -6637,125 +6763,69 @@ impl App for Desktop {
         }
         Ok(p)
     }
+    fn operation_error(&self, name: &str, request: &V, error: String) -> String {
+        crate::engine_cli::operation_error(name, request, error)
+    }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
-        if k == "hotkey_macros" {
-            self.studio.refresh_settings()?;
-            let parsed = match x.get("input") {
-                Some(V::String(text)) => Some(serde_json::from_str::<V>(text).map_err(|e| format!("Hotkey input: {e}"))?),
-                _ => None,
-            };
-            let x = parsed.as_ref().or_else(|| x.get("input").filter(|value| value.is_object())).unwrap_or(x);
-            if x.get("source_path").is_some() || x.get("source").is_some() {
-                let input = x.to_string();
-                return crate::engine_cli::operation(k, &input);
-            }
-            if x.get("bindings").is_none()
-                && x.get("profile").is_none()
-                && x.get("shortcut").is_none()
-            {
-                let has_loaded_profile = self.studio.lock().hotkeys.is_some();
-                if has_loaded_profile {
-                    let stroke = crate::hotkey_macros::KeyStroke::parse(
-                        x["stroke"].as_str().ok_or("Provide a stroke")?,
-                    )?;
-                    let pressed = x["pressed"].as_bool().unwrap_or(true);
-                    return self.studio.dispatch_key_event(
-                        &crate::hotkey_macros::KeyEvent { pressed, stroke },
-                        x,
-                    );
-                }
-            }
-            if let Some(focused) = x.get("focused").and_then(V::as_bool) {
-                let focus_policy = self
-                    .studio
-                    .lock()
-                    .limits
-                    .get_text("hotkeys.focus_policy")
-                    .unwrap_or_else(|_| "always".to_owned());
-                let allowed = match focus_policy.as_str() {
-                    "focused" => focused,
-                    "unfocused" => !focused,
-                    _ => true,
-                };
-                if !allowed {
-                    return Ok(json!({
-                        "matched": false,
-                        "focus_blocked": true,
-                        "blocked_by_focus_policy": true,
-                        "focus_policy": focus_policy,
-                        "actions_run": 0,
-                        "results": [],
-                    }));
-                }
-            }
-            let actions = self.studio.run_atomic_sequence(|created_files| {
-                crate::dispatch_shortcut(x, |operation| {
-                    let result = self.studio.execute_expanded_action(operation, x)?;
-                    if let Some(saved) = result.get("saved").and_then(V::as_str) {
-                        created_files.push(PathBuf::from(saved));
-                    }
-                    Ok(result)
-                })
-            })?;
-            return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
-        }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if k == "audio_track_splitter" {
-                if let Some(obj) = x.as_object() {
-                    if let Some(val) = obj.get("input") {
-                        let is_envelope = val.is_object()
-                            || val
-                                .as_str()
-                                .is_some_and(|text| text.trim_start().starts_with('{'));
-                        if is_envelope && obj.len() != 1 {
-                            return Err("Use either input or direct operation arguments".into());
-                        }
-                    }
-                }
-            } else if let Some(obj) = x.as_object() {
-                if obj.contains_key("input") && obj.len() != 1 {
-                    return Err("Use either input or direct operation arguments".into());
-                }
-            }
-            let input = match x.get("input") {
-                // The audio track splitter's request carries its own `input`
-                // field - the audio file - so a flat call is the request
-                // itself; only JSON text nested under `input` is the
-                // envelope. Every other operation has no `input` field of
-                // its own, so a string there is always the envelope.
-                Some(V::String(text)) if k == "audio_track_splitter" => {
-                    if text.trim_start().starts_with('{') {
-                        text.clone()
-                    } else {
-                        x.to_string()
-                    }
-                }
-                Some(V::String(text)) => text.clone(),
-                Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null)
-                    if matches!(
-                        k,
-                        "network_delivery"
-                            | "memory_budget"
-                            | "layout_scaling"
-                            | "output_projector"
-                            | "photo_slideshow"
-                            | "captions"
-                            | "restore_presets"
-                            | "live_chapter_markers"
-                            | "scene_collections"
-                            | "whep_studio"
-                            | "color_scopes"
-                    ) =>
+            // The network layer has removed the envelope. Resolve and validate
+            // the same typed fields as the CLI before touching live state.
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            if k == "hotkey_macros" && x.get("source_path").is_none() && x.get("source").is_none() {
+                let x = &merged;
+                self.studio.refresh_settings()?;
+                if x.get("bindings").is_none()
+                    && x.get("profile").is_none()
+                    && x.get("shortcut").is_none()
                 {
-                    return Err("Operation input must be a JSON object or JSON text".into());
+                    let has_loaded_profile = self.studio.lock().hotkeys.is_some();
+                    if has_loaded_profile {
+                        let stroke = crate::hotkey_macros::KeyStroke::parse(
+                            x["stroke"].as_str().ok_or("Provide a stroke")?,
+                        )?;
+                        let pressed = x["pressed"].as_bool().unwrap_or(true);
+                        return self.studio.dispatch_key_event(
+                            &crate::hotkey_macros::KeyEvent { pressed, stroke },
+                            x,
+                        );
+                    }
                 }
-                Some(V::Null) | None => x.to_string(),
-                _ => return Err("Operation input must be a JSON object or JSON text".into()),
-            };
+                if let Some(focused) = x.get("focused").and_then(V::as_bool) {
+                    let focus_policy = self
+                        .studio
+                        .lock()
+                        .limits
+                        .get_text("hotkeys.focus_policy")
+                        .unwrap_or_else(|_| "always".to_owned());
+                    let allowed = match focus_policy.as_str() {
+                        "focused" => focused,
+                        "unfocused" => !focused,
+                        _ => true,
+                    };
+                    if !allowed {
+                        return Ok(json!({
+                            "matched": false,
+                            "focus_blocked": true,
+                            "blocked_by_focus_policy": true,
+                            "focus_policy": focus_policy,
+                            "actions_run": 0,
+                            "results": [],
+                        }));
+                    }
+                }
+                let actions = self.studio.run_atomic_sequence(|created_files| {
+                    crate::dispatch_shortcut(x, |operation| {
+                        let result = self.studio.execute_expanded_action(operation, x)?;
+                        if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                            created_files.push(PathBuf::from(saved));
+                        }
+                        Ok(result)
+                    })
+                })?;
+                return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+            }
             if k == "capture_studio_widgets" {
                 self.studio.refresh_settings()?;
-                let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
                 let mut result = crate::capture_studio_widgets::operation_with_live(
@@ -6799,9 +6869,8 @@ impl App for Desktop {
             }
             if k == "streaming_outputs" {
                 self.studio.refresh_settings()?;
-                let parsed = crate::engine_cli::operation_input(k, &input, false)?;
                 let result = crate::engine_cli::streaming_outputs_operation_with_studio(
-                    &parsed,
+                    &merged,
                     Some(&self.studio),
                 )?;
                 self.studio.refresh_settings()?;
@@ -6809,7 +6878,7 @@ impl App for Desktop {
             }
             if k == "scene_collections" {
                 self.studio.refresh_settings()?;
-                let result = crate::engine_cli::operation(k, &input)?;
+                let result = crate::engine_cli::run_operation(k, merged, x, None)?;
                 if matches!(
                     result["action"].as_str().unwrap_or_default(),
                     "switch"
@@ -6830,14 +6899,10 @@ impl App for Desktop {
                 }
                 return Ok(result);
             }
-            let out = crate::engine_cli::operation(k, &input)?;
+            let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {
-                if let Ok(req) = serde_json::from_str::<V>(&input) {
-                    if req.get("action").and_then(V::as_str) == Some("configure")
-                        && req.get("mode").is_some()
-                    {
-                        self.studio.clear_replay_mode_override();
-                    }
+                if x.get("action").and_then(V::as_str) == Some("configure") && x.get("mode").is_some() {
+                    self.studio.clear_replay_mode_override();
                 }
                 self.studio.refresh_settings()?;
             }

@@ -389,8 +389,16 @@ impl Layer {
                         ));
                     }
                     let mut out = [0u8; 4];
-                    for (slot, channel) in out.iter_mut().zip(array.iter()) {
-                        *slot = channel.as_u64().unwrap_or(0) as u8;
+                    for (index, (slot, channel)) in out.iter_mut().zip(array.iter()).enumerate() {
+                        let byte = channel
+                            .as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "The layer '{name}' chroma key colour channel {index} must be an integer from 0 to 255, got {channel}"
+                                )
+                            })?;
+                        *slot = byte;
                     }
                     Ok(out)
                 };
@@ -782,5 +790,65 @@ mod tests {
         set.save().unwrap();
         let restored = SceneSet::load_or_default().unwrap();
         assert_eq!(restored, set);
+    }
+
+    #[test]
+    fn chroma_key_colour_channels_refuse_out_of_range_and_non_integers() {
+        let make_scene = |color: Value, colours: Value| {
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": color,
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        // Boundary 0..=255 integers succeed and keep exact bytes.
+        let valid = make_scene(json!([0, 255, 128, 0]), json!([[255, 0, 1, 254]]));
+        let parsed = SceneSet::from_json(&valid).expect("valid 0..=255 channels load");
+        let key = parsed.scenes[0].layers[0]
+            .chroma_key
+            .as_ref()
+            .expect("chroma_key present");
+        assert_eq!(key.color, [0, 255, 128, 0]);
+        assert_eq!(key.colours, vec![[255, 0, 1, 254]]);
+
+        let invalid_channels: [Value; 8] = [
+            json!([0, 256, 0, 255]),
+            json!([300, 0, 0, 255]),
+            json!([-1, 255, 0, 255]),
+            json!([0, 12.5, 0, 255]),
+            json!([0, 1.0, 0, 255]),
+            json!([0, "255", 0, 255]),
+            json!([0, null, 0, 255]),
+            json!([0, true, 0, 255]),
+        ];
+
+        for bad in &invalid_channels {
+            let err = SceneSet::from_json(&make_scene(bad.clone(), json!([])))
+                .expect_err(&format!("color={bad} must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for color={bad} must name layer and 0..255 range, got: {err}"
+            );
+
+            let err = SceneSet::from_json(&make_scene(json!([0, 255, 0, 255]), json!([bad])))
+                .expect_err(&format!("colours=[{bad}] must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for colours=[{bad}] must name layer and 0..255 range, got: {err}"
+            );
+        }
     }
 }
