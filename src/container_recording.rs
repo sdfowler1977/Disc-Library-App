@@ -8442,6 +8442,8 @@ impl MatroskaWriter {
                     b"apco" => b"ProRes 422 Proxy".as_slice(),
                     b"apcs" => b"ProRes 422 LT".as_slice(),
                     b"apch" => b"ProRes 422 HQ".as_slice(),
+                    b"ap4h" => b"ProRes 4444".as_slice(),
+                    b"ap4x" => b"ProRes 4444 XQ".as_slice(),
                     _ => b"ProRes 422".as_slice(),
                 };
                 name[0] = label.len() as u8;
