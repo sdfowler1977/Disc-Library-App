@@ -34,6 +34,7 @@ pub mod audio_desktop;
 pub mod audio_linux;
 pub mod audio_out;
 pub mod h264_annexb;
+pub mod midi;
 pub mod vcam_com;
 pub mod vcam_win;
 pub mod wayland_pipewire;
