@@ -2759,7 +2759,7 @@ mod tests {
 
     #[test]
     fn the_binding_needs_no_unsafe_and_starts_no_program() {
-        let source = include_str!("dazzle_library_widgets.rs");
+        let source = include_str!("library_widgets.rs");
         // The production half of the module: everything before the test
         // module, which is where the words this test looks for also appear.
         let production = source

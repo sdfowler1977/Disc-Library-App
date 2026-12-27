@@ -95,6 +95,10 @@ impl CaptureHandle {
         }
     }
 
+    pub fn finished(&self) -> bool {
+        matches!(&self.inner, Inner::Studio(handle) if handle.finished())
+    }
+
     /// The pause controller shared by this capture's recording sink.
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()

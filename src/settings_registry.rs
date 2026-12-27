@@ -2240,6 +2240,10 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
     basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
     basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
+    for key in ["capture.auto_grab", "capture.auto_crop", "capture.auto_upscale",
+                "capture.auto_start", "capture.auto_levels", "capture.auto_calculate"] {
+        basic.insert(key.to_owned(), SettingValue::Bool(true));
+    }
     presets.insert(Mode::Basic, basic);
 
     let mut professional = BTreeMap::new();
@@ -2391,6 +2395,12 @@ impl SettingsRegistry {
     pub fn with_compute_devices(mut self, devices: Vec<ComputeDevice>) -> Self {
         self.compute_devices = Some(devices);
         self
+    }
+
+    /// The inventory already supplied by this session. Reading this view
+    /// never initiates operating-system or peer discovery.
+    pub fn published_compute_devices(&self) -> Option<&[ComputeDevice]> {
+        self.compute_devices.as_deref()
     }
 
     /// The active compute device inventory used to validate `enc.device`.
@@ -3373,6 +3383,12 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
+        let edge = value.as_int().ok_or("Expected a movie dimension")?;
+        if edge != 0 && (edge < 16 || edge % 2 != 0) {
+            return Err("Choose an even movie dimension of at least 16 or zero for Auto".into());
+        }
+    }
     if descriptor.key == "restore_presets.target_height" {
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
@@ -3610,6 +3626,11 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    (
+        "photo_slideshow",
+        "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -3759,6 +3780,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "radio_hub",
+        "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
+        r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
+    ),
+    (
+        "podcast_hub",
+        "Podcast RSS/Atom/Podlove feed subscriptions, episode discovery, search, format-converting downloads, and scheduled auto-sync",
+        r#"{"output_format":"source","auto_download":true,"keep_latest":5}"#,
+    ),
+    (
+        "audiobook_hub",
+        "Audiobook chapter detection, tagged chapter splitting, and chapter-marked M4B packaging",
+        r#"{"output_format":"flac","silence_threshold_db":-45.0,"min_silence_seconds":1.2}"#,
     ),
     (
         "crash_safe_recover",
@@ -4149,6 +4185,117 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
+    entries.push(descriptor(
+        "radio.output_format",
+        "Radio recording output format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.split_songs",
+        "Split radio recordings into individual songs on metadata and silence transitions",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.skip_ads",
+        "Filter radio commercials, station IDs, and jingles",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.min_song_seconds",
+        "Minimum recorded radio track duration in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(30),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.output_format",
+        "Podcast download output format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.auto_download",
+        "Automatically download new subscribed podcast episodes on schedule",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.keep_latest",
+        "Number of recent podcast episodes kept per subscription",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(5),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.refresh_interval_minutes",
+        "Podcast feed scheduled refresh interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.output_format",
+        "Audiobook chapter export format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("m4b".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.chapter_silence_db",
+        "Audiobook chapter-break silence threshold in decibels",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.chapter_min_silence_seconds",
+        "Audiobook chapter-break minimum pause in seconds",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(1.2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
     // The restoration and upscale presets: the catalog entry the operations
     // pick when a request names none, the picture height they drive when a
     // request names none, and whether a registered peer may add refinement
@@ -4500,7 +4647,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1", "prores", "prores_hq", "avc_intra", "mjpeg"],
+            &[
+                "auto",
+                "h264",
+                "h264_intra",
+                "avc_intra",
+                "hevc",
+                "av1",
+                "prores",
+                "prores_proxy",
+                "prores_lt",
+                "prores_422",
+                "prores_hq",
+                "ffv1",
+                "mjpeg",
+            ],
         ),
         (
             "output.rate_control",
@@ -4524,7 +4685,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.multipass",
             "Multipass encoding mode",
             "single",
-            &["single", "quarter_res", "full_res", "two_pass"],
+            &["single", "two_pass", "quarter_res", "full_res"],
         ),
         (
             "output.split_mode",
@@ -4879,6 +5040,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("capture.auto_grab", "Find the playing window or game", false),
+        ("capture.auto_crop", "Remove black bars on every edge", false),
+        ("capture.auto_upscale", "Improve picture size without shrinking it", false),
+        ("capture.auto_start", "Wait for playback, speech or gameplay", false),
+        ("capture.auto_levels", "Balance microphone and desktop sound", false),
+        ("capture.auto_calculate", "Calculate recording quality from picture size and speed", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("capture.auto_split_tracks", "Automatically segment and tag captured audio tracks", false),
@@ -4911,7 +5078,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
-        ("podcast.auto_download", "Automatically download newly discovered podcast episodes", false),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -5110,6 +5276,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    entries.extend(slideshow_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -5223,6 +5390,8 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key.starts_with("audio.") || key.starts_with("video.") {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("slideshow.")
+        || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
         || key == "proxy_smartrender"
@@ -5250,6 +5419,37 @@ pub fn setting_category(key: &str) -> &'static str {
     } else {
         "studio_json"
     }
+}
+
+/// Shared defaults, units and ranges for offline photo movies.
+pub fn slideshow_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    vec![
+        number("slideshow.duration_ms", "Time per photo", Unit::Milliseconds, 4000, 1, u32::MAX as i64),
+        choice("slideshow.fit", "Photo framing", "fill", &["fill", "fit"]),
+        choice("slideshow.transition", "Photo transition", "crossfade", &["crossfade", "cut", "wipe", "slide", "dip"]),
+        number("slideshow.transition_ms", "Transition length", Unit::Milliseconds, 750, 0, u32::MAX as i64),
+        choice("slideshow.motion", "Photo motion", "gentle", &["gentle", "still", "manual"]),
+        number("slideshow.zoom_start", "Starting zoom (%)", Unit::None, 100, 100, 10000),
+        number("slideshow.zoom_end", "Ending zoom (%)", Unit::None, 106, 100, 10000),
+        number("slideshow.pan_x", "Horizontal travel (%)", Unit::None, 0, -100, 100),
+        number("slideshow.pan_y", "Vertical travel (%)", Unit::None, 0, -100, 100),
+        number("slideshow.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("slideshow.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("slideshow.fps", "Frame rate numerator", Unit::FramesPerSecond, 30, 1, 1000000),
+        number("slideshow.denominator", "Frame rate denominator", Unit::None, 1, 1, 1000000),
+        choice("slideshow.codec", "Movie encoding", "auto", &["auto", "h264", "prores"]),
+        choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+        number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
+        number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
 }
 
 /// Normalize any supported recording container identifier (`mp4`, `hybrid_mp4`,

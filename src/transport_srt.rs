@@ -3004,6 +3004,8 @@ pub struct Link {
     receiver: ReceiveBuffer,
     correction: FecDecoder,
     key: Option<KeyMaterial>,
+    key_min_send_seq: u32,
+    key_min_recv_seq: u32,
     next_message_number: u32,
     acknowledged: Option<u32>,
     last_nak_us: u64,
@@ -3029,6 +3031,8 @@ impl Link {
             receiver,
             correction: FecDecoder::new(),
             key,
+            key_min_send_seq: 0,
+            key_min_recv_seq: 0,
             next_message_number: 0,
             acknowledged: None,
             last_nak_us: 0,
@@ -3124,6 +3128,16 @@ impl Link {
         Ok(out)
     }
 
+    /// Activate authenticated encryption for all future traffic while allowing
+    /// already-queued negotiation packets (`< key_min_send_seq`) to retransmit
+    /// in plaintext and late duplicate negotiation packets (`< key_min_recv_seq`)
+    /// to be absorbed without error.
+    fn activate_key(&mut self, key: KeyMaterial) {
+        self.key_min_send_seq = self.sender.next_sequence;
+        self.key_min_recv_seq = self.receiver.base_sequence();
+        self.key = Some(key);
+    }
+
     /// Take a datagram in and say what it carried.
     pub fn on_datagram(&mut self, bytes: &[u8], now_us: u64) -> R<LinkEvent> {
         let packet = Packet::decode(bytes)?;
@@ -3151,6 +3165,9 @@ impl Link {
             }
             Packet::Data(mut data) => {
                 if self.key.is_some() && !data.encrypted {
+                    if data.sequence < self.key_min_recv_seq {
+                        return Ok(LinkEvent::Data(Vec::new()));
+                    }
                     return Err("unencrypted packet on protected link".into());
                 }
                 if data.encrypted {
@@ -3247,8 +3264,10 @@ impl Link {
         );
         packet.retransmission = sent.sends.saturating_sub(1).min(7) as u8;
         if let Some(key) = &self.key {
-            packet.encrypted = true;
-            packet.payload = key.seal(sent.sequence, &sent.payload)?;
+            if sent.sequence >= self.key_min_send_seq {
+                packet.encrypted = true;
+                packet.payload = key.seal(sent.sequence, &sent.payload)?;
+            }
         }
         Ok(packet)
     }
@@ -3348,6 +3367,7 @@ pub struct SocketLink {
     bytes_sent: u64,
     bytes_received: u64,
     discarded: u64,
+    buffered_messages: VecDeque<ReassembledMessage>,
 }
 
 impl SocketLink {
@@ -3365,7 +3385,7 @@ impl SocketLink {
         while peer_nonce.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
-            for message in self.receive(left.min(Duration::from_millis(20)))? {
+            for message in self.receive_step(left.min(Duration::from_millis(20)))? {
                 if peer_nonce.is_none() && message.payload.len() == 17 && message.payload[0] == b'N' {
                     let mut nonce = [0u8; 16];
                     nonce.copy_from_slice(&message.payload[1..]);
@@ -3413,8 +3433,8 @@ impl SocketLink {
         };
         if let Some(payload) = early_proof {
             verify_proof(&payload)?;
-            self.drain_unacknowledged(timeout)?;
-            self.link.key = Some(key_material);
+            self.link.activate_key(key_material);
+            self.drain_negotiation(timeout)?;
             return Ok(());
         }
         let proof_deadline = Instant::now()
@@ -3423,11 +3443,11 @@ impl SocketLink {
         loop {
             let left = proof_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase proof timed out".into()); }
-            for message in self.receive(left.min(Duration::from_millis(20)))? {
+            for message in self.receive_step(left.min(Duration::from_millis(20)))? {
                 if message.payload.first() == Some(&b'P') {
                     verify_proof(&message.payload)?;
-                    self.drain_unacknowledged(timeout)?;
-                    self.link.key = Some(key_material);
+                    self.link.activate_key(key_material);
+                    self.drain_negotiation(timeout)?;
                     return Ok(());
                 }
             }
@@ -3507,6 +3527,7 @@ impl SocketLink {
             bytes_sent: 0,
             bytes_received: 0,
             discarded: 0,
+            buffered_messages: VecDeque::new(),
         })
     }
 
@@ -3743,8 +3764,12 @@ impl SocketLink {
     /// they are produced. The wait ends when the timeout the caller states
     /// has passed; the messages that arrived before then are returned.
     pub fn receive(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        let mut messages: Vec<ReassembledMessage> = self.buffered_messages.drain(..).collect();
+        if !messages.is_empty() {
+            self.flush()?;
+            return Ok(messages);
+        }
         let deadline = Instant::now() + timeout;
-        let mut messages = Vec::new();
         loop {
             self.flush()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3788,6 +3813,99 @@ impl SocketLink {
         Ok(messages)
     }
 
+    /// Receive until at least one reassembled message arrives (or `timeout`
+    /// expires), returning immediately before acknowledging so passphrase
+    /// negotiation can activate encryption before the peer receives ACK(P).
+    fn receive_step(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        if !self.buffered_messages.is_empty() {
+            return Ok(self.buffered_messages.drain(..).collect());
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.flush()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(Vec::new());
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.read_slice())))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) if !whole.is_empty() => return Ok(whole),
+                        Ok(_) => {}
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+    }
+
+    /// Drain negotiation packets after encryption is active, buffering any
+    /// encrypted application messages the peer already started sending.
+    fn drain_negotiation(&mut self, timeout: Duration) -> R<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.flush()?;
+            if self.link.sender.is_empty() || !self.buffered_messages.is_empty() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.read_slice())))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) => self.buffered_messages.extend(whole),
+                        Ok(LinkEvent::Control(_)) => {}
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+        self.flush()?;
+        Ok(())
+    }
+
     /// Wait until every sent packet in the send window has been acknowledged
     /// by the peer (or `timeout` expires), pumping retransmissions and ACKs.
     pub fn drain_unacknowledged(&mut self, timeout: Duration) -> R<()> {
@@ -3816,7 +3934,11 @@ impl SocketLink {
                     if self.peer.is_none() {
                         self.peer = Some(from);
                     }
-                    let _ = self.link.on_datagram(&buffer[..read], now_us());
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) => self.buffered_messages.extend(whole),
+                        Ok(LinkEvent::Control(_)) => {}
+                        Err(_) => self.discarded += 1,
+                    }
                 }
                 Err(error)
                     if wait_expired(&error)

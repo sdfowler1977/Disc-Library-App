@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::capture_studio_widgets::{validate_declaration, BindingError};
-use disc_library::dazzle_studio_shell::{
+use disc_library::studio_shell::{
     pro_studio_workspace_declaration, settings_page_declaration, settings_studio_json_declaration,
     studio_header_chrome_declaration, studio_page_declaration, validate_page_declaration,
     validate_shipped_studio_shell, PRO_STUDIO_WORKSPACE_COMMANDS, PRO_STUDIO_WORKSPACE_SOURCE,
