@@ -4250,12 +4250,108 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_remote_lines(report: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report["action"] == "keymap" {
+        for (alias, button) in report["keymap"].as_object().into_iter().flatten() {
+            if let Some(target) = button.as_str() {
+                push_wrapped(&mut lines, format!("{alias}  →  {target}"));
+            }
+        }
+        return lines;
+    }
+    if report["action"] == "window" {
+        let open = report["window_open"] == true;
+        lines.push(format!(
+            "Remote window: {}  ·  Actions dispatched {}",
+            if open { "Open" } else { "Closed" },
+            report["actions_dispatched"].as_u64().unwrap_or(0)
+        ));
+        if let Some(src) = report["source"].as_str() {
+            push_wrapped(&mut lines, format!("Source: {src}"));
+        }
+        if let Some(digest) = report["frame_digest"].as_str() {
+            lines.push(format!(
+                "Picture {}×{}  ·  {}",
+                report["frame_width"].as_u64().unwrap_or(0),
+                report["frame_height"].as_u64().unwrap_or(0),
+                &digest[..digest.len().min(20)]
+            ));
+        }
+        return lines;
+    }
+    let pb = &report["playback"];
+    let state = if report["menu_open"] == true {
+        if report["menu_domain"] == "popup_menu" {
+            "Pop-up menu"
+        } else {
+            "Title menu"
+        }
+    } else if report["paused"] == true {
+        "Paused"
+    } else if pb["media_backed"] == true {
+        "Playing"
+    } else {
+        "In title (metadata)"
+    };
+    let position = report["position_ms"].as_u64().unwrap_or_default();
+    lines.push(format!(
+        "{state}  ·  Title {} of {}  ·  Chapter {}  ·  {}.{:03}",
+        report["current_title"], report["title_count"], report["current_chapter"],
+        format_duration_ms(position), position % 1000
+    ));
+    let track = |key: &str| match report[key].as_u64() {
+        Some(0) | None => "off".to_owned(),
+        Some(n) => n.to_string(),
+    };
+    lines.push(format!(
+        "Angle {}  ·  Audio {}  ·  Subtitles {}  ·  Repeat delay {} ms",
+        report["current_angle"], track("current_audio"), track("current_subtitle"),
+        report["repeat_delay_ms"]
+    ));
+    if pb["media_backed"] == true {
+        let codec = pb["video_codec"].as_str().unwrap_or("video");
+        let w = pb["width"].as_u64().unwrap_or(0);
+        let h = pb["height"].as_u64().unwrap_or(0);
+        let frames = pb["frames_decoded"].as_u64().unwrap_or(0);
+        let src_kind = pb["source_kind"].as_str().unwrap_or("directory");
+        let audio_info = pb["audio_codec"]
+            .as_str()
+            .map(|c| format!("  ·  {c} {} smp", pb["audio_samples_decoded"].as_u64().unwrap_or(0)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Engine {codec} {w}×{h} ({frames} frames){audio_info}  ·  {src_kind}"
+        ));
+    } else if let Some(note) = pb["media_note"].as_str() {
+        push_wrapped(&mut lines, format!("Playback: {note}"));
+    }
+    for warning in report["warnings"].as_array().into_iter().flatten() {
+        if let Some(message) = warning["message"].as_str() {
+            push_wrapped(&mut lines, message);
+        }
+    }
+    for title in report["titles"].as_array().into_iter().flatten() {
+        let languages = title["audio_tracks"].as_array().into_iter().flatten()
+            .filter_map(|track| track["language"].as_str()).collect::<Vec<_>>();
+        push_wrapped(&mut lines, format!(
+            "Title {}  ·  {} chapters  ·  {} angles  ·  Audio {}  ·  {} subtitle tracks",
+            title["title"], title["chapters"], title["angles"],
+            if languages.is_empty() { "none".into() } else { languages.join(", ") },
+            title["subtitle_tracks"]
+        ));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "dvd_remote" {
+            return Some((format_remote_lines(resp), "Disc"));
+        }
         if kind == "photo_slideshow" {
             let mut lines = vec![format!("{} {}   ·   {:.2} seconds   ·   {} × {}   ·   {}",
                 resp["images"], if resp["images"] == 1 { "photo" } else { "photos" },
@@ -4590,6 +4686,8 @@ fn operation_names() -> Vec<&'static str> {
 
 struct OperationPanel {
     kind: &'static str,
+    last_remote_key: Option<(usize, Instant)>,
+    remote_repeat_ms: u64,
     action: &'static str,
     action_explicit: bool,
     role: &'static str,
@@ -4642,6 +4740,8 @@ impl Default for OperationPanel {
     fn default() -> Self {
         Self {
             kind: "transport_srt",
+            last_remote_key: None,
+            remote_repeat_ms: crate::settings_registry::DVD_REMOTE_REPEAT_DELAY_MS as u64,
             action: "send",
             action_explicit: false,
             role: "caller",
@@ -4704,6 +4804,21 @@ impl OperationPanel {
         } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "dvd_remote" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or_default();
+                match self.action {
+                    "press" => matches!(key, "source" | "button" | "repeat_delay_ms"
+                        | "default_audio_language" | "default_subtitle_language" | "auto_skip_warnings"),
+                    "jump" => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                    "keymap" => key == "keymap" || (self.field("keymap") == "apply"
+                        && matches!(key, "alias" | "button")),
+                    "status" => matches!(key, "source" | "auto_skip_warnings"),
+                    "frame" => matches!(key, "source" | "output"),
+                    "window" => matches!(key, "source" | "window" | "hidden"),
+                    _ => matches!(key, "source" | "auto_skip_warnings" | "resume_last_position"),
+                }
+            });
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -5049,6 +5164,7 @@ impl OperationPanel {
             "transport_srt"
                 | "render_queue"
                 | "dvd_nav"
+                | "dvd_remote"
                 | "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
@@ -5548,6 +5664,29 @@ impl OperationPanel {
     }
 }
 impl App {
+    fn remote_key(&mut self, key: usize, repeated: bool) -> bool {
+        if self.page != Page::Operations || self.operation.kind != "dvd_remote"
+            || self.operation.action != "press" || !self.operation.editing.is_empty()
+            || !self.operation.dynamic_editing.is_empty() || self.operation.list.is_some()
+        {
+            return false;
+        }
+        let Some(button) = crate::dvd_remote_window::navigation_button(key) else {
+            return false;
+        };
+        let delay = self.operation.field("repeat_delay_ms").parse::<u64>()
+            .unwrap_or(self.operation.remote_repeat_ms);
+        if self.operation.running || (repeated && self.operation.last_remote_key.is_some_and(
+            |(last, at)| last == key && at.elapsed() < Duration::from_millis(delay)
+        )) {
+            return true;
+        }
+        self.operation.last_remote_key = Some((key, Instant::now()));
+        if let Err(e) = self.operation_action(&format!("op:remote:{button}")) {
+            self.status = e;
+        }
+        true
+    }
     fn operation_action(&mut self, key: &str) -> R<()> {
         let res = self.operation_action_inner(key);
         if let Err(ref e) = res {
@@ -5568,6 +5707,36 @@ impl App {
             self.operation.menu_open = key == "op:menu-view" && self.operation.menu_frame.is_some();
             return Ok(());
         }
+        if key == "op:remote-window" {
+            if self.remote_window.is_some() {
+                self.remote_window = None;
+                self.operation.result = "Native remote window closed.".into();
+                return Ok(());
+            }
+            let src = self.operation.field("source").trim().to_owned();
+            if src.is_empty() {
+                return Err("Provide a source disc path".into());
+            }
+            let hidden = self.win == 0;
+            let session = crate::dvd_remote_window::RemoteSession::open(
+                std::path::Path::new(&src),
+                &crate::queue::home(),
+                "Disc Remote",
+                hidden,
+            )?;
+            self.operation.last_response = Some(session.last_report.clone());
+            self.operation.result = format_remote_lines(&session.last_report).join("\n");
+            if let Some(ref f) = session.last_frame {
+                self.operation.menu_frame = Some(MenuFrame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba.clone(),
+                    _preview_lease: None,
+                });
+            }
+            self.remote_window = Some(session);
+            return Ok(());
+        }
         if key == "op:color-close" || key == "op:color-view" {
             self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
@@ -5586,6 +5755,18 @@ impl App {
         if self.operation.running && !key.starts_with("op:jobs:") {
             self.operation.result = "An operation is running".into();
             return Ok(());
+        }
+        if let Some(button) = key.strip_prefix("op:remote:") {
+            if self.operation.kind != "dvd_remote" || self.operation.action != "press"
+                || !crate::dvd_remote::BUTTONS.contains(&button)
+            {
+                return Err("Unknown remote button".into());
+            }
+            self.operation.editing = "";
+            self.operation.dynamic_editing.clear();
+            self.operation.fields.insert("button".into(), button.into());
+            self.operation.job_page = 0;
+            return self.operation_action_inner("op:execute");
         }
         if key == "op:step" {
             let mut step: OperationValue =
@@ -5810,6 +5991,8 @@ impl App {
                 || value == "live_chapter_markers"
             {
                 "status"
+            } else if value == "dvd_remote" {
+                "inspect"
             } else if value == "color_scopes" {
                 "measure"
             } else if value == "timecode_slate" {
@@ -5986,6 +6169,17 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "dvd_remote" {
+                self.operation.last_remote_key = None;
+                self.operation.fields.insert("keymap".into(), "load".into());
+                self.operation.fields.insert("window".into(), "open".into());
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for key in ["auto_skip_warnings", "resume_last_position"] {
+                    self.operation.bool_defaults.insert(key.into(), defaults[key] == true);
+                }
+                self.operation.remote_repeat_ms = defaults["repeat_delay_ms"].as_u64()
+                    .unwrap_or(crate::settings_registry::DVD_REMOTE_REPEAT_DELAY_MS as u64);
+            }
             if value == "output_projector" {
                 // A projector source names a live target, not a file, and a
                 // frame is written to a path of the user's own. Start from
@@ -6182,6 +6376,12 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "inspect" if self.operation.kind == "dvd_remote" => "inspect",
+                "press" if self.operation.kind == "dvd_remote" => "press",
+                "jump" if self.operation.kind == "dvd_remote" => "jump",
+                "keymap" if self.operation.kind == "dvd_remote" => "keymap",
+                "frame" if self.operation.kind == "dvd_remote" => "frame",
+                "window" if self.operation.kind == "dvd_remote" => "window",
                 "summary" => "summary",
                 "deliver" => "deliver",
                 "verify" => "verify",
@@ -6301,6 +6501,7 @@ impl App {
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
+                || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
                 "Choose the movie folder".into()
@@ -6385,6 +6586,25 @@ impl App {
                             let _ = frame_tx.send(MenuFrame { width, height, rgba, _preview_lease: None });
                             receipt
                         });
+                    let _ = tx.send(result);
+                });
+            } else if name == "dvd_remote" {
+                let (frame_tx, frame_rx) = mpsc::channel();
+                self.operation.menu_result = Some(frame_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::gui_dvd_remote_with_frame(&payload).map(
+                        |(report, frame)| {
+                            if let Some(frame) = frame {
+                                let _ = frame_tx.send(MenuFrame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    rgba: frame.rgba,
+                                    _preview_lease: None,
+                                });
+                            }
+                            report
+                        },
+                    );
                     let _ = tx.send(result);
                 });
             } else if !crate::settings_registry::OPERATIONS
@@ -6554,7 +6774,12 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "layout_scaling" {
+                        if self.operation.kind == "dvd_remote" {
+                            if let Some(delay) = v["repeat_delay_ms"].as_u64() {
+                                self.operation.remote_repeat_ms = delay;
+                            }
+                            format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "layout_scaling" {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
                             format_captions_lines(&v).join("\n")
@@ -6588,7 +6813,34 @@ impl App {
                 self.operation.progress_rx = None;
                 if let Some(frames) = self.operation.menu_result.take() {
                     self.operation.menu_frame = frames.try_recv().ok();
-                    self.operation.menu_open = self.operation.menu_frame.is_some();
+                    if self.operation.kind == "dvd_nav" {
+                        self.operation.menu_open = self.operation.menu_frame.is_some();
+                    }
+                    if self.operation.kind == "dvd_remote" {
+                        if let (Some(ref mut session), Some(ref resp)) =
+                            (self.remote_window.as_mut(), self.operation.last_response.as_ref())
+                        {
+                            let decoded = self.operation.menu_frame.as_ref().map(|f| {
+                                crate::dvd_remote::DecodedFrame {
+                                    width: f.width,
+                                    height: f.height,
+                                    rgba: f.rgba.clone(),
+                                    frame_index: resp["playback"]["current_frame_index"]
+                                        .as_u64()
+                                        .unwrap_or(0),
+                                    pts_ms: resp["position_ms"].as_u64().unwrap_or(0),
+                                    digest: resp["playback"]["frame_digest"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    mean_luma: resp["playback"]["mean_luma"]
+                                        .as_u64()
+                                        .unwrap_or(0) as u8,
+                                }
+                            });
+                            session.sync_external(resp, decoded.as_ref());
+                        }
+                    }
                 }
                 self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
             }
@@ -6935,12 +7187,25 @@ impl App {
                 let gap = 6;
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 30, bw + gap, 36)
+            } else if self.operation.kind == "dvd_remote" && actions.len() > 5 {
+                let usable = (width - 48).max(560);
+                let cols = actions.len().min(8);
+                let gap = 6;
+                let bw = ((usable - (cols as i32 - 1) * gap) / cols as i32).min(102);
+                (cols, bw, 36, bw + gap, 44)
             } else {
                 (5usize, 105, 36, 112, 44)
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
                 ("output_projector", "targets") => "Targets",
+                ("dvd_remote", "inspect") => "Inspect",
+                ("dvd_remote", "press") => "Press",
+                ("dvd_remote", "jump") => "Jump",
+                ("dvd_remote", "keymap") => "Keymap",
+                ("dvd_remote", "frame") => "Frame",
+                ("dvd_remote", "window") => "Window",
+                ("dvd_remote", "unload") => "Unload",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
                 ("output_projector", "configure") => "Configure",
@@ -7241,7 +7506,20 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "photo_slideshow" {
+                let label = if self.operation.kind == "dvd_remote" {
+                    match key {
+                        "button" if self.operation.action == "press" => "Button or alias",
+                        "repeat_delay_ms" => "Repeat delay (ms)",
+                        "subtitle" => "Subtitle (0 for off)",
+                        "source" => "Disc folder, ISO, or drive",
+                        "output" => "PNG frame output",
+                        "window" => "Window action",
+                        "hidden" => "Hidden window",
+                        "default_audio_language" => "Audio language",
+                        "default_subtitle_language" => "Subtitle language",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "photo_slideshow" {
                     match key {
                         "output" => "Movie file (.mp4 or .mov)", "folder" => "Photo folder",
                         "soundtrack" => "Soundtrack (optional)", "duration_ms" => "Time per photo (ms)",
@@ -7295,7 +7573,22 @@ impl App {
                 0,
             );
         }
-        let submit_y = (top + ((visible + 2) / 3) as i32 * 70 + 10).min(h - 122);
+        let mut submit_y = top + ((visible + 2) / 3) as i32 * 70 + 10;
+        if self.operation.kind == "dvd_remote" && self.operation.action == "press" {
+            let step = (width - 40) / 8;
+            for (i, button) in crate::dvd_remote::BUTTONS.iter().enumerate() {
+                let action = format!("op:remote:{button}");
+                let label = button.replace('_', " ");
+                let selected = self.operation.field("button") == *button;
+                self.btn(
+                    c, x + 24 + (i % 8) as i32 * step, submit_y + (i / 8) as i32 * 41,
+                    step - 8, 35, if self.operation.running { "" } else { &action },
+                    &label, if selected { 2 } else { 0 },
+                );
+            }
+            submit_y += 88;
+        }
+        let submit_y = submit_y.min(h - 122);
         self.btn(
             c,
             x + 24,
@@ -7325,7 +7618,12 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
         } else if self.operation.menu_frame.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
+            let view_label = if self.operation.kind == "dvd_remote" {
+                "View picture"
+            } else {
+                "View menu"
+            };
+            self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", view_label, 0);
         } else if self.operation.preview.is_some() {
             self.btn(
                 c,
@@ -7336,6 +7634,23 @@ impl App {
                 "op:preview",
                 "Preview output",
                 0,
+            );
+        }
+        if self.operation.kind == "dvd_remote" {
+            let win_label = if self.remote_window.is_some() {
+                "Close remote"
+            } else {
+                "Remote window"
+            };
+            self.btn(
+                c,
+                x + 366,
+                submit_y,
+                156,
+                40,
+                if self.operation.running { "" } else { "op:remote-window" },
+                win_label,
+                if self.remote_window.is_some() { 2 } else { 0 },
             );
         }
         let probe = serde_json::json!([{"operation":self.operation.kind}]);
@@ -8630,12 +8945,98 @@ mod operation_tests {
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {
         app.action("op:execute").unwrap();
+        wait_for_operation(app, canvas);
+    }
+    fn wait_for_operation(app: &mut App, canvas: &mut Canvas) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while app.operation.running {
             assert!(Instant::now() < deadline, "{}", app.operation.result);
             thread::sleep(Duration::from_millis(5));
             app.draw(canvas);
         }
+    }
+    #[test]
+    fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("disc-remote");
+        let disc = crate::remote_disc::disc_fixture(&data.path);
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(), "dvd_remote.default_audio_language=fr".into(),
+        ]).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let disc_settings = app.settings_category_keys(4);
+        for setting in ["dvd_remote", "dvd_remote.default_audio_language",
+            "dvd_remote.default_subtitle_language", "dvd_remote.repeat_delay_ms",
+            "dvd_remote.auto_skip_warnings", "dvd_remote.resume_last_position"] {
+            assert!(disc_settings.iter().any(|row| row.key == setting), "{setting}");
+        }
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dvd_remote").unwrap();
+        app.draw(&mut canvas);
+        for key in ["inspect", "status", "press", "jump", "keymap", "frame", "window"] {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{key}")));
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:pick:source"));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:remote-window"));
+        app.action("op:field:source").unwrap();
+        app.input(disc.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Title 1 of 2"), "{}", app.operation.result);
+        // Live decoded picture preview directly in the Operations panel.
+        app.action("op:menu-view").unwrap();
+        assert!(app.operation.menu_open);
+        let live_pic = app.operation.menu_frame.as_ref().expect("live decoded frame");
+        assert_eq!((live_pic.width, live_pic.height), (64, 48));
+        app.action("op:menu-close").unwrap();
+        assert!(!app.operation.menu_open);
+        app.action("op:action:press").unwrap();
+        app.draw(&mut canvas);
+        for button in crate::dvd_remote::BUTTONS {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("op:remote:{button}")));
+        }
+        app.action("op:field:default_audio_language").unwrap();
+        app.input("en");
+        assert!(!app.remote_key(40, false), "navigation must leave the editor alone");
+        app.action("op:remote:enter").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["current_audio"], 1);
+        assert!(app.remote_key(34, false));
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("00:01:00.060"), "{}", app.operation.result);
+        app.operation.last_remote_key = Some((34, Instant::now()));
+        assert!(app.remote_key(34, true));
+        assert!(!app.operation.running);
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            std::fs::write(PathBuf::from(dir).join("disc-remote.png"), image).unwrap();
+        }
+        // Native remote window driven directly by App::poll() -> Remote::poll().
+        app.action("op:remote-window").unwrap();
+        assert!(app.remote_window.is_some());
+        app.remote_window.as_mut().unwrap().test_key(83);
+        app.poll();
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["paused"], true);
+        app.action("op:remote-window").unwrap();
+        assert!(app.remote_window.is_none());
+        app.action("op:action:jump").unwrap();
+        app.action("op:field:chapter").unwrap();
+        app.input("4");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("chapter 4 is not on title 1"));
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["current_chapter"], 2);
+        app.action("op:action:keymap").unwrap();
+        app.action("op:choice:keymap:apply").unwrap();
+        app.action("op:field:alias").unwrap();
+        app.input("confirm");
+        app.operation.fields.insert("button".into(), "enter".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("confirm"), "{}", app.operation.result);
+        app.action("op:choice:keymap:load").unwrap();
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request, serde_json::json!({"action":"keymap","keymap":"load"}));
     }
     #[test]
     fn media_step_editor_pages_saves_and_reopens() {

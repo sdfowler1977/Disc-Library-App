@@ -83,14 +83,15 @@ impl LiveLink {
     }
 
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
-        // Pump acknowledgements and loss requests even on a one-way output.
-        self.socket.receive(Duration::from_millis(1))?;
+        // Pump acknowledgements and loss requests even on a one-way output
+        // without blocking or starving behind heavy retransmission flushes.
+        self.socket.pump_nonblocking()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
         bytes.extend_from_slice(&packet.payload);
         let sent = self.socket.send_message(&bytes)?;
-        self.socket.receive(Duration::from_millis(1))?;
+        self.socket.pump_nonblocking()?;
         Ok(sent)
     }
 
@@ -115,6 +116,9 @@ impl LiveLink {
 
     pub fn local_addr(&self) -> Result<SocketAddr, String> {
         self.socket.local_addr()
+    }
+    pub fn drain(&mut self, timeout: Duration) -> Result<(), String> {
+        self.socket.drain_unacknowledged(timeout)
     }
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
@@ -523,7 +527,18 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
         while packets.len() < count {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("live receive timed out".into());
+                return Err(format!(
+                    "live receive timed out (got={}/{count}, rx_dgrams={}, tx_dgrams={}, discarded={}, base_seq={}, highest_seq={}, buf_len={}, missing={:?}, peer={:?})",
+                    packets.len(),
+                    link.socket.datagrams_received(),
+                    link.socket.datagrams_sent(),
+                    link.socket.discarded_datagrams(),
+                    link.socket.link().receiver().base_sequence(),
+                    link.socket.link().receiver().highest_sequence(),
+                    link.socket.link().receiver().len(),
+                    link.socket.link().receiver().missing_ranges(),
+                    link.socket.peer_addr(),
+                ));
             }
             for packet in link.receive(left.min(Duration::from_millis(20)))? {
                 packets.push(json!({"kind": packet.kind, "pts_ms": packet.pts_ms,
