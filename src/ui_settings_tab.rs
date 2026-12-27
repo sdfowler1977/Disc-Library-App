@@ -1102,6 +1102,7 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::BoundedInt { .. }
@@ -1589,6 +1590,8 @@ impl App {
                         next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::Percentage {
+                        next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
                         next = next.clamp(48.0, 384.0);
                     } else if rule == crate::settings_registry::Rule::LimiterAttackMs {

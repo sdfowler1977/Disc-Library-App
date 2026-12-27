@@ -310,6 +310,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "color_scopes"
                 | "mxf_container"
                 | "streaming_outputs"
+                | "stream_health"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
