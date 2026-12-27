@@ -119,6 +119,7 @@ pub fn cli(a: &[String]) -> R<String> {
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
+    a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
     if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
@@ -655,6 +656,7 @@ pub fn cli(a: &[String]) -> R<String> {
      request.hardware=!a.iter().any(|s|s=="--cpu");
      let studio = crate::engine_cli::runtime_settings()?;
      crate::engine_cli::sync_memory_budget_settings()?;
+     crate::engine_cli::sync_hardware_decode_settings()?;
      request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
      request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
      let has_perf = a.iter().any(|s| s == "--performance");
