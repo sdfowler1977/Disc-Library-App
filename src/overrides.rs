@@ -242,7 +242,7 @@ pub struct ExtraSettings {
     // Row 70: Detail boost after the upscale (DISC_UPSCALE_SHARPEN); on by default
     pub upscale_sharpen: bool,
     // Row 71: Capture product mode (DISC_CAPTURE_MODE): "basic" (default) or "professional".
-    // Basic = hands-free local recording of played video. Advanced = OBS-style studio.
+    // Basic = hands-free local recording of played video. Advanced = live studio mixer.
     pub capture_mode: String,
     // Row 72: Advanced capture - active scene name
     pub capture_scene: String,

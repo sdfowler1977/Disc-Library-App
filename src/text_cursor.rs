@@ -273,6 +273,8 @@ impl App {
                 "trigger" => &self.midi_trigger_buf,
                 "target" => &self.midi_target_buf,
                 "profile" => &self.midi_profile_buf,
+                "learn_timeout" => &self.midi_learn_timeout_buf,
+                "note_hold" => &self.midi_note_hold_buf,
                 _ => "",
             };
         }
@@ -564,6 +566,8 @@ impl App {
                 "trigger" => Some(&mut self.midi_trigger_buf),
                 "target" => Some(&mut self.midi_target_buf),
                 "profile" => Some(&mut self.midi_profile_buf),
+                "learn_timeout" => Some(&mut self.midi_learn_timeout_buf),
+                "note_hold" => Some(&mut self.midi_note_hold_buf),
                 _ => None,
             };
             if let Some(field) = target {

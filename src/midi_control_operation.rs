@@ -37,6 +37,28 @@ pub fn operation(request: &Value) -> crate::disc::R<Value> {
     operation_with_studio(request, None)
 }
 
+/// Reads an optional non-negative millisecond value from a JSON request field.
+fn optional_non_negative_ms(request: &Value, name: &str) -> crate::disc::R<Option<u64>> {
+    match request.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{name} must be a non-negative whole number")),
+    }
+}
+
+/// Reads an optional positive millisecond value from a JSON request field.
+fn optional_positive_ms(request: &Value, name: &str) -> crate::disc::R<Option<u64>> {
+    let Some(ms) = optional_non_negative_ms(request, name)? else {
+        return Ok(None);
+    };
+    if ms == 0 {
+        return Err(format!("{name} must be greater than zero"));
+    }
+    Ok(Some(ms))
+}
+
 /// Runs the control-surface operation, reaching the live studio when the
 /// host has one.
 pub fn operation_with_studio(
@@ -48,6 +70,8 @@ pub fn operation_with_studio(
     let output = text(request, "output_device");
     let profile = text(request, "active_profile");
     let feedback = request.get("feedback_enabled").and_then(Value::as_bool);
+    let note_hold_ms = optional_non_negative_ms(request, "note_hold_ms")?;
+    let learn_timeout_ms = optional_positive_ms(request, "learn_timeout_ms")?;
     let mut sink = HostSink {
         studio,
         context: request.clone(),
@@ -57,6 +81,8 @@ pub fn operation_with_studio(
         input,
         output,
         feedback,
+        note_hold_ms,
+        learn_timeout_ms,
         profile,
         sink: &mut sink,
     };
@@ -79,6 +105,8 @@ pub fn listen_with_stop(
     let output = text(request, "output_device");
     let profile = text(request, "active_profile");
     let feedback = request.get("feedback_enabled").and_then(Value::as_bool);
+    let note_hold_ms = optional_non_negative_ms(request, "note_hold_ms")?;
+    let learn_timeout_ms = optional_positive_ms(request, "learn_timeout_ms")?;
     let mut sink = HostSink {
         studio,
         context: request.clone(),
@@ -88,6 +116,8 @@ pub fn listen_with_stop(
         input,
         output,
         feedback,
+        note_hold_ms,
+        learn_timeout_ms,
         profile,
         sink: &mut sink,
     };

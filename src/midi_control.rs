@@ -31,6 +31,12 @@ pub const FORMAT_MARKER: &str = "midi-control";
 /// The name of the saved mapping inside the product's data folder.
 pub const STATE_FILE: &str = "midi-control.json";
 
+/// Default duration a note echo stays lit before sending Note Off, in milliseconds.
+pub const DEFAULT_NOTE_HOLD_MS: u64 = 120;
+
+/// Default window MIDI learn listens for an incoming control message, in milliseconds.
+pub const DEFAULT_LEARN_TIMEOUT_MS: u64 = 30_000;
+
 /// A message a control surface sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MidiMessage {
@@ -1088,13 +1094,20 @@ pub struct FeedbackSettings {
     pub enabled: bool,
     /// Whether the device's lights carry the state colour.
     pub lights: bool,
+    /// How long a note echo stays lit before sending Note Off, in milliseconds.
+    pub note_hold_ms: u64,
     /// The colours each state uses.
     pub colors: FeedbackColors,
 }
 
 impl Default for FeedbackSettings {
     fn default() -> Self {
-        Self { enabled: true, lights: true, colors: FeedbackColors::default() }
+        Self {
+            enabled: true,
+            lights: true,
+            note_hold_ms: DEFAULT_NOTE_HOLD_MS,
+            colors: FeedbackColors::default(),
+        }
     }
 }
 
@@ -1430,7 +1443,12 @@ impl MidiEngine {
                 MidiMessage::NoteOn { note, velocity, .. },
             ) => {
                 let channel = channel.unwrap_or(1).clamp(1, 16);
-                vec![FeedbackEvent::Note { channel, note: *note, velocity: *velocity, hold_ms: 120 }]
+                vec![FeedbackEvent::Note {
+                    channel,
+                    note: *note,
+                    velocity: *velocity,
+                    hold_ms: self.feedback.note_hold_ms,
+                }]
             }
             (
                 MidiTrigger::Control { channel, controller, .. },
@@ -1537,6 +1555,7 @@ impl MidiControl {
             "feedback": {
                 "enabled": self.feedback.enabled,
                 "lights": self.feedback.lights,
+                "note_hold_ms": self.feedback.note_hold_ms,
                 "colors": {
                     "idle": self.feedback.colors.idle,
                     "fired": self.feedback.colors.fired,
@@ -1581,6 +1600,10 @@ impl MidiControl {
                 .and_then(|held| held.get("lights"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            note_hold_ms: feedback
+                .and_then(|held| held.get("note_hold_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_NOTE_HOLD_MS),
             colors: FeedbackColors {
                 idle: color("idle", fallback.idle),
                 fired: color("fired", fallback.fired),
@@ -1677,6 +1700,10 @@ pub struct OperationContext<'a> {
     /// Whether the host tells the surface what happened. The saved mapping
     /// carries the same switch; the host's own switch wins over it.
     pub feedback: Option<bool>,
+    /// Optional runtime override for note echo hold duration in milliseconds.
+    pub note_hold_ms: Option<u64>,
+    /// Optional runtime override for MIDI learn listen timeout in milliseconds.
+    pub learn_timeout_ms: Option<u64>,
     /// The profile the surface starts on. The host names it; the mapping
     /// carries the profile that was active last time.
     pub profile: Option<&'a str>,
@@ -1977,9 +2004,38 @@ fn unbind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, 
     Ok(json!({ "profile": name, "removed": trigger.text() }))
 }
 
+/// Reads an optional non-negative millisecond value from a JSON request field.
+fn optional_non_negative_ms(request: &Value, key: &str) -> Result<Option<u64>, String> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative whole number")),
+    }
+}
+
+/// Reads an optional positive millisecond value from a JSON request field.
+fn optional_positive_ms(request: &Value, key: &str) -> Result<Option<u64>, String> {
+    let Some(ms) = optional_non_negative_ms(request, key)? else {
+        return Ok(None);
+    };
+    if ms == 0 {
+        return Err(format!("{key} must be greater than zero"));
+    }
+    Ok(Some(ms))
+}
+
 /// Arms the mapping to learn a binding and emits learning feedback.
 fn learn_start(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
     let action = target_action(request)?;
+    let requested_timeout = optional_positive_ms(request, "learn_timeout_ms")?;
+    if let Some(0) = context.learn_timeout_ms {
+        return Err("learn_timeout_ms must be greater than zero".into());
+    }
+    let learn_timeout_ms = requested_timeout
+        .or(context.learn_timeout_ms)
+        .unwrap_or(DEFAULT_LEARN_TIMEOUT_MS);
     let mut saved = MidiControl::load(context.path)?;
     let name = profile_name(request, &saved, context.profile)?;
     let mut engine = engine_for(&saved, context.profile);
@@ -2007,6 +2063,7 @@ fn learn_start(request: &Value, context: &mut OperationContext<'_>) -> Result<Va
     Ok(json!({
         "profile": name,
         "learning": action.to_json(),
+        "learn_timeout_ms": learn_timeout_ms,
         "feedback": queue.transmitted,
     }))
 }
@@ -2045,6 +2102,9 @@ fn feedback(request: &Value, context: &mut OperationContext<'_>) -> Result<Value
     if let Some(lights) = request.get("lights").and_then(Value::as_bool) {
         saved.feedback.lights = lights;
     }
+    if let Some(note_hold_ms) = optional_non_negative_ms(request, "note_hold_ms")? {
+        saved.feedback.note_hold_ms = note_hold_ms;
+    }
     if let Some(colors) = request.get("colors").and_then(Value::as_object) {
         let read = |name: &str, fallback: [u8; 3]| -> [u8; 3] {
             let Some(list) = colors.get(name).and_then(Value::as_array) else {
@@ -2066,6 +2126,7 @@ fn feedback(request: &Value, context: &mut OperationContext<'_>) -> Result<Value
     Ok(json!({
         "enabled": saved.feedback.enabled,
         "lights": saved.feedback.lights,
+        "note_hold_ms": saved.feedback.note_hold_ms,
         "colors": {
             "idle": saved.feedback.colors.idle,
             "fired": saved.feedback.colors.fired,
@@ -2078,11 +2139,15 @@ fn feedback(request: &Value, context: &mut OperationContext<'_>) -> Result<Value
 fn run(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
     let mut saved = MidiControl::load(context.path)?;
     let mut engine = engine_for(&saved, context.profile);
+    let requested_hold = optional_non_negative_ms(request, "note_hold_ms")?;
+    let mut settings = engine.feedback();
     if let Some(enabled) = context.feedback {
-        let mut settings = engine.feedback();
         settings.enabled = settings.enabled && enabled;
-        engine.set_feedback(settings);
     }
+    if let Some(hold_ms) = requested_hold.or(context.note_hold_ms) {
+        settings.note_hold_ms = hold_ms;
+    }
+    engine.set_feedback(settings);
     let bytes = message_bytes(request)?;
     let mut stream = MidiStream::new();
     let messages = stream.push(&bytes);
@@ -2120,6 +2185,7 @@ fn run(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, Str
         "messages": messages.len(),
         "fired": fired,
         "learned": learned,
+        "note_hold_ms": engine.feedback().note_hold_ms,
         "feedback": queue.transmitted,
     }))
 }
@@ -2325,10 +2391,34 @@ impl FeedbackQueue {
         writer: &mut Option<&mut dyn FeedbackOut>,
     ) -> Result<(), String> {
         if let Some(out) = writer.as_deref_mut() {
-            out.write_midi(bytes)
-                .map_err(|error| format!("The MIDI output stopped carrying bytes: {error}"))?;
+            let mut remaining = bytes;
+            while !remaining.is_empty() {
+                match out.write_midi(remaining) {
+                    Ok(0) => {
+                        return Err(
+                            "The MIDI output stopped carrying bytes: wrote zero bytes before completing the message"
+                                .into(),
+                        );
+                    }
+                    Ok(written) => {
+                        if written > remaining.len() {
+                            return Err(format!(
+                                "The MIDI output reported writing {written} bytes for a {}-byte slice",
+                                remaining.len()
+                            ));
+                        }
+                        self.transmitted.extend_from_slice(&remaining[..written]);
+                        remaining = &remaining[written..];
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(format!("The MIDI output stopped carrying bytes: {error}"));
+                    }
+                }
+            }
+        } else {
+            self.transmitted.extend_from_slice(bytes);
         }
-        self.transmitted.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -2399,12 +2489,36 @@ impl FeedbackQueue {
 
 /// Reads a port until the window closes and reports what the messages did.
 fn listen(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
-    let window = request
-        .get("duration_ms")
-        .and_then(Value::as_u64)
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(5));
-    listen_with_stop(window, context, None, false)
+    let duration_ms = optional_non_negative_ms(request, "duration_ms")?;
+    let requested_learn_timeout = optional_positive_ms(request, "learn_timeout_ms")?;
+    let requested_hold = optional_non_negative_ms(request, "note_hold_ms")?;
+    if let Some(0) = context.learn_timeout_ms {
+        return Err("learn_timeout_ms must be greater than zero".into());
+    }
+    let window_ms = match duration_ms {
+        Some(ms) => ms,
+        None => {
+            if let Some(ms) = requested_learn_timeout {
+                ms
+            } else {
+                let learning_armed = MidiControl::load(context.path)
+                    .map(|saved| saved.learning.is_some())
+                    .unwrap_or(false);
+                if learning_armed {
+                    context.learn_timeout_ms.unwrap_or(DEFAULT_LEARN_TIMEOUT_MS)
+                } else {
+                    5_000
+                }
+            }
+        }
+    };
+    let previous_hold = context.note_hold_ms;
+    if requested_hold.is_some() {
+        context.note_hold_ms = requested_hold;
+    }
+    let result = listen_with_stop(Duration::from_millis(window_ms), context, None, false);
+    context.note_hold_ms = previous_hold;
+    result
 }
 
 /// Listens on the configured OS MIDI input port until `window` elapses,
@@ -2450,11 +2564,14 @@ pub fn listen_ports(
 ) -> Result<Value, String> {
     let mut saved = MidiControl::load(context.path)?;
     let mut engine = engine_for(&saved, context.profile);
+    let mut settings = engine.feedback();
     if let Some(enabled) = context.feedback {
-        let mut settings = engine.feedback();
         settings.enabled = settings.enabled && enabled;
-        engine.set_feedback(settings);
     }
+    if let Some(hold_ms) = context.note_hold_ms {
+        settings.note_hold_ms = hold_ms;
+    }
+    engine.set_feedback(settings);
     let mut queue = FeedbackQueue::default();
     if engine.learning().is_some() {
         let events = engine.learning_feedback();
@@ -2516,6 +2633,8 @@ pub fn listen_ports(
     Ok(json!({
         "fired": fired,
         "learned": learned,
+        "window_ms": window.as_millis() as u64,
+        "note_hold_ms": engine.feedback().note_hold_ms,
         "feedback": queue.transmitted,
     }))
 }
@@ -2761,6 +2880,8 @@ mod tests {
             input: None,
             output: None,
             feedback: None,
+            note_hold_ms: None,
+            learn_timeout_ms: None,
             profile: None,
             sink: &mut recorder,
         };
@@ -2798,6 +2919,8 @@ mod tests {
             input: None,
             output: None,
             feedback: None,
+            note_hold_ms: None,
+            learn_timeout_ms: None,
             profile: None,
             sink: &mut recorder,
         };
@@ -2934,6 +3057,8 @@ mod tests {
             input: None,
             output: None,
             feedback: Some(true),
+            note_hold_ms: None,
+            learn_timeout_ms: None,
             profile: None,
             sink: &mut recorder,
         };
@@ -3037,6 +3162,8 @@ mod tests {
             input: None,
             output: None,
             feedback: Some(true),
+            note_hold_ms: None,
+            learn_timeout_ms: None,
             profile: None,
             sink: &mut recorder,
         };
@@ -3088,6 +3215,8 @@ mod tests {
             input: None,
             output: None,
             feedback: Some(true),
+            note_hold_ms: None,
+            learn_timeout_ms: None,
             profile: None,
             sink: &mut recorder,
         };
@@ -3121,6 +3250,312 @@ mod tests {
                 "catalog system event {name} must parse through SystemEvent::from_name"
             );
         }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn note_hold_ms_and_learn_timeout_ms_are_runtime_configurable() {
+        // Legacy JSON without note_hold_ms loads cleanly with DEFAULT_NOTE_HOLD_MS.
+        let legacy = json!({
+            "format": FORMAT_MARKER,
+            "active": "Live",
+            "feedback": {
+                "enabled": true,
+                "lights": true,
+                "colors": { "idle": [0, 0, 0], "fired": [0, 127, 0], "learning": [127, 127, 0] }
+            },
+            "profiles": []
+        });
+        let loaded = MidiControl::from_json(&legacy).expect("legacy json loads");
+        assert_eq!(loaded.feedback.note_hold_ms, DEFAULT_NOTE_HOLD_MS);
+
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-timings-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            note_hold_ms: None,
+            learn_timeout_ms: Some(9_500),
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(
+            &json!({
+                "action": "profile_save",
+                "name": "Live",
+                "bindings": [{
+                    "trigger": "note:36",
+                    "action": { "kind": "toggle_recording" },
+                }],
+            }),
+            &mut context,
+        )
+        .expect("profile saved");
+
+        // Configure custom short note_hold_ms via feedback action.
+        let fb = operation(&json!({ "action": "feedback", "note_hold_ms": 20 }), &mut context)
+            .expect("feedback note_hold_ms set");
+        assert_eq!(fb["note_hold_ms"], 20);
+        let state = operation(&json!({ "action": "state" }), &mut context).expect("state");
+        assert_eq!(state["feedback"]["note_hold_ms"], 20);
+
+        // Engine echo_feedback uses the configured note_hold_ms rather than hardcoded 120.
+        let saved = MidiControl::load(&path).expect("load saved");
+        let mut engine = saved.engine();
+        let outcome = engine.handle(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 });
+        assert!(
+            outcome.feedback.contains(&FeedbackEvent::Note {
+                channel: 1,
+                note: 36,
+                velocity: 100,
+                hold_ms: 20,
+            }),
+            "expected hold_ms=20 in echo feedback: {:?}",
+            outcome.feedback
+        );
+
+        // listen_ports honors a short note_hold_ms (20ms) and a longer context override (150ms).
+        let mut input_short = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
+        };
+        let mut out_short = RecordingOutput { frames: Vec::new(), fail_after: None };
+        let res_short = listen_ports(
+            Duration::from_millis(80),
+            &mut context,
+            &mut input_short,
+            Some(&mut out_short),
+            None,
+            false,
+        )
+        .expect("short listen succeeds");
+        assert_eq!(res_short["note_hold_ms"], 20);
+        let on_short = out_short.frames.iter().find(|(_, b)| b.as_slice() == [0x90, 36, 100]).unwrap();
+        let off_short = out_short.frames.iter().find(|(_, b)| b.as_slice() == [0x80, 36, 0]).unwrap();
+        let short_elapsed = off_short.0.saturating_duration_since(on_short.0);
+        assert!(
+            short_elapsed < Duration::from_millis(90),
+            "20ms note_hold_ms should fire Note Off well before 120ms, got {:?}",
+            short_elapsed
+        );
+
+        context.note_hold_ms = Some(150);
+        let mut input_long = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
+        };
+        let mut out_long = RecordingOutput { frames: Vec::new(), fail_after: None };
+        let res_long = listen_ports(
+            Duration::from_millis(220),
+            &mut context,
+            &mut input_long,
+            Some(&mut out_long),
+            None,
+            false,
+        )
+        .expect("long listen succeeds");
+        assert_eq!(res_long["note_hold_ms"], 150);
+        let on_long = out_long.frames.iter().find(|(_, b)| b.as_slice() == [0x90, 36, 100]).unwrap();
+        let off_long = out_long.frames.iter().find(|(_, b)| b.as_slice() == [0x80, 36, 0]).unwrap();
+        let long_elapsed = off_long.0.saturating_duration_since(on_long.0);
+        assert!(
+            long_elapsed >= Duration::from_millis(130),
+            "150ms note_hold_ms should wait ~150ms before Note Off, got {:?}",
+            long_elapsed
+        );
+
+        // Explicit run override beats context and saved note_hold_ms (including 0ms).
+        let run_zero = operation(
+            &json!({ "action": "run", "bytes": [0x90, 36, 100], "note_hold_ms": 0 }),
+            &mut context,
+        )
+        .expect("run with note_hold_ms=0");
+        assert_eq!(run_zero["note_hold_ms"], 0);
+
+        // learn_start uses context.learn_timeout_ms, allows explicit override, and rejects 0.
+        let armed_ctx = operation(
+            &json!({ "action": "learn_start", "profile": "Live", "target": "toggle_streaming" }),
+            &mut context,
+        )
+        .expect("learn_start with context timeout");
+        assert_eq!(armed_ctx["learn_timeout_ms"], 9_500);
+
+        let armed_explicit = operation(
+            &json!({
+                "action": "learn_start",
+                "profile": "Live",
+                "target": "toggle_streaming",
+                "learn_timeout_ms": 4_200,
+            }),
+            &mut context,
+        )
+        .expect("learn_start with explicit timeout");
+        assert_eq!(armed_explicit["learn_timeout_ms"], 4_200);
+
+        let zero_err = operation(
+            &json!({
+                "action": "learn_start",
+                "profile": "Live",
+                "target": "toggle_streaming",
+                "learn_timeout_ms": 0,
+            }),
+            &mut context,
+        )
+        .expect_err("learn_timeout_ms=0 must be refused");
+        assert!(zero_err.contains("greater than zero"), "{zero_err}");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn feedback_queue_honors_short_writes_and_fails_on_write_zero_or_overflow() {
+        /// Output double that writes at most `max_chunk` bytes per call, optionally
+        /// injecting `Interrupted`, returning `Ok(0)` after `zero_after` calls, or
+        /// returning an out-of-range byte count.
+        struct ShortWriteOutput {
+            written: Vec<u8>,
+            calls: usize,
+            max_chunk: usize,
+            interrupt_on_call: Option<usize>,
+            zero_after_calls: Option<usize>,
+            bogus_count: Option<usize>,
+        }
+
+        impl FeedbackOut for ShortWriteOutput {
+            fn write_midi(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let call = self.calls;
+                self.calls += 1;
+                if self.interrupt_on_call == Some(call) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                }
+                if let Some(bogus) = self.bogus_count {
+                    return Ok(bogus);
+                }
+                if self.zero_after_calls.is_some_and(|limit| call >= limit) {
+                    return Ok(0);
+                }
+                let count = bytes.len().min(self.max_chunk);
+                self.written.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+        }
+
+        // 1. 1-byte short writes + Interrupted must retry until every byte is written in order.
+        let mut queue = FeedbackQueue::default();
+        let mut short_out = ShortWriteOutput {
+            written: Vec::new(),
+            calls: 0,
+            max_chunk: 1,
+            interrupt_on_call: Some(1),
+            zero_after_calls: None,
+            bogus_count: None,
+        };
+        let mut writer: Option<&mut dyn FeedbackOut> = Some(&mut short_out);
+        queue
+            .write_bytes(&[0x90, 36, 100], &mut writer)
+            .expect("1-byte short writes must complete");
+        assert_eq!(short_out.written, vec![0x90, 36, 100]);
+        assert_eq!(queue.transmitted, vec![0x90, 36, 100]);
+        assert_eq!(short_out.calls, 4, "3 bytes + 1 Interrupted retry = 4 calls");
+
+        // 2. Partial write followed by Ok(0) (WriteZero) must fail and NEVER report unwritten bytes.
+        let mut queue_zero = FeedbackQueue::default();
+        let mut zero_out = ShortWriteOutput {
+            written: Vec::new(),
+            calls: 0,
+            max_chunk: 1,
+            interrupt_on_call: None,
+            zero_after_calls: Some(1),
+            bogus_count: None,
+        };
+        let mut zero_writer: Option<&mut dyn FeedbackOut> = Some(&mut zero_out);
+        let err = queue_zero
+            .write_bytes(&[0x90, 36, 100], &mut zero_writer)
+            .expect_err("WriteZero after partial write must fail");
+        assert!(err.contains("wrote zero bytes"), "{err}");
+        assert_eq!(zero_out.written, vec![0x90]);
+        assert_eq!(
+            queue_zero.transmitted,
+            vec![0x90],
+            "transmitted must record only bytes actually accepted by the output"
+        );
+
+        // 3. Out-of-range write count must fail cleanly rather than panicking or claiming success.
+        let mut queue_bogus = FeedbackQueue::default();
+        let mut bogus_out = ShortWriteOutput {
+            written: Vec::new(),
+            calls: 0,
+            max_chunk: 1,
+            interrupt_on_call: None,
+            zero_after_calls: None,
+            bogus_count: Some(9),
+        };
+        let mut bogus_writer: Option<&mut dyn FeedbackOut> = Some(&mut bogus_out);
+        let bogus_err = queue_bogus
+            .write_bytes(&[0x90, 36, 100], &mut bogus_writer)
+            .expect_err("oversized byte count must fail");
+        assert!(bogus_err.contains("9 bytes"), "{bogus_err}");
+
+        // 4. End-to-end through listen_ports with 1-byte short writes delivers complete Note On + Note Off.
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-short-write-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            note_hold_ms: Some(10),
+            learn_timeout_ms: None,
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(
+            &json!({
+                "action": "profile_save",
+                "name": "Live",
+                "bindings": [{
+                    "trigger": "note:36",
+                    "action": { "kind": "toggle_recording" },
+                }],
+            }),
+            &mut context,
+        )
+        .expect("profile saved");
+        let mut input = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
+        };
+        let mut live_short = ShortWriteOutput {
+            written: Vec::new(),
+            calls: 0,
+            max_chunk: 1,
+            interrupt_on_call: Some(2),
+            zero_after_calls: None,
+            bogus_count: None,
+        };
+        let res = listen_ports(
+            Duration::from_millis(60),
+            &mut context,
+            &mut input,
+            Some(&mut live_short),
+            None,
+            false,
+        )
+        .expect("listen_ports succeeds with 1-byte short writes");
+        assert_eq!(res["fired"].as_array().unwrap().len(), 1);
+        assert!(live_short.written.windows(3).any(|w| w == [0x90, 36, 100]));
+        assert!(live_short.written.windows(3).any(|w| w == [0x80, 36, 0]));
         let _ = fs::remove_dir_all(&directory);
     }
 }

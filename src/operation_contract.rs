@@ -118,6 +118,7 @@ fn properties(name: &str, props: &mut Value) {
             props["target"] = json!({"anyOf":[text, action]});
             props["bytes"] = json!({"anyOf":[text, {"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}]});
             props["colors"] = record(json!({"idle":color,"fired":color,"learning":color}));
+            props["learn_timeout_ms"] = json!({"type":"integer","minimum":1});
             props["message"] = record(json!({
                 "kind":{"type":"string","enum":["note_on","note_off","control_change","program_change","channel_pressure","pitch_bend","system"]},
                 "channel":{"type":"integer","minimum":1,"maximum":16},

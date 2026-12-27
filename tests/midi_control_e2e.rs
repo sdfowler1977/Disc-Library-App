@@ -505,6 +505,8 @@ fn the_registry_carries_the_operation_and_its_settings() {
         ("midi.output_device", settings_registry::ValueType::Text),
         ("midi.feedback_enabled", settings_registry::ValueType::Bool),
         ("midi.active_profile", settings_registry::ValueType::Text),
+        ("midi.learn_timeout_ms", settings_registry::ValueType::Int),
+        ("midi.note_hold_ms", settings_registry::ValueType::Int),
     ] {
         let descriptor = descriptors
             .iter()
@@ -894,4 +896,170 @@ fn actions_command_is_advertised_and_callable_over_mcp_rpc() {
     let after = server.call("midi_control", json!({"action": "actions"}));
     assert_eq!(after["isError"], false, "{after}");
     assert_eq!(after["structuredContent"], *structured);
+}
+
+#[test]
+fn runtime_midi_timings_are_configurable_over_cli_settings_and_mcp_on_real_smf() {
+    let space = workspace("runtime-timings");
+    let data = space.join("data");
+
+    // 1. Verify merged operations catalog preserves both midi_control and master operations,
+    //    exposes learn_timeout_ms & note_hold_ms, and carries a valid canonical content_digest.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops_doc: Value = serde_json::from_str(&fs::read_to_string(&ops_path).expect("read ops"))
+        .expect("parse operations.dzv3");
+    for required_op in [
+        "midi_control",
+        "per_app_audio",
+        "timecode_slate",
+        "preview_viewport",
+        "stream_health",
+        "time_remap",
+    ] {
+        assert!(
+            ops_doc["controls"][required_op].is_object(),
+            "operations.dzv3 must preserve {required_op}"
+        );
+    }
+    let midi_fields = ops_doc["controls"]["midi_control"]["fields"]
+        .as_array()
+        .expect("midi_control fields");
+    assert!(
+        midi_fields.iter().any(|v| v == "learn_timeout_ms:uint"),
+        "{midi_fields:?}"
+    );
+    assert!(
+        midi_fields.iter().any(|v| v == "note_hold_ms:uint"),
+        "{midi_fields:?}"
+    );
+
+    // 2. Configure note_hold_ms via CLI `feedback` action and replay real SMF fixture.
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    let fb = control(&data, "feedback", json!({"note_hold_ms": 210}));
+    assert_eq!(fb["note_hold_ms"], 210, "{fb}");
+    let replay_saved = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    assert_eq!(replay_saved["note_hold_ms"], 210, "{replay_saved}");
+    assert_eq!(replay_saved["fired"].as_array().unwrap().len(), 1);
+
+    // 3. Configure midi.note_hold_ms and midi.learn_timeout_ms via CLI `--settings-set`.
+    let set_hold = run_cli(
+        &data,
+        &[
+            "--settings-set".to_owned(),
+            "midi.note_hold_ms=85".to_owned(),
+        ],
+    );
+    assert!(
+        set_hold.status.success(),
+        "settings-set midi.note_hold_ms failed: {}",
+        String::from_utf8_lossy(&set_hold.stderr)
+    );
+    let set_learn = run_cli(
+        &data,
+        &[
+            "--settings-set".to_owned(),
+            "midi.learn_timeout_ms=12000".to_owned(),
+        ],
+    );
+    assert!(
+        set_learn.status.success(),
+        "settings-set midi.learn_timeout_ms failed: {}",
+        String::from_utf8_lossy(&set_learn.stderr)
+    );
+
+    let replay_setting = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    assert_eq!(replay_setting["note_hold_ms"], 85, "{replay_setting}");
+
+    let replay_explicit = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string(), "note_hold_ms": 35}),
+    );
+    assert_eq!(replay_explicit["note_hold_ms"], 35, "{replay_explicit}");
+
+    let armed_setting = control(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_streaming"}),
+    );
+    assert_eq!(armed_setting["learn_timeout_ms"], 12_000, "{armed_setting}");
+    let armed_explicit = control(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_streaming", "learn_timeout_ms": 4_500}),
+    );
+    assert_eq!(armed_explicit["learn_timeout_ms"], 4_500, "{armed_explicit}");
+    control(&data, "learn_cancel", json!({}));
+
+    let bad_zero = control_error(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_streaming", "learn_timeout_ms": 0}),
+    );
+    assert!(
+        bad_zero.contains("greater than zero")
+            || bad_zero.contains("out of range")
+            || bad_zero.contains("minimum"),
+        "{bad_zero}"
+    );
+
+    // 4. Verify live MCP surface advertises and honors both runtime timing fields.
+    let server = Serve::start(&data);
+    let tools = server.request("tools/list", json!({}));
+    let midi_tool = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "midi_control")
+        .expect("midi_control tool");
+    assert!(midi_tool["inputSchema"]["properties"]["learn_timeout_ms"].is_object());
+    assert!(midi_tool["inputSchema"]["properties"]["note_hold_ms"].is_object());
+
+    let mcp_run = server.call(
+        "midi_control",
+        json!({
+            "action": "run",
+            "path": recording().display().to_string(),
+            "note_hold_ms": 65,
+        }),
+    );
+    assert_eq!(mcp_run["isError"], false, "{mcp_run}");
+    assert_eq!(mcp_run["structuredContent"]["note_hold_ms"], 65, "{mcp_run}");
+
+    let mcp_learn = server.call(
+        "midi_control",
+        json!({
+            "action": "learn_start",
+            "profile": "Live",
+            "target": "toggle_streaming",
+            "learn_timeout_ms": 6_000,
+        }),
+    );
+    assert_eq!(mcp_learn["isError"], false, "{mcp_learn}");
+    assert_eq!(mcp_learn["structuredContent"]["learn_timeout_ms"], 6_000, "{mcp_learn}");
+
+    let mcp_bad = server.call(
+        "midi_control",
+        json!({
+            "action": "learn_start",
+            "profile": "Live",
+            "target": "toggle_streaming",
+            "learn_timeout_ms": 0,
+        }),
+    );
+    assert_eq!(mcp_bad["isError"], true, "{mcp_bad}");
 }

@@ -1283,7 +1283,10 @@ impl App {
                     ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
                     ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
                     ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
-                    ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cs_transition:luma_wipe", "Luma", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
+                    ("cfg:transitions", "More…", matches!(cs_transition, crate::capture_studio_widgets::SceneTransition::Slide
+                        | crate::capture_studio_widgets::SceneTransition::Stinger
+                        | crate::capture_studio_widgets::SceneTransition::FadeToColor)),
                 ],
             );
 
@@ -2726,11 +2729,43 @@ impl App {
             c,
             x,
             button_y + 38,
-            span,
+            176,
             "midi:action:midi_feedback_toggle",
             feedback_label,
             self.midi_feedback,
         );
+        let timing_y = button_y + 40;
+        c.txt(x + 188, timing_y + 5, 68, "Learn ms", 12, true, WHITE);
+        let learn_buf = self.midi_learn_timeout_buf.clone();
+        self.btn(c, x + 258, timing_y, 26, 26, "midi:learn_timeout_dec", "-", 0);
+        self.studio_field(
+            c,
+            x + 288,
+            timing_y,
+            88,
+            26,
+            "midi:edit:learn_timeout",
+            self.midi_editing == "learn_timeout",
+            &learn_buf,
+            "30000",
+        );
+        self.btn(c, x + 380, timing_y, 26, 26, "midi:learn_timeout_inc", "+", 0);
+        c.txt(x + 420, timing_y + 5, 60, "Hold ms", 12, true, WHITE);
+        let hold_buf = self.midi_note_hold_buf.clone();
+        self.btn(c, x + 482, timing_y, 26, 26, "midi:note_hold_dec", "-", 0);
+        self.studio_field(
+            c,
+            x + 512,
+            timing_y,
+            78,
+            26,
+            "midi:edit:note_hold",
+            self.midi_editing == "note_hold",
+            &hold_buf,
+            "120",
+        );
+        self.btn(c, x + 594, timing_y, 26, 26, "midi:note_hold_inc", "+", 0);
+        self.btn(c, x + 632, timing_y, 80, 26, "midi:timings_apply", "Apply", 0);
 
         let profile_y = t + 246;
         c.txt(x, profile_y, 96, "Profile", 12, true, WHITE);
@@ -3546,7 +3581,7 @@ impl App {
                 self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;
                 self.hk_rule_param = match self.hk_rule_kind_idx {
                     0 => "VLC".into(),
-                    1 => "obs".into(),
+                    1 => "media_player".into(),
                     2 => "40,10".into(),
                     3 => "5000".into(),
                     _ => "1320,360".into(),
@@ -3752,26 +3787,107 @@ impl App {
         }
     }
 
+    /// Parses and persists the runtime MIDI learn timeout in milliseconds.
+    fn resolve_midi_learn_timeout_ms(&mut self) -> R<u64> {
+        let raw = self.midi_learn_timeout_buf.trim();
+        let ms = if raw.is_empty() {
+            crate::engine_cli::runtime_settings()
+                .ok()
+                .and_then(|s| s.get_int("midi.learn_timeout_ms").ok())
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS)
+        } else {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|_| "MIDI learn timeout must be a positive integer in milliseconds.".to_owned())?;
+            if parsed == 0 {
+                return Err("MIDI learn timeout must be greater than zero milliseconds.".into());
+            }
+            parsed
+        };
+        if ms != self.midi_learn_timeout_ms {
+            let _ = crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                format!("midi.learn_timeout_ms={ms}"),
+            ])?;
+        }
+        self.midi_learn_timeout_ms = ms;
+        self.midi_learn_timeout_buf = ms.to_string();
+        Ok(ms)
+    }
+
+    /// Parses and persists the runtime MIDI note echo hold duration in milliseconds.
+    fn apply_midi_note_hold_ms(&mut self, ms: u64) -> R<()> {
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("midi.note_hold_ms={ms}"),
+        ])?;
+        self.midi_note_hold_ms = ms;
+        self.midi_note_hold_buf = ms.to_string();
+        self.run_midi(
+            serde_json::json!({ "action": "feedback", "note_hold_ms": ms }),
+            &format!("MIDI note hold set to {ms} ms."),
+        )
+    }
+
+    /// Parses and persists both MIDI learn timeout and note echo hold timings.
+    fn apply_midi_timings(&mut self) -> R<()> {
+        let learn_ms = self.resolve_midi_learn_timeout_ms()?;
+        let hold_raw = self.midi_note_hold_buf.trim();
+        let hold_ms = if hold_raw.is_empty() {
+            self.midi_note_hold_ms
+        } else {
+            hold_raw
+                .parse::<u64>()
+                .map_err(|_| "MIDI note hold must be a non-negative integer in milliseconds.".to_owned())?
+        };
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("midi.learn_timeout_ms={learn_ms}"),
+        ])?;
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("midi.note_hold_ms={hold_ms}"),
+        ])?;
+        self.midi_learn_timeout_ms = learn_ms;
+        self.midi_learn_timeout_buf = learn_ms.to_string();
+        self.midi_note_hold_ms = hold_ms;
+        self.midi_note_hold_buf = hold_ms.to_string();
+        self.run_midi(
+            serde_json::json!({ "action": "feedback", "note_hold_ms": hold_ms }),
+            &format!("MIDI timings saved (learn {learn_ms} ms, note hold {hold_ms} ms)."),
+        )
+    }
+
     /// Starts background MIDI listening after Learn is armed so a real press
     /// on the selected input port binds automatically without blocking the UI.
     fn start_midi_learn_listener(&mut self) {
         self.stop_midi_listener();
+        let timeout_ms = match self.resolve_midi_learn_timeout_ms() {
+            Ok(ms) => ms,
+            Err(error) => {
+                self.midi_note = error;
+                return;
+            }
+        };
         let chosen = if !self.midi_input_device.trim().is_empty() {
             Some(self.midi_input_device.trim().to_owned())
         } else {
             self.midi_inputs.first().map(|(id, _)| id.clone())
         };
         let Some(port_id) = chosen else {
-            self.midi_note =
-                "Learning armed; no MIDI input port is detected on this host.".into();
+            self.midi_note = format!(
+                "Learning armed ({timeout_ms} ms window); no MIDI input port is detected on this host."
+            );
             return;
         };
         let port_label = midi_port_label(&self.midi_inputs, &port_id);
-        match self.mcp.start_midi_learn_listen(Some(port_id), 30_000) {
+        match self.mcp.start_midi_learn_listen(Some(port_id), timeout_ms) {
             Ok((stop, rx)) => {
                 self.midi_listener = Some(MidiListenSession { stop, rx });
                 self.midi_note = format!(
-                    "Listening on {port_label}: press a MIDI control to bind it."
+                    "Listening on {port_label} ({timeout_ms} ms): press a MIDI control to bind it."
                 );
             }
             Err(error) => {
@@ -3847,6 +3963,36 @@ impl App {
             "input_next" => self.step_midi_port(false, 1)?,
             "output_prev" => self.step_midi_port(true, -1)?,
             "output_next" => self.step_midi_port(true, 1)?,
+            "learn_timeout_dec" => {
+                let current = self.midi_learn_timeout_buf.trim().parse::<u64>().unwrap_or(self.midi_learn_timeout_ms);
+                let step = if current <= 5_000 { 1_000 } else { 5_000 };
+                let next = current.saturating_sub(step).max(1_000);
+                self.midi_learn_timeout_buf = next.to_string();
+                let ms = self.resolve_midi_learn_timeout_ms()?;
+                self.midi_note = format!("MIDI learn timeout set to {ms} ms.");
+            }
+            "learn_timeout_inc" => {
+                let current = self.midi_learn_timeout_buf.trim().parse::<u64>().unwrap_or(self.midi_learn_timeout_ms);
+                let step = if current < 5_000 { 1_000 } else { 5_000 };
+                let next = current.saturating_add(step);
+                self.midi_learn_timeout_buf = next.to_string();
+                let ms = self.resolve_midi_learn_timeout_ms()?;
+                self.midi_note = format!("MIDI learn timeout set to {ms} ms.");
+            }
+            "note_hold_dec" => {
+                let current = self.midi_note_hold_buf.trim().parse::<u64>().unwrap_or(self.midi_note_hold_ms);
+                let next = current.saturating_sub(20);
+                self.apply_midi_note_hold_ms(next)?;
+            }
+            "note_hold_inc" => {
+                let current = self.midi_note_hold_buf.trim().parse::<u64>().unwrap_or(self.midi_note_hold_ms);
+                let next = current.saturating_add(20);
+                self.apply_midi_note_hold_ms(next)?;
+            }
+            "timings_apply" => {
+                self.midi_editing.clear();
+                self.apply_midi_timings()?;
+            }
             "trigger_prev" => {
                 if !self.midi_catalog_triggers.is_empty() {
                     self.midi_catalog_trigger_idx = self
