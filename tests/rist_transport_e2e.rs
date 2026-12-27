@@ -618,10 +618,19 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     );
 
     // 2. Runtime-configure rist.* settings via MCP settings_set (including uncapped values).
+    let default_rtcp = srv.call("settings_get", json!({"key": "rist.rtcp_interval_ms"}));
+    assert_eq!(default_rtcp["value"], json!(50));
     srv.call("settings_set", json!({"key": "rist.profile", "value": "main"}));
     srv.call("settings_set", json!({"key": "rist.buffer_ms", "value": 350}));
     srv.call("settings_set", json!({"key": "rist.encryption", "value": "aes128"}));
     srv.call("settings_set", json!({"key": "rist.tunnel_mode", "value": "ipv4_udp"}));
+    srv.call("settings_set", json!({"key": "rist.tunnel_src_ip", "value": "192.0.2.10"}));
+    srv.call("settings_set", json!({"key": "rist.tunnel_dst_ip", "value": "198.51.100.20"}));
+    srv.call("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 4}));
+    srv.call("settings_set", json!({"key": "rist.keepalive_startup_interval_ms", "value": 75}));
+    srv.call("settings_set", json!({"key": "rist.peer_idle_timeout_ms", "value": 45000}));
+    srv.call("settings_set", json!({"key": "rist.reassembly_max_bytes", "value": 4194304}));
+    srv.call("settings_set", json!({"key": "rist.reassembly_timeout_ms", "value": 3000}));
     srv.call("settings_set", json!({"key": "rist.nack_mode", "value": "both"}));
     srv.call("settings_set", json!({"key": "rist.bandwidth_kbps", "value": 250000}));
     srv.call("settings_set", json!({"key": "stream.protocol", "value": "rist"}));
@@ -641,11 +650,27 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     assert_eq!(inspected["config"]["buffer_ms"], json!(350));
     assert_eq!(inspected["config"]["encryption"], json!("aes128"));
     assert_eq!(inspected["config"]["tunnel_mode"], json!("ipv4_udp"));
+    assert_eq!(inspected["config"]["tunnel_src_ip"], json!("192.0.2.10"));
+    assert_eq!(inspected["config"]["tunnel_dst_ip"], json!("198.51.100.20"));
+    assert_eq!(inspected["config"]["keepalive_startup_burst"], json!(4));
+    assert_eq!(inspected["config"]["keepalive_startup_interval_ms"], json!(75));
+    assert_eq!(inspected["config"]["peer_idle_timeout_ms"], json!(45000));
+    assert_eq!(inspected["config"]["reassembly_max_bytes"], json!(4194304));
+    assert_eq!(inspected["config"]["reassembly_timeout_ms"], json!(3000));
     assert_eq!(inspected["config"]["nack_mode"], json!("both"));
     assert_eq!(inspected["config"]["bandwidth_kbps"], json!(250000));
     assert!(!inspected.to_string().contains(secret));
 
-    // 4. Scoped failure isolation: Simple + AES encryption fails cleanly, server stays healthy!
+    // 4. Scoped failure isolation: invalid URL redacts secret, Simple + AES fails cleanly, server stays healthy!
+    let url_secret = "mcp-url-secret-must-redact-999";
+    let bad_url_err = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "url": format!("http://127.0.0.1:1968?secret={url_secret}")}),
+    );
+    assert!(
+        !bad_url_err.contains(url_secret),
+        "MCP invalid RIST URL error must redact secret: {bad_url_err}"
+    );
     let err = srv.fails(
         "transport_rist",
         json!({"action": "inspect", "profile": "simple", "encryption": "aes256", "passphrase": "abc"}),

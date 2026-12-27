@@ -90,6 +90,24 @@ pub const VSF_SUBTYPE_FUTURE_NONCE: u16 = 0x8001;
 pub const RIST_GRE_VERSION_2022: u8 = 0b010;
 /// Default PBKDF2-HMAC-SHA256 iteration count mandated by VSF TR-06-2 §7.3.
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 1024;
+/// Default RTCP report cadence (ms) complying with VSF TR-06-1 §5.2.1 (<= 100 ms with jitter margin).
+pub const DEFAULT_RIST_RTCP_INTERVAL_MS: u32 = 50;
+/// Default Main Profile periodic Keep-Alive interval (ms) per VSF TR-06-2 §5.6.2 (1–10 s).
+pub const DEFAULT_RIST_KEEPALIVE_MS: u32 = 1_000;
+/// Default Main Profile startup Keep-Alive burst count per VSF TR-06-2 §5.6.2.
+pub const DEFAULT_RIST_KEEPALIVE_STARTUP_BURST: u32 = 3;
+/// Default spacing (ms) between Main Profile startup Keep-Alive burst messages.
+pub const DEFAULT_RIST_KEEPALIVE_STARTUP_INTERVAL_MS: u32 = 100;
+/// Default Main Profile idle peer tunnel timeout (ms) recommended by VSF TR-06-2 §5.6.2 (60 s).
+pub const DEFAULT_RIST_PEER_IDLE_TIMEOUT_MS: u64 = 60_000;
+/// Default maximum bytes buffered across incomplete reassembly messages (16 MiB; 0 = uncapped).
+pub const DEFAULT_RIST_REASSEMBLY_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default timeout (ms) before incomplete reassembly messages expire (5 s; 0 = uncapped).
+pub const DEFAULT_RIST_REASSEMBLY_TIMEOUT_MS: u64 = 5_000;
+/// Default Full Datagram (`ipv4_udp`) inner tunnel source IPv4 address (non-loopback RFC 1918).
+pub const DEFAULT_RIST_TUNNEL_SRC_IP: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
+/// Default Full Datagram (`ipv4_udp`) inner tunnel destination IPv4 address (non-loopback RFC 1918).
+pub const DEFAULT_RIST_TUNNEL_DST_IP: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
 
 /// VSF TR-06-2 §5.6.3 Keep-Alive capability flags (Figure 8, network byte order).
 pub const KEEPALIVE_FLAG_DISCONNECT: u16 = 0x0080; // D bit (bit 8)
@@ -311,10 +329,20 @@ pub struct RistConfig {
     pub nack_interval_ms: u32,
     /// Maximum NACK / retransmission attempts per packet (0 = unlimited while within buffer).
     pub max_retransmits: u32,
-    /// Periodic RTCP SR/RR + SDES interval in milliseconds.
+    /// Periodic RTCP SR/RR + SDES interval in milliseconds (TR-06-1 §5.2.1 default 50 ms <= 100 ms).
     pub rtcp_interval_ms: u32,
-    /// Main Profile GRE tunnel keepalive / echo interval in milliseconds.
+    /// Main Profile GRE tunnel keepalive / echo interval in milliseconds (TR-06-2 §5.6.2: 1–10 s).
     pub keepalive_ms: u32,
+    /// Number of Main Profile startup Keep-Alive burst messages (TR-06-2 §5.6.2 default 3; 0 = none).
+    pub keepalive_startup_burst: u32,
+    /// Spacing in milliseconds between Main Profile startup Keep-Alive burst messages (default 100 ms).
+    pub keepalive_startup_interval_ms: u32,
+    /// Idle peer tunnel timeout in milliseconds (TR-06-2 §5.6.2 default 60000 ms; 0 = disabled).
+    pub peer_idle_timeout_ms: u64,
+    /// Maximum total fragment bytes held across incomplete reassembly messages (0 = uncapped).
+    pub reassembly_max_bytes: usize,
+    /// Maximum age in milliseconds for incomplete reassembly messages before expiration (0 = uncapped).
+    pub reassembly_timeout_ms: u64,
     /// Session idle / transfer timeout in milliseconds.
     pub timeout_ms: u64,
     /// Main Profile PSK encryption mode.
@@ -327,6 +355,10 @@ pub struct RistConfig {
     pub key_rotation_packets: u64,
     /// Main Profile GRE encapsulation format.
     pub tunnel_mode: TunnelMode,
+    /// Inner IPv4 source address used in Full Datagram (`ipv4_udp`) GRE encapsulation.
+    pub tunnel_src_ip: Ipv4Addr,
+    /// Inner IPv4 destination address used in Full Datagram (`ipv4_udp`) GRE encapsulation.
+    pub tunnel_dst_ip: Ipv4Addr,
     /// Main Profile virtual source port (even = RTP, odd = RTCP).
     pub virt_src_port: u16,
     /// Main Profile virtual destination port (even = RTP, odd = RTCP).
@@ -350,14 +382,21 @@ impl Default for RistConfig {
             reorder_window_packets: 1024,
             nack_interval_ms: 20,
             max_retransmits: 10,
-            rtcp_interval_ms: 100,
-            keepalive_ms: 1000,
+            rtcp_interval_ms: DEFAULT_RIST_RTCP_INTERVAL_MS,
+            keepalive_ms: DEFAULT_RIST_KEEPALIVE_MS,
+            keepalive_startup_burst: DEFAULT_RIST_KEEPALIVE_STARTUP_BURST,
+            keepalive_startup_interval_ms: DEFAULT_RIST_KEEPALIVE_STARTUP_INTERVAL_MS,
+            peer_idle_timeout_ms: DEFAULT_RIST_PEER_IDLE_TIMEOUT_MS,
+            reassembly_max_bytes: DEFAULT_RIST_REASSEMBLY_MAX_BYTES,
+            reassembly_timeout_ms: DEFAULT_RIST_REASSEMBLY_TIMEOUT_MS,
             timeout_ms: 15_000,
             encryption: RistEncryption::None,
             passphrase: String::new(),
             pbkdf2_iterations: DEFAULT_PBKDF2_ITERATIONS,
             key_rotation_packets: 0,
             tunnel_mode: TunnelMode::ReducedOverhead,
+            tunnel_src_ip: DEFAULT_RIST_TUNNEL_SRC_IP,
+            tunnel_dst_ip: DEFAULT_RIST_TUNNEL_DST_IP,
             virt_src_port: DEFAULT_RIST_PORT,
             virt_dst_port: DEFAULT_RIST_PORT,
             nack_mode: NackMode::Range,
@@ -410,6 +449,14 @@ impl RistConfig {
             if self.virt_src_port == u16::MAX || self.virt_dst_port == u16::MAX {
                 return Err("RIST Main profile virtual RTP port must allow port+1 for RTCP".into());
             }
+            if self.tunnel_mode == TunnelMode::Ipv4Udp
+                && (self.tunnel_src_ip.is_unspecified() || self.tunnel_dst_ip.is_unspecified())
+            {
+                return Err(
+                    "RIST Full Datagram (ipv4_udp) tunnel addresses must not be unspecified (0.0.0.0)"
+                        .into(),
+                );
+            }
         }
         if self.cname.len() > 255 {
             return Err("RIST RTCP SDES cname must be at most 255 bytes".into());
@@ -428,6 +475,11 @@ impl RistConfig {
             "max_retransmits": self.max_retransmits,
             "rtcp_interval_ms": self.rtcp_interval_ms,
             "keepalive_ms": self.keepalive_ms,
+            "keepalive_startup_burst": self.keepalive_startup_burst,
+            "keepalive_startup_interval_ms": self.keepalive_startup_interval_ms,
+            "peer_idle_timeout_ms": self.peer_idle_timeout_ms,
+            "reassembly_max_bytes": self.reassembly_max_bytes,
+            "reassembly_timeout_ms": self.reassembly_timeout_ms,
             "timeout_ms": self.timeout_ms,
             "encryption": self.encryption.id(),
             "encrypted": self.encryption != RistEncryption::None,
@@ -435,6 +487,8 @@ impl RistConfig {
             "pbkdf2_iterations": self.pbkdf2_iterations,
             "key_rotation_packets": self.key_rotation_packets,
             "tunnel_mode": self.tunnel_mode.id(),
+            "tunnel_src_ip": self.tunnel_src_ip.to_string(),
+            "tunnel_dst_ip": self.tunnel_dst_ip.to_string(),
             "virt_src_port": self.virt_src_port,
             "virt_dst_port": self.virt_dst_port,
             "nack_mode": self.nack_mode.id(),
@@ -442,6 +496,121 @@ impl RistConfig {
             "bandwidth_kbps": self.bandwidth_kbps,
             "payload_type": self.payload_type,
         })
+    }
+}
+
+fn is_sensitive_url_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "secret"
+            | "passphrase"
+            | "password"
+            | "pass"
+            | "psk"
+            | "key"
+            | "token"
+            | "bearer"
+            | "auth"
+            | "credential"
+            | "credentials"
+            | "stream_key"
+            | "streamkey"
+    ) || lower.contains("secret")
+        || lower.contains("passphrase")
+        || lower.contains("password")
+        || lower.contains("token")
+}
+
+fn redact_query_fragment(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            if is_sensitive_url_key(k) {
+                out.push_str(k);
+                out.push_str("=<redacted>");
+            } else {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(&redact_query_value(v));
+            }
+        } else {
+            out.push_str(&redact_query_value(pair));
+        }
+    }
+    out
+}
+
+fn redact_query_value(v: &str) -> String {
+    let lower = v.to_ascii_lowercase();
+    for marker in [
+        "secret=",
+        "passphrase=",
+        "password=",
+        "psk=",
+        "token=",
+        "bearer=",
+        "pass=",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let mut prefix = v[..pos + marker.len()].to_string();
+            prefix.push_str("<redacted>");
+            return prefix;
+        }
+    }
+    if v.contains(';') || v.contains('=') || v.contains('@') {
+        return "<redacted>".to_string();
+    }
+    v.to_string()
+}
+
+/// Redact any userinfo credentials and sensitive query parameters (`secret`,
+/// `passphrase`, `password`, `psk`, `token`, etc.) from a RIST or stream URL
+/// before including it in diagnostic or error messages.
+pub fn redact_rist_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme_prefix, rest) = match trimmed.find("://") {
+        Some(idx) => (&trimmed[..idx + 3], &trimmed[idx + 3..]),
+        None => ("", trimmed),
+    };
+    let (authority_and_path, query) = match rest.find('?') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    let (authority, path) = match authority_and_path.find('/') {
+        Some(idx) => (&authority_and_path[..idx], &authority_and_path[idx..]),
+        None => (authority_and_path, ""),
+    };
+    // Preserve RIST's leading `@` listener marker (`rist://@0.0.0.0:1968`),
+    // but redact any `user:pass@` or `credential@` userinfo segment.
+    let redacted_authority = if let Some(at_pos) = authority.rfind('@') {
+        if at_pos == 0 {
+            redact_query_fragment(authority)
+        } else {
+            let userinfo = &authority[..at_pos];
+            let hostport = &authority[at_pos + 1..];
+            let safe_userinfo = match userinfo.split_once(':') {
+                Some((user, _)) if !user.is_empty() => format!("{user}:<redacted>"),
+                _ => "<redacted>".to_string(),
+            };
+            format!("{safe_userinfo}@{}", redact_query_fragment(hostport))
+        }
+    } else {
+        redact_query_fragment(authority)
+    };
+    let redacted_path = redact_query_fragment(path);
+    match query {
+        Some(q) => format!(
+            "{scheme_prefix}{redacted_authority}{redacted_path}?{}",
+            redact_query_fragment(q)
+        ),
+        None => format!("{scheme_prefix}{redacted_authority}{redacted_path}"),
     }
 }
 
@@ -453,11 +622,20 @@ pub struct RistUrl {
     pub profile: Option<RistProfile>,
     pub role: Option<RistRole>,
     pub buffer_ms: Option<u32>,
+    pub rtcp_interval_ms: Option<u32>,
+    pub keepalive_ms: Option<u32>,
+    pub keepalive_startup_burst: Option<u32>,
+    pub keepalive_startup_interval_ms: Option<u32>,
+    pub peer_idle_timeout_ms: Option<u64>,
+    pub reassembly_max_bytes: Option<usize>,
+    pub reassembly_timeout_ms: Option<u64>,
     pub encryption: Option<RistEncryption>,
     pub passphrase: Option<String>,
     pub virt_dst_port: Option<u16>,
     pub virt_src_port: Option<u16>,
     pub tunnel_mode: Option<TunnelMode>,
+    pub tunnel_src_ip: Option<Ipv4Addr>,
+    pub tunnel_dst_ip: Option<Ipv4Addr>,
     pub nack_mode: Option<NackMode>,
     pub cname: Option<String>,
     pub bandwidth_kbps: Option<u32>,
@@ -466,11 +644,15 @@ pub struct RistUrl {
 
 impl RistUrl {
     /// Parse a `rist://host[:port][/stream_id][?param=value&...]` URL.
+    /// Any parse error redacts embedded passphrases and credentials.
     pub fn parse(raw: &str) -> R<Self> {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
         if !lower.starts_with("rist://") {
-            return Err(format!("RIST URL must start with rist://: {trimmed}"));
+            return Err(format!(
+                "RIST URL must start with rist://: {}",
+                redact_rist_url(trimmed)
+            ));
         }
         let rest = &trimmed["rist://".len()..];
         let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
@@ -479,6 +661,15 @@ impl RistUrl {
         };
         if authority.is_empty() {
             return Err("RIST URL must specify a host".into());
+        }
+        // Reject embedded userinfo credentials (anything before `@` when `@` is not the leading listener marker).
+        if let Some(at_pos) = authority.rfind('@') {
+            if at_pos > 0 {
+                return Err(format!(
+                    "RIST URL must not embed userinfo credentials in authority: {}",
+                    redact_rist_url(trimmed)
+                ));
+            }
         }
         // Optional leading `@` (RIST listener URL shorthand `rist://@0.0.0.0:1968`).
         let (at_listener, authority_clean) = match authority.strip_prefix('@') {
@@ -502,9 +693,12 @@ impl RistUrl {
             return Err("RIST URL must specify a host".into());
         }
         let port = match port_text {
-            Some(p) => p
-                .parse::<u16>()
-                .map_err(|_| format!("RIST URL holds an invalid port: {p}"))?,
+            Some(p) => p.parse::<u16>().map_err(|_| {
+                format!(
+                    "RIST URL holds an invalid port: {}",
+                    redact_query_fragment(p)
+                )
+            })?,
             None => DEFAULT_RIST_PORT,
         };
         if port == 0 {
@@ -521,11 +715,20 @@ impl RistUrl {
             profile: None,
             role: at_listener.then_some(RistRole::Listener),
             buffer_ms: None,
+            rtcp_interval_ms: None,
+            keepalive_ms: None,
+            keepalive_startup_burst: None,
+            keepalive_startup_interval_ms: None,
+            peer_idle_timeout_ms: None,
+            reassembly_max_bytes: None,
+            reassembly_timeout_ms: None,
             encryption: None,
             passphrase: None,
             virt_dst_port: None,
             virt_src_port: None,
             tunnel_mode: None,
+            tunnel_src_ip: None,
+            tunnel_dst_ip: None,
             nack_mode: None,
             cname: None,
             bandwidth_kbps: None,
@@ -541,16 +744,85 @@ impl RistUrl {
                     continue;
                 };
                 match k.to_ascii_lowercase().as_str() {
-                    "profile" => out.profile = Some(RistProfile::parse(v)?),
-                    "role" | "mode" => out.role = Some(RistRole::parse(v)?),
+                    "profile" => {
+                        out.profile = Some(RistProfile::parse(v).map_err(|_| {
+                            format!(
+                                "RIST profile must be 'simple' or 'main', got '{}'",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
+                    "role" | "mode" => {
+                        out.role = Some(RistRole::parse(v).map_err(|_| {
+                            format!(
+                                "RIST role must be 'caller', 'listener', or 'rendezvous', got '{}'",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
                     "buffer" | "buffer_ms" | "latency" | "latency_ms" => {
-                        out.buffer_ms = Some(
-                            v.parse::<u32>()
-                                .map_err(|_| format!("invalid RIST buffer_ms: {v}"))?,
-                        );
+                        out.buffer_ms = Some(v.parse::<u32>().map_err(|_| {
+                            format!("invalid RIST buffer_ms: {}", redact_query_value(v))
+                        })?);
+                    }
+                    "rtcp-interval" | "rtcp_interval_ms" => {
+                        out.rtcp_interval_ms = Some(v.parse::<u32>().map_err(|_| {
+                            format!("invalid RIST rtcp_interval_ms: {}", redact_query_value(v))
+                        })?);
+                    }
+                    "keepalive" | "keepalive-interval" | "keepalive_ms" => {
+                        out.keepalive_ms = Some(v.parse::<u32>().map_err(|_| {
+                            format!("invalid RIST keepalive_ms: {}", redact_query_value(v))
+                        })?);
+                    }
+                    "keepalive-startup-burst" | "keepalive_startup_burst" => {
+                        out.keepalive_startup_burst = Some(v.parse::<u32>().map_err(|_| {
+                            format!(
+                                "invalid RIST keepalive_startup_burst: {}",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
+                    "keepalive-startup-interval" | "keepalive_startup_interval_ms" => {
+                        out.keepalive_startup_interval_ms =
+                            Some(v.parse::<u32>().map_err(|_| {
+                                format!(
+                                    "invalid RIST keepalive_startup_interval_ms: {}",
+                                    redact_query_value(v)
+                                )
+                            })?);
+                    }
+                    "session-timeout" | "peer-idle-timeout" | "peer_idle_timeout_ms" => {
+                        out.peer_idle_timeout_ms = Some(v.parse::<u64>().map_err(|_| {
+                            format!(
+                                "invalid RIST peer_idle_timeout_ms: {}",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
+                    "reassembly-max-bytes" | "reassembly_max_bytes" => {
+                        out.reassembly_max_bytes = Some(v.parse::<usize>().map_err(|_| {
+                            format!(
+                                "invalid RIST reassembly_max_bytes: {}",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
+                    "reassembly-timeout-ms" | "reassembly_timeout_ms" => {
+                        out.reassembly_timeout_ms = Some(v.parse::<u64>().map_err(|_| {
+                            format!(
+                                "invalid RIST reassembly_timeout_ms: {}",
+                                redact_query_value(v)
+                            )
+                        })?);
                     }
                     "encryption" | "aes-type" | "aes_type" => {
-                        out.encryption = Some(RistEncryption::parse(v)?);
+                        out.encryption = Some(RistEncryption::parse(v).map_err(|_| {
+                            format!(
+                                "RIST encryption must be 'none', 'aes128', or 'aes256', got '{}'",
+                                redact_query_value(v)
+                            )
+                        })?);
                     }
                     "secret" | "passphrase" => {
                         if !v.is_empty() {
@@ -558,25 +830,46 @@ impl RistUrl {
                         }
                     }
                     "virt-dst-port" | "virt_dst_port" => {
-                        out.virt_dst_port = Some(
-                            v.parse::<u16>()
-                                .map_err(|_| format!("invalid RIST virt-dst-port: {v}"))?,
-                        );
+                        out.virt_dst_port = Some(v.parse::<u16>().map_err(|_| {
+                            format!("invalid RIST virt-dst-port: {}", redact_query_value(v))
+                        })?);
                     }
                     "virt-src-port" | "virt_src_port" => {
-                        out.virt_src_port = Some(
-                            v.parse::<u16>()
-                                .map_err(|_| format!("invalid RIST virt-src-port: {v}"))?,
-                        );
+                        out.virt_src_port = Some(v.parse::<u16>().map_err(|_| {
+                            format!("invalid RIST virt-src-port: {}", redact_query_value(v))
+                        })?);
                     }
-                    "tunnel" | "tunnel_mode" => out.tunnel_mode = Some(TunnelMode::parse(v)?),
-                    "nack" | "nack_mode" => out.nack_mode = Some(NackMode::parse(v)?),
+                    "tunnel" | "tunnel_mode" => {
+                        out.tunnel_mode = Some(TunnelMode::parse(v).map_err(|_| {
+                            format!(
+                                "RIST tunnel_mode must be 'reduced_overhead' or 'ipv4_udp', got '{}'",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
+                    "tunnel-src-ip" | "tunnel_src_ip" => {
+                        out.tunnel_src_ip = Some(v.parse::<Ipv4Addr>().map_err(|_| {
+                            format!("invalid RIST tunnel_src_ip: {}", redact_query_value(v))
+                        })?);
+                    }
+                    "tunnel-dst-ip" | "tunnel_dst_ip" => {
+                        out.tunnel_dst_ip = Some(v.parse::<Ipv4Addr>().map_err(|_| {
+                            format!("invalid RIST tunnel_dst_ip: {}", redact_query_value(v))
+                        })?);
+                    }
+                    "nack" | "nack_mode" => {
+                        out.nack_mode = Some(NackMode::parse(v).map_err(|_| {
+                            format!(
+                                "RIST nack_mode must be 'range', 'bitmask', or 'both', got '{}'",
+                                redact_query_value(v)
+                            )
+                        })?);
+                    }
                     "cname" => out.cname = Some(v.to_string()),
                     "bandwidth" | "bandwidth_kbps" => {
-                        out.bandwidth_kbps = Some(
-                            v.parse::<u32>()
-                                .map_err(|_| format!("invalid RIST bandwidth: {v}"))?,
-                        );
+                        out.bandwidth_kbps = Some(v.parse::<u32>().map_err(|_| {
+                            format!("invalid RIST bandwidth: {}", redact_query_value(v))
+                        })?);
                     }
                     "streamid" | "stream_id" => out.stream_id = v.to_string(),
                     _ => {}
@@ -593,6 +886,27 @@ impl RistUrl {
         }
         if let Some(b) = self.buffer_ms {
             config.buffer_ms = b;
+        }
+        if let Some(iv) = self.rtcp_interval_ms {
+            config.rtcp_interval_ms = iv;
+        }
+        if let Some(ka) = self.keepalive_ms {
+            config.keepalive_ms = ka;
+        }
+        if let Some(burst) = self.keepalive_startup_burst {
+            config.keepalive_startup_burst = burst;
+        }
+        if let Some(iv) = self.keepalive_startup_interval_ms {
+            config.keepalive_startup_interval_ms = iv;
+        }
+        if let Some(t) = self.peer_idle_timeout_ms {
+            config.peer_idle_timeout_ms = t;
+        }
+        if let Some(max_b) = self.reassembly_max_bytes {
+            config.reassembly_max_bytes = max_b;
+        }
+        if let Some(t) = self.reassembly_timeout_ms {
+            config.reassembly_timeout_ms = t;
         }
         if let Some(ref pass) = self.passphrase {
             config.passphrase = pass.clone();
@@ -612,6 +926,12 @@ impl RistUrl {
         if let Some(tm) = self.tunnel_mode {
             config.tunnel_mode = tm;
         }
+        if let Some(ip) = self.tunnel_src_ip {
+            config.tunnel_src_ip = ip;
+        }
+        if let Some(ip) = self.tunnel_dst_ip {
+            config.tunnel_dst_ip = ip;
+        }
         if let Some(nm) = self.nack_mode {
             config.nack_mode = nm;
         }
@@ -629,6 +949,7 @@ impl RistUrl {
 pub struct RistStats {
     pub packets_sent: u64,
     pub bytes_sent: u64,
+    pub payload_bytes_sent: u64,
     pub packets_received: u64,
     pub bytes_received: u64,
     pub retransmitted_packets: u64,
@@ -643,6 +964,7 @@ pub struct RistStats {
     pub rtcp_received: u64,
     pub keepalives_sent: u64,
     pub keepalives_received: u64,
+    pub peer_timeouts: u64,
     pub auth_failures: u64,
     pub key_rotations: u64,
     pub rtt_ms: f64,
@@ -673,6 +995,7 @@ impl RistStats {
         json!({
             "packets_sent": self.packets_sent,
             "bytes_sent": self.bytes_sent,
+            "payload_bytes_sent": self.payload_bytes_sent,
             "packets_received": self.packets_received,
             "bytes_received": self.bytes_received,
             "retransmitted_packets": self.retransmitted_packets,
@@ -687,6 +1010,7 @@ impl RistStats {
             "rtcp_received": self.rtcp_received,
             "keepalives_sent": self.keepalives_sent,
             "keepalives_received": self.keepalives_received,
+            "peer_timeouts": self.peer_timeouts,
             "auth_failures": self.auth_failures,
             "key_rotations": self.key_rotations,
             "rtt_ms": (self.rtt_ms * 1000.0).round() / 1000.0,
@@ -809,6 +1133,9 @@ fn aggregate_stats(records: &[&RistSessionRecord]) -> RistStats {
         let s = &rec.stats;
         total.packets_sent = total.packets_sent.saturating_add(s.packets_sent);
         total.bytes_sent = total.bytes_sent.saturating_add(s.bytes_sent);
+        total.payload_bytes_sent = total
+            .payload_bytes_sent
+            .saturating_add(s.payload_bytes_sent);
         total.packets_received = total.packets_received.saturating_add(s.packets_received);
         total.bytes_received = total.bytes_received.saturating_add(s.bytes_received);
         total.retransmitted_packets = total
@@ -831,6 +1158,7 @@ fn aggregate_stats(records: &[&RistSessionRecord]) -> RistStats {
         total.keepalives_received = total
             .keepalives_received
             .saturating_add(s.keepalives_received);
+        total.peer_timeouts = total.peer_timeouts.saturating_add(s.peer_timeouts);
         total.auth_failures = total.auth_failures.saturating_add(s.auth_failures);
         total.key_rotations = total.key_rotations.saturating_add(s.key_rotations);
         if s.rtt_ms > 0.0 {
@@ -1218,7 +1546,7 @@ impl BitmaskNackEntry {
     }
 }
 
-/// VSF TR-06-1 §5.2.3 Range NACK entry (4 bytes): `start` sequence + `additional` count.
+/// VSF TR-06-1 §5.3.2 Range NACK entry (4 bytes): `start` sequence + `additional` count.
 /// `additional == 0` denotes 1 missing packet (`start`); `additional == k` denotes `k + 1` packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeNackEntry {
@@ -1226,14 +1554,137 @@ pub struct RangeNackEntry {
     pub additional: u16,
 }
 
-impl RangeNackEntry {
-    pub fn expand(self) -> Vec<u16> {
-        let count = (self.additional as usize) + 1;
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            out.push(self.start.wrapping_add(i as u16));
+/// Incremental iterator over a `RangeNackEntry` with O(1) memory.
+pub struct RangeNackIter {
+    start: u16,
+    offset: u32,
+    total: u32,
+}
+
+impl Iterator for RangeNackIter {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset >= self.total {
+            return None;
         }
-        out
+        let seq = self.start.wrapping_add(self.offset as u16);
+        self.offset += 1;
+        Some(seq)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = (self.total - self.offset) as usize;
+        (rem, Some(rem))
+    }
+}
+
+impl RangeNackEntry {
+    /// Incrementally yield every sequence number covered by this range with O(1) memory.
+    pub fn iter(self) -> RangeNackIter {
+        RangeNackIter {
+            start: self.start,
+            offset: 0,
+            total: u32::from(self.additional) + 1,
+        }
+    }
+
+    /// Expand this range into a vector of 16-bit sequence numbers.
+    /// Production NACK handlers should process ranges incrementally against retained packets
+    /// via `Seq16IntervalSet` / `RetransmitBuffer::collect_retransmits_for_intervals` instead.
+    pub fn expand(self) -> Vec<u16> {
+        self.iter().collect()
+    }
+}
+
+/// Compact, bounded set of disjoint inclusive 16-bit sequence intervals in `0..=65535`.
+/// Collapses overlapping Range NACKs and Bitmask NACKs without expanding ranges into huge Vecs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seq16IntervalSet {
+    /// Disjoint, non-adjacent inclusive intervals `start -> end` (`start <= end`).
+    intervals: BTreeMap<u16, u16>,
+}
+
+impl Seq16IntervalSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
+    pub fn interval_count(&self) -> usize {
+        self.intervals.len()
+    }
+
+    pub fn total_count(&self) -> u64 {
+        self.intervals
+            .iter()
+            .map(|(&s, &e)| u64::from(e) - u64::from(s) + 1)
+            .sum()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.intervals.iter().map(|(&s, &e)| (s, e))
+    }
+
+    pub fn add_single(&mut self, seq: u16) {
+        self.add_linear_range(seq, seq);
+    }
+
+    pub fn add_linear_range(&mut self, mut start: u16, mut end: u16) {
+        if start > end {
+            return;
+        }
+        // Check predecessor interval that might overlap or touch `start`.
+        let pred = self
+            .intervals
+            .range(..=start)
+            .next_back()
+            .map(|(&s, &e)| (s, e));
+        if let Some((ps, pe)) = pred {
+            if u32::from(pe) + 1 >= u32::from(start) {
+                start = ps;
+                if pe > end {
+                    end = pe;
+                }
+            }
+        }
+        // Absorb any intervals whose start <= end + 1.
+        let upper = end.saturating_add(1);
+        let to_merge: Vec<(u16, u16)> = self
+            .intervals
+            .range(start..=upper)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (ms, me) in to_merge {
+            if me > end {
+                end = me;
+            }
+            self.intervals.remove(&ms);
+        }
+        self.intervals.insert(start, end);
+    }
+
+    pub fn add_wrapping_range(&mut self, start: u16, additional: u16) {
+        let end32 = u32::from(start) + u32::from(additional);
+        if end32 <= u32::from(u16::MAX) {
+            self.add_linear_range(start, end32 as u16);
+        } else {
+            self.add_linear_range(start, u16::MAX);
+            self.add_linear_range(0, (end32 - 65_536) as u16);
+        }
+    }
+
+    pub fn add_bitmask(&mut self, entry: BitmaskNackEntry) {
+        self.add_single(entry.pid);
+        let mut blp = entry.blp;
+        while blp != 0 {
+            let bit = blp.trailing_zeros() as u16;
+            self.add_single(entry.pid.wrapping_add(bit + 1));
+            blp &= blp - 1;
+        }
     }
 }
 
@@ -1316,9 +1767,11 @@ pub enum RtcpPacket {
         media_ssrc: u32,
         entries: Vec<BitmaskNackEntry>,
     },
+    /// VSF TR-06-1 §5.3.2 Range-based NACK: RTCP APP (PT=204, subtype=0),
+    /// SSRC = media source SSRC, ASCII name = `"RIST"`, followed directly by
+    /// 4-byte `(start: u16, additional: u16)` range records.
     NackRange {
-        sender_ssrc: u32,
-        media_ssrc: u32,
+        ssrc: u32,
         ranges: Vec<RangeNackEntry>,
     },
     EchoRequest {
@@ -1434,8 +1887,11 @@ impl RtcpPacket {
                 media_ssrc,
                 entries,
             } => {
-                let body_len = 8 + entries.len() * 4;
-                let words = (body_len / 4) as u16;
+                let body_words = 2usize
+                    .checked_add(entries.len())
+                    .ok_or("RTCP Bitmask NACK entry count overflow")?;
+                let words = u16::try_from(body_words)
+                    .map_err(|_| "RTCP Bitmask NACK exceeds 16-bit RTCP length")?;
                 out.push((2u8 << 6) | 1); // FMT = 1 (Generic NACK)
                 out.push(RTCP_PT_RTPFB);
                 out.extend_from_slice(&words.to_be_bytes());
@@ -1446,21 +1902,20 @@ impl RtcpPacket {
                     out.extend_from_slice(&e.blp.to_be_bytes());
                 }
             }
-            Self::NackRange {
-                sender_ssrc,
-                media_ssrc,
-                ranges,
-            } => {
-                // VSF TR-06-1 §5.2.3: APP packet PT=204, subtype=0, SSRC=sender, name="RIST",
-                // followed by media_ssrc (4 bytes) and (start: u16, count: u16) range entries.
-                let body_len = 12 + ranges.len() * 4;
-                let words = (body_len / 4) as u16;
+            Self::NackRange { ssrc, ranges } => {
+                // VSF TR-06-1 §5.3.2 (Figure 5): APP packet PT=204, subtype=0,
+                // SSRC=media packet source SSRC, name="RIST", followed directly by
+                // 32-bit `(start: u16, additional: u16)` range entries.
+                let body_words = 2usize
+                    .checked_add(ranges.len())
+                    .ok_or("RIST Range NACK entry count overflow")?;
+                let words = u16::try_from(body_words)
+                    .map_err(|_| "RIST Range NACK exceeds 16-bit RTCP length")?;
                 out.push((2u8 << 6) | RIST_APP_SUBTYPE_NACK_RANGE);
                 out.push(RTCP_PT_APP);
                 out.extend_from_slice(&words.to_be_bytes());
-                out.extend_from_slice(&sender_ssrc.to_be_bytes());
+                out.extend_from_slice(&ssrc.to_be_bytes());
                 out.extend_from_slice(&RIST_APP_NAME);
-                out.extend_from_slice(&media_ssrc.to_be_bytes());
                 for r in ranges {
                     out.extend_from_slice(&r.start.to_be_bytes());
                     out.extend_from_slice(&r.additional.to_be_bytes());
@@ -1682,12 +2137,13 @@ pub fn decode_compound_rtcp(bytes: &[u8]) -> R<Vec<RtcpPacket>> {
                 if name == &RIST_APP_NAME {
                     match count_or_fmt {
                         RIST_APP_SUBTYPE_NACK_RANGE => {
-                            if body.len() < 12 || (body.len() - 12) % 4 != 0 {
+                            // VSF TR-06-1 §5.3.2: 8-byte fixed body (`ssrc` + `"RIST"`)
+                            // followed directly by 4-byte `(start, additional)` range entries.
+                            if body.len() < 8 || (body.len() - 8) % 4 != 0 {
                                 return Err("RIST Range NACK has invalid length".into());
                             }
-                            let media_ssrc = be_u32(&body[8..12]);
-                            let mut ranges = Vec::with_capacity((body.len() - 12) / 4);
-                            let mut pos = 12;
+                            let mut ranges = Vec::with_capacity((body.len() - 8) / 4);
+                            let mut pos = 8;
                             while pos + 4 <= body.len() {
                                 ranges.push(RangeNackEntry {
                                     start: be_u16(&body[pos..pos + 2]),
@@ -1696,8 +2152,7 @@ pub fn decode_compound_rtcp(bytes: &[u8]) -> R<Vec<RtcpPacket>> {
                                 pos += 4;
                             }
                             out.push(RtcpPacket::NackRange {
-                                sender_ssrc,
-                                media_ssrc,
+                                ssrc: sender_ssrc,
                                 ranges,
                             });
                         }
@@ -2064,11 +2519,19 @@ impl RistTunnelCipher {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TunnelPayload {
     Rtp {
+        /// Decoded inner IPv4 source address in Full Datagram (`ipv4_udp`) mode; `None` in Reduced Overhead.
+        src_ip: Option<Ipv4Addr>,
+        /// Decoded inner IPv4 destination address in Full Datagram (`ipv4_udp`) mode; `None` in Reduced Overhead.
+        dst_ip: Option<Ipv4Addr>,
         virt_src_port: u16,
         virt_dst_port: u16,
         data: Vec<u8>,
     },
     Rtcp {
+        /// Decoded inner IPv4 source address in Full Datagram (`ipv4_udp`) mode; `None` in Reduced Overhead.
+        src_ip: Option<Ipv4Addr>,
+        /// Decoded inner IPv4 destination address in Full Datagram (`ipv4_udp`) mode; `None` in Reduced Overhead.
+        dst_ip: Option<Ipv4Addr>,
         virt_src_port: u16,
         virt_dst_port: u16,
         data: Vec<u8>,
@@ -2100,6 +2563,10 @@ fn ipv4_header_checksum(header: &[u8]) -> u16 {
 /// and backward-compatible reception of legacy `0x88B6` / `0x88B5`).
 pub struct GreTunnel {
     mode: TunnelMode,
+    tunnel_src_ip: Ipv4Addr,
+    tunnel_dst_ip: Ipv4Addr,
+    last_peer_tunnel_src_ip: Option<Ipv4Addr>,
+    last_peer_tunnel_dst_ip: Option<Ipv4Addr>,
     virt_src_port: u16,
     virt_dst_port: u16,
     device_mac: [u8; 6],
@@ -2120,6 +2587,10 @@ impl GreTunnel {
         let device_mac = random_local_mac()?;
         Ok(Self {
             mode: config.tunnel_mode,
+            tunnel_src_ip: config.tunnel_src_ip,
+            tunnel_dst_ip: config.tunnel_dst_ip,
+            last_peer_tunnel_src_ip: None,
+            last_peer_tunnel_dst_ip: None,
             virt_src_port: config.virt_src_port,
             virt_dst_port: config.virt_dst_port,
             device_mac,
@@ -2137,6 +2608,22 @@ impl GreTunnel {
 
     pub fn device_mac(&self) -> [u8; 6] {
         self.device_mac
+    }
+
+    pub fn tunnel_src_ip(&self) -> Ipv4Addr {
+        self.tunnel_src_ip
+    }
+
+    pub fn tunnel_dst_ip(&self) -> Ipv4Addr {
+        self.tunnel_dst_ip
+    }
+
+    /// Last inner IPv4 `(src_ip, dst_ip)` pair decoded from a Full Datagram (`0x0800`) GRE packet.
+    pub fn last_peer_tunnel_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        match (self.last_peer_tunnel_src_ip, self.last_peer_tunnel_dst_ip) {
+            (Some(s), Some(d)) => Some((s, d)),
+            _ => None,
+        }
     }
 
     fn next_sequence_and_maybe_rotate(&mut self) -> R<u32> {
@@ -2189,7 +2676,7 @@ impl GreTunnel {
 
     /// Wrap an RTP or RTCP packet in a VSF TR-06-2:2026 Main Profile GRE datagram.
     pub fn wrap(&mut self, virt_src_port: u16, virt_dst_port: u16, inner: &[u8]) -> R<Vec<u8>> {
-        let (proto_type, plain_body) = match self.mode {
+        match self.mode {
             TunnelMode::ReducedOverhead => {
                 // VSF TR-06-2 §5.2 & §5.3.2: EtherType 0xCCE0 + 4-byte VSF Packet Header
                 // (VSF Protocol Type=0x0000, Subtype=0x0000) + 4-byte Reduced UDP Header + payload.
@@ -2199,38 +2686,53 @@ impl GreTunnel {
                 body.extend_from_slice(&virt_src_port.to_be_bytes());
                 body.extend_from_slice(&virt_dst_port.to_be_bytes());
                 body.extend_from_slice(inner);
-                (GRE_PROTO_VSF, body)
+                self.finish_gre_packet(GRE_PROTO_VSF, body)
             }
-            TunnelMode::Ipv4Udp => {
-                let udp_len = (8 + inner.len())
-                    .try_into()
-                    .map_err(|_| "IPv4-in-GRE UDP payload exceeds 65527 bytes")?;
-                let ip_len: u16 = (20u16)
-                    .checked_add(udp_len)
-                    .ok_or("IPv4-in-GRE packet exceeds 65535 bytes")?;
-                let mut body = Vec::with_capacity(ip_len as usize);
-                // Minimal RFC 791 IPv4 header with loopback/tunnel addresses (no host IP leaked).
-                let mut ip = [0u8; 20];
-                ip[0] = 0x45; // IPv4, IHL=5
-                ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
-                ip[6] = 0x40; // DF
-                ip[8] = 64; // TTL
-                ip[9] = 17; // UDP
-                ip[12..16].copy_from_slice(&Ipv4Addr::new(127, 0, 0, 1).octets());
-                ip[16..20].copy_from_slice(&Ipv4Addr::new(127, 0, 0, 1).octets());
-                let csum = ipv4_header_checksum(&ip);
-                ip[10..12].copy_from_slice(&csum.to_be_bytes());
-                body.extend_from_slice(&ip);
-                // UDP header (8 bytes).
-                body.extend_from_slice(&virt_src_port.to_be_bytes());
-                body.extend_from_slice(&virt_dst_port.to_be_bytes());
-                body.extend_from_slice(&udp_len.to_be_bytes());
-                body.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum optional in IPv4
-                body.extend_from_slice(inner);
-                (GRE_PROTO_IPV4, body)
-            }
-        };
-        self.finish_gre_packet(proto_type, plain_body)
+            TunnelMode::Ipv4Udp => self.wrap_ipv4_udp(
+                self.tunnel_src_ip,
+                self.tunnel_dst_ip,
+                virt_src_port,
+                virt_dst_port,
+                inner,
+            ),
+        }
+    }
+
+    /// Wrap an inner UDP datagram using explicit Full Datagram IPv4-in-GRE (`0x0800`) addresses.
+    pub fn wrap_ipv4_udp(
+        &mut self,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        virt_src_port: u16,
+        virt_dst_port: u16,
+        inner: &[u8],
+    ) -> R<Vec<u8>> {
+        let udp_len = (8 + inner.len())
+            .try_into()
+            .map_err(|_| "IPv4-in-GRE UDP payload exceeds 65527 bytes")?;
+        let ip_len: u16 = (20u16)
+            .checked_add(udp_len)
+            .ok_or("IPv4-in-GRE packet exceeds 65535 bytes")?;
+        let mut body = Vec::with_capacity(ip_len as usize);
+        // RFC 791 IPv4 header carrying configured Full Datagram tunnel addresses (TR-06-2 §5.3.1 / §5.6.7).
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45; // IPv4, IHL=5
+        ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        ip[6] = 0x40; // DF
+        ip[8] = 64; // TTL
+        ip[9] = 17; // UDP
+        ip[12..16].copy_from_slice(&src_ip.octets());
+        ip[16..20].copy_from_slice(&dst_ip.octets());
+        let csum = ipv4_header_checksum(&ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        body.extend_from_slice(&ip);
+        // UDP header (8 bytes).
+        body.extend_from_slice(&virt_src_port.to_be_bytes());
+        body.extend_from_slice(&virt_dst_port.to_be_bytes());
+        body.extend_from_slice(&udp_len.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum optional in IPv4
+        body.extend_from_slice(inner);
+        self.finish_gre_packet(GRE_PROTO_IPV4, body)
     }
 
     pub fn wrap_rtp(&mut self, rtp_bytes: &[u8]) -> R<Vec<u8>> {
@@ -2249,7 +2751,16 @@ impl GreTunnel {
     /// VSF Packet Header (`0x0000` / `0x8000`), 48-bit MAC, 16-bit capability flags,
     /// and optional JSON payload.
     pub fn wrap_keepalive(&mut self, json_payload: &[u8]) -> R<Vec<u8>> {
-        let mut flags = KEEPALIVE_FLAG_REDUCED_OVERHEAD;
+        self.wrap_keepalive_with_flags(0, json_payload)
+    }
+
+    /// Wrap a VSF TR-06-2 §5.6.3 Keep-Alive packet with extra flags (e.g. `KEEPALIVE_FLAG_DISCONNECT`).
+    pub fn wrap_keepalive_with_flags(
+        &mut self,
+        extra_flags: u16,
+        json_payload: &[u8],
+    ) -> R<Vec<u8>> {
+        let mut flags = KEEPALIVE_FLAG_REDUCED_OVERHEAD | extra_flags;
         if !json_payload.is_empty() {
             flags |= KEEPALIVE_FLAG_JSON;
         }
@@ -2302,7 +2813,7 @@ impl GreTunnel {
             (false, false) => raw_payload.to_vec(),
         };
 
-        let (v_src, v_dst, inner) = match header.protocol_type {
+        let (src_ip, dst_ip, v_src, v_dst, inner) = match header.protocol_type {
             GRE_PROTO_VSF => {
                 if plain.len() < 4 {
                     return Err("VSF GRE payload shorter than 4-byte VSF Packet Header".into());
@@ -2322,7 +2833,13 @@ impl GreTunnel {
                                     .into(),
                             );
                         }
-                        (be_u16(&plain[4..6]), be_u16(&plain[6..8]), plain[8..].to_vec())
+                        (
+                            None,
+                            None,
+                            be_u16(&plain[4..6]),
+                            be_u16(&plain[6..8]),
+                            plain[8..].to_vec(),
+                        )
                     }
                     VSF_SUBTYPE_KEEPALIVE => {
                         if plain.len() < 12 {
@@ -2363,7 +2880,13 @@ impl GreTunnel {
                 if plain.len() < 4 {
                     return Err("legacy Reduced-Overhead GRE payload shorter than 4 bytes".into());
                 }
-                (be_u16(&plain[0..2]), be_u16(&plain[2..4]), plain[4..].to_vec())
+                (
+                    None,
+                    None,
+                    be_u16(&plain[0..2]),
+                    be_u16(&plain[2..4]),
+                    plain[4..].to_vec(),
+                )
             }
             GRE_PROTO_RIST_KEEPALIVE_LEGACY => {
                 // Backward-compatible reception of TR-06-2:2020/2021 Keep-Alive (0x88B5).
@@ -2406,6 +2929,10 @@ impl GreTunnel {
                 if plain[9] != 17 {
                     return Err(format!("IPv4-in-GRE unsupported IP protocol {}", plain[9]));
                 }
+                let decoded_src_ip = Ipv4Addr::new(plain[12], plain[13], plain[14], plain[15]);
+                let decoded_dst_ip = Ipv4Addr::new(plain[16], plain[17], plain[18], plain[19]);
+                self.last_peer_tunnel_src_ip = Some(decoded_src_ip);
+                self.last_peer_tunnel_dst_ip = Some(decoded_dst_ip);
                 let udp_off = ihl;
                 let v_src = be_u16(&plain[udp_off..udp_off + 2]);
                 let v_dst = be_u16(&plain[udp_off + 2..udp_off + 4]);
@@ -2413,7 +2940,13 @@ impl GreTunnel {
                 if udp_len < 8 || udp_off + udp_len > ip_total_len {
                     return Err("IPv4-in-GRE invalid UDP length".into());
                 }
-                (v_src, v_dst, plain[udp_off + 8..udp_off + udp_len].to_vec())
+                (
+                    Some(decoded_src_ip),
+                    Some(decoded_dst_ip),
+                    v_src,
+                    v_dst,
+                    plain[udp_off + 8..udp_off + udp_len].to_vec(),
+                )
             }
             other => {
                 return Err(format!("unsupported GRE protocol type 0x{other:04X}"));
@@ -2427,12 +2960,16 @@ impl GreTunnel {
             || (v_dst & 1 == 1 && inner.len() >= 8 && (200..=205).contains(&inner[1]));
         if is_rtcp {
             Ok(TunnelPayload::Rtcp {
+                src_ip,
+                dst_ip,
                 virt_src_port: v_src,
                 virt_dst_port: v_dst,
                 data: inner,
             })
         } else {
             Ok(TunnelPayload::Rtp {
+                src_ip,
+                dst_ip,
                 virt_src_port: v_src,
                 virt_dst_port: v_dst,
                 data: inner,
@@ -2516,6 +3053,79 @@ impl RetransmitBuffer {
         }
         entry.retransmit_count += 1;
         Some(entry.packet.as_retransmission())
+    }
+
+    /// Incrementally match a deduplicated set of requested 16-bit sequence intervals
+    /// against currently retained packets without allocating expanded sequence lists.
+    /// Invokes `on_packet` at most once per retained packet and returns `(emitted, not_found)`.
+    pub fn collect_retransmits_for_intervals<F>(
+        &mut self,
+        intervals: &Seq16IntervalSet,
+        max_retransmits: u32,
+        mut on_packet: F,
+    ) -> (u64, u64)
+    where
+        F: FnMut(RtpPacket),
+    {
+        if intervals.is_empty() {
+            return (0, 0);
+        }
+        let Some(ref_ext) = self.latest_ext_seq else {
+            return (0, intervals.total_count());
+        };
+        if self.packets.is_empty() {
+            return (0, intervals.total_count());
+        }
+        // Only packets in `[ref_ext - 32768 ..= ref_ext]` are addressable by 16-bit NACKs
+        // under `ExtendedSequence::resolve_relative(ref_ext, seq16)`.
+        let addr_lo = ref_ext.saturating_sub(32_768);
+        let Some(&lo) = self.packets.range(addr_lo..=ref_ext).next().map(|(k, _)| k) else {
+            return (0, intervals.total_count());
+        };
+        let hi = ref_ext;
+        let lo_epoch = u64::from(lo >> 16);
+        let hi_epoch = u64::from(hi >> 16);
+
+        let mut emitted = 0u64;
+        let mut not_found = 0u64;
+
+        for (start, end) in intervals.iter() {
+            let interval_len = u64::from(end) - u64::from(start) + 1;
+            let mut found_in_interval = 0u64;
+
+            for epoch in lo_epoch..=hi_epoch {
+                let seg_start = (epoch << 16) + u64::from(start);
+                let seg_end = (epoch << 16) + u64::from(end);
+                let clamped_start = seg_start.max(u64::from(lo));
+                let clamped_end = seg_end.min(u64::from(hi));
+                if clamped_start > clamped_end {
+                    continue;
+                }
+                for (_ext, entry) in self
+                    .packets
+                    .range_mut((clamped_start as u32)..=(clamped_end as u32))
+                {
+                    found_in_interval += 1;
+                    if max_retransmits > 0 && entry.retransmit_count >= max_retransmits {
+                        not_found = not_found.saturating_add(1);
+                    } else {
+                        entry.retransmit_count += 1;
+                        emitted = emitted.saturating_add(1);
+                        on_packet(entry.packet.as_retransmission());
+                    }
+                }
+            }
+            not_found = not_found.saturating_add(interval_len.saturating_sub(found_in_interval));
+        }
+
+        (emitted, not_found)
+    }
+
+    pub fn fill_percent(&self) -> Option<f64> {
+        if self.max_packets == 0 {
+            return None;
+        }
+        Some(((self.packets.len() as f64 / self.max_packets as f64) * 100.0).clamp(0.0, 100.0))
     }
 
     pub fn len(&self) -> usize {
@@ -2836,24 +3446,130 @@ pub fn fragment_message(msg_id: u32, payload: &[u8], max_rtp_payload: usize) -> 
 struct PartialMessage {
     frag_count: usize,
     parts: BTreeMap<u16, Vec<u8>>,
+    bytes: usize,
+    created_at_us: u64,
+    last_updated_at_us: u64,
+    order: u64,
 }
 
-/// Reassembles fragmented messages carried over RTP packets.
-#[derive(Default)]
+/// Reassembles fragmented messages carried over RTP packets with explicit
+/// total byte accounting and age-based expiration of incomplete messages.
 pub struct MessageReassembler {
     in_flight: BTreeMap<u32, PartialMessage>,
     max_in_flight: usize,
+    max_bytes: usize,
+    timeout_us: u64,
+    buffered_bytes: usize,
+    next_order: u64,
+    origin: Instant,
+    expired_messages: u64,
+    evicted_messages: u64,
+}
+
+impl Default for MessageReassembler {
+    fn default() -> Self {
+        Self::with_limits(
+            256,
+            DEFAULT_RIST_REASSEMBLY_MAX_BYTES,
+            DEFAULT_RIST_REASSEMBLY_TIMEOUT_MS,
+        )
+    }
 }
 
 impl MessageReassembler {
     pub fn new(max_in_flight: usize) -> Self {
+        Self::with_limits(
+            max_in_flight,
+            DEFAULT_RIST_REASSEMBLY_MAX_BYTES,
+            DEFAULT_RIST_REASSEMBLY_TIMEOUT_MS,
+        )
+    }
+
+    /// Create a reassembler with explicit runtime-configurable limits.
+    /// Zero for any limit disables that limit (uncapped / YOLO mode).
+    pub fn with_limits(max_in_flight: usize, max_bytes: usize, timeout_ms: u64) -> Self {
         Self {
             in_flight: BTreeMap::new(),
-            max_in_flight: max_in_flight.max(16),
+            max_in_flight,
+            max_bytes,
+            timeout_us: timeout_ms.saturating_mul(1_000),
+            buffered_bytes: 0,
+            next_order: 0,
+            origin: Instant::now(),
+            expired_messages: 0,
+            evicted_messages: 0,
         }
     }
 
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn expired_messages(&self) -> u64 {
+        self.expired_messages
+    }
+
+    pub fn evicted_messages(&self) -> u64 {
+        self.evicted_messages
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_us / 1_000
+    }
+
+    /// Expire all incomplete messages older than `timeout_us` at `now_us` and free their bytes.
+    pub fn expire(&mut self, now_us: u64) -> usize {
+        if self.timeout_us == 0 || self.in_flight.is_empty() {
+            return 0;
+        }
+        let expired_ids: Vec<u32> = self
+            .in_flight
+            .iter()
+            .filter(|(_, pm)| now_us.saturating_sub(pm.created_at_us) >= self.timeout_us)
+            .map(|(&id, _)| id)
+            .collect();
+        let count = expired_ids.len();
+        for id in expired_ids {
+            if let Some(removed) = self.in_flight.remove(&id) {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.bytes);
+                self.expired_messages = self.expired_messages.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    fn evict_oldest_except(&mut self, keep_msg_id: Option<u32>) -> bool {
+        let oldest_id = self
+            .in_flight
+            .iter()
+            .filter(|(&id, _)| keep_msg_id != Some(id))
+            .min_by_key(|(_, pm)| pm.order)
+            .map(|(&id, _)| id);
+        if let Some(id) = oldest_id {
+            if let Some(removed) = self.in_flight.remove(&id) {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.bytes);
+                self.evicted_messages = self.evicted_messages.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn push(&mut self, fragment_payload: &[u8]) -> R<Option<(u32, Vec<u8>)>> {
+        let now_us = monotonic_us(self.origin);
+        self.push_at(fragment_payload, now_us)
+    }
+
+    pub fn push_at(&mut self, fragment_payload: &[u8], now_us: u64) -> R<Option<(u32, Vec<u8>)>> {
+        self.expire(now_us);
         if fragment_payload.len() < FRAG_HEADER_LEN {
             return Err("framed RIST fragment shorter than 8-byte header".into());
         }
@@ -2864,31 +3580,99 @@ impl MessageReassembler {
             return Err("invalid RIST fragment index/count".into());
         }
         let data = &fragment_payload[FRAG_HEADER_LEN..];
+        if self.max_bytes > 0 && data.len() > self.max_bytes {
+            return Err(format!(
+                "RIST fragment ({} bytes) exceeds reassembly_max_bytes ({})",
+                data.len(),
+                self.max_bytes
+            ));
+        }
         if frag_count == 1 {
             return Ok(Some((msg_id, data.to_vec())));
         }
-        let entry = self.in_flight.entry(msg_id).or_insert_with(|| PartialMessage {
-            frag_count,
-            parts: BTreeMap::new(),
-        });
-        entry.parts.insert(frag_idx, data.to_vec());
-        if entry.parts.len() == entry.frag_count {
+
+        if let Some(existing) = self.in_flight.get(&msg_id) {
+            if existing.frag_count != frag_count {
+                return Err(format!(
+                    "conflicting RIST fragment count for message {msg_id}: expected {}, got {frag_count}",
+                    existing.frag_count
+                ));
+            }
+            let prev_part_len = existing.parts.get(&frag_idx).map_or(0, Vec::len);
+            let growth = data.len().saturating_sub(prev_part_len);
+            let projected_msg_bytes = existing
+                .bytes
+                .saturating_sub(prev_part_len)
+                .saturating_add(data.len());
+            if self.max_bytes > 0 && projected_msg_bytes > self.max_bytes {
+                if let Some(removed) = self.in_flight.remove(&msg_id) {
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.bytes);
+                    self.evicted_messages = self.evicted_messages.saturating_add(1);
+                }
+                return Err(format!(
+                    "RIST message {msg_id} ({projected_msg_bytes} bytes) exceeds reassembly_max_bytes ({})",
+                    self.max_bytes
+                ));
+            }
+            while self.max_bytes > 0 && self.buffered_bytes.saturating_add(growth) > self.max_bytes
+            {
+                if !self.evict_oldest_except(Some(msg_id)) {
+                    break;
+                }
+            }
+            let entry = self.in_flight.get_mut(&msg_id).expect("checked entry");
+            if let Some(old) = entry.parts.insert(frag_idx, data.to_vec()) {
+                entry.bytes = entry.bytes.saturating_sub(old.len());
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(old.len());
+            }
+            entry.bytes = entry.bytes.saturating_add(data.len());
+            self.buffered_bytes = self.buffered_bytes.saturating_add(data.len());
+            entry.last_updated_at_us = now_us;
+        } else {
+            while self.max_bytes > 0
+                && self.buffered_bytes.saturating_add(data.len()) > self.max_bytes
+            {
+                if !self.evict_oldest_except(None) {
+                    break;
+                }
+            }
+            while self.max_in_flight > 0 && self.in_flight.len() >= self.max_in_flight {
+                if !self.evict_oldest_except(None) {
+                    break;
+                }
+            }
+            let order = self.next_order;
+            self.next_order = self.next_order.saturating_add(1);
+            let mut parts = BTreeMap::new();
+            parts.insert(frag_idx, data.to_vec());
+            self.buffered_bytes = self.buffered_bytes.saturating_add(data.len());
+            self.in_flight.insert(
+                msg_id,
+                PartialMessage {
+                    frag_count,
+                    parts,
+                    bytes: data.len(),
+                    created_at_us: now_us,
+                    last_updated_at_us: now_us,
+                    order,
+                },
+            );
+        }
+
+        if self
+            .in_flight
+            .get(&msg_id)
+            .is_some_and(|e| e.parts.len() == e.frag_count)
+        {
             let finished = self.in_flight.remove(&msg_id).expect("checked entry");
-            let total_len: usize = finished.parts.values().map(Vec::len).sum();
-            let mut full = Vec::with_capacity(total_len);
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(finished.bytes);
+            let mut full = Vec::with_capacity(finished.bytes);
             for idx in 0..finished.frag_count as u16 {
                 if let Some(chunk) = finished.parts.get(&idx) {
                     full.extend_from_slice(chunk);
                 }
             }
             return Ok(Some((msg_id, full)));
-        }
-        while self.in_flight.len() > self.max_in_flight {
-            if let Some(&oldest) = self.in_flight.keys().next() {
-                self.in_flight.remove(&oldest);
-            } else {
-                break;
-            }
         }
         Ok(None)
     }
@@ -2960,9 +3744,16 @@ pub struct RistSender {
     next_msg_id: u32,
     history: RetransmitBuffer,
     origin: Instant,
+    rtp_payload_octets_sent: u64,
+    last_rtp_timestamp: u32,
     last_sr_us: Option<u64>,
-    last_keepalive_us: u64,
-    last_peer_activity_us: u64,
+    last_keepalive_us: Option<u64>,
+    startup_keepalives_remaining: u32,
+    last_peer_activity_us: Option<u64>,
+    peer_connected: bool,
+    peer_timed_out: bool,
+    peer_disconnected: bool,
+    last_peer_tunnel_addrs: Option<(Ipv4Addr, Ipv4Addr)>,
     stats: RistStats,
 }
 
@@ -3023,23 +3814,50 @@ impl RistSender {
             next_msg_id: 1,
             history: RetransmitBuffer::new(history_cap),
             origin,
+            rtp_payload_octets_sent: 0,
+            last_rtp_timestamp: 0,
             last_sr_us: None,
-            last_keepalive_us: 0,
-            last_peer_activity_us: 0,
+            last_keepalive_us: None,
+            startup_keepalives_remaining: 0,
+            last_peer_activity_us: None,
+            peer_connected: false,
+            peer_timed_out: false,
+            peer_disconnected: false,
+            last_peer_tunnel_addrs: None,
             stats: RistStats::default(),
         };
         if sender.peer_rtp.is_some() {
             match sender.config.profile {
                 RistProfile::Main => {
-                    let _ = sender.send_keepalive();
+                    sender.begin_startup_keepalive_burst();
                 }
                 RistProfile::Simple => {
-                    let _ = sender.maybe_send_periodic_rtcp(0, 0);
+                    let _ = sender.service_periodic_control(0);
                 }
             }
         }
         sender.sync_session_telemetry();
         Ok(sender)
+    }
+
+    fn begin_startup_keepalive_burst(&mut self) {
+        if self.config.profile != RistProfile::Main || self.peer_rtp.is_none() {
+            return;
+        }
+        let burst = self.config.keepalive_startup_burst;
+        if burst == 0 {
+            self.startup_keepalives_remaining = 0;
+            return;
+        }
+        if self.config.keepalive_startup_interval_ms == 0 {
+            for _ in 0..burst {
+                let _ = self.send_keepalive();
+            }
+            self.startup_keepalives_remaining = 0;
+        } else {
+            let _ = self.send_keepalive();
+            self.startup_keepalives_remaining = burst.saturating_sub(1);
+        }
     }
 
     fn sync_session_telemetry(&self) {
@@ -3070,6 +3888,37 @@ impl RistSender {
 
     pub fn config(&self) -> &RistConfig {
         &self.config
+    }
+
+    /// Total RTP payload octets transmitted in original RTP data packets (RFC 3550 §6.4.1).
+    pub fn rtp_payload_octets_sent(&self) -> u64 {
+        self.rtp_payload_octets_sent
+    }
+
+    /// Last decoded Full Datagram (`ipv4_udp`) inner tunnel `(src_ip, dst_ip)` pair from peer.
+    pub fn peer_tunnel_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.last_peer_tunnel_addrs
+            .or_else(|| self.tunnel.as_ref().and_then(GreTunnel::last_peer_tunnel_addrs))
+    }
+
+    pub fn is_peer_connected(&self) -> bool {
+        self.peer_connected
+    }
+
+    pub fn is_peer_idle_timed_out(&self) -> bool {
+        self.peer_timed_out
+    }
+
+    pub fn peer_disconnected(&self) -> bool {
+        self.peer_disconnected
+    }
+
+    pub fn history_fill_percent(&self) -> Option<f64> {
+        self.history.fill_percent()
+    }
+
+    pub fn has_peer_feedback(&self) -> bool {
+        self.stats.rtcp_received > 0
     }
 
     pub fn stats(&self) -> RistStats {
@@ -3125,8 +3974,16 @@ impl RistSender {
         let written = self.transmit_rtp(&rtp)?;
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += written as u64;
+        self.rtp_payload_octets_sent = self
+            .rtp_payload_octets_sent
+            .wrapping_add(payload.len() as u64);
+        self.stats.payload_bytes_sent = self
+            .stats
+            .payload_bytes_sent
+            .saturating_add(payload.len() as u64);
+        self.last_rtp_timestamp = timestamp_90khz;
 
-        self.maybe_send_periodic_rtcp(now_us, timestamp_90khz)?;
+        self.service_periodic_control(now_us)?;
         self.sync_session_telemetry();
         Ok(written)
     }
@@ -3189,6 +4046,10 @@ impl RistSender {
 
     /// Send a VSF TR-06-2 §5.6.3 Main Profile GRE tunnel Keep-Alive message.
     pub fn send_keepalive(&mut self) -> R<usize> {
+        self.send_keepalive_with_flags(0)
+    }
+
+    fn send_keepalive_with_flags(&mut self, extra_flags: u16) -> R<usize> {
         if self.config.profile != RistProfile::Main {
             return Ok(0);
         }
@@ -3199,26 +4060,37 @@ impl RistSender {
             .tunnel
             .as_mut()
             .ok_or("Main profile tunnel missing")?
-            .wrap_keepalive(br#"{"routing":false}"#)?;
+            .wrap_keepalive_with_flags(extra_flags, br#"{"routing":false}"#)?;
         let n = send_udp_nonblocking(&self.rtp_socket, &wire, peer)?;
         self.stats.keepalives_sent += 1;
-        self.last_keepalive_us = monotonic_us(self.origin);
+        self.last_keepalive_us = Some(monotonic_us(self.origin));
         self.sync_session_telemetry();
         Ok(n)
+    }
+
+    /// Send a VSF TR-06-2 §5.6.5 Disconnect Keep-Alive (`D=1`) to cleanly tear down a Main Profile tunnel.
+    pub fn send_disconnect(&mut self) -> R<usize> {
+        self.send_keepalive_with_flags(KEEPALIVE_FLAG_DISCONNECT)
     }
 
     /// Send a compound RTCP Echo Request (`[SR, SDES, EchoRequest]`) to measure
     /// live peer reachability and round-trip latency.
     pub fn send_echo_request(&mut self) -> R<usize> {
+        let now_us = monotonic_us(self.origin);
         let (ntp_sec, ntp_frac) = ntp_now();
+        let rtp_ts = if self.stats.packets_sent > 0 {
+            self.last_rtp_timestamp
+        } else {
+            rtp_timestamp_90khz(now_us)
+        };
         let compound = vec![
             RtcpPacket::SenderReport {
                 ssrc: self.ssrc,
                 ntp_sec,
                 ntp_frac,
-                rtp_timestamp: rtp_timestamp_90khz(monotonic_us(self.origin)),
+                rtp_timestamp: rtp_ts,
                 packet_count: self.stats.packets_sent as u32,
-                octet_count: self.stats.bytes_sent as u32,
+                octet_count: self.rtp_payload_octets_sent as u32,
                 reports: Vec::new(),
             },
             RtcpPacket::Sdes {
@@ -3235,41 +4107,95 @@ impl RistSender {
         Ok(written)
     }
 
-    fn maybe_send_periodic_rtcp(&mut self, now_us: u64, rtp_ts: u32) -> R<()> {
-        let rtcp_iv = u64::from(self.config.rtcp_interval_ms) * 1_000;
-        let sr_due = match self.last_sr_us {
-            None => true,
-            Some(last) => now_us.saturating_sub(last) >= rtcp_iv,
-        };
-        if sr_due {
-            let (ntp_sec, ntp_frac) = ntp_now();
-            let compound = vec![
-                RtcpPacket::SenderReport {
-                    ssrc: self.ssrc,
-                    ntp_sec,
-                    ntp_frac,
-                    rtp_timestamp: rtp_ts,
-                    packet_count: self.stats.packets_sent as u32,
-                    octet_count: self.stats.bytes_sent as u32,
-                    reports: Vec::new(),
-                },
-                RtcpPacket::Sdes {
-                    chunks: vec![(self.ssrc, self.config.cname.clone())],
-                },
-            ];
-            let _ = self.transmit_rtcp(&compound);
-            self.last_sr_us = Some(now_us);
+    fn check_peer_idle_timeout(&mut self, now_us: u64) {
+        if self.config.peer_idle_timeout_ms == 0 {
+            return;
         }
-        if self.config.profile == RistProfile::Main {
-            let ka_iv = u64::from(self.config.keepalive_ms) * 1_000;
-            if now_us.saturating_sub(self.last_keepalive_us) >= ka_iv {
-                let _ = self.send_keepalive();
+        let Some(last) = self.last_peer_activity_us else {
+            return;
+        };
+        let timeout_us = self.config.peer_idle_timeout_ms.saturating_mul(1_000);
+        if now_us.saturating_sub(last) >= timeout_us {
+            self.peer_timed_out = true;
+            self.peer_connected = false;
+            self.last_peer_activity_us = None;
+            self.stats.peer_timeouts = self.stats.peer_timeouts.saturating_add(1);
+            if self.role == RistRole::Listener {
+                // TR-06-2 §5.6.2: drop idle client tunnel session until a peer reconnects.
+                self.peer_rtp = None;
+                self.peer_rtcp = None;
+                self.startup_keepalives_remaining = 0;
+            } else if self.config.profile == RistProfile::Main {
+                // Re-arm startup Keep-Alive burst for reconnection probing.
+                self.startup_keepalives_remaining = self.config.keepalive_startup_burst;
+            }
+        }
+    }
+
+    fn service_periodic_control(&mut self, now_us: u64) -> R<()> {
+        let has_rtcp_peer = match self.config.profile {
+            RistProfile::Main => self.peer_rtp.is_some(),
+            RistProfile::Simple => self.peer_rtcp.is_some(),
+        };
+        if has_rtcp_peer {
+            let rtcp_iv = u64::from(self.config.rtcp_interval_ms) * 1_000;
+            let sr_due = match self.last_sr_us {
+                None => true,
+                Some(last) => now_us.saturating_sub(last) >= rtcp_iv,
+            };
+            if sr_due {
+                let (ntp_sec, ntp_frac) = ntp_now();
+                let rtp_ts = if self.stats.packets_sent > 0 {
+                    self.last_rtp_timestamp
+                } else {
+                    rtp_timestamp_90khz(now_us)
+                };
+                let compound = vec![
+                    RtcpPacket::SenderReport {
+                        ssrc: self.ssrc,
+                        ntp_sec,
+                        ntp_frac,
+                        rtp_timestamp: rtp_ts,
+                        packet_count: self.stats.packets_sent as u32,
+                        octet_count: self.rtp_payload_octets_sent as u32,
+                        reports: Vec::new(),
+                    },
+                    RtcpPacket::Sdes {
+                        chunks: vec![(self.ssrc, self.config.cname.clone())],
+                    },
+                ];
+                let _ = self.transmit_rtcp(&compound);
+                self.last_sr_us = Some(now_us);
+            }
+        }
+        if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
+            if self.startup_keepalives_remaining > 0 {
+                let burst_iv = u64::from(self.config.keepalive_startup_interval_ms) * 1_000;
+                let due = match self.last_keepalive_us {
+                    None => true,
+                    Some(last) => now_us.saturating_sub(last) >= burst_iv,
+                };
+                if due {
+                    let _ = self.send_keepalive();
+                    self.startup_keepalives_remaining =
+                        self.startup_keepalives_remaining.saturating_sub(1);
+                }
+            } else {
+                let ka_iv = u64::from(self.config.keepalive_ms) * 1_000;
+                let due = match self.last_keepalive_us {
+                    None => true,
+                    Some(last) => now_us.saturating_sub(last) >= ka_iv,
+                };
+                if due {
+                    let _ = self.send_keepalive();
+                }
             }
         }
         Ok(())
     }
 
-    /// Process incoming RTCP NACKs, RRs, Echo requests, and Main Profile keepalives.
+    /// Process incoming RTCP NACKs, RRs, Echo requests, and Main Profile keepalives,
+    /// and service periodic RTCP/keep-alive timers independently of RTP media flow.
     pub fn pump(&mut self) -> R<()> {
         let mut buf = [0u8; 65_535];
         let now_us = monotonic_us(self.origin);
@@ -3282,24 +4208,68 @@ impl RistSender {
                             None => continue,
                         };
                         match unwrapped {
-                            Ok(TunnelPayload::Rtcp { data, .. }) => {
+                            Ok(TunnelPayload::Rtcp {
+                                src_ip,
+                                dst_ip,
+                                data,
+                                ..
+                            }) => {
+                                if let (Some(s), Some(d)) = (src_ip, dst_ip) {
+                                    self.last_peer_tunnel_addrs = Some((s, d));
+                                }
+                                let newly_learned =
+                                    self.role == RistRole::Listener && self.peer_rtp.is_none();
                                 if self.role == RistRole::Listener || self.peer_rtp.is_none() {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
-                                self.last_peer_activity_us = now_us;
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
+                                self.peer_disconnected = false;
+                                if newly_learned {
+                                    self.begin_startup_keepalive_burst();
+                                }
                                 self.handle_rtcp_bytes(&data)?;
                             }
-                            Ok(TunnelPayload::Keepalive { .. }) => {
-                                let learned = self.role == RistRole::Listener || self.peer_rtp.is_none();
-                                if learned {
-                                    self.peer_rtp = Some(from);
-                                    self.peer_rtcp = Some(from);
-                                }
-                                self.last_peer_activity_us = now_us;
+                            Ok(TunnelPayload::Keepalive { flags, .. }) => {
                                 self.stats.keepalives_received += 1;
-                                if learned || self.stats.keepalives_sent == 0 {
-                                    let _ = self.send_keepalive();
+                                if (flags & KEEPALIVE_FLAG_DISCONNECT) != 0 {
+                                    if !self.peer_disconnected {
+                                        if self.peer_rtp.is_none() {
+                                            self.peer_rtp = Some(from);
+                                            self.peer_rtcp = Some(from);
+                                        }
+                                        // TR-06-2 §5.6.5: acknowledge disconnect with up to 3 D=1 keep-alives.
+                                        for _ in 0..3 {
+                                            let _ = self.send_keepalive_with_flags(
+                                                KEEPALIVE_FLAG_DISCONNECT,
+                                            );
+                                        }
+                                    }
+                                    self.peer_disconnected = true;
+                                    self.peer_connected = false;
+                                    self.last_peer_activity_us = None;
+                                    if self.role == RistRole::Listener {
+                                        self.peer_rtp = None;
+                                        self.peer_rtcp = None;
+                                        self.startup_keepalives_remaining = 0;
+                                    }
+                                } else {
+                                    let newly_connected = !self.peer_connected
+                                        || (self.role == RistRole::Listener
+                                            && self.peer_rtp != Some(from));
+                                    if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                        self.peer_rtp = Some(from);
+                                        self.peer_rtcp = Some(from);
+                                    }
+                                    self.last_peer_activity_us = Some(now_us);
+                                    self.peer_connected = true;
+                                    self.peer_timed_out = false;
+                                    self.peer_disconnected = false;
+                                    if newly_connected || self.stats.keepalives_sent == 0 {
+                                        self.begin_startup_keepalive_burst();
+                                    }
                                 }
                             }
                             Ok(TunnelPayload::FutureNonce { .. }) => {
@@ -3307,14 +4277,23 @@ impl RistSender {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
-                                self.last_peer_activity_us = now_us;
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
+                                self.peer_disconnected = false;
                             }
-                            Ok(TunnelPayload::Rtp { .. }) => {
+                            Ok(TunnelPayload::Rtp { src_ip, dst_ip, .. }) => {
+                                if let (Some(s), Some(d)) = (src_ip, dst_ip) {
+                                    self.last_peer_tunnel_addrs = Some((s, d));
+                                }
                                 if self.role == RistRole::Listener || self.peer_rtp.is_none() {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
-                                self.last_peer_activity_us = now_us;
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
+                                self.peer_disconnected = false;
                             }
                             Err(_) => {
                                 self.stats.auth_failures += 1;
@@ -3345,11 +4324,16 @@ impl RistSender {
                             self.peer_rtp = Some(SocketAddr::new(from.ip(), from.port() - 1));
                         }
                     }
-                    self.last_peer_activity_us = now_us;
+                    self.last_peer_activity_us = Some(now_us);
+                    self.peer_connected = true;
+                    self.peer_timed_out = false;
                     self.handle_rtcp_bytes(&data)?;
                 }
             }
         }
+        let post_us = monotonic_us(self.origin);
+        self.check_peer_idle_timeout(post_us);
+        self.service_periodic_control(post_us)?;
         self.sync_session_telemetry();
         Ok(())
     }
@@ -3359,21 +4343,32 @@ impl RistSender {
             return Ok(());
         };
         self.stats.rtcp_received += 1;
-        let mut missing_seqs = Vec::new();
+        let mut nack_intervals = Seq16IntervalSet::new();
+        let mut saw_nack = false;
         let mut echo_replies = Vec::new();
 
         for pkt in packets {
             match pkt {
-                RtcpPacket::NackBitmask { entries, .. } => {
-                    self.stats.nacks_received += 1;
+                RtcpPacket::NackBitmask {
+                    media_ssrc,
+                    entries,
+                    ..
+                } => {
+                    if media_ssrc != 0 && (media_ssrc & !1) != self.ssrc {
+                        continue;
+                    }
+                    saw_nack = true;
                     for e in entries {
-                        missing_seqs.extend(e.expand());
+                        nack_intervals.add_bitmask(e);
                     }
                 }
-                RtcpPacket::NackRange { ranges, .. } => {
-                    self.stats.nacks_received += 1;
+                RtcpPacket::NackRange { ssrc, ranges } => {
+                    if ssrc != 0 && (ssrc & !1) != self.ssrc {
+                        continue;
+                    }
+                    saw_nack = true;
                     for r in ranges {
-                        missing_seqs.extend(r.expand());
+                        nack_intervals.add_wrapping_range(r.start, r.additional);
                     }
                 }
                 RtcpPacket::ReceiverReport { reports, .. }
@@ -3418,6 +4413,10 @@ impl RistSender {
             }
         }
 
+        if saw_nack {
+            self.stats.nacks_received += 1;
+        }
+
         if !echo_replies.is_empty() {
             echo_replies.push(RtcpPacket::Sdes {
                 chunks: vec![(self.ssrc, self.config.cname.clone())],
@@ -3425,18 +4424,20 @@ impl RistSender {
             let _ = self.transmit_rtcp(&echo_replies);
         }
 
-        // Retransmit requested packets with TR-06-1 SSRC LSB=1.
-        for seq16 in missing_seqs {
-            if let Some(rtx_pkt) = self
-                .history
-                .fetch_retransmit(seq16, self.config.max_retransmits)
-            {
+        // Incrementally retransmit deduplicated requested packets with TR-06-1 SSRC LSB=1.
+        if !nack_intervals.is_empty() {
+            let mut to_send = Vec::new();
+            let (_matched, not_found) = self.history.collect_retransmits_for_intervals(
+                &nack_intervals,
+                self.config.max_retransmits,
+                |rtx_pkt| to_send.push(rtx_pkt),
+            );
+            self.stats.rtx_not_found = self.stats.rtx_not_found.saturating_add(not_found);
+            for rtx_pkt in to_send {
                 if let Ok(written) = self.transmit_rtp(&rtx_pkt) {
                     self.stats.retransmitted_packets += 1;
                     self.stats.bytes_sent += written as u64;
                 }
-            } else {
-                self.stats.rtx_not_found += 1;
             }
         }
         Ok(())
@@ -3474,8 +4475,14 @@ pub struct RistReceiver {
     jitter: JitterBuffer,
     reassembler: MessageReassembler,
     origin: Instant,
-    last_rr_us: u64,
-    last_keepalive_us: u64,
+    last_rr_us: Option<u64>,
+    last_keepalive_us: Option<u64>,
+    startup_keepalives_remaining: u32,
+    last_peer_activity_us: Option<u64>,
+    peer_connected: bool,
+    peer_timed_out: bool,
+    peer_disconnected: bool,
+    last_peer_tunnel_addrs: Option<(Ipv4Addr, Ipv4Addr)>,
     last_sr_ntp_compact: u32,
     last_sr_received_us: u64,
     peer_sent_bye: bool,
@@ -3518,10 +4525,15 @@ impl RistReceiver {
             .map_err(|e| format!("local addr: {e}"))?;
         let session_id = register_rist_session("receive", &config, role, local, peer);
         let local_ssrc = random_u32()? & !1;
+        let reassembler = MessageReassembler::with_limits(
+            config.reorder_window_packets,
+            config.reassembly_max_bytes,
+            config.reassembly_timeout_ms,
+        );
         let mut receiver = Self {
             session_id,
             jitter: JitterBuffer::new(config.reorder_window_packets),
-            reassembler: MessageReassembler::new(256),
+            reassembler,
             config,
             role,
             rtp_socket,
@@ -3532,18 +4544,51 @@ impl RistReceiver {
             local_ssrc,
             remote_ssrc: 0,
             origin: Instant::now(),
-            last_rr_us: 0,
-            last_keepalive_us: 0,
+            last_rr_us: None,
+            last_keepalive_us: None,
+            startup_keepalives_remaining: 0,
+            last_peer_activity_us: None,
+            peer_connected: false,
+            peer_timed_out: false,
+            peer_disconnected: false,
+            last_peer_tunnel_addrs: None,
             last_sr_ntp_compact: 0,
             last_sr_received_us: 0,
             peer_sent_bye: false,
             stats: RistStats::default(),
         };
-        if receiver.peer_rtp.is_some() && receiver.config.profile == RistProfile::Main {
-            let _ = receiver.send_keepalive();
+        if receiver.peer_rtp.is_some() {
+            match receiver.config.profile {
+                RistProfile::Main => {
+                    receiver.begin_startup_keepalive_burst();
+                }
+                RistProfile::Simple => {
+                    let _ = receiver.service_rtcp(0);
+                }
+            }
         }
         receiver.sync_session_telemetry();
         Ok(receiver)
+    }
+
+    fn begin_startup_keepalive_burst(&mut self) {
+        if self.config.profile != RistProfile::Main || self.peer_rtp.is_none() {
+            return;
+        }
+        let burst = self.config.keepalive_startup_burst;
+        if burst == 0 {
+            self.startup_keepalives_remaining = 0;
+            return;
+        }
+        if self.config.keepalive_startup_interval_ms == 0 {
+            for _ in 0..burst {
+                let _ = self.send_keepalive();
+            }
+            self.startup_keepalives_remaining = 0;
+        } else {
+            let _ = self.send_keepalive();
+            self.startup_keepalives_remaining = burst.saturating_sub(1);
+        }
     }
 
     fn sync_session_telemetry(&self) {
@@ -3572,6 +4617,32 @@ impl RistReceiver {
         self.peer_sent_bye
     }
 
+    pub fn is_peer_connected(&self) -> bool {
+        self.peer_connected
+    }
+
+    pub fn is_peer_idle_timed_out(&self) -> bool {
+        self.peer_timed_out
+    }
+
+    pub fn peer_disconnected(&self) -> bool {
+        self.peer_disconnected
+    }
+
+    /// Last decoded Full Datagram (`ipv4_udp`) inner tunnel `(src_ip, dst_ip)` pair from peer.
+    pub fn peer_tunnel_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.last_peer_tunnel_addrs
+            .or_else(|| self.tunnel.as_ref().and_then(GreTunnel::last_peer_tunnel_addrs))
+    }
+
+    pub fn reassembler_buffered_bytes(&self) -> usize {
+        self.reassembler.buffered_bytes()
+    }
+
+    pub fn reassembler_in_flight(&self) -> usize {
+        self.reassembler.in_flight_count()
+    }
+
     pub fn config(&self) -> &RistConfig {
         &self.config
     }
@@ -3588,6 +4659,10 @@ impl RistReceiver {
 
     /// Send a VSF TR-06-2 §5.6.3 Main Profile GRE Keep-Alive message.
     pub fn send_keepalive(&mut self) -> R<usize> {
+        self.send_keepalive_with_flags(0)
+    }
+
+    fn send_keepalive_with_flags(&mut self, extra_flags: u16) -> R<usize> {
         if self.config.profile != RistProfile::Main {
             return Ok(0);
         }
@@ -3598,12 +4673,17 @@ impl RistReceiver {
             .tunnel
             .as_mut()
             .ok_or("Main profile tunnel missing")?
-            .wrap_keepalive(br#"{"routing":false}"#)?;
+            .wrap_keepalive_with_flags(extra_flags, br#"{"routing":false}"#)?;
         let n = send_udp_nonblocking(&self.rtp_socket, &wire, peer)?;
         self.stats.keepalives_sent += 1;
-        self.last_keepalive_us = monotonic_us(self.origin);
+        self.last_keepalive_us = Some(monotonic_us(self.origin));
         self.sync_session_telemetry();
         Ok(n)
+    }
+
+    /// Send a VSF TR-06-2 §5.6.5 Disconnect Keep-Alive (`D=1`) to cleanly tear down a Main Profile tunnel.
+    pub fn send_disconnect(&mut self) -> R<usize> {
+        self.send_keepalive_with_flags(KEEPALIVE_FLAG_DISCONNECT)
     }
 
     /// Send a compound RTCP Echo Request (`[RR, SDES, EchoRequest]`) to measure
@@ -3683,12 +4763,37 @@ impl RistReceiver {
     pub fn receive_messages(&mut self, wait: Duration) -> R<Vec<(u32, u32, Vec<u8>)>> {
         let mut out = Vec::new();
         let packets = self.receive_rtp(wait)?;
+        let now_us = monotonic_us(self.origin);
+        self.reassembler.expire(now_us);
         for pkt in packets {
-            if let Ok(Some((msg_id, payload))) = self.reassembler.push(&pkt.payload) {
+            if let Ok(Some((msg_id, payload))) = self.reassembler.push_at(&pkt.payload, now_us) {
                 out.push((msg_id, pkt.timestamp, payload));
             }
         }
         Ok(out)
+    }
+
+    fn check_peer_idle_timeout(&mut self, now_us: u64) {
+        if self.config.peer_idle_timeout_ms == 0 {
+            return;
+        }
+        let Some(last) = self.last_peer_activity_us else {
+            return;
+        };
+        let timeout_us = self.config.peer_idle_timeout_ms.saturating_mul(1_000);
+        if now_us.saturating_sub(last) >= timeout_us {
+            self.peer_timed_out = true;
+            self.peer_connected = false;
+            self.last_peer_activity_us = None;
+            self.stats.peer_timeouts = self.stats.peer_timeouts.saturating_add(1);
+            if self.role == RistRole::Listener {
+                self.peer_rtp = None;
+                self.peer_rtcp = None;
+                self.startup_keepalives_remaining = 0;
+            } else if self.config.profile == RistProfile::Main {
+                self.startup_keepalives_remaining = self.config.keepalive_startup_burst;
+            }
+        }
     }
 
     fn poll_sockets(&mut self) -> R<()> {
@@ -3704,38 +4809,99 @@ impl RistReceiver {
                             None => continue,
                         };
                         match unwrapped {
-                            Ok(TunnelPayload::Rtp { data, .. }) => {
+                            Ok(TunnelPayload::Rtp {
+                                src_ip,
+                                dst_ip,
+                                data,
+                                ..
+                            }) => {
                                 if let Ok(rtp) = RtpPacket::decode(&data) {
+                                    if let (Some(s), Some(d)) = (src_ip, dst_ip) {
+                                        self.last_peer_tunnel_addrs = Some((s, d));
+                                    }
+                                    let newly_learned =
+                                        self.role == RistRole::Listener && self.peer_rtp.is_none();
                                     if self.role == RistRole::Listener || self.peer_rtp.is_none() {
                                         self.peer_rtp = Some(from);
                                         self.peer_rtcp = Some(from);
                                     }
+                                    self.last_peer_activity_us = Some(now_us);
+                                    self.peer_connected = true;
+                                    self.peer_timed_out = false;
+                                    self.peer_disconnected = false;
                                     self.remote_ssrc = rtp.original_ssrc();
                                     self.stats.packets_received += 1;
                                     self.stats.bytes_received += n as u64;
                                     self.jitter.push(rtp, now_us);
+                                    if newly_learned {
+                                        self.begin_startup_keepalive_burst();
+                                    }
                                 } else {
                                     self.stats.auth_failures += 1;
                                 }
                             }
-                            Ok(TunnelPayload::Rtcp { data, .. }) => {
+                            Ok(TunnelPayload::Rtcp {
+                                src_ip,
+                                dst_ip,
+                                data,
+                                ..
+                            }) => {
+                                if let (Some(s), Some(d)) = (src_ip, dst_ip) {
+                                    self.last_peer_tunnel_addrs = Some((s, d));
+                                }
+                                let newly_learned =
+                                    self.role == RistRole::Listener && self.peer_rtp.is_none();
                                 if self.role == RistRole::Listener || self.peer_rtp.is_none() {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
+                                self.peer_disconnected = false;
+                                if newly_learned {
+                                    self.begin_startup_keepalive_burst();
+                                }
                                 self.handle_rtcp_bytes(&data, now_us)?;
                             }
-                            Ok(TunnelPayload::Keepalive { .. }) => {
-                                let learned =
-                                    self.role == RistRole::Listener || self.peer_rtp.is_none();
-                                if learned {
-                                    self.peer_rtp = Some(from);
-                                    self.peer_rtcp = Some(from);
-                                }
+                            Ok(TunnelPayload::Keepalive { flags, .. }) => {
                                 self.stats.keepalives_received += 1;
-                                // VSF TR-06-2 §5.6.2: server begins sending keep-alives on first client keep-alive.
-                                if learned || self.stats.keepalives_sent == 0 {
-                                    let _ = self.send_keepalive();
+                                if (flags & KEEPALIVE_FLAG_DISCONNECT) != 0 {
+                                    if !self.peer_disconnected {
+                                        if self.peer_rtp.is_none() {
+                                            self.peer_rtp = Some(from);
+                                            self.peer_rtcp = Some(from);
+                                        }
+                                        for _ in 0..3 {
+                                            let _ = self.send_keepalive_with_flags(
+                                                KEEPALIVE_FLAG_DISCONNECT,
+                                            );
+                                        }
+                                    }
+                                    self.peer_disconnected = true;
+                                    self.peer_connected = false;
+                                    self.last_peer_activity_us = None;
+                                    if self.role == RistRole::Listener {
+                                        self.peer_rtp = None;
+                                        self.peer_rtcp = None;
+                                        self.startup_keepalives_remaining = 0;
+                                    }
+                                } else {
+                                    let newly_connected = !self.peer_connected
+                                        || (self.role == RistRole::Listener
+                                            && self.peer_rtp != Some(from));
+                                    if self.role == RistRole::Listener || self.peer_rtp.is_none() {
+                                        self.peer_rtp = Some(from);
+                                        self.peer_rtcp = Some(from);
+                                    }
+                                    self.last_peer_activity_us = Some(now_us);
+                                    self.peer_connected = true;
+                                    self.peer_timed_out = false;
+                                    self.peer_disconnected = false;
+                                    // VSF TR-06-2 §5.6.2: server begins startup keep-alive burst on first client keep-alive.
+                                    if newly_connected || self.stats.keepalives_sent == 0 {
+                                        self.begin_startup_keepalive_burst();
+                                    }
                                 }
                             }
                             Ok(TunnelPayload::FutureNonce { .. }) => {
@@ -3743,6 +4909,10 @@ impl RistReceiver {
                                     self.peer_rtp = Some(from);
                                     self.peer_rtcp = Some(from);
                                 }
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
+                                self.peer_disconnected = false;
                             }
                             Err(_) => {
                                 self.stats.auth_failures += 1;
@@ -3761,6 +4931,9 @@ impl RistReceiver {
                                 self.peer_rtp = Some(from);
                             }
                             if let Ok(rtp) = RtpPacket::decode(&buf[..n]) {
+                                self.last_peer_activity_us = Some(now_us);
+                                self.peer_connected = true;
+                                self.peer_timed_out = false;
                                 self.remote_ssrc = rtp.original_ssrc();
                                 self.stats.packets_received += 1;
                                 self.stats.bytes_received += n as u64;
@@ -3787,6 +4960,9 @@ impl RistReceiver {
                     if self.peer_rtcp.is_none() {
                         self.peer_rtcp = Some(from);
                     }
+                    self.last_peer_activity_us = Some(now_us);
+                    self.peer_connected = true;
+                    self.peer_timed_out = false;
                     self.handle_rtcp_bytes(&data, now_us)?;
                 }
             }
@@ -3851,6 +5027,9 @@ impl RistReceiver {
     }
 
     fn service_rtcp(&mut self, now_us: u64) -> R<()> {
+        self.check_peer_idle_timeout(now_us);
+        self.reassembler.expire(now_us);
+
         // 1. Emit NACKs immediately when gaps are due.
         let nack_iv = u64::from(self.config.nack_interval_ms) * 1_000;
         let due_nacks =
@@ -3861,8 +5040,7 @@ impl RistReceiver {
             match self.config.nack_mode {
                 NackMode::Range => {
                     compound.push(RtcpPacket::NackRange {
-                        sender_ssrc: self.local_ssrc,
-                        media_ssrc: self.remote_ssrc,
+                        ssrc: self.remote_ssrc,
                         ranges: encode_range_nacks(&due_nacks),
                     });
                 }
@@ -3875,8 +5053,7 @@ impl RistReceiver {
                 }
                 NackMode::Both => {
                     compound.push(RtcpPacket::NackRange {
-                        sender_ssrc: self.local_ssrc,
-                        media_ssrc: self.remote_ssrc,
+                        ssrc: self.remote_ssrc,
                         ranges: encode_range_nacks(&due_nacks),
                     });
                     compound.push(RtcpPacket::NackBitmask {
@@ -3888,12 +5065,17 @@ impl RistReceiver {
             }
             let _ = self.transmit_rtcp(&compound);
             self.stats.nacks_sent += 1;
-            self.last_rr_us = now_us;
+            self.last_rr_us = Some(now_us);
         }
 
-        // 2. Periodic RTCP Receiver Report + SDES (+ Echo Request in Main Profile).
+        // 2. Periodic RTCP Receiver Report + SDES (+ Echo Request in Main Profile),
+        // continuing even while media is paused.
         let rtcp_iv = u64::from(self.config.rtcp_interval_ms) * 1_000;
-        if self.peer_rtcp.is_some() && now_us.saturating_sub(self.last_rr_us) >= rtcp_iv {
+        let rr_due = match self.last_rr_us {
+            None => true,
+            Some(last) => now_us.saturating_sub(last) >= rtcp_iv,
+        };
+        if self.peer_rtcp.is_some() && rr_due {
             let mut compound = vec![self.build_rr(now_us), self.build_sdes()];
             if self.config.profile == RistProfile::Main {
                 let (ntp_sec, ntp_frac) = ntp_now();
@@ -3904,14 +5086,31 @@ impl RistReceiver {
                 });
             }
             let _ = self.transmit_rtcp(&compound);
-            self.last_rr_us = now_us;
+            self.last_rr_us = Some(now_us);
         }
 
-        // 3. Periodic Main Profile keepalive.
+        // 3. Main Profile startup Keep-Alive burst and steady-state periodic Keep-Alive.
         if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
-            let ka_iv = u64::from(self.config.keepalive_ms) * 1_000;
-            if now_us.saturating_sub(self.last_keepalive_us) >= ka_iv {
-                let _ = self.send_keepalive();
+            if self.startup_keepalives_remaining > 0 {
+                let burst_iv = u64::from(self.config.keepalive_startup_interval_ms) * 1_000;
+                let due = match self.last_keepalive_us {
+                    None => true,
+                    Some(last) => now_us.saturating_sub(last) >= burst_iv,
+                };
+                if due {
+                    let _ = self.send_keepalive();
+                    self.startup_keepalives_remaining =
+                        self.startup_keepalives_remaining.saturating_sub(1);
+                }
+            } else {
+                let ka_iv = u64::from(self.config.keepalive_ms) * 1_000;
+                let due = match self.last_keepalive_us {
+                    None => true,
+                    Some(last) => now_us.saturating_sub(last) >= ka_iv,
+                };
+                if due {
+                    let _ = self.send_keepalive();
+                }
             }
         }
         Ok(())
@@ -4085,6 +5284,24 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
     if let Some(v) = x.get("keepalive_ms").and_then(Value::as_u64) {
         cfg.keepalive_ms = u32::try_from(v).map_err(|_| "keepalive_ms out of range")?;
     }
+    if let Some(v) = x.get("keepalive_startup_burst").and_then(Value::as_u64) {
+        cfg.keepalive_startup_burst =
+            u32::try_from(v).map_err(|_| "keepalive_startup_burst out of range")?;
+    }
+    if let Some(v) = x.get("keepalive_startup_interval_ms").and_then(Value::as_u64) {
+        cfg.keepalive_startup_interval_ms =
+            u32::try_from(v).map_err(|_| "keepalive_startup_interval_ms out of range")?;
+    }
+    if let Some(v) = x.get("peer_idle_timeout_ms").and_then(Value::as_u64) {
+        cfg.peer_idle_timeout_ms = v;
+    }
+    if let Some(v) = x.get("reassembly_max_bytes").and_then(Value::as_u64) {
+        cfg.reassembly_max_bytes =
+            usize::try_from(v).map_err(|_| "reassembly_max_bytes out of range")?;
+    }
+    if let Some(v) = x.get("reassembly_timeout_ms").and_then(Value::as_u64) {
+        cfg.reassembly_timeout_ms = v;
+    }
     if let Some(v) = x.get("timeout_ms").and_then(Value::as_u64) {
         cfg.timeout_ms = v;
     }
@@ -4109,6 +5326,18 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
     }
     if let Some(tm) = x.get("tunnel_mode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         cfg.tunnel_mode = TunnelMode::parse(tm)?;
+    }
+    if let Some(ip) = x.get("tunnel_src_ip").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        cfg.tunnel_src_ip = ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("invalid tunnel_src_ip: '{}'", redact_query_value(ip)))?;
+    }
+    if let Some(ip) = x.get("tunnel_dst_ip").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        cfg.tunnel_dst_ip = ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("invalid tunnel_dst_ip: '{}'", redact_query_value(ip)))?;
     }
     if let Some(nm) = x.get("nack_mode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         cfg.nack_mode = NackMode::parse(nm)?;

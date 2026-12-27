@@ -271,8 +271,7 @@ fn compound_rtcp_round_trips_sr_rr_sdes_nacks_echo_and_bye() {
             entries: encode_bitmask_nacks(&[100, 101, 103, 116, 200]),
         },
         RtcpPacket::NackRange {
-            sender_ssrc: 0x5566_7788,
-            media_ssrc: 0x1020_3040,
+            ssrc: 0x1020_3040,
             ranges: encode_range_nacks(&[65534, 65535, 0, 1, 50]),
         },
         RtcpPacket::EchoRequest {
@@ -438,10 +437,14 @@ fn tr06_2_wire_format_interoperates_with_independently_constructed_spec_packets(
 
         match rx.unwrap(&wire).expect("decode independent TR-06-2 packet") {
             TunnelPayload::Rtp {
+                src_ip,
+                dst_ip,
                 virt_src_port,
                 virt_dst_port,
                 data,
             } => {
+                assert_eq!(src_ip, None);
+                assert_eq!(dst_ip, None);
                 assert_eq!(virt_src_port, 1968);
                 assert_eq!(virt_dst_port, 1968);
                 assert_eq!(data, rtp);
@@ -550,10 +553,19 @@ fn gre_tunnel_supports_reduced_overhead_and_ipv4_udp_with_aes128_and_aes256_and_
                 }
                 match rx.unwrap(&wire).expect("unwrap rtp") {
                     TunnelPayload::Rtp {
+                        src_ip,
+                        dst_ip,
                         virt_src_port,
                         virt_dst_port,
                         data,
                     } => {
+                        if tunnel_mode == TunnelMode::Ipv4Udp {
+                            assert_eq!(src_ip, Some(cfg.tunnel_src_ip));
+                            assert_eq!(dst_ip, Some(cfg.tunnel_dst_ip));
+                        } else {
+                            assert_eq!(src_ip, None);
+                            assert_eq!(dst_ip, None);
+                        }
                         assert_eq!(virt_src_port, 1968);
                         assert_eq!(virt_dst_port, 1968);
                         assert_eq!(data, rtp_payload);
@@ -569,10 +581,19 @@ fn gre_tunnel_supports_reduced_overhead_and_ipv4_udp_with_aes128_and_aes256_and_
                 let rtcp_wire = tx.wrap_rtcp(&rtcp_bytes).expect("wrap rtcp");
                 match rx.unwrap(&rtcp_wire).expect("unwrap rtcp") {
                     TunnelPayload::Rtcp {
+                        src_ip,
+                        dst_ip,
                         virt_src_port,
                         virt_dst_port,
                         data,
                     } => {
+                        if tunnel_mode == TunnelMode::Ipv4Udp {
+                            assert_eq!(src_ip, Some(cfg.tunnel_src_ip));
+                            assert_eq!(dst_ip, Some(cfg.tunnel_dst_ip));
+                        } else {
+                            assert_eq!(src_ip, None);
+                            assert_eq!(dst_ip, None);
+                        }
                         assert_eq!(virt_src_port, 1969);
                         assert_eq!(virt_dst_port, 1969);
                         assert_eq!(data, rtcp_bytes);
@@ -1101,4 +1122,699 @@ fn real_probe_and_stats_measure_live_endpoints_instead_of_echoing_config() {
             || stats_res["stats"]["rtcp_sent"].as_u64().unwrap_or(0) >= 1,
         "stats must include real wire telemetry: {stats_res}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression Tests for All 8 Protocol, Memory, Security & ARQ Findings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn finding1_tr06_1_range_nack_wire_encoding_and_incremental_non_allocating_processing() {
+    // 1. Verify exact VSF TR-06-1 §5.3.2 Figure 5 wire layout:
+    //    bytes 0..4: V=2, P=0, subtype=0 (0x80), PT=204 (0xCC), length = 2 + N (words)
+    //    bytes 4..8: SSRC of media packet source (no extra media_ssrc word after "RIST")
+    //    bytes 8..12: ASCII "RIST"
+    //    bytes 12..: 4-byte (start: u16, additional: u16) range records directly.
+    let ssrc = 0x1020_3040u32;
+    let ranges = vec![
+        RangeNackEntry { start: 100, additional: 2 },
+        RangeNackEntry { start: 65535, additional: 1 },
+    ];
+    let wire = encode_compound_rtcp(&[RtcpPacket::NackRange {
+        ssrc,
+        ranges: ranges.clone(),
+    }])
+    .expect("encode TR-06-1 Range NACK");
+    assert_eq!(wire.len(), 12 + 2 * 4, "TR-06-1 Range NACK must be 12 + 4*N bytes");
+    assert_eq!(wire[0], 0x80); // V=2, P=0, subtype=0
+    assert_eq!(wire[1], 204); // PT=APP
+    assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), 2 + 2); // length = 2 + N
+    assert_eq!(u32::from_be_bytes([wire[4], wire[5], wire[6], wire[7]]), ssrc);
+    assert_eq!(&wire[8..12], b"RIST");
+    assert_eq!(u16::from_be_bytes([wire[12], wire[13]]), 100);
+    assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 2);
+    assert_eq!(u16::from_be_bytes([wire[16], wire[17]]), 65535);
+    assert_eq!(u16::from_be_bytes([wire[18], wire[19]]), 1);
+    let decoded = decode_compound_rtcp(&wire).expect("decode TR-06-1 Range NACK");
+    assert_eq!(
+        decoded,
+        vec![RtcpPacket::NackRange { ssrc, ranges }]
+    );
+
+    // 2. Adversarial single UDP control packet carrying 14,000 full-range [0, additional=65535]
+    //    entries (~1.8 GB if naively expanded!) sent over real UDP to a live Simple Profile sender
+    //    retaining 8 real MPEG-TS packets. Must complete quickly with bounded memory and retransmit
+    //    each of the 8 retained packets EXACTLY once!
+    let port = reserve_even_udp_port();
+    let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+    let raw_rtp = UdpSocket::bind(recv_rtp_addr).unwrap();
+    let raw_rtcp = UdpSocket::bind(recv_rtcp_addr).unwrap();
+    raw_rtp.set_nonblocking(true).unwrap();
+    raw_rtcp.set_nonblocking(true).unwrap();
+
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Simple;
+    cfg.buffer_ms = 200;
+    cfg.rtcp_interval_ms = 50;
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(recv_rtp_addr),
+        cfg,
+    )
+    .unwrap();
+    let sender_rtcp = sender.local_rtcp_addr().unwrap();
+
+    for i in 1..=8u16 {
+        let mut ts = vec![0x47u8; 188];
+        ts[1] = i as u8;
+        sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3000, i == 8, &ts)
+            .unwrap();
+    }
+    // Drain the 8 original RTP packets from raw_rtp.
+    let mut buf = [0u8; 65_535];
+    let mut orig_seen = 0usize;
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    while orig_seen < 8 && Instant::now() < drain_deadline {
+        if raw_rtp.recv_from(&mut buf).is_ok() {
+            orig_seen += 1;
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(orig_seen, 8);
+
+    // Construct a ~56 KB UDP datagram with 14,000 full-span Range NACK entries!
+    let huge_ranges: Vec<RangeNackEntry> = (0..14_000)
+        .map(|i| RangeNackEntry {
+            start: (i % 65_536) as u16,
+            additional: u16::MAX,
+        })
+        .collect();
+    let attack_rtcp = encode_compound_rtcp(&[RtcpPacket::NackRange {
+        ssrc: sender.ssrc(),
+        ranges: huge_ranges,
+    }])
+    .unwrap();
+    assert!(attack_rtcp.len() > 50_000 && attack_rtcp.len() < 65_000);
+    raw_rtcp.send_to(&attack_rtcp, sender_rtcp).unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        sender.pump().unwrap();
+        if sender.stats().retransmitted_packets >= 8 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "incremental Range NACK processing took too long: {elapsed:?}"
+    );
+    assert_eq!(
+        sender.stats().retransmitted_packets,
+        8,
+        "each of the 8 retained packets must be retransmitted exactly once, got {:?}",
+        sender.stats()
+    );
+}
+
+#[test]
+fn finding2_message_reassembler_accounts_bytes_and_expires_incomplete_messages() {
+    // 1. Unit verification of byte accounting, duplicate fragment updates, eviction, and age expiration.
+    let mut r = MessageReassembler::with_limits(64, 500, 100); // max 500 bytes, 100 ms timeout
+    let f1 = fragment_message(1, &vec![0xAA; 200], 108).unwrap(); // 2 fragments of 100 bytes each
+    let f2 = fragment_message(2, &vec![0xBB; 300], 108).unwrap(); // 3 fragments of 100 bytes each
+    let f3 = fragment_message(3, &vec![0xCC; 300], 108).unwrap(); // 3 fragments of 100 bytes each
+
+    // Push first fragment of msg 1 (100 bytes) at t=0.
+    assert!(r.push_at(&f1[0], 0).unwrap().is_none());
+    assert_eq!(r.buffered_bytes(), 100);
+    assert_eq!(r.in_flight_count(), 1);
+
+    // Duplicate fragment of msg 1 must NOT double-count bytes.
+    assert!(r.push_at(&f1[0], 10_000).unwrap().is_none());
+    assert_eq!(r.buffered_bytes(), 100);
+
+    // Push 2 fragments of msg 2 (200 bytes) at t=20ms -> total 300 bytes.
+    assert!(r.push_at(&f2[0], 20_000).unwrap().is_none());
+    assert!(r.push_at(&f2[1], 25_000).unwrap().is_none());
+    assert_eq!(r.buffered_bytes(), 300);
+    assert_eq!(r.in_flight_count(), 2);
+
+    // Push 2 fragments of msg 3 (200 bytes) at t=30ms -> total 500 bytes (exact ceiling).
+    assert!(r.push_at(&f3[0], 30_000).unwrap().is_none());
+    assert!(r.push_at(&f3[1], 35_000).unwrap().is_none());
+    assert_eq!(r.buffered_bytes(), 500);
+    assert_eq!(r.in_flight_count(), 3);
+
+    // Pushing 100-byte fragment of msg 4 at t=40ms exceeds 500-byte limit -> evicts oldest (msg 1).
+    let f4 = fragment_message(4, &vec![0xDD; 200], 108).unwrap();
+    assert!(r.push_at(&f4[0], 40_000).unwrap().is_none());
+    assert!(r.buffered_bytes() <= 500);
+    assert_eq!(r.buffered_bytes(), 500);
+    assert_eq!(r.evicted_messages(), 1);
+
+    // Advance clock to t=130ms: msg 2 (created at 20ms, age 110ms >= 100ms) and msg 3
+    // (created at 30ms, age 100ms >= 100ms) expire; msg 4 (created at 40ms, age 90ms) stays!
+    let expired = r.expire(130_000);
+    assert_eq!(expired, 2);
+    assert_eq!(r.expired_messages(), 2);
+    assert_eq!(r.in_flight_count(), 1);
+    assert_eq!(r.buffered_bytes(), 100);
+
+    // Completing msg 4 frees its buffered bytes back to zero.
+    let (id, payload) = r.push_at(&f4[1], 135_000).unwrap().expect("msg 4 completes");
+    assert_eq!(id, 4);
+    assert_eq!(payload, vec![0xDD; 200]);
+    assert_eq!(r.buffered_bytes(), 0);
+    assert_eq!(r.in_flight_count(), 0);
+
+    // Oversized fragment beyond max_bytes is rejected cleanly.
+    let big = fragment_message(5, &vec![0xEE; 600], 700).unwrap();
+    assert!(r.push_at(&big[0], 140_000).is_err());
+
+    // Uncapped / YOLO mode (0 bytes, 0 timeout) retains arbitrarily large messages without expiring.
+    let mut yolo = MessageReassembler::with_limits(0, 0, 0);
+    assert!(yolo.push_at(&f1[0], 0).unwrap().is_none());
+    assert_eq!(yolo.expire(999_999_999), 0);
+    assert_eq!(yolo.buffered_bytes(), 100);
+
+    // 2. Real UDP receiver test: incomplete message expires after configured `reassembly_timeout_ms`.
+    let mut rx_cfg = RistConfig::default();
+    rx_cfg.profile = RistProfile::Main;
+    rx_cfg.buffer_ms = 0;
+    rx_cfg.reassembly_max_bytes = 2048;
+    rx_cfg.reassembly_timeout_ms = 80;
+    let mut receiver = RistReceiver::open(
+        RistRole::Listener,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        rx_cfg.clone(),
+    )
+    .unwrap();
+    let recv_addr = receiver.local_addr().unwrap();
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(recv_addr),
+        rx_cfg,
+    )
+    .unwrap();
+    let orphan_frags = fragment_message(77, &vec![0x55; 400], 208).unwrap();
+    // Send ONLY fragment 0 of 2.
+    sender
+        .send_rtp_payload(RTP_PT_STREAM_MESSAGE, 900, false, &orphan_frags[0])
+        .unwrap();
+    let _ = receiver.receive_messages(Duration::from_millis(25)).unwrap();
+    assert_eq!(receiver.reassembler_in_flight(), 1);
+    assert_eq!(receiver.reassembler_buffered_bytes(), 200);
+
+    // Wait past reassembly_timeout_ms (80 ms) and poll again -> expired & freed!
+    thread::sleep(Duration::from_millis(100));
+    let _ = receiver.receive_messages(Duration::from_millis(10)).unwrap();
+    assert_eq!(receiver.reassembler_in_flight(), 0);
+    assert_eq!(receiver.reassembler_buffered_bytes(), 0);
+}
+
+#[test]
+fn finding3_invalid_rist_url_errors_never_echo_passphrases_or_credentials() {
+    let cases = [
+        (
+            "http://127.0.0.1:1968?secret=ULTRA_SECRET_TOKEN_1&passphrase=ULTRA_SECRET_TOKEN_2",
+            &["ULTRA_SECRET_TOKEN_1", "ULTRA_SECRET_TOKEN_2"][..],
+        ),
+        (
+            "rist://operator:ULTRA_SECRET_TOKEN_3@127.0.0.1:1968?profile=main",
+            &["ULTRA_SECRET_TOKEN_3"][..],
+        ),
+        (
+            "rist://127.0.0.1:notaport&secret=ULTRA_SECRET_TOKEN_4",
+            &["ULTRA_SECRET_TOKEN_4"][..],
+        ),
+        (
+            "rist://127.0.0.1:1968?profile=bogussecret=ULTRA_SECRET_TOKEN_5",
+            &["ULTRA_SECRET_TOKEN_5"][..],
+        ),
+        (
+            "rist://127.0.0.1:1968?buffer=nan;passphrase=ULTRA_SECRET_TOKEN_6",
+            &["ULTRA_SECRET_TOKEN_6"][..],
+        ),
+    ];
+
+    for (raw_url, secrets) in cases {
+        let err = RistUrl::parse(raw_url).expect_err(&format!("must reject {raw_url}"));
+        for secret in secrets {
+            assert!(
+                !err.contains(secret),
+                "RistUrl::parse error leaked secret '{secret}': {err}"
+            );
+        }
+        let op_err = operation(&json!({
+            "action": "inspect",
+            "url": raw_url
+        }))
+        .expect_err("operation inspect must reject invalid url");
+        for secret in secrets {
+            assert!(
+                !op_err.contains(secret),
+                "transport_rist operation error leaked secret '{secret}': {op_err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_peer() {
+    // 1. Verify protocol-compliant TR-06-2 defaults.
+    let def = RistConfig::default();
+    assert_eq!(def.keepalive_ms, 1_000);
+    assert_eq!(def.keepalive_startup_burst, 3);
+    assert_eq!(def.keepalive_startup_interval_ms, 100);
+    assert_eq!(def.peer_idle_timeout_ms, 60_000);
+
+    // 2. Startup burst + periodic keep-alives sent independently of RTP media!
+    let raw_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    raw_peer.set_nonblocking(true).unwrap();
+    let peer_addr = raw_peer.local_addr().unwrap();
+
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Main;
+    cfg.keepalive_startup_burst = 3;
+    cfg.keepalive_startup_interval_ms = 25;
+    cfg.keepalive_ms = 110;
+    cfg.rtcp_interval_ms = 500;
+    let mut tx_tunnel_check = GreTunnel::new(&cfg).unwrap();
+
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(peer_addr),
+        cfg,
+    )
+    .unwrap();
+
+    // Pump for 340 ms WITHOUT sending a single RTP packet!
+    let mut ka_times = Vec::new();
+    let start = Instant::now();
+    let mut buf = [0u8; 2048];
+    while start.elapsed() < Duration::from_millis(340) {
+        sender.pump().unwrap();
+        while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
+            if let Ok(TunnelPayload::Keepalive { .. }) = tx_tunnel_check.unwrap(&buf[..n]) {
+                ka_times.push(start.elapsed());
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        ka_times.len() >= 4,
+        "Main profile must send 3 startup burst keep-alives plus periodic keep-alives with zero RTP; saw {} at {:?}",
+        ka_times.len(),
+        ka_times
+    );
+    assert!(
+        ka_times[2] < Duration::from_millis(160),
+        "3-packet startup keep-alive burst must complete rapidly; times={ka_times:?}"
+    );
+    assert_eq!(sender.stats().packets_sent, 0);
+
+    // 3. Idle peer timeout clears unresponsive Listener peer; Disconnect (D=1) acks and marks disconnected.
+    let mut idle_cfg = RistConfig::default();
+    idle_cfg.profile = RistProfile::Main;
+    idle_cfg.keepalive_startup_burst = 2;
+    idle_cfg.keepalive_startup_interval_ms = 15;
+    idle_cfg.keepalive_ms = 40;
+    idle_cfg.peer_idle_timeout_ms = 120;
+
+    let mut rx = RistReceiver::open(
+        RistRole::Listener,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        idle_cfg.clone(),
+    )
+    .unwrap();
+    let rx_addr = rx.local_addr().unwrap();
+    let mut tx = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(rx_addr),
+        idle_cfg.clone(),
+    )
+    .unwrap();
+
+    // Establish live session via keep-alives.
+    for _ in 0..10 {
+        tx.pump().unwrap();
+        let _ = rx.receive_rtp(Duration::from_millis(10)).unwrap();
+        if rx.is_peer_connected() && tx.is_peer_connected() {
+            break;
+        }
+    }
+    assert!(rx.is_peer_connected(), "listener must become connected after client keep-alive");
+    assert!(tx.is_peer_connected(), "caller must become connected after server keep-alive");
+
+    // Silence the caller completely and let peer_idle_timeout_ms (120 ms) elapse on listener.
+    drop(tx);
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_millis(300) {
+        let _ = rx.receive_rtp(Duration::from_millis(15)).unwrap();
+        if rx.is_peer_idle_timed_out() {
+            break;
+        }
+    }
+    assert!(rx.is_peer_idle_timed_out(), "idle listener peer must time out");
+    assert!(!rx.is_peer_connected());
+    assert!(rx.peer_addr().is_none(), "listener must drop idle peer session");
+    assert!(rx.stats().peer_timeouts >= 1);
+
+    // Reconnect a new caller, then tear down explicitly via D=1 disconnect Keep-Alive.
+    let mut tx2 = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(rx_addr),
+        idle_cfg,
+    )
+    .unwrap();
+    for _ in 0..10 {
+        tx2.pump().unwrap();
+        let _ = rx.receive_rtp(Duration::from_millis(10)).unwrap();
+        if rx.is_peer_connected() {
+            break;
+        }
+    }
+    assert!(rx.is_peer_connected(), "listener must accept peer reconnection after idle timeout");
+    tx2.send_disconnect().unwrap();
+    for _ in 0..10 {
+        let _ = rx.receive_rtp(Duration::from_millis(10)).unwrap();
+        tx2.pump().unwrap();
+        if rx.peer_disconnected() && tx2.peer_disconnected() {
+            break;
+        }
+    }
+    assert!(rx.peer_disconnected(), "listener must observe peer D=1 disconnect");
+    assert!(tx2.peer_disconnected(), "caller must observe listener D=1 disconnect ack");
+}
+
+#[test]
+fn finding5_full_datagram_mode_writes_configured_tunnel_addresses_and_preserves_decoded_addrs() {
+    use std::net::Ipv4Addr;
+
+    // Default tunnel addresses must NOT be loopback (127.0.0.1).
+    let def = RistConfig::default();
+    assert!(!def.tunnel_src_ip.is_loopback(), "default tunnel_src_ip must not be loopback");
+    assert!(!def.tunnel_dst_ip.is_loopback(), "default tunnel_dst_ip must not be loopback");
+
+    let custom_src = Ipv4Addr::new(192, 0, 2, 10);
+    let custom_dst = Ipv4Addr::new(198, 51, 100, 20);
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Main;
+    cfg.tunnel_mode = TunnelMode::Ipv4Udp;
+    cfg.tunnel_src_ip = custom_src;
+    cfg.tunnel_dst_ip = custom_dst;
+
+    let mut tx_tunnel = GreTunnel::new(&cfg).unwrap();
+    let mut rx_tunnel = GreTunnel::new(&cfg).unwrap();
+    let rtp = RtpPacket::new(RTP_PT_MPEG_TS, 1, 90_000, 0x4444_0000, true, vec![0x47; 188])
+        .encode()
+        .unwrap();
+    let wire = tx_tunnel.wrap_rtp(&rtp).unwrap();
+    // GRE header without key (S=1, RV=010) is 8 bytes; inner IPv4 header starts at byte 8.
+    assert_eq!(u16::from_be_bytes([wire[2], wire[3]]), GRE_PROTO_IPV4);
+    assert_eq!(&wire[8 + 12..8 + 16], &custom_src.octets(), "IPv4 src must be configured tunnel_src_ip");
+    assert_eq!(&wire[8 + 16..8 + 20], &custom_dst.octets(), "IPv4 dst must be configured tunnel_dst_ip");
+
+    match rx_tunnel.unwrap(&wire).unwrap() {
+        TunnelPayload::Rtp {
+            src_ip,
+            dst_ip,
+            data,
+            ..
+        } => {
+            assert_eq!(src_ip, Some(custom_src));
+            assert_eq!(dst_ip, Some(custom_dst));
+            assert_eq!(data, rtp);
+        }
+        other => panic!("expected Rtp, got {other:?}"),
+    }
+    assert_eq!(rx_tunnel.last_peer_tunnel_addrs(), Some((custom_src, custom_dst)));
+
+    // Verify end-to-end over real loopback UDP with AES-256 encryption.
+    cfg.encryption = RistEncryption::Aes256;
+    cfg.passphrase = "full-datagram-addr-secret".to_string();
+    cfg.pbkdf2_iterations = 64;
+    cfg.buffer_ms = 0;
+
+    let mut rx_cfg = cfg.clone();
+    rx_cfg.tunnel_src_ip = custom_dst;
+    rx_cfg.tunnel_dst_ip = custom_src;
+
+    let mut receiver = RistReceiver::open(
+        RistRole::Listener,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        rx_cfg,
+    )
+    .unwrap();
+    let recv_addr = receiver.local_addr().unwrap();
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(recv_addr),
+        cfg,
+    )
+    .unwrap();
+
+    sender
+        .send_rtp_payload(RTP_PT_MPEG_TS, 90_000, true, &vec![0x47; 188])
+        .unwrap();
+    let pkts = receiver.receive_rtp(Duration::from_millis(80)).unwrap();
+    assert_eq!(pkts.len(), 1);
+    assert_eq!(
+        receiver.peer_tunnel_addrs(),
+        Some((custom_src, custom_dst)),
+        "receiver must preserve decoded Full Datagram inner IPv4 addresses"
+    );
+}
+
+#[test]
+fn finding6_simple_profile_rtcp_continues_while_media_paused_with_compliant_cadence() {
+    // VSF TR-06-1 §5.2.1 requires RTCP interval <= 100 ms; default 50 ms provides jitter headroom.
+    assert_eq!(RistConfig::default().rtcp_interval_ms, 50);
+    assert!(RistConfig::default().rtcp_interval_ms <= 100);
+
+    let port = reserve_even_udp_port();
+    let recv_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Simple;
+    cfg.buffer_ms = 0;
+    // Use default protocol-compliant cadence (50 ms).
+    let mut receiver = RistReceiver::open(RistRole::Listener, recv_addr, None, cfg.clone()).unwrap();
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(recv_addr),
+        cfg,
+    )
+    .unwrap();
+
+    // Send 3 packets then pause media completely!
+    for i in 1..=3u16 {
+        sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3000, false, &vec![0x47; 188])
+            .unwrap();
+        let _ = receiver.receive_rtp(Duration::from_millis(5)).unwrap();
+    }
+    let tx_rtcp_before = sender.stats().rtcp_sent;
+    let rx_rtcp_before = receiver.stats().rtcp_sent;
+    let pkts_before = sender.stats().packets_sent;
+
+    // Media paused for 240 ms while both sides pump control traffic.
+    let pause_start = Instant::now();
+    while pause_start.elapsed() < Duration::from_millis(240) {
+        sender.pump().unwrap();
+        let _ = receiver.receive_rtp(Duration::from_millis(10)).unwrap();
+    }
+
+    assert_eq!(sender.stats().packets_sent, pkts_before, "no media sent during pause");
+    let tx_delta = sender.stats().rtcp_sent.saturating_sub(tx_rtcp_before);
+    let rx_delta = receiver.stats().rtcp_sent.saturating_sub(rx_rtcp_before);
+    assert!(
+        tx_delta >= 3,
+        "Simple profile sender RTCP must continue at <=100ms cadence while media pauses (sent {tx_delta} in 240ms)"
+    );
+    assert!(
+        rx_delta >= 3,
+        "Simple profile receiver RTCP must continue at <=100ms cadence while media pauses (sent {rx_delta} in 240ms)"
+    );
+    assert!(sender.stats().rtcp_received >= 3);
+    assert!(receiver.stats().rtcp_received >= 3);
+}
+
+#[test]
+fn finding7_nack_mode_both_deduplicates_retransmissions_over_real_udp() {
+    let port = reserve_even_udp_port();
+    let recv_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let mut cfg = RistConfig::default();
+    cfg.profile = RistProfile::Simple;
+    cfg.nack_mode = NackMode::Both;
+    cfg.buffer_ms = 120;
+    cfg.nack_interval_ms = 200; // long enough that only 1 NACK round fires for each dropped packet
+    cfg.rtcp_interval_ms = 50;
+
+    let mut receiver = RistReceiver::open(RistRole::Listener, recv_addr, None, cfg.clone()).unwrap();
+    let proxy = TestUdpLossProxy::start_simple(recv_addr, [3, 4, 5, 11]);
+    let mut sender = RistSender::open(
+        RistRole::Caller,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(proxy.addr()),
+        cfg,
+    )
+    .unwrap();
+
+    let total = 20u16;
+    let mut got = Vec::new();
+    let started = Instant::now();
+    for i in 1..=total {
+        let mut ts = vec![0x47u8; 188];
+        ts[1] = i as u8;
+        sender
+            .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3000, i == total, &ts)
+            .unwrap();
+        got.extend(receiver.receive_rtp(Duration::from_millis(5)).unwrap());
+        sender.pump().unwrap();
+    }
+    while got.len() < total as usize && started.elapsed() < Duration::from_secs(3) {
+        sender.pump().unwrap();
+        got.extend(receiver.receive_rtp(Duration::from_millis(10)).unwrap());
+    }
+
+    let seqs: Vec<u16> = got.iter().map(|p| p.sequence).collect();
+    assert_eq!(seqs, (1..=total).collect::<Vec<u16>>());
+    assert_eq!(
+        sender.stats().retransmitted_packets,
+        4,
+        "NackMode::Both must deduplicate Range+Bitmask and retransmit each lost packet once, got {:?}",
+        sender.stats()
+    );
+    assert_eq!(
+        receiver.stats().duplicate_packets,
+        0,
+        "deduplicated NackMode::Both must produce zero duplicate packets, got {:?}",
+        receiver.stats()
+    );
+}
+
+#[test]
+fn finding8_sender_reports_count_rtp_payload_octets_not_wire_bytes() {
+    for profile in [RistProfile::Simple, RistProfile::Main] {
+        let port = reserve_even_udp_port();
+        let rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+
+        let raw_rtp = UdpSocket::bind(rtp_addr).unwrap();
+        raw_rtp.set_nonblocking(true).unwrap();
+        let raw_rtcp = if profile == RistProfile::Simple {
+            let s = UdpSocket::bind(rtcp_addr).unwrap();
+            s.set_nonblocking(true).unwrap();
+            Some(s)
+        } else {
+            None
+        };
+
+        let mut cfg = RistConfig::default();
+        cfg.profile = profile;
+        cfg.rtcp_interval_ms = 20;
+        if profile == RistProfile::Main {
+            cfg.encryption = RistEncryption::Aes256;
+            cfg.passphrase = "sr-octet-count-secret".to_string();
+            cfg.pbkdf2_iterations = 64;
+        }
+        let mut rx_tunnel = if profile == RistProfile::Main {
+            Some(GreTunnel::new(&cfg).unwrap())
+        } else {
+            None
+        };
+
+        let mut sender = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(rtp_addr),
+            cfg,
+        )
+        .unwrap();
+
+        // Send 5 packets with distinct known RTP payload sizes.
+        let sizes = [188usize, 376, 564, 188, 376];
+        let expected_octets: u32 = sizes.iter().map(|&n| n as u32).sum(); // 1,692 payload octets
+        for (idx, &sz) in sizes.iter().enumerate() {
+            sender
+                .send_rtp_payload(RTP_PT_MPEG_TS, ((idx + 1) as u32) * 3000, false, &vec![0x47; sz])
+                .unwrap();
+        }
+        assert_eq!(sender.rtp_payload_octets_sent(), u64::from(expected_octets));
+        assert!(
+            sender.stats().bytes_sent > u64::from(expected_octets),
+            "wire bytes must exceed RTP payload octets"
+        );
+
+        // Wait past rtcp_interval_ms so a fresh Sender Report containing all 5 packets is emitted.
+        thread::sleep(Duration::from_millis(35));
+        sender.pump().unwrap();
+
+        let mut observed_sr: Option<(u32, u32)> = None;
+        let mut buf = [0u8; 65_535];
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let sock = raw_rtcp.as_ref().unwrap_or(&raw_rtp);
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    let rtcp_bytes = if let Some(ref mut tunnel) = rx_tunnel {
+                        match tunnel.unwrap(&buf[..n]) {
+                            Ok(TunnelPayload::Rtcp { data, .. }) => data,
+                            _ => continue,
+                        }
+                    } else {
+                        buf[..n].to_vec()
+                    };
+                    if let Ok(pkts) = decode_compound_rtcp(&rtcp_bytes) {
+                        for p in pkts {
+                            if let RtcpPacket::SenderReport {
+                                packet_count,
+                                octet_count,
+                                ..
+                            } = p
+                            {
+                                if packet_count == sizes.len() as u32 {
+                                    observed_sr = Some((packet_count, octet_count));
+                                }
+                            }
+                        }
+                    }
+                    if observed_sr.is_some() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    sender.pump().unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        let (pkt_cnt, oct_cnt) = observed_sr.unwrap_or_else(|| {
+            panic!("did not observe RTCP SenderReport with 5 packets for profile {profile:?}")
+        });
+        assert_eq!(pkt_cnt, 5);
+        assert_eq!(
+            oct_cnt, expected_octets,
+            "RTCP SenderReport octet_count ({oct_cnt}) for {profile:?} must equal RTP payload octets ({expected_octets}), not wire bytes ({})",
+            sender.stats().bytes_sent
+        );
+    }
 }

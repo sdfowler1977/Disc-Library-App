@@ -495,13 +495,19 @@ impl Frame {
 }
 
 /// Truthful runtime negotiation telemetry reported by a connected
-/// [`FrameSink`] (actual video codec, encoder backend, hardware acceleration
-/// flag, audio source provenance, and configured vs transmitted audio tracks).
+/// [`FrameSink`] (actual video codec, encoder backend, rate-control and bitrate
+/// configuration, hardware acceleration flag, audio source provenance, and
+/// configured vs transmitted audio tracks).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SinkNegotiation {
     pub requested_codec: String,
     pub codec: String,
     pub encoder: String,
+    pub rate_control: String,
+    pub video_bitrate_kbps: u32,
+    pub video_max_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: u32,
+    pub keyframe_interval_seconds: u32,
     pub hardware_accelerated: bool,
     pub audio_source: String,
     pub audio_tracks_configured: u32,
@@ -531,6 +537,18 @@ pub trait FrameSink: Send {
     /// Truthful runtime codec/encoder/audio negotiation metadata.
     fn negotiation(&self) -> Option<SinkNegotiation> {
         None
+    }
+
+    /// Live measured wire telemetry counters reported by the underlying
+    /// transport after the most recent frame submission.
+    fn telemetry_counters(&self) -> Option<crate::stream_health::ProtocolCounters> {
+        None
+    }
+
+    /// Apply a live adaptive bitrate ladder change directly to this sink's
+    /// encoder/transport.
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -638,6 +656,21 @@ impl TargetSlot {
     pub fn negotiation(&self) -> Option<SinkNegotiation> {
         self.sink.negotiation()
     }
+
+    /// Live measured wire telemetry counters from this destination's sink.
+    pub fn telemetry_counters(&self) -> Option<crate::stream_health::ProtocolCounters> {
+        self.sink.telemetry_counters()
+    }
+
+    /// Apply a live adaptive bitrate update to this destination and its sink.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> R<()> {
+        if bitrate_kbps == 0 {
+            return Err("the bitrate must be larger than zero".into());
+        }
+        self.sink.set_bitrate_kbps(bitrate_kbps)?;
+        self.target.settings.bitrate_kbps = bitrate_kbps;
+        Ok(())
+    }
 }
 
 /// What happened while the manager was told the time had passed.
@@ -733,6 +766,19 @@ impl FanOutManager {
     /// One destination the manager holds.
     pub fn target(&self, id: &str) -> Option<&TargetSlot> {
         self.slots.iter().find(|s| s.target.id == id)
+    }
+
+    /// One destination the manager holds, mutably.
+    pub fn target_mut(&mut self, id: &str) -> Option<&mut TargetSlot> {
+        self.slots.iter_mut().find(|s| s.target.id == id)
+    }
+
+    /// Apply a live adaptive bitrate ladder change to destination `id`.
+    pub fn apply_bitrate(&mut self, id: &str, bitrate_kbps: u32) -> R<()> {
+        let slot = self
+            .target_mut(id)
+            .ok_or_else(|| format!("the destination {id} is not held"))?;
+        slot.set_bitrate_kbps(bitrate_kbps)
     }
 
     /// How many destinations are taking pictures.
@@ -4857,6 +4903,7 @@ pub struct FanoutPlan {
     pub default_fps: u32,
     pub reconnect: ReconnectRecord,
     pub targets: Vec<TargetRecord>,
+    pub stream_health: crate::stream_health::StreamHealthState,
 }
 
 /// Per-target delta recorded by [`execute_fanout`] and merged back under
@@ -4869,9 +4916,12 @@ pub struct TargetFanoutResult {
     pub frames_sent: u64,
     pub bytes_sent: u64,
     pub wire_bytes: u64,
+    pub applied_bitrate_kbps: u32,
+    pub bitrate_adapted: bool,
     pub reconnect_attempts: u32,
     pub last_error: String,
     pub negotiation: Option<SinkNegotiation>,
+    pub health: Option<crate::stream_health::DestinationHealth>,
 }
 
 /// Completed network fan-out execution result ready to be merged atomically
@@ -5402,6 +5452,21 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
 /// Validate a `fanout` request and snapshot the selected targets with their
 /// hydrated secrets so network I/O runs cleanly outside `studio.lock`.
 pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
+    prepare_fanout_with_health(
+        input,
+        state,
+        &crate::stream_health::StreamHealthState::default(),
+    )
+}
+
+/// Validate a `fanout` request and snapshot the selected targets alongside the
+/// active `stream_health` monitors so live transport telemetry drives real ABR
+/// bitrate adaptation during the publish run.
+pub fn prepare_fanout_with_health(
+    input: &Value,
+    state: &OperationState,
+    health: &crate::stream_health::StreamHealthState,
+) -> R<FanoutPlan> {
     let object = input
         .as_object()
         .ok_or("the streaming_outputs request must be an object")?;
@@ -5498,6 +5563,7 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
         default_fps: state.vcam.frame_rate.max(1),
         reconnect: state.reconnect.clone(),
         targets,
+        stream_health: health.clone(),
     })
 }
 
@@ -5512,6 +5578,41 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     for target in &plan.targets {
         redactor.register(&target.stream_key);
     }
+    let mut health_state = plan.stream_health.clone();
+    let mut initial_bitrates: BTreeMap<String, u32> = BTreeMap::new();
+    let mut explicitly_watched: BTreeMap<String, bool> = BTreeMap::new();
+
+    for target in &plan.targets {
+        let base_bitrate = target.effective_bitrate(plan.bitrate_kbps);
+        if let Some(existing) = health_state.destination(&target.id) {
+            if existing.protocol == target.protocol {
+                explicitly_watched.insert(target.id.clone(), true);
+                initial_bitrates.insert(target.id.clone(), existing.monitor.kbps().max(1));
+                continue;
+            }
+        }
+        explicitly_watched.insert(target.id.clone(), false);
+        initial_bitrates.insert(target.id.clone(), base_bitrate);
+        let mut rungs = health_state.default_rungs.clone();
+        if !rungs.contains(&base_bitrate) {
+            rungs.push(base_bitrate);
+        }
+        rungs.sort_unstable();
+        rungs.dedup();
+        let _ = health_state.watch_with_step(
+            &target.id,
+            target.protocol,
+            &target.url,
+            Some(rungs.clone()),
+            None,
+            None,
+        );
+        if let Some(dest) = health_state.destination_mut(&target.id) {
+            if let Some(idx) = dest.monitor.ladder().index_of(base_bitrate) {
+                let _ = dest.monitor.set_current_rung(idx);
+            }
+        }
+    }
 
     // Connect all destinations concurrently over a bounded multicore worker
     // scope so one unreachable/slow peer cannot stall healthy peers.
@@ -5522,7 +5623,9 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 .iter()
                 .enumerate()
                 .map(|(idx, target)| {
-                    let bitrate = target.effective_bitrate(plan.bitrate_kbps);
+                    let bitrate = *initial_bitrates
+                        .get(&target.id)
+                        .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
                     let fps = target.effective_fps(plan.default_fps);
                     (idx, runtime.connect_target(target, bitrate, fps))
                 })
@@ -5543,7 +5646,9 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                         let Some((idx, target)) = next else {
                             break;
                         };
-                        let bitrate = target.effective_bitrate(plan.bitrate_kbps);
+                        let bitrate = *initial_bitrates
+                            .get(&target.id)
+                            .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
                         let fps = target.effective_fps(plan.default_fps);
                         let res = runtime.connect_target(target, bitrate, fps);
                         let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -5562,7 +5667,10 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
 
     for (idx, connect_outcome) in connect_results {
         let target = &plan.targets[idx];
-        let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
+        let bitrate = *initial_bitrates
+            .get(&target.id)
+            .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
+        let stream_target = target.to_stream_target(bitrate)?;
         master_width = master_width.max(stream_target.settings.width);
         master_height = master_height.max(stream_target.settings.height);
         match connect_outcome {
@@ -5594,6 +5702,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let mut published = 0u64;
     let mut bytes = 0u64;
     let mut wire_bytes = 0u64;
+    let mut adapted_targets: BTreeMap<String, bool> = BTreeMap::new();
 
     for sequence in 0..u64::from(plan.frames) {
         let frame_start = Instant::now();
@@ -5612,6 +5721,38 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             telemetry.record_dropped_frames(report.refused.len() as u64);
         }
         refused.extend(report.refused);
+
+        // Live stream health telemetry -> ABR ladder -> live encoder bitrate update.
+        let recorded_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut bitrate_updates: Vec<(String, u32)> = Vec::new();
+        for slot in manager.targets() {
+            if !slot.state.is_live() {
+                continue;
+            }
+            let Some(counters) = slot.telemetry_counters() else {
+                continue;
+            };
+            if let Some(dest_health) = health_state.destination_mut(&slot.target.id) {
+                if let Ok((_, decision)) = dest_health.observe_counters(
+                    &counters,
+                    slot.frames_sent,
+                    slot.wire_bytes,
+                    recorded_at_ms,
+                ) {
+                    if decision.kbps_after != slot.target.settings.bitrate_kbps {
+                        bitrate_updates.push((slot.target.id.clone(), decision.kbps_after));
+                    }
+                }
+            }
+        }
+        for (target_id, next_kbps) in bitrate_updates {
+            if manager.apply_bitrate(&target_id, next_kbps).is_ok() {
+                adapted_targets.insert(target_id, true);
+            }
+        }
     }
 
     if published == 0 {
@@ -5635,6 +5776,15 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         .iter()
         .filter_map(|target| {
             let slot = manager.target(&target.id)?;
+            let was_watched = explicitly_watched.get(&target.id).copied().unwrap_or(false);
+            let adapted = adapted_targets.get(&target.id).copied().unwrap_or(false)
+                || (was_watched
+                    && slot.target.settings.bitrate_kbps
+                        != target.effective_bitrate(plan.bitrate_kbps));
+            let health = health_state
+                .destination(&target.id)
+                .filter(|d| d.samples_recorded > 0)
+                .cloned();
             Some(TargetFanoutResult {
                 id: target.id.clone(),
                 name: target.name.clone(),
@@ -5642,9 +5792,12 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 frames_sent: slot.frames_sent,
                 bytes_sent: slot.bytes_sent,
                 wire_bytes: slot.wire_bytes,
+                applied_bitrate_kbps: slot.target.settings.bitrate_kbps,
+                bitrate_adapted: adapted,
                 reconnect_attempts: slot.attempt,
                 last_error: slot.last_error.clone().unwrap_or_default(),
                 negotiation: slot.negotiation(),
+                health,
             })
         })
         .collect();
@@ -5663,6 +5816,21 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         refused,
         telemetry: telemetry.snapshot(),
     })
+}
+
+/// Merge live per-target health samples, ABR decisions, and adapted rungs
+/// collected during [`execute_fanout`] into the persisted `StreamHealthState`.
+pub fn merge_fanout_health(
+    health_state: &mut crate::stream_health::StreamHealthState,
+    execution: &FanoutExecution,
+) {
+    for result in &execution.per_target {
+        if let Some(ref updated) = result.health {
+            health_state
+                .destinations
+                .insert(updated.name.clone(), updated.clone());
+        }
+    }
 }
 
 /// Merge a completed [`FanoutExecution`] onto the latest locked
@@ -5688,6 +5856,9 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             target.state = result.state;
             target.last_error = result.last_error.clone();
             target.reconnect_attempts = result.reconnect_attempts;
+            if result.bitrate_adapted && result.applied_bitrate_kbps > 0 {
+                target.bitrate_kbps = result.applied_bitrate_kbps;
+            }
             json!({
                 "id": target.id,
                 "name": target.name,
@@ -5696,6 +5867,8 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": target.frames_sent,
                 "bytes_sent": target.bytes_sent,
                 "wire_bytes": target.wire_bytes,
+                "applied_bitrate_kbps": result.applied_bitrate_kbps,
+                "bitrate_adapted": result.bitrate_adapted,
             })
         } else {
             json!({
@@ -5706,11 +5879,24 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": result.frames_sent,
                 "bytes_sent": result.bytes_sent,
                 "wire_bytes": result.wire_bytes,
+                "applied_bitrate_kbps": result.applied_bitrate_kbps,
+                "bitrate_adapted": result.bitrate_adapted,
             })
         };
         if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
             obj.insert("codec".into(), json!(neg.codec));
             obj.insert("encoder".into(), json!(neg.encoder));
+            obj.insert("rate_control".into(), json!(neg.rate_control));
+            obj.insert("video_bitrate_kbps".into(), json!(neg.video_bitrate_kbps));
+            obj.insert(
+                "video_max_bitrate_kbps".into(),
+                json!(neg.video_max_bitrate_kbps),
+            );
+            obj.insert("audio_bitrate_kbps".into(), json!(neg.audio_bitrate_kbps));
+            obj.insert(
+                "keyframe_interval_seconds".into(),
+                json!(neg.keyframe_interval_seconds),
+            );
             obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
             obj.insert("audio_source".into(), json!(neg.audio_source));
             obj.insert(
@@ -5720,6 +5906,21 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             obj.insert(
                 "audio_tracks_transmitted".into(),
                 json!(neg.audio_tracks_transmitted),
+            );
+        }
+        if let (Some(obj), Some(health)) = (entry.as_object_mut(), result.health.as_ref()) {
+            obj.insert(
+                "stream_health".into(),
+                json!({
+                    "samples_recorded": health.samples_recorded,
+                    "rung": health.monitor.rung(),
+                    "rungs": health.monitor.ladder().rungs(),
+                    "rungs_per_step": health.monitor.rungs_per_step(),
+                    "kbps": health.monitor.kbps(),
+                    "step_downs": health.monitor.step_downs(),
+                    "step_ups": health.monitor.step_ups(),
+                    "latest": health.ring.latest().map(crate::stream_health::HealthSample::to_json),
+                }),
             );
         }
         per_target_json.push(entry);
