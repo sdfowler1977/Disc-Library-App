@@ -1603,3 +1603,203 @@ fn mp4_final_cut_ending_at_video_duration_preserves_longer_audio_tail() {
         "elst-delayed audio tail beyond video duration must survive final cut: v={lead_v_ms}ms a={lead_a_play_ms}ms"
     );
 }
+
+#[test]
+fn uncapped_silence_black_and_repeat_thresholds_work_end_to_end_on_real_media() {
+    let job = Job::new("uncapped-thresholds");
+
+    // 1. CLI settings describe retains defaults and reports unbounded upper limits.
+    let described = job.ok(&["--settings-describe"]);
+    let rows = described.as_array().unwrap();
+    for (key, default_val) in [
+        ("ad_breaks.silence_ms", 600),
+        ("ad_breaks.black_ms", 300),
+        ("ad_breaks.repeat_ms", 2500),
+    ] {
+        let entry = rows
+            .iter()
+            .find(|v| v["key"] == key)
+            .unwrap_or_else(|| panic!("missing {key} in --settings-describe"));
+        assert_eq!(entry["default"], json!(default_val), "{key} default");
+        assert_eq!(entry["value"], json!(default_val), "{key} initial value");
+    }
+
+    // 2. CLI settings accept > 60,000 ms (silence_ms, black_ms) and > 30,000 ms (repeat_ms),
+    //    while still refusing values below their lower bounds.
+    for (key, high_val, low_val) in [
+        ("ad_breaks.silence_ms", 65_000, 99),
+        ("ad_breaks.black_ms", 65_000, 99),
+        ("ad_breaks.repeat_ms", 35_000, 499),
+    ] {
+        let bad = job.run(&["--settings-set", &format!("{key}={low_val}")]);
+        assert!(!bad.status.success(), "{key}={low_val} must be rejected");
+        job.ok(&["--settings-set", &format!("{key}={high_val}")]);
+        assert_eq!(
+            job.ok(&["--settings-get", key])["value"],
+            json!(high_val),
+            "{key} must persist {high_val}"
+        );
+    }
+
+    // 3. Real WAV with a 30s silence gap and a 70s silence gap + a 40s repeated audio sequence:
+    //    with silence_ms=65000 and repeat_ms=35000, only the 70s quiet gap qualifies and
+    //    the 40s repeated sequence triggers repetition detection.
+    let wav_source = job.0.join("long_gaps_and_repeat.wav");
+    let sr = 1280u32;
+    let total_s = 190u32;
+    let frames = total_s * sr;
+    let data_bytes = frames * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    // Timeline (190s):
+    //   0..10s: program tone
+    //  10..40s: 30s silence (< 65,000 ms)
+    //  40..80s: 40s varying sequence A (first occurrence)
+    //  80..150s: 70s silence (>= 65,000 ms)
+    // 150..190s: 40s varying sequence A (second occurrence)
+    for s in 0..total_s {
+        for i in 0..sr {
+            let sample: i16 = if (10..40).contains(&s) || (80..150).contains(&s) {
+                0
+            } else if (40..80).contains(&s) || (150..190).contains(&s) {
+                let rel = if s < 80 { s - 40 } else { s - 150 };
+                let amp = 4000 + ((rel % 9) as i16) * 2000;
+                let period = 4 + (rel % 7) * 4;
+                if i % period < period / 2 { amp } else { -amp }
+            } else if i % 64 < 32 {
+                2500
+            } else {
+                -2500
+            };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    fs::write(&wav_source, &wav).unwrap();
+
+    let wav_scan = job.operation(
+        "analyze",
+        json!({"source": wav_source, "silence_ms": 65000, "repeat_ms": 35000}),
+    );
+    assert_eq!(wav_scan["thresholds"]["silence_ms"], 65000);
+    assert_eq!(wav_scan["thresholds"]["repeat_ms"], 35000);
+    let wav_gaps = wav_scan["gaps"].as_array().unwrap();
+    assert_eq!(
+        wav_gaps.len(),
+        1,
+        "silence_ms=65000 must ignore 30s quiet gap and detect 70s quiet gap: {wav_scan}"
+    );
+    assert_eq!(wav_gaps[0]["start_ms"], 80_000);
+    assert_eq!(wav_gaps[0]["end_ms"], 150_000);
+
+    // 4. Real H.264 MP4 (1 fps, 150s) with a 30s black stretch and a 70s black stretch:
+    //    black_ms=65000 ignores the 30s black run and detects only the 70s black run.
+    let mp4_source = job.0.join("long_black.mp4");
+    let (w, h) = (64, 48);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(w, h, 1, 200);
+    let mut writer = Mp4Writer::create(
+        &mp4_source,
+        w as u32,
+        h as u32,
+        1,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_video_config(enc.avcc_record());
+    let uv = vec![128u8; w * h / 4];
+    let bright_y = vec![140u8; w * h];
+    let black_y = vec![16u8; w * h];
+    for s in 0..150u64 {
+        let is_black = (10..40).contains(&s) || (50..120).contains(&s);
+        let y = if is_black { &black_y } else { &bright_y };
+        let (sample, _) = enc.encode_yuv420p(&cpu, y, &uv, &uv, s * 1_000_000, s % 2 == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mp4_scan = job.operation(
+        "analyze",
+        json!({"source": mp4_source, "black_ms": 65000}),
+    );
+    assert_eq!(mp4_scan["thresholds"]["black_ms"], 65000);
+    let mp4_gaps = mp4_scan["gaps"].as_array().unwrap();
+    assert_eq!(
+        mp4_gaps.len(),
+        1,
+        "black_ms=65000 must ignore 30s black run and detect 70s black run: {mp4_scan}"
+    );
+    assert_eq!(mp4_gaps[0]["black"], true);
+    assert_eq!(mp4_gaps[0]["start_ms"], 50_000);
+    assert_eq!(mp4_gaps[0]["end_ms"], 120_000);
+
+    // 5. Real WAV with two 40s repeated sequences separated by a 1s silence gap and flanked
+    //    by quiet program: repeat_ms=35000 is honored and detects the repeated commercial cue!
+    let repeat_wav = job.0.join("repeat_break.wav");
+    let total_r = 120u32;
+    let r_data = total_r * sr * 2;
+    let mut rwav = Vec::with_capacity(44 + r_data as usize);
+    rwav.extend_from_slice(b"RIFF");
+    rwav.extend_from_slice(&(36 + r_data).to_le_bytes());
+    rwav.extend_from_slice(b"WAVEfmt ");
+    rwav.extend_from_slice(&16u32.to_le_bytes());
+    rwav.extend_from_slice(&1u16.to_le_bytes());
+    rwav.extend_from_slice(&1u16.to_le_bytes());
+    rwav.extend_from_slice(&sr.to_le_bytes());
+    rwav.extend_from_slice(&(sr * 2).to_le_bytes());
+    rwav.extend_from_slice(&2u16.to_le_bytes());
+    rwav.extend_from_slice(&16u16.to_le_bytes());
+    rwav.extend_from_slice(b"data");
+    rwav.extend_from_slice(&r_data.to_le_bytes());
+    // 0..10s program, 10..11s silence, 11..51s 40s repeated spot, 51..52s silence,
+    // 52..62s program, 62..63s silence, 63..103s same 40s repeated spot, 103..104s silence, 104..120s program
+    for s in 0..total_r {
+        for i in 0..sr {
+            let sample: i16 = if matches!(s, 10 | 51 | 62 | 103) {
+                0
+            } else if (11..51).contains(&s) || (63..103).contains(&s) {
+                let rel = if s < 51 { s - 11 } else { s - 63 };
+                let amp = 3000 + ((rel % 8) as i16) * 2000;
+                let period = 8 + (rel % 5) * 4;
+                if i % period < period / 2 { amp } else { -amp }
+            } else if i % 64 < 32 {
+                2500
+            } else {
+                -2500
+            };
+            rwav.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    fs::write(&repeat_wav, &rwav).unwrap();
+
+    // Reset silence_ms back to default so the 1s gaps delimit the 40s repeated spots.
+    job.ok(&["--settings-set", "ad_breaks.silence_ms=600"]);
+    let rep_scan = job.operation(
+        "analyze",
+        json!({"source": repeat_wav, "repeat_ms": 35000}),
+    );
+    assert_eq!(rep_scan["thresholds"]["repeat_ms"], 35000);
+    let breaks = rep_scan["breaks"].as_array().unwrap();
+    assert!(
+        !breaks.is_empty()
+            && breaks.iter().any(|b| b["cues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "repeat")),
+        "repeat_ms=35000 must detect the 40s repeated spots with 'repeat' cue: {rep_scan}"
+    );
+}

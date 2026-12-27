@@ -120,10 +120,11 @@ impl Bin {
 // Rolling sequence fingerprints. Check the actual sequence after a hash hit.
 // Skip flat tone, room tone, black and other unchanging stretches.
 fn repetitions(bins: &mut [Bin], cfg: &Thresholds) {
-    let n = cfg.repeat_ms.div_ceil(BIN) as usize;
-    if bins.len() < 2 * n {
+    let n_u64 = cfg.repeat_ms.div_ceil(BIN);
+    if n_u64 == 0 || (bins.len() as u64) / 2 < n_u64 {
         return;
     }
+    let n = n_u64 as usize;
     let keys: Vec<_> = bins.iter().map(Bin::fingerprint).collect();
     let mut first = HashMap::new();
     let mut spans = vec![0i64; bins.len() + 1];
@@ -775,5 +776,137 @@ mod tests {
             &capped_cfg,
         );
         assert!(capped_decisions.is_empty());
+    }
+
+    #[test]
+    fn silence_black_and_repeat_thresholds_are_uncapped_with_defaults_retained() {
+        // 1. Defaults are retained and MCP schema omits maximum for silence_ms, black_ms, repeat_ms.
+        let default_cfg = config();
+        assert_eq!(default_cfg.silence_ms, 600);
+        assert_eq!(default_cfg.black_ms, 300);
+        assert_eq!(default_cfg.repeat_ms, 2500);
+        let props = super::super::properties();
+        for (field, default_val, min_val) in [
+            ("silence_ms", 600, 100),
+            ("black_ms", 300, 100),
+            ("repeat_ms", 2500, 500),
+        ] {
+            assert_eq!(props[field]["default"], default_val, "{field} default");
+            assert_eq!(props[field]["minimum"], min_val, "{field} minimum");
+            assert!(
+                props[field].get("maximum").is_none(),
+                "{field} schema must not carry a fixed maximum: {}",
+                props[field]
+            );
+        }
+
+        // 2. Settings registry and thresholds() accept values beyond 60,000 ms / 30,000 ms
+        //    and still reject values below their lower bounds.
+        let mut reg = crate::settings_registry::SettingsRegistry::new();
+        for (key, val, below_min) in [
+            ("ad_breaks.silence_ms", 65_000, 99),
+            ("ad_breaks.black_ms", 65_000, 99),
+            ("ad_breaks.repeat_ms", 35_000, 499),
+        ] {
+            assert!(
+                reg.set(
+                    key,
+                    crate::settings_registry::SettingValue::Int(below_min),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .is_err(),
+                "{key} must still enforce lower bound"
+            );
+            reg.set(
+                key,
+                crate::settings_registry::SettingValue::Int(val),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap_or_else(|e| panic!("{key}={val} must be accepted: {e}"));
+        }
+        assert!(reg.audit().is_empty(), "settings audit must report zero findings");
+
+        let mut map = serde_json::Map::new();
+        map.insert("silence_ms".into(), serde_json::json!(65_000));
+        map.insert("black_ms".into(), serde_json::json!(65_000));
+        map.insert("repeat_ms".into(), serde_json::json!(35_000));
+        let high_cfg = super::super::thresholds(&map)
+            .expect("silence_ms=65000, black_ms=65000, repeat_ms=35000 must be accepted");
+        assert_eq!(high_cfg.silence_ms, 65_000);
+        assert_eq!(high_cfg.black_ms, 65_000);
+        assert_eq!(high_cfg.repeat_ms, 35_000);
+
+        // 3. silence_ms > 60,000 ms honors long quiet intervals and filters shorter ones.
+        //    Timeline (150s): 10s program, 30s quiet, 10s program, 70s quiet, 30s program.
+        let mut bins = vec![Bin::default(); 1500];
+        for (i, b) in bins.iter_mut().enumerate() {
+            let quiet = (100..400).contains(&i) || (500..1200).contains(&i);
+            b.audio = Some(Audio {
+                db: if quiet { -90 } else { -12 },
+                bands: [0; BANDS],
+            });
+        }
+        let gaps_default = separators(&bins, 150_000, &default_cfg);
+        assert_eq!(gaps_default.len(), 2, "default silence_ms detects both 30s and 70s quiet runs");
+        let gaps_high = separators(&bins, 150_000, &high_cfg);
+        assert_eq!(gaps_high.len(), 1, "silence_ms=65000 must filter 30s and keep 70s quiet run");
+        assert!(gaps_high[0].silence);
+        assert_eq!((gaps_high[0].start_ms, gaps_high[0].end_ms), (50_000, 120_000));
+
+        // 4. black_ms > 60,000 ms honors long black intervals and filters shorter ones.
+        let mut vbins = vec![Bin::default(); 1500];
+        for (i, b) in vbins.iter_mut().enumerate() {
+            let black = (100..400).contains(&i) || (500..1200).contains(&i);
+            b.picture = Some(Visual {
+                black,
+                mean: if black { 16 } else { 140 },
+                corners: [0; 4],
+                histogram: vec![1],
+            });
+        }
+        let bgaps_high = separators(&vbins, 150_000, &high_cfg);
+        assert_eq!(bgaps_high.len(), 1, "black_ms=65000 must filter 30s and keep 70s black run");
+        assert!(bgaps_high[0].black);
+        assert_eq!((bgaps_high[0].start_ms, bgaps_high[0].end_ms), (50_000, 120_000));
+
+        // 5. repeat_ms > 30,000 ms detects 40s repeated sequences and ignores 20s repeats.
+        let mut rbins = vec![Bin::default(); 1000]; // 100 seconds
+        for start in [50, 500] {
+            for i in 0..400 {
+                // 40s non-constant sequence repeated twice
+                rbins[start + i].audio = Some(Audio {
+                    db: -10 - (i % 9) as i32 * 4,
+                    bands: [0; BANDS],
+                });
+            }
+        }
+        repetitions(&mut rbins, &high_cfg);
+        assert!(
+            rbins[50..450].iter().chain(&rbins[500..900]).all(|b| b.repeated),
+            "repeat_ms=35000 must flag disjoint 40s repeated sequences"
+        );
+        let mut short_rbins = vec![Bin::default(); 600]; // 60 seconds
+        for start in [50, 300] {
+            for i in 0..200 {
+                // 20s repeated sequence (< 35s threshold)
+                short_rbins[start + i].audio = Some(Audio {
+                    db: -10 - (i % 9) as i32 * 4,
+                    bands: [0; BANDS],
+                });
+            }
+        }
+        repetitions(&mut short_rbins, &high_cfg);
+        assert!(
+            short_rbins.iter().all(|b| !b.repeated),
+            "repeat_ms=35000 must not flag 20s repeated sequences"
+        );
+
+        // 6. Very large repeat_ms (near i64::MAX) returns cleanly without overflow.
+        let mut huge_map = serde_json::Map::new();
+        huge_map.insert("repeat_ms".into(), serde_json::json!(i64::MAX));
+        let huge_cfg = super::super::thresholds(&huge_map).expect("huge repeat_ms accepted");
+        let mut tiny = vec![Bin::default(); 20];
+        repetitions(&mut tiny, &huge_cfg);
+        assert!(tiny.iter().all(|b| !b.repeated));
     }
 }
