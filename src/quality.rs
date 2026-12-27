@@ -30,7 +30,30 @@ pub fn encode_with_upscale_mode(
     q: Quality,
     detail: bool,
     upscale_mode_override: Option<&str>,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    encode_using(input, out, info, height, q, detail, upscale_mode_override, progress,
+        |request, pool| match pool {
+            Some(pool) => crate::media_pipeline::encode_with_neural_pool(request, pool),
+            None => crate::media_pipeline::encode(request),
+        })
+}
+
+/// Retain the shared scaler, quality policy and read-back verification when a
+/// source needs additional processing inside the program stream encoder.
+pub(crate) fn encode_using(
+    input: &Path,
+    out: &Path,
+    info: &media::Info,
+    height: u32,
+    q: Quality,
+    detail: bool,
+    upscale_mode_override: Option<&str>,
     mut progress: impl FnMut(f32) -> R<()>,
+    encode: impl FnOnce(
+        &mut crate::media_pipeline::EncodeRequest<'_>,
+        Option<&crate::upscale_rust::ParallelNeuralPool>,
+    ) -> R<String>,
 ) -> R<String> {
     let (w, h) = media::target(info, height)?;
     let block = if q.cleanup() && info.size.0 >= 320 && info.size.1 >= 240 {
@@ -140,10 +163,7 @@ pub fn encode_with_upscale_mode(
         pad: None,
         progress: &mut progress,
     };
-    match parallel_pool.as_ref() {
-        Some(pool) => crate::media_pipeline::encode_with_neural_pool(&mut request, pool)?,
-        None => crate::media_pipeline::encode(&mut request)?,
-    };
+    encode(&mut request, parallel_pool.as_ref())?;
     drop(request);
     drop(neural_fn);
     let pictures = check(out, info, w, h)?;

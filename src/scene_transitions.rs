@@ -117,6 +117,11 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Borrow interleaved RGBA without lowering the compositing precision.
+    pub fn samples(&self) -> &[u16] {
+        &self.samples
+    }
+
     /// A picture from its width, its height and its samples in row order.
     /// The sample count must be four times the pixel count.
     pub fn new(width: u32, height: u32, samples: Vec<u16>) -> R<Picture> {
