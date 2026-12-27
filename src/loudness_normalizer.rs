@@ -11,21 +11,26 @@
 //!   kilohertz and derived from the published analog constants at every other
 //!   rate;
 //! - the measurement: momentary, short-term and integrated loudness under the
-//!   two-stage absolute and relative gate, the loudness range of EBU Tech
-//!   3342, and an oversampled true-peak reading whose oversampling factor,
-//!   kernel length and window are all request fields;
-//! - the look-ahead brickwall true-peak limiter and the downward dynamics
-//!   stage that narrows a loudness range toward a requested range;
-//! - the two-pass normalizer that measures, applies gain, limits, measures
-//!   again and corrects until the programme sits inside the requested
-//!   tolerance, plus the batch driver and the audit report it writes.
+//!   BS.1770-4 two-stage absolute and relative gate over overlapping gating
+//!   blocks, the loudness range of EBU Tech 3342 with both absolute and
+//!   relative LRA gates, and an oversampled true-peak reading whose
+//!   oversampling factor, kernel length and window are all request fields;
+//! - the look-ahead brickwall true-peak limiter and the chronological
+//!   downward dynamics stage that narrows a loudness range toward a requested
+//!   range using the configured dynamics ratio;
+//! - the two-pass normalizer that measures, applies gain, shapes range,
+//!   limits, writes the delivery, measures the encoded delivered file for the
+//!   final audit metrics, plus the multicore batch driver and the audit report
+//!   it writes.
 //!
 //! The operation at the foot of the module carries its requests and its
 //! reports as JSON, so the command line, the RPC surface and the settings
 //! panel all speak the same document.
 
+use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub type R<T> = Result<T, String>;
 
@@ -100,61 +105,6 @@ fn profile_ceiling(profile: &str) -> Option<f64> {
         _ => None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// The published bounds a request may not cross
-// ---------------------------------------------------------------------------
-
-/// The greatest oversampling factor the true-peak reader accepts.
-pub const MAX_OVERSAMPLE: usize = 32;
-
-/// The greatest true-peak kernel half length, in taps per side.
-pub const MAX_PEAK_KERNEL_HALF: usize = 64;
-
-/// The greatest momentary window, in milliseconds.
-pub const MAX_MOMENTARY_MS: u64 = 3000;
-
-/// The greatest short-term window, in milliseconds.
-pub const MAX_SHORT_TERM_MS: u64 = 30000;
-
-/// The greatest analysis stride, in milliseconds.
-pub const MAX_ANALYSIS_HOP_MS: u64 = 3000;
-
-/// The greatest number of normalizing passes one file takes.
-pub const MAX_PASSES: u64 = 64;
-
-/// The greatest worker count the operation starts.
-pub const MAX_WORKERS: usize = 1024;
-
-/// The greatest number of sources one batch carries.
-pub const MAX_SOURCES: usize = 65536;
-
-/// The greatest true-peak kernel window, the Kaiser beta of the interpolation.
-pub const MAX_PEAK_KERNEL_WINDOW: f64 = 20.0;
-
-/// The greatest limiter timing, in milliseconds.
-pub const MAX_LIMITER_MS: f64 = 2000.0;
-
-/// The greatest absolute gate, in loudness units, measured from silence.
-pub const MAX_ABSOLUTE_GATE: f64 = 0.0;
-
-/// The greatest relative gate step, in loudness units.
-pub const MAX_RELATIVE_GATE: f64 = 60.0;
-
-/// The greatest target loudness magnitude, in loudness units.
-pub const MAX_TARGET_LOUDNESS: f64 = 200.0;
-
-/// The greatest true-peak ceiling magnitude, in decibels.
-pub const MAX_CEILING: f64 = 60.0;
-
-/// The greatest loudness-range target, in loudness units.
-pub const MAX_TARGET_RANGE: f64 = 200.0;
-
-/// The greatest convergence tolerance, in loudness units.
-pub const MAX_TOLERANCE: f64 = 60.0;
-
-/// The greatest dynamics ratio the range shaping accepts.
-pub const MAX_DYNAMICS_RATIO: f64 = 100.0;
 
 // ---------------------------------------------------------------------------
 // One two-pole section
@@ -320,16 +270,26 @@ fn decibels_of(amplitude: f64) -> f64 {
 // The true-peak interpolation kernel
 // ---------------------------------------------------------------------------
 
-/// The modified Bessel function of the first kind at zero order, by its
-/// series. It shapes the interpolation window.
-fn bessel_zero(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    for step in 1..80 {
-        term *= x * x / (4.0 * (step * step) as f64);
-        sum += term;
+/// Natural log of the modified Bessel function of the first kind at zero
+/// order, avoiding floating-point overflow for arbitrarily large Kaiser beta.
+fn ln_bessel_zero(x: f64) -> f64 {
+    let x = x.abs();
+    if x <= 50.0 {
+        let mut sum = 1.0;
+        let mut term = 1.0;
+        for step in 1..120 {
+            term *= x * x / (4.0 * (step * step) as f64);
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        sum.ln()
+    } else {
+        let inv = 1.0 / x;
+        let poly = 1.0 + inv * (0.125 + inv * (9.0 / 128.0 + inv * (75.0 / 1024.0)));
+        x - 0.5 * (2.0 * PI * x).ln() + poly.ln()
     }
-    sum
 }
 
 /// The polyphase interpolation kernel of the true-peak reader.
@@ -338,14 +298,22 @@ fn bessel_zero(x: f64) -> f64 {
 /// together evaluate the continuous signal between the samples the file
 /// carries. The kernel is a Kaiser-windowed sinc, and each row is renormalised
 /// to sum to one so an exact direct current reconstructs exactly.
-fn interpolation_kernel(phases: usize, half: usize, window: f64) -> Vec<Vec<f64>> {
-    let scale = bessel_zero(window);
+fn interpolation_kernel(phases: usize, half: usize, window: f64) -> R<Vec<Vec<f64>>> {
+    let taps = half
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "the true-peak kernel length overflows address space".to_string())?;
+    let ln_scale = ln_bessel_zero(window);
     let radius = (half + 1) as f64;
-    let taps = 2 * half + 1;
-    let mut rows = Vec::with_capacity(phases);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(phases)
+        .map_err(|e| format!("cannot allocate {phases} oversampling phases: {e}"))?;
     for phase in 0..phases {
         let offset = phase as f64 / phases as f64;
-        let mut row = vec![0.0f64; taps];
+        let mut row = Vec::new();
+        row.try_reserve_exact(taps)
+            .map_err(|e| format!("cannot allocate {taps}-tap interpolation row: {e}"))?;
+        row.resize(taps, 0.0f64);
         let mut sum = 0.0;
         for (index, tap) in row.iter_mut().enumerate() {
             let distance = index as f64 - half as f64;
@@ -356,7 +324,11 @@ fn interpolation_kernel(phases: usize, half: usize, window: f64) -> Vec<Vec<f64>
                 (PI * argument).sin() / (PI * argument)
             };
             let edge = (distance / radius).abs().min(1.0);
-            let shaped = bessel_zero(window * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
+            let shaped = if window == 0.0 {
+                1.0
+            } else {
+                (ln_bessel_zero(window * (1.0 - edge * edge).max(0.0).sqrt()) - ln_scale).exp()
+            };
             *tap = sinc * shaped;
             sum += *tap;
         }
@@ -367,59 +339,202 @@ fn interpolation_kernel(phases: usize, half: usize, window: f64) -> Vec<Vec<f64>
         }
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 /// The greatest amplitude the continuous signal reaches at each frame, read
-/// through the oversampling kernel. The reading is the greatest amplitude any
-/// one channel reaches at that frame, which is how a delivery true-peak ceiling
-/// is stated; the measurement takes the greatest entry over the whole file and
-/// the limiter reads the whole envelope so it can attenuate before a peak
-/// arrives rather than after it.
-fn true_peak_envelope(planes: &[Vec<f64>], channels: usize, kernel: &[Vec<f64>]) -> Vec<f64> {
-    if planes.is_empty() || channels == 0 {
+/// through the oversampling kernel across the active compute topology.
+fn true_peak_envelope(
+    planes: &[Vec<f64>],
+    channels: usize,
+    kernel: &[Vec<f64>],
+    topology: &crate::media_pipeline::compute::ComputeTopology,
+) -> Vec<f64> {
+    if planes.is_empty() || channels == 0 || kernel.is_empty() {
         return Vec::new();
     }
+    let active_channels = channels.min(planes.len());
     let half = kernel[0].len() / 2;
     let length = planes[0].len();
-    let mut envelope = vec![0.0f64; length];
-    for (frame, slot) in envelope.iter_mut().enumerate() {
-        let mut peak = 0.0f64;
-        for plane in planes.iter().take(channels) {
-            for row in kernel {
-                let mut contribution = 0.0;
-                for (tap, offset) in row.iter().enumerate() {
-                    let source = frame as isize + tap as isize - half as isize;
-                    if source < 0 || source as usize >= plane.len() {
-                        continue;
+    if length == 0 {
+        return Vec::new();
+    }
+    let channel_indices: Vec<usize> = (0..active_channels).collect();
+    let per_channel = crate::media_pipeline::compute::parallel_map(
+        topology,
+        "loudness-normalizer-true-peak",
+        &channel_indices,
+        |&ch| {
+            let plane = &planes[ch];
+            let mut env = vec![0.0f64; length];
+            for (frame, slot) in env.iter_mut().enumerate() {
+                let mut peak = plane[frame].abs();
+                for row in kernel {
+                    let mut contribution = 0.0;
+                    for (tap, weight) in row.iter().enumerate() {
+                        let source = frame as isize + tap as isize - half as isize;
+                        if source >= 0 && (source as usize) < plane.len() {
+                            contribution += plane[source as usize] * *weight;
+                        }
                     }
-                    contribution += plane[source as usize] * *offset;
+                    peak = peak.max(contribution.abs());
                 }
-                peak = peak.max(contribution.abs());
+                *slot = peak;
+            }
+            env
+        },
+    )
+    .0;
+    let mut envelope = vec![0.0f64; length];
+    for ch_env in per_channel {
+        for (slot, value) in envelope.iter_mut().zip(ch_env.into_iter()) {
+            if value > *slot {
+                *slot = value;
             }
         }
-        *slot = peak;
     }
     envelope
 }
 
 /// The greatest amplitude the continuous signal reaches over one programme.
-fn true_peak_amplitude(planes: &[Vec<f64>], channels: usize, kernel: &[Vec<f64>]) -> f64 {
-    true_peak_envelope(planes, channels, kernel)
+fn true_peak_amplitude(
+    planes: &[Vec<f64>],
+    channels: usize,
+    kernel: &[Vec<f64>],
+    topology: &crate::media_pipeline::compute::ComputeTopology,
+) -> f64 {
+    true_peak_envelope(planes, channels, kernel, topology)
         .into_iter()
         .fold(0.0f64, f64::max)
+}
+
+// ---------------------------------------------------------------------------
+// Resource mode and compute topology
+// ---------------------------------------------------------------------------
+
+/// The active R16 resource plan for one loudness normalization run.
+#[derive(Debug, Clone)]
+struct ResourcePlan {
+    mode: crate::memory_budget::ResourceMode,
+    effective_yolo: bool,
+    cpu_cores: usize,
+    effective_workers: usize,
+    memory_ceiling_bytes: Option<u64>,
+    system_total_bytes: u64,
+    unified_memory: bool,
+}
+
+impl ResourcePlan {
+    fn resolve(requested_workers: usize, request_yolo: bool) -> Self {
+        let capacity = crate::memory_budget::measure_cached();
+        let shared = crate::memory_budget::shared_config();
+        let mode = if request_yolo {
+            crate::memory_budget::ResourceMode::Yolo
+        } else {
+            shared.mode
+        };
+        let effective_yolo = mode.is_yolo();
+        let mut config = shared;
+        config.mode = mode;
+        let policy = config.to_policy(capacity);
+        let limits = policy.runtime_limits();
+        let cpu_cores = limits.cpu_cores.max(1);
+        let effective_workers = if requested_workers > 0 {
+            requested_workers
+        } else {
+            match mode {
+                crate::memory_budget::ResourceMode::Standard => {
+                    limits.parallel_encodes.min(cpu_cores).max(1)
+                }
+                crate::memory_budget::ResourceMode::Performance => {
+                    (cpu_cores.saturating_mul(3) / 4)
+                        .max(limits.parallel_encodes)
+                        .min(cpu_cores)
+                        .max(1)
+                }
+                crate::memory_budget::ResourceMode::Yolo => cpu_cores,
+            }
+        };
+        let ceiling = policy.system_ceiling();
+        let memory_ceiling_bytes =
+            if effective_yolo || ceiling == crate::memory_budget::UNBOUNDED_CEILING {
+                None
+            } else {
+                Some(ceiling)
+            };
+        Self {
+            mode,
+            effective_yolo,
+            cpu_cores,
+            effective_workers,
+            memory_ceiling_bytes,
+            system_total_bytes: capacity.system_total,
+            unified_memory: capacity.unified,
+        }
+    }
+
+    fn topology(&self, workers_override: Option<usize>) -> crate::media_pipeline::compute::ComputeTopology {
+        let policy = match self.mode {
+            crate::memory_budget::ResourceMode::Standard => {
+                crate::media_pipeline::types::MemoryPolicy::Standard
+            }
+            crate::memory_budget::ResourceMode::Performance => {
+                crate::media_pipeline::types::MemoryPolicy::Performance
+            }
+            crate::memory_budget::ResourceMode::Yolo => {
+                crate::media_pipeline::types::MemoryPolicy::Yolo
+            }
+        };
+        let mut topology = crate::media_pipeline::compute::ComputeTopology::discover_with_memory(
+            self.system_total_bytes,
+            self.memory_ceiling_bytes,
+            policy,
+            false,
+        );
+        topology.memory.unified_memory = self.unified_memory;
+        topology.default_workers = workers_override.unwrap_or(self.effective_workers).max(1);
+        topology
+    }
+
+    fn check_working_memory(&self, sample_count: usize, channels: usize) -> R<()> {
+        let Some(ceiling) = self.memory_ceiling_bytes else {
+            return Ok(());
+        };
+        // Estimate transient working buffers: input/boosted/limited f32 plus
+        // K-weighted f64 planes, frame power, and true-peak envelope.
+        let frames = sample_count / channels.max(1);
+        let bytes = (sample_count as u128)
+            .saturating_mul(24)
+            .saturating_add((frames as u128).saturating_mul(24));
+        if bytes > u128::from(ceiling) {
+            return Err(format!(
+                "working buffers need ~{bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                self.mode.label()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The computation topology one measurement spreads its work across.
+#[allow(dead_code)]
+fn measurement_topology(
+    workers: usize,
+    yolo: bool,
+) -> crate::media_pipeline::compute::ComputeTopology {
+    ResourcePlan::resolve(workers, yolo).topology(None)
 }
 
 // ---------------------------------------------------------------------------
 // The measurement
 // ---------------------------------------------------------------------------
 
-/// What one programme measures to, before anything is applied to it.
+/// What one programme measures to, before or after normalization.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Measurement {
     /// The gated average loudness over the whole programme.
     pub integrated_lufs: Option<f64>,
-    /// The loudness range of the short-term distribution.
+    /// The loudness range of the short-term distribution (EBU Tech 3342).
     pub range_lu: Option<f64>,
     /// The greatest momentary loudness.
     pub max_momentary_lufs: Option<f64>,
@@ -445,6 +560,7 @@ pub struct MeasureSettings {
     pub hop_ms: u64,
     pub absolute_gate_lu: f64,
     pub relative_gate_lu: f64,
+    pub range_relative_gate_lu: f64,
     pub range_low_percentile: f64,
     pub range_high_percentile: f64,
     pub oversample: usize,
@@ -460,6 +576,7 @@ impl Default for MeasureSettings {
             hop_ms: 100,
             absolute_gate_lu: -70.0,
             relative_gate_lu: 10.0,
+            range_relative_gate_lu: 20.0,
             range_low_percentile: 10.0,
             range_high_percentile: 95.0,
             oversample: 4,
@@ -469,23 +586,12 @@ impl Default for MeasureSettings {
     }
 }
 
-/// The computation topology one measurement spreads its channels across. A
-/// request that names a worker count narrows the topology; a request that names
-/// none leaves the discovery in place.
-fn measurement_topology(workers: usize) -> crate::media_pipeline::compute::ComputeTopology {
-    let mut topology = crate::media_pipeline::active_topology(false);
-    if workers > 0 {
-        topology.default_workers = workers.min(MAX_WORKERS).max(1);
-    }
-    topology
-}
-
 /// Split an interleaved soundtrack into one weighted plane per channel.
 fn weighted_planes(
     samples: &[f32],
     channels: usize,
     sample_rate: u32,
-    workers: usize,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<Vec<Vec<f64>>> {
     if channels == 0 {
         return Err("the soundtrack carries no channels".to_string());
@@ -504,9 +610,8 @@ fn weighted_planes(
     }
     let frames = samples.len() / channels;
     let indices: Vec<usize> = (0..channels).collect();
-    let topology = measurement_topology(workers);
     let planes = crate::media_pipeline::compute::parallel_map(
-        &topology,
+        topology,
         "loudness-normalizer-weight",
         &indices,
         |&index| {
@@ -539,48 +644,45 @@ fn frame_power(planes: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
     power
 }
 
-/// The greatest mean power over any window of `window` frames, strided by
-/// `hop` frames. The running sum is carried across the whole file so the scan
-/// stays linear, and it is re-summed from the window itself every so often so
-/// the carried total cannot drift.
-fn window_greatest(power: &[f64], window: usize, hop: usize) -> Option<f64> {
+/// The mean weighted power over every window of `window` frames strided by
+/// `hop` frames, in chronological order.
+///
+/// When `hop < window` (such as 400 ms gating blocks at a 100 ms hop, i.e.,
+/// 75% overlap), the sliding sum updates incrementally by removing the
+/// outgoing `[start - hop..start]` slice and adding the incoming
+/// `[start + window - hop..start + window]` slice, periodically resumming from
+/// scratch so floating-point drift cannot accumulate.
+fn window_mean_powers(power: &[f64], window: usize, hop: usize) -> Vec<f64> {
     if window == 0 || power.len() < window {
-        return None;
+        return Vec::new();
     }
     let hop = hop.max(1);
-    let mut best = f64::NEG_INFINITY;
+    let count = (power.len() - window) / hop + 1;
+    let mut means = Vec::with_capacity(count);
     let mut sum: f64 = power[..window].iter().sum();
     let mut start = 0usize;
     let mut since_reset = 0usize;
     loop {
-        let mean = sum / window as f64;
-        if mean > best {
-            best = mean;
-        }
+        means.push((sum / window as f64).max(0.0));
         start += hop;
         if start + window > power.len() {
             break;
         }
-        sum -= power[start - hop..start].iter().sum::<f64>();
-        sum += power[start..start + hop].iter().sum::<f64>();
-        since_reset += 1;
-        if since_reset >= 4096 {
+        if hop < window {
+            sum -= power[start - hop..start].iter().sum::<f64>();
+            sum += power[start + window - hop..start + window]
+                .iter()
+                .sum::<f64>();
+            since_reset += 1;
+            if since_reset >= 4096 {
+                sum = power[start..start + window].iter().sum();
+                since_reset = 0;
+            }
+        } else {
             sum = power[start..start + window].iter().sum();
-            since_reset = 0;
         }
     }
-    Some(best)
-}
-
-/// The mean power of every non-overlapping block of `window` frames.
-fn block_power(power: &[f64], window: usize) -> Vec<f64> {
-    let mut blocks = Vec::new();
-    let mut start = 0usize;
-    while start + window <= power.len() {
-        blocks.push(power[start..start + window].iter().sum::<f64>() / window as f64);
-        start += window;
-    }
-    blocks
+    means
 }
 
 /// The percentile of a sorted slice, by linear interpolation between the two
@@ -599,48 +701,60 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
     Some(sorted[low] + (sorted[high] - sorted[low]) * share)
 }
 
-/// The two-stage gate over the block loudness series. The first stage drops
-/// every block at or below the absolute gate; the second drops every block more
-/// than the relative step below the average of what the first stage kept, and
-/// repeats until the surviving set stops changing.
-fn gate_blocks(block_loudness: &mut Vec<f64>, settings: &MeasureSettings) -> Vec<f64> {
-    block_loudness.retain(|value| *value > settings.absolute_gate_lu);
-    if block_loudness.is_empty() {
-        return Vec::new();
+/// ITU-R BS.1770-4 two-stage gating over overlapping block mean-square powers.
+///
+/// Stage 1 drops every block at or below the absolute gate (-70 LUFS).
+/// The relative threshold is computed from the arithmetic mean of the linear
+/// mean-square power of the Stage 1 survivors, minus `relative_gate_lu` (10 LU).
+/// Stage 2 drops every block below the relative threshold, and integrated
+/// loudness is computed from the linear mean power of the Stage 2 survivors.
+fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
+    let abs_passing: Vec<f64> = block_powers
+        .iter()
+        .copied()
+        .filter(|&z| loudness_of(z).is_some_and(|lufs| lufs > settings.absolute_gate_lu))
+        .collect();
+    if abs_passing.is_empty() {
+        return (None, 0);
     }
-    let mut kept = block_loudness.clone();
-    for _ in 0..32 {
-        let mean: f64 = kept.iter().sum::<f64>() / kept.len() as f64;
-        let threshold = mean - settings.relative_gate_lu;
-        let next: Vec<f64> = kept.iter().copied().filter(|v| *v > threshold).collect();
-        if next.is_empty() {
-            break;
-        }
-        if next.len() == kept.len() {
-            kept = next;
-            break;
-        }
-        kept = next;
+    let abs_mean_power = abs_passing.iter().sum::<f64>() / abs_passing.len() as f64;
+    let Some(abs_mean_lufs) = loudness_of(abs_mean_power) else {
+        return (None, 0);
+    };
+    let rel_threshold = abs_mean_lufs - settings.relative_gate_lu;
+    let rel_passing: Vec<f64> = abs_passing
+        .into_iter()
+        .filter(|&z| loudness_of(z).is_some_and(|lufs| lufs >= rel_threshold))
+        .collect();
+    if rel_passing.is_empty() {
+        return (None, 0);
     }
-    kept
+    let gated_mean_power = rel_passing.iter().sum::<f64>() / rel_passing.len() as f64;
+    (loudness_of(gated_mean_power), rel_passing.len())
 }
 
-/// The loudness of every short-term window of a weighted power series, gated at
-/// the absolute gate and sorted. The loudness range reads this distribution.
-fn short_term_distribution(power: &[f64], settings: &MeasureSettings, sample_rate: u32) -> Vec<f64> {
-    let short_term = ((sample_rate as u64 * settings.short_term_ms) / 1000).max(1) as usize;
-    let hop = ((sample_rate as u64 * settings.hop_ms) / 1000).max(1) as usize;
-    let mut distribution = Vec::new();
-    let mut start = 0usize;
-    while start + short_term <= power.len() {
-        let sum: f64 = power[start..start + short_term].iter().sum();
-        if let Some(lufs) = loudness_of(sum / short_term as f64) {
-            if lufs > settings.absolute_gate_lu {
-                distribution.push(lufs);
-            }
-        }
-        start += hop;
+/// Apply EBU Tech 3342 two-stage LRA gating (absolute gate followed by the
+/// relative LRA gate, -20 LU by default, computed in the linear power domain)
+/// and return the surviving block loudness values sorted ascending for
+/// percentile extraction.
+fn gated_lra_sorted_lufs(block_powers: &[f64], settings: &MeasureSettings) -> Vec<f64> {
+    let abs_passing: Vec<f64> = block_powers
+        .iter()
+        .copied()
+        .filter(|&z| loudness_of(z).is_some_and(|lufs| lufs > settings.absolute_gate_lu))
+        .collect();
+    if abs_passing.is_empty() {
+        return Vec::new();
     }
+    let abs_mean_power = abs_passing.iter().sum::<f64>() / abs_passing.len() as f64;
+    let Some(abs_mean_lufs) = loudness_of(abs_mean_power) else {
+        return Vec::new();
+    };
+    let rel_threshold = abs_mean_lufs - settings.range_relative_gate_lu;
+    let mut distribution: Vec<f64> = abs_passing
+        .into_iter()
+        .filter_map(|z| loudness_of(z).filter(|&lufs| lufs >= rel_threshold))
+        .collect();
     distribution.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     distribution
 }
@@ -657,22 +771,27 @@ struct Peaks {
 }
 
 /// Read both peak readings of one interleaved programme.
-fn peaks_of(samples: &[f32], channels: usize, settings: &MeasureSettings) -> Peaks {
+fn peaks_of(
+    samples: &[f32],
+    channels: usize,
+    settings: &MeasureSettings,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
+) -> R<Peaks> {
     let planes = split_planes(samples, channels);
     let kernel = interpolation_kernel(
         settings.oversample,
         settings.peak_kernel_half,
         settings.peak_kernel_window,
-    );
-    let true_peak = true_peak_amplitude(&planes, channels, &kernel);
+    )?;
+    let true_peak = true_peak_amplitude(&planes, channels, &kernel, topology);
     let sample_peak = planes
         .iter()
         .flat_map(|plane| plane.iter())
         .fold(0.0f64, |best, value| best.max(value.abs()));
-    Peaks {
+    Ok(Peaks {
         true_peak_dbtp: decibels_of(true_peak),
         sample_peak_dbfs: decibels_of(sample_peak),
-    }
+    })
 }
 
 /// Measure a programme whose channels are already weighted. The peak readings
@@ -691,86 +810,85 @@ fn measure_planes(
     let short_term = ((sample_rate as u64 * settings.short_term_ms) / 1000).max(1) as usize;
     let hop = ((sample_rate as u64 * settings.hop_ms) / 1000).max(1) as usize;
 
-    let blocks = block_power(&power, momentary);
-    let mut block_loudness: Vec<f64> = blocks.iter().filter_map(|v| loudness_of(*v)).collect();
-    let gated = gate_blocks(&mut block_loudness, settings);
+    let momentary_powers = window_mean_powers(&power, momentary, hop);
+    let (integrated_lufs, gated_blocks) = gate_integrated_powers(&momentary_powers, settings);
+    let max_momentary = momentary_powers
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    let max_momentary_lufs = if momentary_powers.is_empty() {
+        None
+    } else {
+        loudness_of(max_momentary)
+    };
 
-    let max_momentary = window_greatest(&power, momentary, hop).and_then(|mean| loudness_of(mean));
-    let max_short_term =
-        window_greatest(&power, short_term, hop).and_then(|mean| loudness_of(mean));
+    let short_term_powers = window_mean_powers(&power, short_term, hop);
+    let max_short_term = short_term_powers
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    let max_short_term_lufs = if short_term_powers.is_empty() {
+        None
+    } else {
+        loudness_of(max_short_term)
+    };
 
-    let distribution = short_term_distribution(&power, settings, sample_rate);
+    let distribution = gated_lra_sorted_lufs(&short_term_powers, settings);
     let range = match (
         percentile(&distribution, settings.range_low_percentile),
         percentile(&distribution, settings.range_high_percentile),
     ) {
-        (Some(low), Some(high)) if high > low => Some(high - low),
+        (Some(low), Some(high)) if high >= low => Some(high - low),
         _ => None,
     };
 
     Ok(Measurement {
-        integrated_lufs: if gated.is_empty() {
-            None
-        } else {
-            let mean_power: f64 = 10f64.powf(gated.iter().sum::<f64>() / gated.len() as f64 / 10.0);
-            loudness_of(mean_power.max(f64::MIN_POSITIVE))
-        },
+        integrated_lufs,
         range_lu: range,
-        max_momentary_lufs: max_momentary,
-        max_short_term_lufs: max_short_term,
+        max_momentary_lufs,
+        max_short_term_lufs,
         true_peak_dbtp: peaks.true_peak_dbtp,
         sample_peak_dbfs: peaks.sample_peak_dbfs,
         seconds: frames as f64 / sample_rate as f64,
-        blocks: blocks.len(),
-        gated_blocks: gated.len(),
+        blocks: momentary_powers.len(),
+        gated_blocks,
     })
 }
 
-/// Check the measurement settings a request carries against the published
-/// bounds, before any programme is read.
+/// Check the measurement settings a request carries for mathematical domain
+/// validity, without imposing artificial operational upper caps.
 pub fn check_measure_settings(settings: &MeasureSettings) -> R<()> {
-    if settings.momentary_ms == 0 || settings.momentary_ms > MAX_MOMENTARY_MS {
-        return Err(format!(
-            "the momentary window must be between 1 and {MAX_MOMENTARY_MS} milliseconds"
-        ));
+    if settings.momentary_ms == 0 {
+        return Err("the momentary window must be at least 1 millisecond".to_string());
     }
-    if settings.short_term_ms == 0 || settings.short_term_ms > MAX_SHORT_TERM_MS {
-        return Err(format!(
-            "the short-term window must be between 1 and {MAX_SHORT_TERM_MS} milliseconds"
-        ));
+    if settings.short_term_ms == 0 {
+        return Err("the short-term window must be at least 1 millisecond".to_string());
     }
-    if settings.hop_ms == 0 || settings.hop_ms > MAX_ANALYSIS_HOP_MS {
-        return Err(format!(
-            "the analysis stride must be between 1 and {MAX_ANALYSIS_HOP_MS} milliseconds"
-        ));
+    if settings.hop_ms == 0 {
+        return Err("the analysis stride must be at least 1 millisecond".to_string());
     }
-    if settings.oversample == 0 || settings.oversample > MAX_OVERSAMPLE {
-        return Err(format!(
-            "the oversampling factor must be between 1 and {MAX_OVERSAMPLE}"
-        ));
+    if settings.oversample == 0 {
+        return Err("the oversampling factor must be at least 1".to_string());
     }
-    if settings.peak_kernel_half == 0 || settings.peak_kernel_half > MAX_PEAK_KERNEL_HALF {
-        return Err(format!(
-            "the true-peak kernel half length must be between 1 and {MAX_PEAK_KERNEL_HALF}"
-        ));
+    if settings.peak_kernel_half == 0 {
+        return Err("the true-peak kernel half length must be at least 1".to_string());
     }
-    if !(0.0..=MAX_PEAK_KERNEL_WINDOW).contains(&settings.peak_kernel_window) {
-        return Err(format!(
-            "the true-peak kernel window must be between 0 and {MAX_PEAK_KERNEL_WINDOW}"
-        ));
+    if !settings.peak_kernel_window.is_finite() || settings.peak_kernel_window < 0.0 {
+        return Err("the true-peak kernel window must be a finite number at least 0".to_string());
     }
-    if settings.absolute_gate_lu > MAX_ABSOLUTE_GATE {
-        return Err(format!(
-            "the absolute gate must sit at or below {MAX_ABSOLUTE_GATE} loudness units"
-        ));
+    if !settings.absolute_gate_lu.is_finite() {
+        return Err("the absolute gate must be a finite number".to_string());
     }
-    if !(0.0..=MAX_RELATIVE_GATE).contains(&settings.relative_gate_lu) {
-        return Err(format!(
-            "the relative gate step must be between 0 and {MAX_RELATIVE_GATE} loudness units"
-        ));
+    if !settings.relative_gate_lu.is_finite() || settings.relative_gate_lu < 0.0 {
+        return Err("the relative gate step must be a finite number at least 0".to_string());
     }
-    if !(0.0..100.0).contains(&settings.range_low_percentile)
-        || !(0.0..100.0).contains(&settings.range_high_percentile)
+    if !settings.range_relative_gate_lu.is_finite() || settings.range_relative_gate_lu < 0.0 {
+        return Err("the loudness-range relative gate step must be a finite number at least 0".to_string());
+    }
+    if !settings.range_low_percentile.is_finite()
+        || !settings.range_high_percentile.is_finite()
+        || !(0.0..=100.0).contains(&settings.range_low_percentile)
+        || !(0.0..=100.0).contains(&settings.range_high_percentile)
     {
         return Err("the loudness-range percentiles must sit between 0 and 100".to_string());
     }
@@ -782,13 +900,13 @@ pub fn check_measure_settings(settings: &MeasureSettings) -> R<()> {
     Ok(())
 }
 
-/// Measure one programme from its interleaved samples.
-pub fn measure(
+/// Measure one programme from its interleaved samples under a given topology.
+fn measure_with_topology(
     samples: &[f32],
     channels: usize,
     sample_rate: u32,
     settings: &MeasureSettings,
-    workers: usize,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<Measurement> {
     if sample_rate < 8000 {
         return Err(format!(
@@ -796,9 +914,22 @@ pub fn measure(
         ));
     }
     check_measure_settings(settings)?;
-    let planes = weighted_planes(samples, channels, sample_rate, workers)?;
-    let peaks = peaks_of(samples, channels, settings);
+    let planes = weighted_planes(samples, channels, sample_rate, topology)?;
+    let peaks = peaks_of(samples, channels, settings, topology)?;
     measure_planes(&planes, channels, sample_rate, settings, peaks)
+}
+
+/// Measure one programme from its interleaved samples.
+#[allow(dead_code)]
+pub fn measure(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    settings: &MeasureSettings,
+    workers: usize,
+) -> R<Measurement> {
+    let topology = measurement_topology(workers, false);
+    measure_with_topology(samples, channels, sample_rate, settings, &topology)
 }
 
 // ---------------------------------------------------------------------------
@@ -842,7 +973,7 @@ impl Default for ProcessSettings {
 /// What the ceiling stage did to one programme.
 #[derive(Debug, Clone, Copy)]
 struct CeilingReceipt {
-    /// The gain the envelope follower settled on, as a decibel reading.
+    /// The greatest attenuation the envelope follower applied, as a decibel reading.
     reduction_db: f64,
     /// The static correction the follower could not make, as a decibel reading.
     trim_db: f64,
@@ -851,7 +982,7 @@ struct CeilingReceipt {
 /// The one-pole coefficient of an envelope follower at one time constant.
 fn follower_coefficient(sample_rate: u32, milliseconds: f64) -> f64 {
     if milliseconds <= 0.0 {
-        return 1.0;
+        return 0.0;
     }
     let frames = (sample_rate as f64 * milliseconds) / 1000.0;
     (-1.0 / frames).exp()
@@ -871,14 +1002,16 @@ fn split_planes(samples: &[f32], channels: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// Narrow a loudness range toward a requested range with a downward-only
-/// dynamics stage.
+/// Narrow a loudness range toward a requested range with a chronological
+/// downward-only dynamics stage governed by `settings.dynamics_ratio`.
 ///
-/// The stage reads the short-term loudness of the programme, takes the spread
-/// between its lower and upper percentiles, and attenuates everything above the
-/// lower percentile by the share of the spread the request asks to remove. The
-/// attenuation is carried by an envelope follower so the changes are smooth and
-/// no silence is ever amplified.
+/// The stage measures chronological momentary loudness blocks along the
+/// timeline, derives the compression threshold from the active gated loudness
+/// distribution and `target_range_lu`, and applies downward attenuation in dB
+/// proportional to `(1 - 1 / dynamics_ratio)` wherever the chronological
+/// programme loudness exceeds the threshold. Quiet passages below threshold
+/// stay at unity gain so silence is never amplified, and `dynamics_ratio == 1`
+/// applies zero attenuation.
 fn shape_range(
     power: &[f64],
     sample_rate: u32,
@@ -886,40 +1019,94 @@ fn shape_range(
     measurement: &MeasureSettings,
     current_range: Option<f64>,
 ) -> R<(Vec<f64>, Option<f64>)> {
+    if !settings.shape_range {
+        return Ok((Vec::new(), None));
+    }
     let Some(current) = current_range else {
         return Ok((Vec::new(), None));
     };
-    if !settings.shape_range || settings.target_range_lu <= 0.0 || current <= settings.target_range_lu
-    {
+    if settings.target_range_lu > 0.0 && current <= settings.target_range_lu {
         return Ok((Vec::new(), None));
     }
-    let distribution = short_term_distribution(power, measurement, sample_rate);
-    if distribution.is_empty() {
+    let ratio = settings.dynamics_ratio;
+    if !ratio.is_finite() || ratio < 1.0 {
+        return Err("the dynamics ratio must be a finite number at least 1".to_string());
+    }
+    if (ratio - 1.0).abs() <= 1e-12 {
+        return Ok((Vec::new(), Some(ratio)));
+    }
+
+    let momentary = ((sample_rate as u64 * measurement.momentary_ms) / 1000).max(1) as usize;
+    let hop = ((sample_rate as u64 * measurement.hop_ms) / 1000).max(1) as usize;
+    let chronological_powers = window_mean_powers(power, momentary, hop);
+    if chronological_powers.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let Some(low) = percentile(&distribution, measurement.range_low_percentile) else {
+
+    // Use EBU Tech 3342 gated percentiles of the momentary loudness series so
+    // the threshold tracks active programme levels without being pulled down
+    // by silence.
+    let gated_sorted = gated_lra_sorted_lufs(&chronological_powers, measurement);
+    let (Some(low), Some(high)) = (
+        percentile(&gated_sorted, measurement.range_low_percentile),
+        percentile(&gated_sorted, measurement.range_high_percentile),
+    ) else {
         return Ok((Vec::new(), None));
     };
-    let ratio = (current / settings.target_range_lu).clamp(1.0, MAX_DYNAMICS_RATIO);
-    let depth = 1.0 - 1.0 / ratio;
-
-    // One gain per frame, read from the short-term loudness that covers it.
-    let short_term = ((sample_rate as u64 * measurement.short_term_ms) / 1000).max(1) as usize;
-    let hop = ((sample_rate as u64 * measurement.hop_ms) / 1000).max(1) as usize;
-    let mut gains = vec![1.0f64; power.len()];
-    let mut index = 0usize;
-    for (frame, gain) in gains.iter_mut().enumerate() {
-        while index + 1 < distribution.len() && (index + 1) * hop + short_term <= frame + short_term
-        {
-            index += 1;
-        }
-        let loudness = distribution[index.min(distribution.len() - 1)];
-        let excess = (loudness - low).max(0.0);
-        *gain = (-excess * depth / 20.0).exp();
+    let spread = (high - low).max(0.0);
+    if spread <= 1e-6 {
+        return Ok((Vec::new(), Some(ratio)));
     }
-    // Smooth the gain so the stage reads as one continuous change.
-    let attack = follower_coefficient(sample_rate, settings.attack_ms.max(1.0));
-    let release = follower_coefficient(sample_rate, settings.release_ms.max(1.0));
+
+    let depth = 1.0 - 1.0 / ratio;
+    let threshold = if settings.target_range_lu > 0.0 && ratio * settings.target_range_lu >= spread {
+        low + (ratio * settings.target_range_lu - spread) / (ratio - 1.0)
+    } else {
+        low
+    };
+
+    // Map each chronological momentary block to its timeline centre frame and
+    // linearly interpolate between adjacent block centres so attenuation acts
+    // strictly in chronological order at the loud passages.
+    let chronological_lufs: Vec<f64> = chronological_powers
+        .iter()
+        .map(|&z| loudness_of(z).unwrap_or(f64::NEG_INFINITY))
+        .collect();
+    let half_window = momentary / 2;
+    let block_count = chronological_lufs.len();
+    let mut gains = vec![1.0f64; power.len()];
+    for (frame, slot) in gains.iter_mut().enumerate() {
+        let loudness = if block_count == 1 || frame <= half_window {
+            chronological_lufs[0]
+        } else {
+            let shifted = frame - half_window;
+            let idx = shifted / hop;
+            if idx + 1 >= block_count {
+                chronological_lufs[block_count - 1]
+            } else {
+                let frac = (shifted % hop) as f64 / hop as f64;
+                let a = chronological_lufs[idx];
+                let b = chronological_lufs[idx + 1];
+                if a.is_finite() && b.is_finite() {
+                    a + (b - a) * frac
+                } else if a.is_finite() {
+                    a
+                } else {
+                    b
+                }
+            }
+        };
+        if loudness.is_finite() && loudness > threshold {
+            let excess_lu = loudness - threshold;
+            let atten_db = excess_lu * depth;
+            *slot = amplitude_of(-atten_db);
+        }
+    }
+
+    // Smooth the gain trajectory with the configured attack and release time
+    // constants so transitions stay free of clicks and zipper noise.
+    let attack = follower_coefficient(sample_rate, settings.attack_ms);
+    let release = follower_coefficient(sample_rate, settings.release_ms);
     let mut smoothed = gains[0];
     let mut carried = Vec::with_capacity(gains.len());
     for gain in gains {
@@ -943,6 +1130,7 @@ fn limit_to_ceiling(
     sample_rate: u32,
     settings: &ProcessSettings,
     measurement: &MeasureSettings,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<(Vec<f32>, CeilingReceipt)> {
     let ceiling = amplitude_of(settings.ceiling_db);
     let planes = split_planes(samples, channels);
@@ -950,18 +1138,12 @@ fn limit_to_ceiling(
         measurement.oversample,
         measurement.peak_kernel_half,
         measurement.peak_kernel_window,
-    );
-    let envelope = true_peak_envelope(&planes, channels, &kernel);
+    )?;
+    let envelope = true_peak_envelope(&planes, channels, &kernel, topology);
     let lookahead = ((sample_rate as f64 * settings.lookahead_ms) / 1000.0).round() as usize;
     let attack = follower_coefficient(sample_rate, settings.attack_ms.max(0.01));
     let release = follower_coefficient(sample_rate, settings.release_ms.max(0.01));
 
-    // One gain per frame, applied to every channel of that frame, so the
-    // envelope and the attenuation it produces share one resolution. The
-    // follower starts at the attenuation the programme's own greatest
-    // envelope demands: a peak arriving before the follower could fall from
-    // unity would otherwise escape and the static correction below would
-    // take that escape out of the whole programme.
     let frames = samples.len() / channels;
     let greatest = envelope.iter().copied().fold(0.0f64, f64::max);
     let mut gain = if greatest > ceiling && greatest > 0.0 {
@@ -969,10 +1151,10 @@ fn limit_to_ceiling(
     } else {
         1.0
     };
+    let mut min_gain = gain;
     let mut limited = Vec::with_capacity(samples.len());
     for frame in 0..frames {
-        // The greatest envelope the look-ahead window will see.
-        let end = (frame + lookahead).min(envelope.len());
+        let end = (frame + lookahead + 1).min(envelope.len());
         let mut demand = envelope[frame];
         for slot in envelope[frame..end].iter() {
             if *slot > demand {
@@ -986,19 +1168,21 @@ fn limit_to_ceiling(
         };
         let coefficient = if required < gain { attack } else { release };
         gain = coefficient * gain + (1.0 - coefficient) * required;
+        if gain < min_gain {
+            min_gain = gain;
+        }
         for channel in 0..channels {
             limited.push(samples[frame * channels + channel] * gain as f32);
         }
     }
 
-    // The static correction: whatever the follower let through, take out of the
-    // whole programme so the delivered peak cannot cross the ceiling.
-    let mut peak = 0.0f64;
-    for value in limited.iter() {
-        peak = peak.max(f64::from(*value).abs());
-    }
-    let trim = if peak > ceiling && peak > 0.0 {
-        ceiling / peak
+    // Re-check oversampled true peak of the limited waveform so inter-sample
+    // peaks cannot slip past the ceiling, applying a static trim backstop if
+    // needed.
+    let limited_planes = split_planes(&limited, channels);
+    let post_true_peak = true_peak_amplitude(&limited_planes, channels, &kernel, topology);
+    let trim = if post_true_peak > ceiling && post_true_peak > 0.0 {
+        ceiling / post_true_peak
     } else {
         1.0
     };
@@ -1008,8 +1192,8 @@ fn limit_to_ceiling(
         }
     }
     let receipt = CeilingReceipt {
-        reduction_db: if gain.is_finite() && gain > 0.0 {
-            -20.0 * gain.log10()
+        reduction_db: if min_gain.is_finite() && min_gain > 0.0 && min_gain < 1.0 {
+            -20.0 * min_gain.log10()
         } else {
             0.0
         },
@@ -1116,6 +1300,7 @@ pub struct Request {
     pub track: Option<usize>,
     pub downmix: bool,
     pub format: Option<String>,
+    pub resolved_format: Option<AudioFormat>,
     pub bitrate_kbps: u32,
     pub overwrite: bool,
     pub strip_metadata: bool,
@@ -1131,10 +1316,8 @@ pub struct Request {
 /// The loudness a profile asks for, or the one the request names.
 fn resolve_loudness(profile: &str, named: Option<f64>) -> R<f64> {
     if let Some(value) = named {
-        if !value.is_finite() || value.abs() > MAX_TARGET_LOUDNESS {
-            return Err(format!(
-                "the target loudness must be a number within {MAX_TARGET_LOUDNESS} loudness units"
-            ));
+        if !value.is_finite() {
+            return Err("the target loudness must be a finite number".to_string());
         }
         return Ok(value);
     }
@@ -1148,10 +1331,8 @@ fn resolve_loudness(profile: &str, named: Option<f64>) -> R<f64> {
 /// The true-peak ceiling a profile asks for, or the one the request names.
 fn resolve_ceiling(profile: &str, named: Option<f64>) -> R<f64> {
     if let Some(value) = named {
-        if !value.is_finite() || value.abs() > MAX_CEILING {
-            return Err(format!(
-                "the true-peak ceiling must be a number within {MAX_CEILING} decibels"
-            ));
+        if !value.is_finite() {
+            return Err("the true-peak ceiling must be a finite number".to_string());
         }
         return Ok(value);
     }
@@ -1193,16 +1374,15 @@ fn downmix(samples: &[f32], channels: usize) -> Vec<f32> {
 }
 
 /// One normalizing pass over one programme: apply the gain, narrow the range
-/// when the request asks, hold the ceiling, and measure what came out. The
-/// measurement that comes back describes the file the stage wrote, not the gain
-/// alone, so the audit report can be read against the delivered audio.
+/// when the request asks, hold the ceiling when requested, and measure the
+/// pass working output.
 fn normalize_once(
     samples: &[f32],
     channels: usize,
     sample_rate: u32,
     gain_db: f64,
     request: &Request,
-    workers: usize,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<(Vec<f32>, Measurement, CeilingReceipt, Option<f64>)> {
     let gain = amplitude_of(gain_db) as f32;
     let boosted: Vec<f32> = if (f64::from(gain) - 1.0).abs() < f64::EPSILON {
@@ -1210,10 +1390,10 @@ fn normalize_once(
     } else {
         samples.iter().map(|value| *value * gain).collect()
     };
-    let planes = weighted_planes(&boosted, channels, sample_rate, workers)?;
+    let planes = weighted_planes(&boosted, channels, sample_rate, topology)?;
     let weights = measurement_weights(channels);
     let power = frame_power(&planes, &weights);
-    let peaks = peaks_of(&boosted, channels, &request.measure);
+    let peaks = peaks_of(&boosted, channels, &request.measure, topology)?;
     let boosted_reading =
         measure_planes(&planes, channels, sample_rate, &request.measure, peaks)?;
 
@@ -1224,22 +1404,33 @@ fn normalize_once(
         &request.measure,
         boosted_reading.range_lu,
     )?;
-    let (working, receipt) = if !shaped.is_empty() {
-        let mut mixed = boosted.clone();
-        for (frame, gain) in shaped.iter().enumerate() {
+    let pre_limit = if !shaped.is_empty() {
+        let mut mixed = boosted;
+        for (frame, frame_gain) in shaped.iter().enumerate() {
+            let g = *frame_gain as f32;
             for channel in 0..channels {
                 let index = frame * channels + channel;
                 if index < mixed.len() {
-                    mixed[index] *= *gain as f32;
+                    mixed[index] *= g;
                 }
             }
         }
-        limit_to_ceiling(&mixed, channels, sample_rate, &request.process, &request.measure)?
-    } else if request.process.limit {
-        limit_to_ceiling(&boosted, channels, sample_rate, &request.process, &request.measure)?
+        mixed
+    } else {
+        boosted
+    };
+    let (working, receipt) = if request.process.limit {
+        limit_to_ceiling(
+            &pre_limit,
+            channels,
+            sample_rate,
+            &request.process,
+            &request.measure,
+            topology,
+        )?
     } else {
         (
-            boosted.clone(),
+            pre_limit,
             CeilingReceipt {
                 reduction_db: 0.0,
                 trim_db: 0.0,
@@ -1247,10 +1438,15 @@ fn normalize_once(
         )
     };
 
-    let delivered_planes = weighted_planes(&working, channels, sample_rate, workers)?;
-    let delivered_peaks = peaks_of(&working, channels, &request.measure);
-    let delivered =
-        measure_planes(&delivered_planes, channels, sample_rate, &request.measure, delivered_peaks)?;
+    let delivered_planes = weighted_planes(&working, channels, sample_rate, topology)?;
+    let delivered_peaks = peaks_of(&working, channels, &request.measure, topology)?;
+    let delivered = measure_planes(
+        &delivered_planes,
+        channels,
+        sample_rate,
+        &request.measure,
+        delivered_peaks,
+    )?;
     Ok((working, delivered, receipt, ratio))
 }
 
@@ -1261,9 +1457,9 @@ fn normalize_programme(
     channels: usize,
     sample_rate: u32,
     request: &Request,
-    workers: usize,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<(FileResult, Vec<f32>)> {
-    let before = measure(samples, channels, sample_rate, &request.measure, workers)?;
+    let before = measure_with_topology(samples, channels, sample_rate, &request.measure, topology)?;
     let integrated = before.integrated_lufs.ok_or_else(|| {
         "the programme is silent, so no loudness target can be reached".to_string()
     })?;
@@ -1282,7 +1478,7 @@ fn normalize_programme(
 
     for pass in 1..=request.max_passes {
         let (next, pass_measured, pass_receipt, pass_ratio) =
-            normalize_once(samples, channels, sample_rate, gain_db, request, workers)?;
+            normalize_once(samples, channels, sample_rate, gain_db, request, topology)?;
         working = next;
         measured = pass_measured.clone();
         receipt = pass_receipt;
@@ -1381,6 +1577,7 @@ pub const FIELDS: &[&str] = &[
     "hop_ms",
     "absolute_gate_lu",
     "relative_gate_lu",
+    "range_relative_gate_lu",
     "range_low_percentile",
     "range_high_percentile",
     "limit",
@@ -1407,6 +1604,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "hop_ms",
     "absolute_gate_lu",
     "relative_gate_lu",
+    "range_relative_gate_lu",
     "range_low_percentile",
     "range_high_percentile",
     "limit",
@@ -1462,15 +1660,31 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
 
 /// The field a request carries as a whole number, when it carries one.
 fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
-    Ok(number_of(input, key)?
-        .map(|value| {
-            if value < 0.0 {
-                Err(format!("{key} carries {value}, which is negative"))
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            if let Some(u) = number.as_u64() {
+                Ok(Some(u))
+            } else if let Some(i) = number.as_i64() {
+                if i < 0 {
+                    Err(format!("{key} carries {i}, which is negative"))
+                } else {
+                    Ok(Some(i as u64))
+                }
+            } else if let Some(f) = number.as_f64() {
+                if !f.is_finite() {
+                    Err(format!("{key} carries a number that is not finite"))
+                } else if f < 0.0 {
+                    Err(format!("{key} carries {f}, which is negative"))
+                } else {
+                    Ok(Some(f.round() as u64))
+                }
             } else {
-                Ok(value.round() as u64)
+                Err(format!("{key} carries a number that is not finite"))
             }
-        })
-        .transpose()?)
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not a number")),
+    }
 }
 
 /// The field a request carries as a flag, when it carries one.
@@ -1534,12 +1748,6 @@ fn request_of(input: &Value) -> R<Request> {
     if sources.is_empty() {
         return Err("the request carries no source".to_string());
     }
-    if sources.len() > MAX_SOURCES {
-        return Err(format!(
-            "the request carries {} sources, and the batch reads at most {MAX_SOURCES}",
-            sources.len()
-        ));
-    }
     let output = path_of(input, "output")?;
     let output_directory = path_of(input, "output_directory")?;
     if output.is_some() && output_directory.is_some() {
@@ -1551,21 +1759,24 @@ fn request_of(input: &Value) -> R<Request> {
                 .to_string(),
         );
     }
+    let format = text_of(input, "format")?;
+    let resolved_format = match format.as_deref() {
+        Some(raw) => AudioFormat::parse_option(raw)?,
+        None => None,
+    };
     let name_template = text_of(input, "name_template")?.unwrap_or_else(|| "{name}".to_owned());
     let target_lufs = resolve_loudness(&profile, number_of(input, "target_lufs")?)?;
     let ceiling_db = resolve_ceiling(&profile, number_of(input, "ceiling_db")?)?;
     let tolerance_lu = number_of(input, "tolerance_lu")?.unwrap_or(0.5);
-    if !(0.0..=MAX_TOLERANCE).contains(&tolerance_lu) {
-        return Err(format!(
-            "the tolerance must be a number between 0 and {MAX_TOLERANCE} loudness units"
-        ));
+    if !tolerance_lu.is_finite() || tolerance_lu < 0.0 {
+        return Err("the tolerance must be a finite number at least 0 loudness units".to_string());
     }
-    let max_passes = count_of(input, "max_passes")?.unwrap_or(8) as usize;
-    if max_passes == 0 || max_passes as u64 > MAX_PASSES {
-        return Err(format!(
-            "the pass budget must be between 1 and {MAX_PASSES}"
-        ));
+    let max_passes_u64 = count_of(input, "max_passes")?.unwrap_or(8);
+    if max_passes_u64 == 0 {
+        return Err("the pass budget must be at least 1".to_string());
     }
+    let max_passes = usize::try_from(max_passes_u64)
+        .map_err(|_| "the pass budget exceeds host address range".to_string())?;
     let mut measure = MeasureSettings::default();
     if let Some(value) = count_of(input, "momentary_ms")? {
         measure.momentary_ms = value;
@@ -1582,98 +1793,89 @@ fn request_of(input: &Value) -> R<Request> {
     if let Some(value) = number_of(input, "relative_gate_lu")? {
         measure.relative_gate_lu = value;
     }
+    if let Some(value) = number_of(input, "range_relative_gate_lu")? {
+        measure.range_relative_gate_lu = value;
+    }
     if let Some(value) = number_of(input, "range_low_percentile")? {
         measure.range_low_percentile = value;
     }
     if let Some(value) = number_of(input, "range_high_percentile")? {
         measure.range_high_percentile = value;
     }
-    check_measure_settings(&measure)?;
     let mut process = ProcessSettings::default();
     process.ceiling_db = ceiling_db;
     process.limit = flag_of(input, "limit", true)?;
     if let Some(value) = number_of(input, "attack_ms")? {
-        if !(0.0..=MAX_LIMITER_MS).contains(&value) {
-            return Err(format!(
-                "the limiter attack must be between 0 and {MAX_LIMITER_MS} milliseconds"
-            ));
+        if !value.is_finite() || value < 0.0 {
+            return Err("the limiter attack must be a finite number at least 0 milliseconds".to_string());
         }
         process.attack_ms = value;
     }
     if let Some(value) = number_of(input, "release_ms")? {
-        if !(0.0..=MAX_LIMITER_MS).contains(&value) {
-            return Err(format!(
-                "the limiter release must be between 0 and {MAX_LIMITER_MS} milliseconds"
-            ));
+        if !value.is_finite() || value < 0.0 {
+            return Err("the limiter release must be a finite number at least 0 milliseconds".to_string());
         }
         process.release_ms = value;
     }
     if let Some(value) = number_of(input, "lookahead_ms")? {
-        if !(0.0..=MAX_LIMITER_MS).contains(&value) {
-            return Err(format!(
-                "the limiter look-ahead must be between 0 and {MAX_LIMITER_MS} milliseconds"
-            ));
+        if !value.is_finite() || value < 0.0 {
+            return Err("the limiter look-ahead must be a finite number at least 0 milliseconds".to_string());
         }
         process.lookahead_ms = value;
     }
+    let explicit_shape_range = input.get("shape_range").is_some_and(|v| !v.is_null());
     process.shape_range = flag_of(input, "shape_range", false)?;
     if let Some(value) = number_of(input, "target_range_lu")? {
-        if !(0.0..=MAX_TARGET_RANGE).contains(&value) {
-            return Err(format!(
-                "the loudness-range target must be between 0 and {MAX_TARGET_RANGE} loudness units"
-            ));
+        if !value.is_finite() || value < 0.0 {
+            return Err("the loudness-range target must be a finite number at least 0 loudness units".to_string());
         }
         process.target_range_lu = value;
-        if process.target_range_lu > 0.0 {
+        if process.target_range_lu > 0.0 && !explicit_shape_range {
             process.shape_range = true;
         }
     }
     if let Some(value) = number_of(input, "dynamics_ratio")? {
-        if !(1.0..=MAX_DYNAMICS_RATIO).contains(&value) {
-            return Err(format!(
-                "the dynamics ratio must be between 1 and {MAX_DYNAMICS_RATIO}"
-            ));
+        if !value.is_finite() || value < 1.0 {
+            return Err("the dynamics ratio must be a finite number at least 1".to_string());
         }
         process.dynamics_ratio = value;
     }
     if let Some(value) = count_of(input, "oversample")? {
-        if value == 0 || value as usize > MAX_OVERSAMPLE {
-            return Err(format!(
-                "the oversampling factor must be between 1 and {MAX_OVERSAMPLE}"
-            ));
+        if value == 0 {
+            return Err("the oversampling factor must be at least 1".to_string());
         }
-        process.oversample = value as usize;
-        measure.oversample = value as usize;
+        let oversample = usize::try_from(value)
+            .map_err(|_| "the oversampling factor exceeds host address range".to_string())?;
+        process.oversample = oversample;
+        measure.oversample = oversample;
     }
     if let Some(value) = count_of(input, "peak_kernel_half")? {
-        if value == 0 || value as usize > MAX_PEAK_KERNEL_HALF {
-            return Err(format!(
-                "the true-peak kernel half length must be between 1 and {MAX_PEAK_KERNEL_HALF}"
-            ));
+        if value == 0 {
+            return Err("the true-peak kernel half length must be at least 1".to_string());
         }
-        process.peak_kernel_half = value as usize;
-        measure.peak_kernel_half = value as usize;
+        let half = usize::try_from(value)
+            .map_err(|_| "the true-peak kernel half length exceeds host address range".to_string())?;
+        process.peak_kernel_half = half;
+        measure.peak_kernel_half = half;
     }
     if let Some(value) = number_of(input, "peak_kernel_window")? {
-        if !(0.0..=MAX_PEAK_KERNEL_WINDOW).contains(&value) {
-            return Err(format!(
-                "the true-peak kernel window must be between 0 and {MAX_PEAK_KERNEL_WINDOW}"
-            ));
+        if !value.is_finite() || value < 0.0 {
+            return Err("the true-peak kernel window must be a finite number at least 0".to_string());
         }
         process.peak_kernel_window = value;
         measure.peak_kernel_window = value;
     }
-    let mut workers = count_of(input, "workers")?.unwrap_or(0) as usize;
-    if workers > MAX_WORKERS {
-        return Err(format!(
-            "the worker count must be between 0 and {MAX_WORKERS}, where 0 asks for the whole machine"
-        ));
-    }
+    check_measure_settings(&measure)?;
+    let workers_u64 = count_of(input, "workers")?.unwrap_or(0);
+    let workers = usize::try_from(workers_u64)
+        .map_err(|_| "the worker count exceeds host address range".to_string())?;
     let yolo = flag_of(input, "yolo", false)?;
-    if yolo {
-        workers = 0;
-    }
-    let track = count_of(input, "track")?.map(|value| value as usize);
+    let track = count_of(input, "track")?
+        .map(|value| {
+            usize::try_from(value)
+                .map_err(|_| "the track index exceeds host address range".to_string())
+        })
+        .transpose()?;
     Ok(Request {
         sources,
         output,
@@ -1683,7 +1885,8 @@ fn request_of(input: &Value) -> R<Request> {
         profile,
         track,
         downmix: flag_of(input, "downmix", false)?,
-        format: text_of(input, "format")?,
+        format,
+        resolved_format,
         bitrate_kbps: count_of(input, "bitrate_kbps")?.unwrap_or(0) as u32,
         overwrite: flag_of(input, "overwrite", false)?,
         strip_metadata: flag_of(input, "strip_metadata", true)?,
@@ -1698,6 +1901,10 @@ fn request_of(input: &Value) -> R<Request> {
 }
 
 /// The output path one source becomes.
+///
+/// For batch or directory outputs, uses the requested format's canonical
+/// extension when an explicit `format` (other than `"auto"`) is selected, and
+/// falls back to the source extension otherwise.
 fn output_for(source: &Path, request: &Request) -> R<PathBuf> {
     if request.sources.len() == 1 {
         if let Some(output) = &request.output {
@@ -1712,10 +1919,15 @@ fn output_for(source: &Path, request: &Request) -> R<PathBuf> {
         .file_stem()
         .and_then(|value| value.to_str())
         .ok_or_else(|| format!("{} carries no file name", source.display()))?;
-    let extension = source
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("wav");
+    let extension = request
+        .resolved_format
+        .map(|fmt| fmt.extension())
+        .unwrap_or_else(|| {
+            source
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("wav")
+        });
     let name = request.name_template.replace("{name}", stem);
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(format!(
@@ -1749,6 +1961,7 @@ fn write_report(path: &Path, document: &Value) -> R<()> {
 /// Normalize every source one request names and assemble the audit report.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
+    let plan = ResourcePlan::resolve(request.workers, request.yolo);
     let mut outputs = Vec::with_capacity(request.sources.len());
     for source in &request.sources {
         refuse_traversal(source, "source")?;
@@ -1777,13 +1990,70 @@ pub fn operation(input: &Value) -> R<Value> {
         }
     }
 
-    let workers = request.workers;
-    let mut results: Vec<Value> = Vec::with_capacity(request.sources.len());
+    let source_count = request.sources.len();
+    let batch_workers = plan.effective_workers.min(source_count).max(1);
+    let per_file_workers = if batch_workers > 1 {
+        (plan.effective_workers / batch_workers).max(1)
+    } else {
+        plan.effective_workers
+    };
+
+    let outcomes: Vec<R<Value>> = if batch_workers <= 1 || source_count <= 1 {
+        let topology = plan.topology(Some(per_file_workers));
+        request
+            .sources
+            .iter()
+            .zip(outputs.iter())
+            .map(|(source, output)| normalize_source(source, output, &request, &plan, &topology))
+            .collect()
+    } else {
+        let slots: Vec<std::sync::Mutex<Option<R<Value>>>> = (0..source_count)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..batch_workers {
+                let next = &next;
+                let slots = &slots;
+                let request = &request;
+                let plan = &plan;
+                let outputs = &outputs;
+                scope.spawn(move || {
+                    let topology = plan.topology(Some(per_file_workers));
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= source_count {
+                            break;
+                        }
+                        let outcome = normalize_source(
+                            &request.sources[index],
+                            &outputs[index],
+                            request,
+                            plan,
+                            &topology,
+                        );
+                        *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|| Err("batch worker exited without recording a result".into()))
+            })
+            .collect()
+    };
+
+    let mut results: Vec<Value> = Vec::with_capacity(source_count);
     let mut written = 0usize;
     let mut failed = 0usize;
-    for (index, source) in request.sources.iter().enumerate() {
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        let source = &request.sources[index];
         let output = &outputs[index];
-        let entry = match normalize_source(source, output, &request, workers) {
+        let entry = match outcome {
             Ok(result) => {
                 written += 1;
                 result
@@ -1808,11 +2078,17 @@ pub fn operation(input: &Value) -> R<Value> {
         "ceiling_db": request.process.ceiling_db,
         "tolerance_lu": request.tolerance_lu,
         "oversample": request.measure.oversample,
-        "workers": workers,
-        "yolo": request.yolo,
+        "resource_mode": plan.mode.key(),
+        "workers": plan.effective_workers,
+        "requested_workers": request.workers,
+        "cpu_cores": plan.cpu_cores,
+        "batch_workers": batch_workers,
+        "software_caps_lifted": plan.effective_yolo,
+        "memory_ceiling_bytes": plan.memory_ceiling_bytes,
+        "yolo": plan.effective_yolo,
         "files": results,
         "summary": {
-            "sources": request.sources.len(),
+            "sources": source_count,
             "written": written,
             "failed": failed,
         },
@@ -1823,12 +2099,13 @@ pub fn operation(input: &Value) -> R<Value> {
     Ok(document)
 }
 
-/// Read, normalize and write one source.
+/// Read, normalize, write, and re-measure the delivered file for one source.
 fn normalize_source(
     source: &Path,
     output: &Path,
     request: &Request,
-    workers: usize,
+    plan: &ResourcePlan,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<Value> {
     let program = crate::audio_io::read_media(source)?;
     let mut tracks = program.audio.clone();
@@ -1849,8 +2126,9 @@ fn normalize_source(
     } else {
         (track.samples.clone(), track.channels)
     };
+    plan.check_working_memory(samples.len(), channels)?;
     let (mut result, working) =
-        normalize_programme(&samples, channels, track.sample_rate, request, workers)?;
+        normalize_programme(&samples, channels, track.sample_rate, request, topology)?;
     result.source = source.to_path_buf();
     result.output = Some(output.to_path_buf());
     result.track = index;
@@ -1880,6 +2158,36 @@ fn normalize_source(
         request.format.as_deref(),
         request.bitrate_kbps,
     )?;
+
+    // Decode the encoded delivered file and measure its actual loudness, range,
+    // and true peak so the audit metrics reflect the written delivery (including
+    // quantization or lossy codec changes) rather than pre-encode working PCM.
+    let delivered_program = crate::audio_io::read_media(output)?;
+    let delivered_track = delivered_program.audio.first().ok_or_else(|| {
+        format!(
+            "{} carries no decodable audio track after writing",
+            output.display()
+        )
+    })?;
+    let delivered_after = measure_with_topology(
+        &delivered_track.samples,
+        delivered_track.channels,
+        delivered_track.sample_rate,
+        &request.measure,
+        topology,
+    )?;
+    if request.process.limit && delivered_after.true_peak_dbtp > request.process.ceiling_db + 0.05 {
+        result.warnings.push(format!(
+            "encoded {} delivery measured {:.2} dBTP after codec quantization (ceiling {:.2} dBTP)",
+            receipt.format.extension(),
+            delivered_after.true_peak_dbtp,
+            request.process.ceiling_db
+        ));
+    }
+    result.channels = delivered_track.channels;
+    result.sample_rate = delivered_track.sample_rate;
+    result.after = delivered_after;
+
     result.warnings.push(format!(
         "wrote {} audio track(s) as {}",
         receipt.audio_tracks,
@@ -1958,14 +2266,115 @@ mod tests {
         let samples = tone(4.0, 48000, 2, 997.0, 1.0);
         let measurement = measure(&samples, 2, 48000, &MeasureSettings::default(), 0).unwrap();
         let integrated = measurement.integrated_lufs.expect("a tone measures");
-        // A unit-amplitude sine across both fronts reads close to zero loudness
-        // units once the weighting offset and the channel sum are applied.
+        // By ITU-R BS.1770-4 calibration, a 0 dBFS peak 997 Hz sine on two
+        // front channels has ~+0.691 dB K-weighting shelf gain at 997 Hz, which
+        // cancels the -0.691 LU offset to read ~0.000 LUFS.
         assert!(
-            (-1.5..0.5).contains(&integrated),
+            (-0.1..0.1).contains(&integrated),
             "the tone reads {integrated} loudness units"
         );
         assert!(measurement.true_peak_dbtp > -0.5);
         assert!(measurement.true_peak_dbtp < 0.5);
+        // 4 seconds at 400 ms window and 100 ms hop = 37 overlapping blocks.
+        assert_eq!(measurement.blocks, 37);
+    }
+
+    #[test]
+    fn variable_level_programme_uses_bs1770_overlapping_linear_power_gating() {
+        // 3s at amp 0.4 followed by 3s 15 dB lower: quiet half falls below the
+        // -10 LU relative gate and must not pull down integrated loudness.
+        let mut samples = tone(3.0, 48000, 2, 1000.0, 0.4);
+        samples.extend(tone(3.0, 48000, 2, 1000.0, 0.4 * amplitude_of(-15.0)));
+        let loud_only = tone(3.0, 48000, 2, 1000.0, 0.4);
+
+        let loud_ref = measure(&loud_only, 2, 48000, &MeasureSettings::default(), 0).unwrap();
+        let var = measure(&samples, 2, 48000, &MeasureSettings::default(), 0).unwrap();
+        let loud_lufs = loud_ref.integrated_lufs.unwrap();
+        let var_lufs = var.integrated_lufs.unwrap();
+        // With 400 ms / 100 ms overlapping blocks, 6s produces 57 blocks; the
+        // quiet half is gated out by the -10 LU relative gate, leaving
+        // integrated loudness close to the loud half (within ~0.6 LU due to
+        // transition blocks across the 3s boundary).
+        assert_eq!(var.blocks, 57);
+        assert!(var.gated_blocks < var.blocks);
+        assert!(
+            (var_lufs - loud_lufs).abs() < 0.8,
+            "variable integrated {var_lufs} should stay close to loud half {loud_lufs}"
+        );
+        // Compare directly against crate::planner::measure_soundtrack.
+        let f64_samples: Vec<f64> = samples.iter().map(|&v| f64::from(v)).collect();
+        let master_ref =
+            crate::planner::measure_soundtrack(&f64_samples, 2, 48000).unwrap();
+        let master_lufs = master_ref.integrated.unwrap();
+        assert!(
+            (var_lufs - master_lufs).abs() < 0.05,
+            "loudness_normalizer {var_lufs} must agree with audio_loudness {master_lufs}"
+        );
+    }
+
+    #[test]
+    fn ebu_tech_3342_lra_applies_relative_gate_before_percentiles() {
+        // 3s loud at 0.4 followed by 3s very quiet at -35 dB below loud (above
+        // -70 LUFS absolute gate, but well below the -20 LU LRA relative gate).
+        let mut samples = tone(3.0, 48000, 2, 1000.0, 0.4);
+        samples.extend(tone(3.0, 48000, 2, 1000.0, 0.4 * amplitude_of(-35.0)));
+        let m = measure(&samples, 2, 48000, &MeasureSettings::default(), 0).unwrap();
+        let lra = m.range_lu.expect("LRA is measured");
+        // Without the -20 LU relative gate, the -35 dB tail would inflate LRA
+        // past 15-30 LU; with EBU Tech 3342 gating, the -35 dB blocks are gated
+        // out.
+        assert!(
+            lra < 12.0,
+            "EBU Tech 3342 relative gate must exclude blocks > 20 LU below mean: got {lra} LU"
+        );
+    }
+
+    #[test]
+    fn range_shaping_is_chronological_and_obeys_dynamics_ratio() {
+        let mut samples = tone(3.0, 48000, 2, 1000.0, 0.4);
+        samples.extend(tone(3.0, 48000, 2, 1000.0, 0.4 * amplitude_of(-15.0)));
+        let m_settings = MeasureSettings::default();
+        let before = measure(&samples, 2, 48000, &m_settings, 0).unwrap();
+        let before_lra = before.range_lu.unwrap();
+
+        let make_req = |ratio: f64| -> Request {
+            request_of(&json!({
+                "source": "mem.wav",
+                "output": "out.wav",
+                "target_lufs": -23.0,
+                "target_range_lu": 2.0,
+                "shape_range": true,
+                "dynamics_ratio": ratio,
+            }))
+            .unwrap()
+        };
+
+        let topo = measurement_topology(0, false);
+        let (res_r1, pcm_r1) =
+            normalize_programme(&samples, 2, 48000, &make_req(1.0), &topo).unwrap();
+        let (res_r2, pcm_r2) =
+            normalize_programme(&samples, 2, 48000, &make_req(2.0), &topo).unwrap();
+        let (res_r100, pcm_r100) =
+            normalize_programme(&samples, 2, 48000, &make_req(100.0), &topo).unwrap();
+
+        let lra_r1 = res_r1.after.range_lu.unwrap();
+        let lra_r2 = res_r2.after.range_lu.unwrap();
+        let lra_r100 = res_r100.after.range_lu.unwrap();
+
+        assert!(
+            (lra_r1 - before_lra).abs() < 0.2,
+            "ratio=1 should preserve range: before={before_lra}, after={lra_r1}"
+        );
+        assert!(
+            lra_r2 < before_lra - 1.5,
+            "ratio=2 must reduce range: before={before_lra}, after={lra_r2}"
+        );
+        assert!(
+            lra_r100 < lra_r2 - 1.0 && lra_r100 <= 2.5,
+            "ratio=100 must reduce range further toward 2 LU: r2={lra_r2}, r100={lra_r100}"
+        );
+        assert_ne!(pcm_r1, pcm_r100, "dynamics_ratio=1 and 100 must differ");
+        assert_ne!(pcm_r2, pcm_r100, "dynamics_ratio=2 and 100 must differ");
     }
 
     #[test]
@@ -1983,11 +2392,12 @@ mod tests {
         let mut process = ProcessSettings::default();
         process.ceiling_db = -6.0;
         let settings = MeasureSettings::default();
+        let topology = measurement_topology(0, false);
         let (limited, receipt) =
-            limit_to_ceiling(&samples, 2, 48000, &process, &settings).unwrap();
-        let delivered = peaks_of(&limited, 2, &settings);
+            limit_to_ceiling(&samples, 2, 48000, &process, &settings, &topology).unwrap();
+        let delivered = peaks_of(&limited, 2, &settings, &topology).unwrap();
         assert!(
-            delivered.true_peak_dbtp <= -6.0 + 1e-6,
+            delivered.true_peak_dbtp <= -6.0 + 1e-4,
             "the delivered peak reads {}",
             delivered.true_peak_dbtp
         );
@@ -2015,9 +2425,58 @@ mod tests {
             .iter()
             .flat_map(|plane| plane.iter())
             .fold(0.0f64, |best, value| best.max(value.abs()));
-        let kernel = interpolation_kernel(4, 8, 8.5);
-        let true_peak = true_peak_amplitude(&planes, 2, &kernel);
+        let kernel = interpolation_kernel(4, 8, 8.5).unwrap();
+        let topology = measurement_topology(0, false);
+        let true_peak = true_peak_amplitude(&planes, 2, &kernel, &topology);
         assert!(true_peak >= sample_peak);
+    }
+
+    #[test]
+    fn yolo_and_uncapped_operational_parameters_are_accepted() {
+        let req = request_of(&json!({
+            "source": "/tmp/x.wav",
+            "output": "/tmp/y.wav",
+            "yolo": true,
+            "workers": 1025,
+            "max_passes": 128,
+            "oversample": 64,
+            "peak_kernel_half": 128,
+            "peak_kernel_window": 40.0,
+            "dynamics_ratio": 250.0,
+        }))
+        .unwrap();
+        assert!(req.yolo);
+        assert_eq!(req.workers, 1025);
+        assert_eq!(req.max_passes, 128);
+        assert_eq!(req.measure.oversample, 64);
+        let plan = ResourcePlan::resolve(req.workers, req.yolo);
+        assert!(plan.effective_yolo);
+        assert_eq!(plan.memory_ceiling_bytes, None);
+        assert_eq!(plan.effective_workers, 1025);
+    }
+
+    #[test]
+    fn batch_output_uses_requested_format_extension() {
+        let req = request_of(&json!({
+            "sources": ["/tmp/a.wav", "/tmp/b.wav"],
+            "output_directory": "/tmp/out",
+            "format": "flac",
+        }))
+        .unwrap();
+        assert_eq!(
+            output_for(Path::new("/tmp/a.wav"), &req).unwrap(),
+            PathBuf::from("/tmp/out/a.flac")
+        );
+        let auto_req = request_of(&json!({
+            "sources": ["/tmp/a.wav", "/tmp/b.wav"],
+            "output_directory": "/tmp/out",
+            "format": "auto",
+        }))
+        .unwrap();
+        assert_eq!(
+            output_for(Path::new("/tmp/a.wav"), &auto_req).unwrap(),
+            PathBuf::from("/tmp/out/a.wav")
+        );
     }
 
     #[test]

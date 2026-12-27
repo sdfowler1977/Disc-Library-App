@@ -39,8 +39,10 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let path = base
             .join("loudness-normalizer-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -119,6 +121,25 @@ fn quiet_programme_wav(root: &Path) -> PathBuf {
 fn hot_programme_wav(root: &Path) -> PathBuf {
     let path = root.join("hot-programme.wav");
     write_wav(&path, &stereo_programme(0.52, 1_000.0, 0.47, 250.0), 2, RATE);
+    path
+}
+
+/// A six-second stereo WAV with three seconds at `amp_high` followed by three
+/// seconds `drop_db` lower (the variable-level audit reproduction fixture).
+fn variable_level_wav(root: &Path, name: &str, amp_high: f64, drop_db: f64) -> PathBuf {
+    let path = root.join(name);
+    let half_frames = 3 * RATE as usize;
+    let amp_low = amp_high * 10f64.powf(-drop_db / 20.0);
+    let mut samples = Vec::with_capacity(half_frames * 2 * 2);
+    for index in 0..(half_frames * 2) {
+        let time = index as f64 / RATE as f64;
+        let amp = if index < half_frames { amp_high } else { amp_low };
+        let value = amp * (std::f64::consts::TAU * 1_000.0 * time).sin();
+        let sample = (value * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        samples.push(sample);
+        samples.push(sample);
+    }
+    write_wav(&path, &samples, 2, RATE);
     path
 }
 
@@ -251,43 +272,91 @@ fn k_weighting(rate: f64) -> (Biquad, Biquad) {
     (shelf, rumble)
 }
 
-/// The gated integrated loudness of an interleaved stereo programme, in
-/// loudness units relative to full-scale sine: K-weight each channel, gate
-/// 400 ms blocks at -70 LUFS absolute and 10 LU below the gated mean, and
-/// integrate what remains. Each block carries the sum of the per-channel
-/// mean squares, as the recommendation states, not their average.
+/// Independent ITU-R BS.1770-4 gated integrated loudness meter:
+/// per-channel K-weighting filters, 400 ms gating blocks with 75% overlap
+/// (100 ms hop), absolute gate at -70 LUFS, single relative threshold 10 LU
+/// below the linear-power mean of absolute-gated blocks, and linear-power
+/// integration of surviving blocks.
 fn gated_integrated_lufs(samples: &[f32], channels: usize, rate: u32) -> f64 {
-    let (mut shelf, mut rumble) = k_weighting(f64::from(rate));
-    let mut weighted: Vec<f64> = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let shaped = rumble.process(shelf.process(f64::from(*sample)));
-        weighted.push(shaped);
-    }
-    let block = (0.4 * f64::from(rate)) as usize;
-    let hop = (0.2 * f64::from(rate)) as usize;
-    let mut blocks: Vec<f64> = Vec::new();
-    let mut start = 0usize;
-    while start + block <= weighted.len() {
-        let mut power = 0.0;
-        for frame in 0..block / channels {
-            for channel in 0..channels {
-                let value = weighted[start + frame * channels + channel];
-                power += value * value;
-            }
+    let frames = samples.len() / channels;
+    let mut frame_power = vec![0.0f64; frames];
+    for ch in 0..channels {
+        let (mut shelf, mut rumble) = k_weighting(f64::from(rate));
+        for frame in 0..frames {
+            let x = f64::from(samples[frame * channels + ch]);
+            let y = rumble.process(shelf.process(x));
+            frame_power[frame] += y * y;
         }
-        let mean_square = power / (block / channels) as f64;
-        blocks.push(LOUDNESS_OFFSET + 10.0 * mean_square.max(f64::MIN_POSITIVE).log10());
+    }
+    let block = (0.4 * f64::from(rate)).round() as usize;
+    let hop = (0.1 * f64::from(rate)).round() as usize;
+    let mut block_powers: Vec<f64> = Vec::new();
+    let mut start = 0usize;
+    while start + block <= frames {
+        let mean_square = frame_power[start..start + block].iter().sum::<f64>() / block as f64;
+        block_powers.push(mean_square);
         start += hop;
     }
-    let above_absolute: Vec<f64> = blocks.iter().cloned().filter(|v| *v > -70.0).collect();
-    let gated_mean = above_absolute.iter().sum::<f64>() / above_absolute.len() as f64;
-    let kept: Vec<f64> = above_absolute
-        .iter()
-        .cloned()
-        .filter(|v| *v >= gated_mean - 10.0)
+    let to_lufs = |z: f64| LOUDNESS_OFFSET + 10.0 * z.max(f64::MIN_POSITIVE).log10();
+    let above_absolute: Vec<f64> = block_powers
+        .into_iter()
+        .filter(|&z| z > 0.0 && to_lufs(z) > -70.0)
         .collect();
-    let powers: Vec<f64> = kept.iter().map(|v| 10f64.powf((v - LOUDNESS_OFFSET) / 10.0)).collect();
-    LOUDNESS_OFFSET + 10.0 * (powers.iter().sum::<f64>() / powers.len() as f64).log10()
+    let abs_mean_power = above_absolute.iter().sum::<f64>() / above_absolute.len() as f64;
+    let rel_threshold = to_lufs(abs_mean_power) - 10.0;
+    let kept: Vec<f64> = above_absolute
+        .into_iter()
+        .filter(|&z| to_lufs(z) >= rel_threshold)
+        .collect();
+    let kept_mean_power = kept.iter().sum::<f64>() / kept.len() as f64;
+    to_lufs(kept_mean_power)
+}
+
+/// Independent EBU Tech 3342 loudness range meter (3 s short-term blocks at
+/// 100 ms hop, -70 LUFS absolute gate, -20 LU relative gate in linear power,
+/// 95th minus 10th percentile).
+fn ebu_tech_3342_lra(samples: &[f32], channels: usize, rate: u32) -> f64 {
+    let frames = samples.len() / channels;
+    let mut frame_power = vec![0.0f64; frames];
+    for ch in 0..channels {
+        let (mut shelf, mut rumble) = k_weighting(f64::from(rate));
+        for frame in 0..frames {
+            let x = f64::from(samples[frame * channels + ch]);
+            let y = rumble.process(shelf.process(x));
+            frame_power[frame] += y * y;
+        }
+    }
+    let block = (3.0 * f64::from(rate)).round() as usize;
+    let hop = (0.1 * f64::from(rate)).round() as usize;
+    let to_lufs = |z: f64| LOUDNESS_OFFSET + 10.0 * z.max(f64::MIN_POSITIVE).log10();
+    let mut abs_powers = Vec::new();
+    let mut start = 0usize;
+    while start + block <= frames {
+        let mean_square = frame_power[start..start + block].iter().sum::<f64>() / block as f64;
+        if mean_square > 0.0 && to_lufs(mean_square) > -70.0 {
+            abs_powers.push(mean_square);
+        }
+        start += hop;
+    }
+    let abs_mean = abs_powers.iter().sum::<f64>() / abs_powers.len() as f64;
+    let rel_threshold = to_lufs(abs_mean) - 20.0;
+    let mut gated: Vec<f64> = abs_powers
+        .into_iter()
+        .map(to_lufs)
+        .filter(|&l| l >= rel_threshold)
+        .collect();
+    gated.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |f: f64| -> f64 {
+        let pos = (f / 100.0) * (gated.len() - 1) as f64;
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        if lo == hi {
+            gated[lo]
+        } else {
+            gated[lo] + (gated[hi] - gated[lo]) * (pos - lo as f64)
+        }
+    };
+    pct(95.0) - pct(10.0)
 }
 
 /// The greatest sample peak of an interleaved programme, in dBFS.
@@ -300,20 +369,22 @@ fn sample_peak_db(samples: &[f32]) -> f64 {
 }
 
 /// The true peak of an interleaved programme at four times the sample rate by
-/// linear interpolation, in dBTP.
+/// per-channel interpolation, in dBTP.
 fn true_peak_db(samples: &[f32], channels: usize) -> f64 {
+    let frames = samples.len() / channels;
     let mut peak = 0.0f64;
     for channel in 0..channels {
-        let mut previous = f64::from(samples[channel.min(samples.len() - 1)]);
-        for index in (channel + channels)..samples.len().saturating_sub(channels - 1) {
-            let next = f64::from(samples[index]);
+        let mut previous = f64::from(samples[channel]);
+        peak = peak.max(previous.abs());
+        for frame in 1..frames {
+            let next = f64::from(samples[frame * channels + channel]);
             for step in 1..4 {
                 let interpolated = previous + (next - previous) * (step as f64 / 4.0);
                 peak = peak.max(interpolated.abs());
             }
+            peak = peak.max(next.abs());
             previous = next;
         }
-        peak = peak.max(previous.abs());
     }
     20.0 * peak.max(f64::MIN_POSITIVE).log10()
 }
@@ -897,8 +968,8 @@ fn the_strict_contract_refuses_bad_requests() {
             "the request carries no source",
         ),
         (
-            json!({"source": &source_text, "output": &output_text, "tolerance_lu": 99.0}),
-            "the tolerance must be a number between 0 and 60",
+            json!({"source": &source_text, "output": &output_text, "tolerance_lu": -1.0}),
+            "tolerance_lu",
         ),
         (
             json!({"source": "sub/../quiet-programme.wav", "output": &output_text}),
@@ -909,16 +980,20 @@ fn the_strict_contract_refuses_bad_requests() {
             "'..' segments are not accepted",
         ),
         (
-            json!({"source": &source_text, "output": &output_text, "workers": 5000}),
-            "the worker count must be between 0 and 1024",
+            json!({"source": &source_text, "output": &output_text, "dynamics_ratio": 0.5}),
+            "dynamics_ratio",
         ),
         (
             json!({"source": &source_text, "output": &output_text, "max_passes": 0}),
-            "the pass budget must be between 1 and 64",
+            "max_passes",
         ),
         (
             json!({"source": &source_text, "output": &output_text, "oversample": 0}),
-            "the oversampling factor must be between 1 and 32",
+            "oversample",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "format": "bogus"}),
+            "format",
         ),
     ];
     for (request, needle) in cases {
@@ -1055,16 +1130,17 @@ fn the_served_surface_lists_and_runs_the_operation() {
     for flag_key in ["downmix", "overwrite", "strip_metadata", "limit", "shape_range", "yolo"] {
         assert_eq!(schema["properties"][flag_key]["type"], json!("boolean"));
     }
-    assert_eq!(schema["properties"]["target_lufs"]["minimum"], json!(-200.0));
-    assert_eq!(schema["properties"]["target_lufs"]["maximum"], json!(200.0));
-    assert_eq!(schema["properties"]["ceiling_db"]["minimum"], json!(-60.0));
-    assert_eq!(schema["properties"]["ceiling_db"]["maximum"], json!(60.0));
-    assert_eq!(schema["properties"]["oversample"]["maximum"], json!(32));
-    assert_eq!(schema["properties"]["max_passes"]["maximum"], json!(64));
+    assert_eq!(schema["properties"]["target_lufs"]["type"], json!("number"));
+    assert!(schema["properties"]["target_lufs"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["ceiling_db"]["type"], json!("number"));
+    assert!(schema["properties"]["ceiling_db"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["oversample"]["minimum"], json!(1));
+    assert!(schema["properties"]["oversample"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["max_passes"]["minimum"], json!(1));
+    assert!(schema["properties"]["max_passes"].get("maximum").is_none());
     assert_eq!(schema["properties"]["workers"]["minimum"], json!(0));
-    if let Some(maximum) = schema["properties"]["workers"].get("maximum") {
-        assert_eq!(maximum, &json!(1024), "the served worker cap is the engine cap");
-    }
+    assert!(schema["properties"]["workers"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["range_relative_gate_lu"]["minimum"], json!(0));
 
     // A direct tools/call normalizes the file.
     let output = root.join("served.wav");
@@ -1105,22 +1181,25 @@ fn the_served_surface_lists_and_runs_the_operation() {
     assert_eq!(direct["operation"], json!("loudness_normalizer"));
     assert_eq!(direct["summary"]["written"], json!(1));
 
-    // YOLO runs uncapped through the served surface.
+    // YOLO runs uncapped through the served surface, including high explicit worker counts.
     let yolo_output = root.join("served-yolo.wav");
     let yolo = server.call(
         "loudness_normalizer",
-        json!({"source": &source_text, "output": yolo_output, "yolo": true}),
+        json!({"source": &source_text, "output": yolo_output, "yolo": true, "workers": 1025}),
     );
     assert_eq!(yolo["isError"], json!(false), "{yolo}");
     assert_eq!(yolo["structuredContent"]["yolo"], json!(true));
+    assert_eq!(yolo["structuredContent"]["resource_mode"], json!("yolo"));
+    assert_eq!(yolo["structuredContent"]["software_caps_lifted"], json!(true));
+    assert_eq!(yolo["structuredContent"]["workers"], json!(1025));
     assert!(yolo_output.is_file());
 
-    // Unknown and out-of-range arguments are refused by strict validation.
+    // Unknown and domain-invalid arguments are refused by strict validation.
     for bad_args in [
         json!({"source": &source_text, "output": root.join("bad1.wav"), "bogus": 1}),
-        json!({"source": &source_text, "output": root.join("bad2.wav"), "target_lufs": -300.0}),
+        json!({"source": &source_text, "output": root.join("bad2.wav"), "tolerance_lu": -1.0}),
         json!({"source": &source_text, "output": root.join("bad3.wav"), "profile": "nope"}),
-        json!({"source": &source_text, "output": root.join("bad4.wav"), "oversample": 64}),
+        json!({"source": &source_text, "output": root.join("bad4.wav"), "oversample": 0}),
     ] {
         let bad = server.call("loudness_normalizer", bad_args.clone());
         assert_eq!(
@@ -1129,4 +1208,279 @@ fn the_served_surface_lists_and_runs_the_operation() {
             "strict MCP validation must refuse {bad_args}: {bad}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for BS.1770-4 gating, YOLO uncapping, range shaping,
+// batch format selection, and post-encode delivered measurement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn variable_level_audio_matches_bs1770_oracle_and_audio_master_check() {
+    let scratch = Scratch::new("variable-bs1770");
+    let root = scratch.path();
+    // Exact reproduction fixture: 6s 48 kHz stereo WAV, 3s at 0.4 then 3s 15 dB lower.
+    let source = variable_level_wav(root, "variable-15db.wav", 0.4, 15.0);
+    let output = root.join("variable-15db-norm.wav");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({"source": &source, "output": &output, "profile": "ebu_r128"}),
+    );
+    assert_eq!(result["summary"], json!({"sources": 1, "written": 1, "failed": 0}));
+    let file = &result["files"][0];
+    let output_lufs = file["output_lufs"].as_f64().expect("output_lufs");
+    assert!(
+        (output_lufs - -23.0).abs() <= 0.5,
+        "variable-level output_lufs must land on -23.0 LUFS: got {output_lufs}"
+    );
+
+    // Verify against independent BS.1770-4 meter on the written WAV.
+    let (samples, channels, rate) = read_wav(&output);
+    let independent = gated_integrated_lufs(&samples, channels, rate);
+    assert!(
+        (independent - output_lufs).abs() <= 0.15,
+        "independent BS.1770-4 meter {independent} must match output_lufs {output_lufs}"
+    );
+    assert!(
+        (independent - -23.0).abs() <= 0.5,
+        "independent BS.1770-4 meter {independent} must land on -23.0 LUFS"
+    );
+
+    // Verify against the product's own --audio-master-check meter.
+    let check = cli_ok(
+        &scratch.data(),
+        &["--audio-master-check", &output.display().to_string()],
+        &[],
+    );
+    let master_lufs = check["loudness"]["integrated"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("--audio-master-check missing loudness.integrated: {check}"));
+    assert!(
+        (master_lufs - -23.0).abs() <= 0.5,
+        "--audio-master-check measured {master_lufs} LUFS, expected -23.0 +/- 0.5"
+    );
+    assert!(
+        (master_lufs - output_lufs).abs() <= 0.2,
+        "--audio-master-check {master_lufs} must match normalizer output_lufs {output_lufs}"
+    );
+}
+
+#[test]
+fn yolo_activates_uncapped_resources_and_accepts_high_operational_values() {
+    let scratch = Scratch::new("yolo-uncapped");
+    let root = scratch.path();
+    let first = quiet_programme_wav(root);
+    let second = root.join("quiet-two.wav");
+    write_wav(&second, &stereo_programme(0.03, 1_000.0, 0.015, 250.0), 2, RATE);
+    let dir_std = root.join("std-out");
+    let dir_yolo = root.join("yolo-out");
+    fs::create_dir_all(&dir_std).unwrap();
+    fs::create_dir_all(&dir_yolo).unwrap();
+
+    let std_run = normalize(
+        &scratch.data(),
+        &json!({
+            "sources": [&first, &second],
+            "output_directory": &dir_std,
+            "yolo": false,
+        }),
+    );
+    assert_eq!(std_run["resource_mode"], json!("standard"));
+    assert_eq!(std_run["yolo"], json!(false));
+    assert_eq!(std_run["software_caps_lifted"], json!(false));
+    assert_eq!(std_run["summary"]["written"], json!(2));
+
+    let yolo_run = normalize(
+        &scratch.data(),
+        &json!({
+            "sources": [&first, &second],
+            "output_directory": &dir_yolo,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(yolo_run["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_run["yolo"], json!(true));
+    assert_eq!(yolo_run["software_caps_lifted"], json!(true));
+    assert!(yolo_run["memory_ceiling_bytes"].is_null());
+    assert_eq!(yolo_run["workers"], yolo_run["cpu_cores"]);
+    assert!(
+        yolo_run["workers"].as_u64().unwrap() >= std_run["workers"].as_u64().unwrap(),
+        "YOLO must allocate at least as many workers as Standard mode"
+    );
+    assert_eq!(yolo_run["summary"]["written"], json!(2));
+
+    // CLI request with yolo:true, workers:1025 and values above old caps must succeed.
+    let uncapped_out = root.join("uncapped.wav");
+    let uncapped = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &first,
+            "output": &uncapped_out,
+            "yolo": true,
+            "workers": 1025,
+            "max_passes": 80,
+            "oversample": 8,
+        }),
+    );
+    assert_eq!(uncapped["summary"]["written"], json!(1));
+    assert_eq!(uncapped["workers"], json!(1025));
+    assert_eq!(uncapped["requested_workers"], json!(1025));
+    assert_eq!(uncapped["software_caps_lifted"], json!(true));
+    assert!(uncapped_out.is_file());
+}
+
+#[test]
+fn range_shaping_reduces_lra_chronologically_and_respects_dynamics_ratio() {
+    let scratch = Scratch::new("range-shaping");
+    let root = scratch.path();
+    let source = variable_level_wav(root, "variable-range.wav", 0.4, 15.0);
+    let out_r1 = root.join("shaped-r1.wav");
+    let out_r2 = root.join("shaped-r2.wav");
+    let out_r100 = root.join("shaped-r100.wav");
+
+    let run = |out: &Path, ratio: f64| -> Value {
+        normalize(
+            &scratch.data(),
+            &json!({
+                "source": &source,
+                "output": out,
+                "profile": "ebu_r128",
+                "target_range_lu": 2.0,
+                "shape_range": true,
+                "dynamics_ratio": ratio,
+            }),
+        )
+    };
+
+    let r1 = run(&out_r1, 1.0);
+    let r2 = run(&out_r2, 2.0);
+    let r100 = run(&out_r100, 100.0);
+
+    let before_lra = r1["files"][0]["range_before_lu"].as_f64().expect("range_before_lu");
+    let lra_r1 = r1["files"][0]["range_after_lu"].as_f64().expect("range_after_lu r1");
+    let lra_r2 = r2["files"][0]["range_after_lu"].as_f64().expect("range_after_lu r2");
+    let lra_r100 = r100["files"][0]["range_after_lu"].as_f64().expect("range_after_lu r100");
+
+    assert!(before_lra > 6.0, "fixture should carry wide LRA: {before_lra}");
+    assert!(
+        (lra_r1 - before_lra).abs() <= 0.25,
+        "dynamics_ratio=1 should not compress range: before={before_lra}, r1={lra_r1}"
+    );
+    assert!(
+        lra_r2 < before_lra - 1.5,
+        "dynamics_ratio=2 must reduce LRA: before={before_lra}, r2={lra_r2}"
+    );
+    assert!(
+        lra_r100 < lra_r2 - 1.0 && lra_r100 <= 2.5,
+        "dynamics_ratio=100 must compress LRA further toward 2 LU: r2={lra_r2}, r100={lra_r100}"
+    );
+    assert_eq!(r100["files"][0]["range_ratio"], json!(100.0));
+
+    // Written files for dynamics_ratio=1 vs 100 must differ, and independent
+    // EBU Tech 3342 measurement must confirm the range reduction and target loudness.
+    assert_ne!(fs::read(&out_r1).unwrap(), fs::read(&out_r100).unwrap());
+    let (s100, ch100, rate100) = read_wav(&out_r100);
+    let indep_lra = ebu_tech_3342_lra(&s100, ch100, rate100);
+    assert!(
+        indep_lra < before_lra - 4.0 && indep_lra <= 2.5,
+        "independent EBU Tech 3342 LRA must confirm reduction: {indep_lra} (before {before_lra})"
+    );
+    let indep_lufs = gated_integrated_lufs(&s100, ch100, rate100);
+    assert!(
+        (indep_lufs - -23.0).abs() <= 0.6,
+        "range-shaped delivery must still hit -23.0 LUFS: {indep_lufs}"
+    );
+}
+
+#[test]
+fn batch_output_format_uses_requested_format_extension() {
+    let scratch = Scratch::new("batch-flac");
+    let root = scratch.path();
+    let first = root.join("track_a.wav");
+    let second = root.join("track_b.wav");
+    write_wav(&first, &stereo_programme(0.03, 1_000.0, 0.015, 250.0), 2, RATE);
+    write_wav(&second, &stereo_programme(0.02, 1_000.0, 0.01, 250.0), 2, RATE);
+    let out_dir = root.join("flac-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({
+            "sources": [&first, &second],
+            "output_directory": &out_dir,
+            "format": "flac",
+        }),
+    );
+    assert_eq!(
+        result["summary"],
+        json!({"sources": 2, "written": 2, "failed": 0})
+    );
+    for stem in ["track_a", "track_b"] {
+        let flac_path = out_dir.join(format!("{stem}.flac"));
+        assert!(flac_path.is_file(), "{} must be written", flac_path.display());
+        let magic = fs::read(&flac_path).unwrap();
+        assert_eq!(&magic[..4], b"fLaC", "written file must be real FLAC");
+    }
+    for file in result["files"].as_array().unwrap() {
+        assert!(file["output"].as_str().unwrap().ends_with(".flac"));
+        let lufs = file["output_lufs"].as_f64().unwrap();
+        assert!((lufs - -23.0).abs() <= 0.6, "FLAC batch output_lufs: {lufs}");
+    }
+}
+
+#[test]
+fn lossy_output_after_metrics_are_measured_from_encoded_delivery() {
+    let scratch = Scratch::new("lossy-after");
+    let root = scratch.path();
+    let source = variable_level_wav(root, "lossy-src.wav", 0.35, 10.0);
+    let output = root.join("delivered.mp3");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source,
+            "output": &output,
+            "format": "mp3",
+            "bitrate_kbps": 128,
+            "profile": "ebu_r128",
+        }),
+    );
+    assert_eq!(
+        result["summary"],
+        json!({"sources": 1, "written": 1, "failed": 0})
+    );
+    assert!(output.is_file());
+    let file = &result["files"][0];
+    let reported_lufs = file["output_lufs"].as_f64().expect("reported output_lufs");
+
+    // Re-measure the actual written MP3 with --audio-master-check and confirm
+    // the normalizer's after metrics match the decoded encoded file (loudness,
+    // true peak, and post-encode duration including codec frame padding).
+    let check = cli_ok(
+        &scratch.data(),
+        &["--audio-master-check", &output.display().to_string()],
+        &[],
+    );
+    let master_lufs = check["loudness"]["integrated"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("--audio-master-check missing loudness.integrated: {check}"));
+    assert!(
+        (reported_lufs - master_lufs).abs() <= 0.25,
+        "lossy output_lufs ({reported_lufs}) must match decoded MP3 measurement ({master_lufs})"
+    );
+    let reported_tp = file["true_peak_after_dbtp"].as_f64().expect("true_peak_after_dbtp");
+    let master_tp = check["loudness"]["max_true_peak"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("--audio-master-check missing loudness.max_true_peak: {check}"));
+    assert!(
+        (reported_tp - master_tp).abs() <= 0.35,
+        "lossy true_peak_after_dbtp ({reported_tp}) must match decoded MP3 true peak ({master_tp})"
+    );
+    let reported_after_seconds = file["after"]["seconds"].as_f64().unwrap();
+    let master_seconds = check["seconds"].as_f64().unwrap();
+    assert!(
+        (reported_after_seconds - master_seconds).abs() < 1e-3,
+        "after.seconds ({reported_after_seconds}) must match decoded MP3 duration ({master_seconds})"
+    );
 }
