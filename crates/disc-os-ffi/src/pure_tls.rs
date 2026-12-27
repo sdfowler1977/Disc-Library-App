@@ -2975,6 +2975,10 @@ impl PureTlsStream {
         Ok(stream)
     }
 
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)
+    }
+
     fn read_exact_cancellable(
         &mut self,
         buf: &mut [u8],

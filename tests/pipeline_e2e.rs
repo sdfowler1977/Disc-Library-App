@@ -56,7 +56,7 @@ mod media_pipeline {
 //! Pure-Rust media pipeline: probe, decode, encode, mux.
 //!
 //! Everything the rip, convert, mux and probe stages need runs inside this
-//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! process. No stage spawns external media or probe executables; the codecs below are owned
 //! Rust implementations and the only operating-system calls live in
 //! `disc-os-ffi`, where the unsafe code is isolated.
 //!
@@ -3531,7 +3531,6 @@ mod capture;
 #[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
-#[cfg(windows)]
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
@@ -3648,6 +3647,8 @@ mod hevc_av1;
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
+#[path = "../src/recording_recovery_prompt.rs"]
+mod recording_recovery_prompt;
 use disc_library::recording_pause;
 
 #[cfg(windows)]
