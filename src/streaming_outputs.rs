@@ -483,13 +483,19 @@ impl Frame {
 }
 
 /// Truthful runtime negotiation telemetry reported by a connected
-/// [`FrameSink`] (actual video codec, encoder backend, hardware acceleration
-/// flag, audio source provenance, and configured vs transmitted audio tracks).
+/// [`FrameSink`] (actual video codec, encoder backend, rate-control and bitrate
+/// configuration, hardware acceleration flag, audio source provenance, and
+/// configured vs transmitted audio tracks).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SinkNegotiation {
     pub requested_codec: String,
     pub codec: String,
     pub encoder: String,
+    pub rate_control: String,
+    pub video_bitrate_kbps: u32,
+    pub video_max_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: u32,
+    pub keyframe_interval_seconds: u32,
     pub hardware_accelerated: bool,
     pub audio_source: String,
     pub audio_tracks_configured: u32,
@@ -3214,7 +3220,9 @@ pub const MAX_FRAME_RATE: u32 = 1_000;
 pub const MAX_BUFFER_FRAMES: u32 = 1_024;
 pub const MAX_FANOUT_FRAMES: u32 = 10_000;
 pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
-pub const MAX_AUDIO_TRACKS: u32 = 8;
+/// RTMP carries a one-byte track ID. The live packet transport uses
+/// the high bit to signal audio, leaving seven bits for its track ID.
+pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
 
 /// Every recording container extension accepted by the unified recording
 /// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
@@ -3391,10 +3399,12 @@ fn validate_keyframe_interval(value: u32) -> R<u32> {
     Ok(value)
 }
 
-fn validate_audio_tracks(value: u32) -> R<u32> {
-    if value > MAX_AUDIO_TRACKS {
+pub fn validate_audio_tracks(value: u32, protocol: StreamProtocol) -> R<u32> {
+    let limit = if protocol == StreamProtocol::Srt { 128 } else { MAX_AUDIO_TRACKS };
+    if value > limit {
         return Err(format!(
-            "the streaming_outputs field 'audio_tracks' must be between 0 and {MAX_AUDIO_TRACKS}"
+            "the streaming_outputs field 'audio_tracks' must be between 0 and {limit} for {}",
+            protocol.id()
         ));
     }
     Ok(value)
@@ -3674,7 +3684,7 @@ impl TargetRecord {
         };
         let audio_tracks = match get_optional_u32("audio_tracks")? {
             None => 2,
-            Some(v) => validate_audio_tracks(v)?,
+            Some(v) => validate_audio_tracks(v, protocol)?,
         };
         let record = Self {
             id,
@@ -5312,7 +5322,7 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
     };
     let audio_tracks = match optional_u32(object, "audio_tracks")? {
         None => 2,
-        Some(v) => validate_audio_tracks(v)?,
+        Some(v) => validate_audio_tracks(v, protocol)?,
     };
     let has_stream_key = !stream_key.is_empty();
     let record = TargetRecord {
@@ -5868,6 +5878,17 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
             obj.insert("codec".into(), json!(neg.codec));
             obj.insert("encoder".into(), json!(neg.encoder));
+            obj.insert("rate_control".into(), json!(neg.rate_control));
+            obj.insert("video_bitrate_kbps".into(), json!(neg.video_bitrate_kbps));
+            obj.insert(
+                "video_max_bitrate_kbps".into(),
+                json!(neg.video_max_bitrate_kbps),
+            );
+            obj.insert("audio_bitrate_kbps".into(), json!(neg.audio_bitrate_kbps));
+            obj.insert(
+                "keyframe_interval_seconds".into(),
+                json!(neg.keyframe_interval_seconds),
+            );
             obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
             obj.insert("audio_source".into(), json!(neg.audio_source));
             obj.insert(

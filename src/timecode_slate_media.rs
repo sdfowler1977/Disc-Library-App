@@ -925,6 +925,7 @@ fn burn_video_attempt(
             if let Some(hw) = hw_encoder {
                 let device_id = hw.execution_device_id();
                 let engine_label = hw.label();
+                let applied_bitrate = resolve_hardware_h264_receipt_bitrate_kbps(hw.applied_bitrate_kbps());
                 let nv12_bytes = pixels.saturating_mul(3) / 2;
                 let pixel_lease = reserve_memory(nv12_bytes, settings.yolo)?;
                 (
@@ -941,7 +942,7 @@ fn burn_video_attempt(
                     "avc1",
                     "h264",
                     "cbr",
-                    Some(bitrate),
+                    Some(applied_bitrate),
                     None,
                     gop,
                 )
@@ -2024,4 +2025,42 @@ fn write_video_frame(
     };
     durations.push(frame_duration)?;
     Ok(receipt)
+}
+
+/// Resolve the truthful bitrate receipt for a hardware CBR H.264 encoder.
+/// Always reports the bitrate the hardware adapter actually applied instead of
+/// echoing an unverified requested value.
+fn resolve_hardware_h264_receipt_bitrate_kbps(applied_bitrate_kbps: u32) -> u32 {
+    applied_bitrate_kbps.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_hardware_h264_receipt_bitrate_kbps;
+
+    #[test]
+    fn hardware_h264_receipt_reports_applied_sub_128_kbps_and_device_adjustments_truthfully() {
+        // Sub-128 kbps CBR requests must pass through hardware bitrate helpers
+        // without an artificial 128 kbps floor and round-trip identically into
+        // the receipt.
+        for requested_kbps in [16u32, 32, 64, 96, 127] {
+            let applied_bps_32 = disc_os_ffi::encode_settings::live_bitrate_bps_u32(requested_kbps);
+            let applied_bps_64 = disc_os_ffi::encode_settings::live_bitrate_bps_u64(requested_kbps);
+            assert_eq!(applied_bps_32, requested_kbps * 1_000);
+            assert_eq!(applied_bps_64, u64::from(requested_kbps) * 1_000);
+            let applied_kbps =
+                disc_os_ffi::encode_settings::applied_bitrate_kbps_from_bps(applied_bps_64);
+            assert_eq!(
+                resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps),
+                requested_kbps
+            );
+        }
+
+        // If a hardware encoder reports a driver-enforced minimum bitrate
+        // different from the request, the receipt reports the applied rate.
+        let driver_clamped_bps = 192_000u64;
+        let applied_kbps =
+            disc_os_ffi::encode_settings::applied_bitrate_kbps_from_bps(driver_clamped_bps);
+        assert_eq!(resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps), 192);
+    }
 }

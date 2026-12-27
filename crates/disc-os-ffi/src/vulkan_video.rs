@@ -205,6 +205,21 @@ pub struct VkVideoEncodeRateControlLayerInfoKHR {
     pub frame_rate_denominator: u32,
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_vulkan_cbr_rate_control_layer(
+    bitrate_bps: u64,
+    fps: u32,
+) -> VkVideoEncodeRateControlLayerInfoKHR {
+    VkVideoEncodeRateControlLayerInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
+        p_next: std::ptr::null(),
+        average_bitrate: bitrate_bps,
+        max_bitrate: bitrate_bps,
+        frame_rate_numerator: fps.max(1),
+        frame_rate_denominator: 1,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct VkVideoEncodeRateControlInfoKHR {
@@ -1128,7 +1143,7 @@ mod linux_impl {
                 width,
                 height,
                 fps: fps.max(1),
-                bitrate_bps: u64::from(bitrate_kbps.max(128)) * 1_000,
+                bitrate_bps: crate::encode_settings::live_bitrate_bps_u64(bitrate_kbps),
                 gop_frames: gop_frames.max(1),
                 frame_idx: 0,
                 dpb_slot: 0,
@@ -1461,8 +1476,12 @@ mod linux_impl {
             self.pixel_format
         }
 
+        pub fn applied_bitrate_kbps(&self) -> u32 {
+            crate::encode_settings::applied_bitrate_kbps_from_bps(self.bitrate_bps)
+        }
+
         pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
-            self.bitrate_bps = u64::from(bitrate_kbps.max(128)) * 1_000;
+            self.bitrate_bps = crate::encode_settings::live_bitrate_bps_u64(bitrate_kbps);
             self.bitrate_dirty = true;
             true
         }
@@ -1663,14 +1682,7 @@ mod linux_impl {
                 (self.fns.cmd_begin_video)(self.cmd_buf, &begin_coding);
 
                 if !self.session_initialized || self.bitrate_dirty {
-                    let rc_layer = VkVideoEncodeRateControlLayerInfoKHR {
-                        s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
-                        p_next: null(),
-                        average_bitrate: self.bitrate_bps,
-                        max_bitrate: self.bitrate_bps,
-                        frame_rate_numerator: self.fps,
-                        frame_rate_denominator: 1,
-                    };
+                    let rc_layer = build_vulkan_cbr_rate_control_layer(self.bitrate_bps, self.fps);
                     let rc_info = VkVideoEncodeRateControlInfoKHR {
                         s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
                         p_next: null(),
@@ -1914,5 +1926,21 @@ mod tests {
         assert_eq!(fmt10, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
         assert_eq!(bd10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
         assert_eq!(bps10, 2);
+    }
+
+    #[test]
+    fn vulkan_video_cbr_honors_sub_128_kbps_requests() {
+        for requested_kbps in [1u32, 32, 64, 96, 127, 128, 4_000] {
+            let bps = crate::encode_settings::live_bitrate_bps_u64(requested_kbps);
+            let layer = build_vulkan_cbr_rate_control_layer(bps, 30);
+            assert_eq!(layer.average_bitrate, u64::from(requested_kbps) * 1_000);
+            assert_eq!(layer.max_bitrate, u64::from(requested_kbps) * 1_000);
+            assert_eq!(layer.frame_rate_numerator, 30);
+            assert_eq!(layer.frame_rate_denominator, 1);
+            assert_eq!(
+                crate::encode_settings::applied_bitrate_kbps_from_bps(layer.average_bitrate),
+                requested_kbps
+            );
+        }
     }
 }

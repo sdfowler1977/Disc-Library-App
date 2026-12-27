@@ -2407,6 +2407,30 @@ fn video_encoding_controls_remove_bitrate_floor_and_configure_codec_rate_control
     assert_eq!(cbr_receipt["bitrate_kbps"], 120);
     assert_eq!(cbr_receipt["gop"], 4);
 
+    // Sub-128 kbps CBR request (64 kbps) must also pass through truthfully
+    // without silently raising to a 128 kbps floor.
+    let cbr_64 = dir.join("cbr_64.mp4");
+    let cbr_64_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": cbr_64.to_string_lossy(),
+            "codec": "h264",
+            "rate_control": "cbr",
+            "bitrate_kbps": 64,
+            "gop": 4,
+            "safe_areas": false,
+        }),
+    );
+    assert!(cbr_64.is_file());
+    assert_eq!(cbr_64_receipt["codec"], "h264");
+    assert_eq!(cbr_64_receipt["rate_control"], "cbr");
+    assert_eq!(cbr_64_receipt["bitrate_kbps"], 64);
+    assert_eq!(cbr_64_receipt["gop"], 4);
+    assert_eq!(idr_frame_indices(&cbr_64), vec![0, 4]);
+
     let vbr_auto = dir.join("vbr_auto_128.mp4");
     let vbr_receipt = operation(
         dir.path(),
