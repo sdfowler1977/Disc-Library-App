@@ -36,100 +36,47 @@ use std::{
 
 type R<T> = Result<T, String>;
 
-/// Process-wide live intake memory reservation counter shared across all
-/// concurrent legacy intake jobs (probes, demuxes, remuxes, transcodes, and
-/// budgeted file buffers).
-struct SharedIntakeMemory {
-    resident_bytes: u64,
-}
-
-fn shared_intake_memory() -> &'static std::sync::Mutex<SharedIntakeMemory> {
-    static MEMORY: std::sync::OnceLock<std::sync::Mutex<SharedIntakeMemory>> =
-        std::sync::OnceLock::new();
-    MEMORY.get_or_init(|| std::sync::Mutex::new(SharedIntakeMemory { resident_bytes: 0 }))
-}
-
 #[cfg(test)]
 fn shared_intake_resident_bytes() -> u64 {
-    shared_intake_memory()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .resident_bytes
+    crate::memory_budget::shared_dispatch_host_bytes()
 }
 
-fn active_intake_ceiling() -> (Option<u64>, &'static str) {
-    let policy = crate::memory_budget::shared_system_policy();
-    let ceiling = if policy.bounded() {
-        let limit = policy.system_ceiling();
-        if limit > 0 && limit != crate::memory_budget::UNBOUNDED_CEILING {
-            Some(limit)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    (ceiling, policy.mode.label())
-}
-
-fn reserve_shared_intake_bytes(
+fn format_intake_budget_err(
+    policy: &crate::memory_budget::BudgetPolicy,
     bytes: u64,
-    ceiling: Option<u64>,
-    mode_label: &'static str,
     context: &str,
-) -> R<()> {
-    if bytes == 0 {
-        return Ok(());
+    err: String,
+) -> String {
+    let live = crate::memory_budget::shared_config().to_policy(policy.capacity);
+    let (mode_label, limit) = if live.system_ceiling() < policy.system_ceiling() {
+        (live.mode.label(), live.system_ceiling())
+    } else {
+        (policy.mode.label(), policy.system_ceiling())
+    };
+    if err.contains("host memory ceiling exceeded") {
+        format!(
+            "{context} requires adding {bytes} resident bytes ({err}), exceeding the {mode_label} resource mode ceiling of {limit} bytes"
+        )
+    } else {
+        format!("{context} cannot reserve {bytes} bytes: {err}")
     }
-    let mut shared = shared_intake_memory()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let next_intake = shared
-        .resident_bytes
-        .checked_add(bytes)
-        .ok_or_else(|| format!("{context} memory reservation overflow"))?;
-    if let Some(limit) = ceiling {
-        let ledger_resident = crate::memory_budget::shared_ledger()
-            .lock()
-            .map(|l| l.resident_system())
-            .unwrap_or(0);
-        let aggregate = next_intake.saturating_add(ledger_resident);
-        if aggregate > limit {
-            return Err(format!(
-                "{context} requires {aggregate} resident bytes (adding {bytes} bytes), exceeding the {mode_label} resource mode ceiling of {limit} bytes"
-            ));
-        }
-    }
-    shared.resident_bytes = next_intake;
-    Ok(())
 }
 
-fn release_shared_intake_bytes(bytes: u64) {
-    if bytes == 0 {
-        return;
-    }
-    let mut shared = shared_intake_memory()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    shared.resident_bytes = shared.resident_bytes.saturating_sub(bytes);
-}
-
-/// RAII lease for a process-wide intake memory reservation.
+/// RAII lease for a process-wide intake memory reservation backed by the
+/// shared [`crate::memory_budget::ResidencyLedger`] dispatch table.
 struct IntakeReservation {
-    bytes: u64,
+    _lease: Option<crate::memory_budget::DispatchLease>,
 }
 
 impl IntakeReservation {
     fn acquire_active(bytes: u64, context: &str) -> R<Self> {
-        let (ceiling, mode_label) = active_intake_ceiling();
-        reserve_shared_intake_bytes(bytes, ceiling, mode_label, context)?;
-        Ok(Self { bytes })
-    }
-}
-
-impl Drop for IntakeReservation {
-    fn drop(&mut self) {
-        release_shared_intake_bytes(self.bytes);
+        if bytes == 0 {
+            return Ok(Self { _lease: None });
+        }
+        let policy = crate::memory_budget::shared_system_policy();
+        let lease = crate::memory_budget::reserve_dispatch(&policy, bytes, None)
+            .map_err(|err| format_intake_budget_err(&policy, bytes, context, err))?;
+        Ok(Self { _lease: Some(lease) })
     }
 }
 
@@ -155,53 +102,88 @@ impl AsRef<[u8]> for BudgetedBytes {
     }
 }
 
+enum TrackerBacking {
+    Shared {
+        policy: crate::memory_budget::BudgetPolicy,
+        lease: Option<crate::memory_budget::DispatchLease>,
+    },
+    #[cfg(test)]
+    Isolated {
+        ceiling: Option<u64>,
+        mode_label: &'static str,
+    },
+}
+
 /// Aggregate in-process working-set tracker tied to the active R16 memory policy
 /// (`Standard`, `Performance`, or unbounded `YOLO`).
 ///
-/// Shares live resident byte accounting across all concurrent intake jobs in
-/// the process and automatically releases any remaining reservation on drop.
-/// YOLO mode remains completely uncapped.
+/// Shares live resident byte accounting atomically in the process-wide
+/// [`crate::memory_budget::ResidencyLedger`] alongside all active dispatch
+/// reservations and automatically releases any remaining reservation on drop.
+/// YOLO mode remains completely uncapped by software memory ceilings.
 struct IntakeBudgetTracker {
-    ceiling: Option<u64>,
-    mode_label: &'static str,
+    backing: TrackerBacking,
     resident_bytes: u64,
     peak_bytes: u64,
-    shared: bool,
 }
 
 impl IntakeBudgetTracker {
     fn from_active_policy() -> Self {
-        let (ceiling, mode_label) = active_intake_ceiling();
         Self {
-            ceiling,
-            mode_label,
+            backing: TrackerBacking::Shared {
+                policy: crate::memory_budget::shared_system_policy(),
+                lease: None,
+            },
             resident_bytes: 0,
             peak_bytes: 0,
-            shared: true,
         }
     }
 
     #[cfg(test)]
     fn isolated_for_test(ceiling: Option<u64>, mode_label: &'static str) -> Self {
         Self {
-            ceiling,
-            mode_label,
+            backing: TrackerBacking::Isolated {
+                ceiling,
+                mode_label,
+            },
             resident_bytes: 0,
             peak_bytes: 0,
-            shared: false,
         }
     }
 
     fn reserve(&mut self, bytes: u64, context: &str) -> R<()> {
-        let next = self.resident_bytes.saturating_add(bytes);
-        if self.shared {
-            reserve_shared_intake_bytes(bytes, self.ceiling, self.mode_label, context)?;
-        } else if let Some(limit) = self.ceiling {
-            if next > limit {
-                return Err(format!(
-                    "{context} requires {next} resident bytes (adding {bytes} bytes), exceeding the {} resource mode ceiling of {limit} bytes",
-                    self.mode_label
-                ));
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self
+            .resident_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| format!("{context} memory reservation overflow"))?;
+        match &mut self.backing {
+            TrackerBacking::Shared { policy, lease } => {
+                if let Some(active) = lease.as_mut() {
+                    active
+                        .reserve_more_host(policy, bytes)
+                        .map_err(|err| format_intake_budget_err(policy, bytes, context, err))?;
+                } else {
+                    *lease = Some(
+                        crate::memory_budget::reserve_dispatch(policy, bytes, None)
+                            .map_err(|err| format_intake_budget_err(policy, bytes, context, err))?,
+                    );
+                }
+            }
+            #[cfg(test)]
+            TrackerBacking::Isolated {
+                ceiling,
+                mode_label,
+            } => {
+                if let Some(limit) = *ceiling {
+                    if next > limit {
+                        return Err(format!(
+                            "{context} requires {next} resident bytes (adding {bytes} bytes), exceeding the {mode_label} resource mode ceiling of {limit} bytes"
+                        ));
+                    }
+                }
             }
         }
         self.resident_bytes = next;
@@ -213,9 +195,16 @@ impl IntakeBudgetTracker {
 
     fn release(&mut self, bytes: u64) {
         let released = bytes.min(self.resident_bytes);
+        if released == 0 {
+            return;
+        }
         self.resident_bytes -= released;
-        if self.shared {
-            release_shared_intake_bytes(released);
+        if let TrackerBacking::Shared {
+            lease: Some(active),
+            ..
+        } = &mut self.backing
+        {
+            active.release_host(released);
         }
     }
 
@@ -232,15 +221,6 @@ impl IntakeBudgetTracker {
 
     fn peak_bytes(&self) -> u64 {
         self.peak_bytes
-    }
-}
-
-impl Drop for IntakeBudgetTracker {
-    fn drop(&mut self) {
-        if self.shared && self.resident_bytes > 0 {
-            release_shared_intake_bytes(self.resident_bytes);
-            self.resident_bytes = 0;
-        }
     }
 }
 
@@ -297,27 +277,61 @@ impl Drop for ExclusiveOutputFile {
     }
 }
 
-/// Read an entire file into memory only after reserving `multiplier * len`
-/// against the process-wide R16 aggregate intake memory budget, retaining the
-/// reservation for the exact lifetime of the returned [`BudgetedBytes`].
-fn read_file_budgeted(path: &Path, multiplier: u64, context: &str) -> R<BudgetedBytes> {
-    let len = metadata(path)
-        .map_err(|e| format!("Cannot read the file: {e}"))?
-        .len();
-    let needed = len.saturating_mul(multiplier.max(1));
-    let reservation = IntakeReservation::acquire_active(needed, context)?;
-    let bytes_len = usize::try_from(len)
-        .map_err(|_| format!("{context} is too large ({len} bytes) for this machine"))?;
+/// Read at most `captured_len` bytes from an already-opened file into an
+/// exact-capacity buffer, then probe one extra byte so a growing source file is
+/// rejected without ever allocating beyond `captured_len`.
+fn read_file_handle_bounded(file: &mut File, captured_len: u64, context: &str) -> R<Vec<u8>> {
+    let bytes_len = usize::try_from(captured_len)
+        .map_err(|_| format!("{context} is too large ({captured_len} bytes) for this machine"))?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(bytes_len)
         .map_err(|e| format!("Cannot allocate {context} ({bytes_len} bytes): {e}"))?;
-    let mut file = File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
-    file.read_to_end(&mut buf)
+    Read::by_ref(file)
+        .take(captured_len)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Cannot read the file: {e}"))?;
+    let mut extra = [0u8; 1];
+    let more = file
+        .read(&mut extra)
+        .map_err(|e| format!("Cannot read the file: {e}"))?;
+    if more > 0 {
+        return Err(format!(
+            "{context} source file grew past captured size ({captured_len} bytes) while reading"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reserve `multiplier * captured_len` against the shared ledger and read at
+/// most `captured_len` bytes from `file`, rejecting if the file grew past
+/// `captured_len`.
+fn read_file_handle_budgeted(
+    file: &mut File,
+    captured_len: u64,
+    multiplier: u64,
+    context: &str,
+) -> R<BudgetedBytes> {
+    let needed = captured_len
+        .checked_mul(multiplier.max(1))
+        .ok_or_else(|| format!("{context} memory reservation overflow"))?;
+    let reservation = IntakeReservation::acquire_active(needed, context)?;
+    let bytes = read_file_handle_bounded(file, captured_len, context)?;
     Ok(BudgetedBytes {
-        bytes: buf,
+        bytes,
         _reservation: reservation,
     })
+}
+
+/// Read an entire file into memory only after reserving `multiplier * len`
+/// against the process-wide R16 aggregate memory ledger, bounding the read to
+/// the captured file length and rejecting if the source grows during intake.
+fn read_file_budgeted(path: &Path, multiplier: u64, context: &str) -> R<BudgetedBytes> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read the file: {e}"))?
+        .len();
+    read_file_handle_budgeted(&mut file, len, multiplier, context)
 }
 
 /// The size of one DIF block of a tape stream.
@@ -3171,20 +3185,6 @@ fn annexb_extract_avcc(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Convert an H.264 Annex-B access unit into 4-byte length-prefixed AVCC sample bytes.
-fn annexb_to_avcc_sample(data: &[u8]) -> Vec<u8> {
-    let nals = find_annexb_nals(data);
-    let mut out = Vec::with_capacity(data.len() + nals.len() * 4);
-    for &(_, hdr, end) in &nals {
-        let nal = &data[hdr..end];
-        if nal.is_empty() || (nal[0] & 0x1F) == 9 {
-            continue;
-        }
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
-    }
-    out
-}
-
 /// Derive a rational frame rate `(num, den)` and duration in ms from PES 90 kHz timestamps.
 fn derive_timing_from_pes_packets(
     packets: &[crate::media_pipeline::transport::PesPacket],
@@ -5136,14 +5136,21 @@ impl PacketReader {
     fn open(path: &Path, family: LegacyFamily, budget: &mut IntakeBudgetTracker) -> R<Self> {
         match family {
             LegacyFamily::M2ts | LegacyFamily::TransportStream => {
-                let len = metadata(path).map_err(|e| e.to_string())?.len();
-                let needed = len.saturating_mul(2);
+                let mut file = File::open(path).map_err(|e| e.to_string())?;
+                let len = file.metadata().map_err(|e| e.to_string())?.len();
+                let needed = len
+                    .checked_mul(2)
+                    .ok_or("Transport stream demux buffer memory reservation overflow")?;
                 budget.reserve(needed, "Transport stream demux buffer")?;
-                let bytes = match std::fs::read(path) {
+                let bytes = match read_file_handle_bounded(
+                    &mut file,
+                    len,
+                    "Transport stream demux buffer",
+                ) {
                     Ok(b) => b,
                     Err(e) => {
                         budget.release(needed);
-                        return Err(e.to_string());
+                        return Err(e);
                     }
                 };
                 let demux_res = crate::media_pipeline::transport::demux(&bytes);
@@ -5411,32 +5418,54 @@ fn demux_operation(
                 name
             }
         };
-        let sanitized = match packet.kind {
+        let (sanitized, extra_reserved) = match packet.kind {
             PacketKind::Video => {
                 if located.family == LegacyFamily::Flv
                     && data.len() > 5
                     && matches!(data[0] & 0x0F, 7 | 12)
                     && data[1] == 1
                 {
-                    match sanitize_video_packet(video_codec, &data[5..]) {
-                        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(data.as_slice()),
-                        std::borrow::Cow::Owned(clean_body) => {
-                            let mut combined = Vec::with_capacity(5 + clean_body.len());
-                            combined.extend_from_slice(&data[..5]);
-                            combined.extend_from_slice(&clean_body);
-                            std::borrow::Cow::Owned(combined)
+                    match sanitize_video_packet_budgeted(
+                        video_codec,
+                        &data[5..],
+                        &data[..5],
+                        &mut budget,
+                        "Video packet metadata sanitization",
+                    ) {
+                        Ok((std::borrow::Cow::Borrowed(_), 0)) => {
+                            (std::borrow::Cow::Borrowed(data.as_slice()), 0)
+                        }
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            drop(data);
+                            budget.release(data_len);
+                            return Err(err);
                         }
                     }
                 } else {
-                    sanitize_video_packet(video_codec, &data)
+                    match sanitize_video_packet_budgeted(
+                        video_codec,
+                        &data,
+                        &[],
+                        &mut budget,
+                        "Video packet metadata sanitization",
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            drop(data);
+                            budget.release(data_len);
+                            return Err(err);
+                        }
+                    }
                 }
             }
-            PacketKind::Audio => std::borrow::Cow::Borrowed(data.as_slice()),
+            PacketKind::Audio => (std::borrow::Cow::Borrowed(data.as_slice()), 0),
         };
         let written_len = sanitized.len() as u64;
         let destination = output_dir.join(&name);
         let write_result = crate::tape_media::write_bytes_exclusive(&destination, &sanitized);
         drop(sanitized);
+        budget.release(extra_reserved);
         drop(data);
         budget.release(data_len);
         write_result?;
@@ -6124,36 +6153,56 @@ fn mkv_audio_codec_checked(codec: LegacyCodec, webm: bool) -> R<&'static [u8]> {
     }
 }
 
-/// Strip all non-playback metadata from a JPEG/MJPEG frame — including `COM`
-/// (`0xFF 0xFE`), `APP1` (EXIF/GPS/XMP), `APP2..APP13` (ICC/MPF/C2PA/IPTC/vendor),
-/// `APP15`, non-playback `APP0` extensions/thumbnails, non-Adobe `APP14`, and
-/// any trailing metadata after `EOI` — while preserving quantization/Huffman
-/// tables, playback JFIF/AVI1/Adobe color-transform headers, interlaced second
-/// fields, and entropy-coded image scan data.
-fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+/// Shared zero-allocation scanner and writer for JPEG/MJPEG metadata stripping.
+///
+/// When `out` is `None`, performs a read-only scan returning
+/// `(needs_strip, exact_sanitized_len)` without allocating. When `out` is
+/// `Some(buf)`, writes the exact same `exact_sanitized_len` sanitized bytes
+/// into `buf`.
+fn process_mjpeg_metadata(data: &[u8], mut out: Option<&mut Vec<u8>>) -> (bool, usize) {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        return std::borrow::Cow::Borrowed(data);
+        if let Some(buf) = out {
+            buf.extend_from_slice(data);
+        }
+        return (false, data.len());
     }
-    let mut out = Vec::with_capacity(data.len());
-    out.extend_from_slice(&data[..2]);
+    let mut changed = false;
+    let mut out_len = 2usize;
+    if let Some(buf) = out.as_deref_mut() {
+        buf.extend_from_slice(&data[..2]);
+    }
     let mut pos = 2usize;
     while pos < data.len() {
         if data[pos] != 0xFF {
-            out.extend_from_slice(&data[pos..]);
+            let rem = &data[pos..];
+            if let Some(buf) = out.as_deref_mut() {
+                buf.extend_from_slice(rem);
+            }
+            out_len += rem.len();
             break;
         }
+        let ff_start = pos;
         while pos < data.len() && data[pos] == 0xFF {
             pos += 1;
         }
+        if pos - ff_start > 1 {
+            changed = true;
+        }
         if pos >= data.len() {
-            out.push(0xFF);
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(0xFF);
+            }
+            out_len += 1;
             break;
         }
         let marker = data[pos];
         pos += 1;
         if marker == 0xD9 {
-            out.push(0xFF);
-            out.push(0xD9);
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(0xFF);
+                buf.push(0xD9);
+            }
+            out_len += 2;
             // Interlaced MJPEG frames can concatenate a second JPEG field
             // after optional 0x00/0xFF padding; keep it and strip its metadata
             // too, but drop any non-JPEG trailing metadata after EOI.
@@ -6161,39 +6210,60 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             while look < data.len() && data[look] == 0x00 {
                 look += 1;
             }
-            let ff_start = look;
+            let ff2_start = look;
             while look < data.len() && data[look] == 0xFF {
                 look += 1;
             }
-            if look > ff_start && look < data.len() && data[look] == 0xD8 {
-                out.push(0xFF);
-                out.push(0xD8);
+            if look > ff2_start && look < data.len() && data[look] == 0xD8 {
+                if look + 1 - pos != 2 || data[pos] != 0xFF || data[pos + 1] != 0xD8 {
+                    changed = true;
+                }
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(0xFF);
+                    buf.push(0xD8);
+                }
+                out_len += 2;
                 pos = look + 1;
                 continue;
+            }
+            if pos < data.len() {
+                changed = true;
             }
             break;
         }
         if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            out.push(0xFF);
-            out.push(marker);
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(0xFF);
+                buf.push(marker);
+            }
+            out_len += 2;
             continue;
         }
         if pos + 2 > data.len() {
-            out.push(0xFF);
-            out.push(marker);
-            out.extend_from_slice(&data[pos..]);
+            let rem = &data[pos..];
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(0xFF);
+                buf.push(marker);
+                buf.extend_from_slice(rem);
+            }
+            out_len += 2 + rem.len();
             break;
         }
         let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
         if seg_len < 2 || pos + seg_len > data.len() {
-            out.push(0xFF);
-            out.push(marker);
-            out.extend_from_slice(&data[pos..]);
+            let rem = &data[pos..];
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(0xFF);
+                buf.push(marker);
+                buf.extend_from_slice(rem);
+            }
+            out_len += 2 + rem.len();
             break;
         }
         let seg_body = &data[pos + 2..pos + seg_len];
         if marker == 0xFE {
             // Strip all JPEG COM comment segments.
+            changed = true;
             pos += seg_len;
             continue;
         }
@@ -6201,23 +6271,39 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             // Keep only minimal playback JFIF header (with thumbnail stripped)
             // or clean AVI1 interlaced field-polarity header.
             if seg_body.starts_with(b"JFIF\0") && seg_body.len() >= 14 {
-                let mut jfif = [0u8; 14];
-                jfif.copy_from_slice(&seg_body[..14]);
-                jfif[12] = 0;
-                jfif[13] = 0;
-                out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
-                out.extend_from_slice(&jfif);
+                if seg_len != 16 || seg_body[12] != 0 || seg_body[13] != 0 {
+                    changed = true;
+                }
+                if let Some(buf) = out.as_deref_mut() {
+                    let mut jfif = [0u8; 14];
+                    jfif.copy_from_slice(&seg_body[..14]);
+                    jfif[12] = 0;
+                    jfif[13] = 0;
+                    buf.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+                    buf.extend_from_slice(&jfif);
+                }
+                out_len += 18;
             } else if seg_body.starts_with(b"AVI1") && seg_body.len() >= 8 {
                 let keep = &seg_body[..seg_body.len().min(14)];
                 let has_forbidden = crate::media_pipeline::metadata::FORBIDDEN_STRINGS
                     .iter()
                     .any(|needle| keep.windows(needle.len()).any(|w| w == *needle));
                 if !has_forbidden {
-                    out.push(0xFF);
-                    out.push(0xE0);
-                    out.extend_from_slice(&((keep.len() + 2) as u16).to_be_bytes());
-                    out.extend_from_slice(keep);
+                    if keep.len() != seg_body.len() {
+                        changed = true;
+                    }
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.push(0xFF);
+                        buf.push(0xE0);
+                        buf.extend_from_slice(&((keep.len() + 2) as u16).to_be_bytes());
+                        buf.extend_from_slice(keep);
+                    }
+                    out_len += 4 + keep.len();
+                } else {
+                    changed = true;
                 }
+            } else {
+                changed = true;
             }
             pos += seg_len;
             continue;
@@ -6226,9 +6312,14 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             // Keep only the standard 12-byte Adobe color transform marker
             // needed for RGB/YCCK/YCbCr JPEG decoding.
             if seg_body.len() == 12 && &seg_body[..5] == b"Adobe" {
-                out.push(0xFF);
-                out.push(0xEE);
-                out.extend_from_slice(&data[pos..pos + seg_len]);
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(0xFF);
+                    buf.push(0xEE);
+                    buf.extend_from_slice(&data[pos..pos + seg_len]);
+                }
+                out_len += 2 + seg_len;
+            } else {
+                changed = true;
             }
             pos += seg_len;
             continue;
@@ -6236,12 +6327,16 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if (0xE1..=0xEF).contains(&marker) {
             // Strip APP1 (EXIF, GPS, XMP), APP2 (ICC/MPF/FPXR), APP3..APP10,
             // APP11 (C2PA/JUMBF), APP12, APP13 (IPTC/Photoshop), APP15.
+            changed = true;
             pos += seg_len;
             continue;
         }
-        out.push(0xFF);
-        out.push(marker);
-        out.extend_from_slice(&data[pos..pos + seg_len]);
+        if let Some(buf) = out.as_deref_mut() {
+            buf.push(0xFF);
+            buf.push(marker);
+            buf.extend_from_slice(&data[pos..pos + seg_len]);
+        }
+        out_len += 2 + seg_len;
         pos += seg_len;
         if marker == 0xDA {
             // Copy entropy-coded scan data up to the next non-stuffed, non-RST marker.
@@ -6265,14 +6360,33 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
                 }
                 pos += 1;
             }
-            out.extend_from_slice(&data[scan_start..pos]);
+            if let Some(buf) = out.as_deref_mut() {
+                buf.extend_from_slice(&data[scan_start..pos]);
+            }
+            out_len += pos - scan_start;
         }
     }
-    if out.as_slice() == data {
-        std::borrow::Cow::Borrowed(data)
-    } else {
-        std::borrow::Cow::Owned(out)
+    (changed, out_len)
+}
+
+/// Strip all non-playback metadata from a JPEG/MJPEG frame — including `COM`
+/// (`0xFF 0xFE`), `APP1` (EXIF/GPS/XMP), `APP2..APP13` (ICC/MPF/C2PA/IPTC/vendor),
+/// `APP15`, non-playback `APP0` extensions/thumbnails, non-Adobe `APP14`, and
+/// any trailing metadata after `EOI` — while preserving quantization/Huffman
+/// tables, playback JFIF/AVI1/Adobe color-transform headers, interlaced second
+/// fields, and entropy-coded image scan data.
+///
+/// Performs a zero-allocation read-only scan first so clean JPEG frames return
+/// `Cow::Borrowed(data)` without allocating a copy.
+#[cfg(test)]
+fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let (changed, clean_len) = process_mjpeg_metadata(data, None);
+    if !changed {
+        return std::borrow::Cow::Borrowed(data);
     }
+    let mut out = Vec::with_capacity(clean_len);
+    process_mjpeg_metadata(data, Some(&mut out));
+    std::borrow::Cow::Owned(out)
 }
 
 fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
@@ -6409,7 +6523,47 @@ fn is_valid_length_prefixed_nal_stream(data: &[u8]) -> bool {
     count > 0 && pos == data.len()
 }
 
-fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [u8]> {
+fn next_annexb_start_code(data: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return Some((i, i + 3));
+            }
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, i + 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn for_each_annexb_nal(data: &[u8], mut visit: impl FnMut(usize, usize, usize)) {
+    let Some(mut cur) = next_annexb_start_code(data, 0) else {
+        return;
+    };
+    loop {
+        let (sc, hdr) = cur;
+        let next = next_annexb_start_code(data, hdr);
+        let mut end = next.map_or(data.len(), |n| n.0);
+        while end > hdr && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if hdr < end {
+            visit(sc, hdr, end);
+        }
+        match next {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+}
+
+fn process_nal_non_playback_sei(
+    data: &[u8],
+    hevc: bool,
+    mut out: Option<&mut Vec<u8>>,
+) -> (bool, usize) {
     let hdr_len = if hevc { 2 } else { 1 };
     let is_sei = |nal: &[u8]| -> bool {
         if nal.len() <= hdr_len {
@@ -6424,25 +6578,12 @@ fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [
     };
 
     if is_valid_length_prefixed_nal_stream(data) {
-        let mut pos = 0usize;
-        let mut has_sei = false;
-        while pos + 4 <= data.len() {
-            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-            let nal = &data[pos + 4..pos + 4 + len];
-            if is_sei(nal) {
-                has_sei = true;
-                break;
-            }
-            pos += 4 + len;
-        }
-        if !has_sei {
-            return std::borrow::Cow::Borrowed(data);
-        }
-        let mut out = Vec::with_capacity(data.len());
         let mut changed = false;
+        let mut out_len = 0usize;
         let mut pos = 0usize;
         while pos + 4 <= data.len() {
-            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
             let nal = &data[pos + 4..pos + 4 + len];
             pos += 4 + len;
             if is_sei(nal) {
@@ -6451,35 +6592,40 @@ fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [
                         changed = true;
                     }
                     Some(None) => {
-                        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                        out.extend_from_slice(nal);
+                        if let Some(buf) = out.as_deref_mut() {
+                            buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                            buf.extend_from_slice(nal);
+                        }
+                        out_len += 4 + nal.len();
                     }
                     Some(Some(rebuilt)) => {
                         changed = true;
-                        out.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
-                        out.extend_from_slice(&rebuilt);
+                        if let Some(buf) = out.as_deref_mut() {
+                            buf.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
+                            buf.extend_from_slice(&rebuilt);
+                        }
+                        out_len += 4 + rebuilt.len();
                     }
                 }
             } else {
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                out.extend_from_slice(nal);
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(nal);
+                }
+                out_len += 4 + nal.len();
             }
         }
         return if changed {
-            std::borrow::Cow::Owned(out)
+            (true, out_len)
         } else {
-            std::borrow::Cow::Borrowed(data)
+            (false, data.len())
         };
     }
 
     if data.starts_with(&[0x00, 0x00, 0x01]) || data.starts_with(&[0x00, 0x00, 0x00, 0x01]) {
-        let nals = find_annexb_nals(data);
-        if !nals.iter().any(|&(_, hdr, end)| is_sei(&data[hdr..end])) {
-            return std::borrow::Cow::Borrowed(data);
-        }
-        let mut out = Vec::with_capacity(data.len());
         let mut changed = false;
-        for &(sc, hdr, end) in &nals {
+        let mut out_len = 0usize;
+        for_each_annexb_nal(data, |sc, hdr, end| {
             let nal = &data[hdr..end];
             if is_sei(nal) {
                 match filter_sei_nal(nal, hdr_len) {
@@ -6487,38 +6633,67 @@ fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [
                         changed = true;
                     }
                     Some(None) => {
-                        out.extend_from_slice(&data[sc..end]);
+                        if let Some(buf) = out.as_deref_mut() {
+                            buf.extend_from_slice(&data[sc..end]);
+                        }
+                        out_len += end - sc;
                     }
                     Some(Some(rebuilt)) => {
                         changed = true;
-                        out.extend_from_slice(&data[sc..hdr]);
-                        out.extend_from_slice(&rebuilt);
+                        if let Some(buf) = out.as_deref_mut() {
+                            buf.extend_from_slice(&data[sc..hdr]);
+                            buf.extend_from_slice(&rebuilt);
+                        }
+                        out_len += (hdr - sc) + rebuilt.len();
                     }
                 }
             } else {
-                out.extend_from_slice(&data[sc..end]);
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.extend_from_slice(&data[sc..end]);
+                }
+                out_len += end - sc;
             }
-        }
+        });
         return if changed {
-            std::borrow::Cow::Owned(out)
+            (true, out_len)
         } else {
-            std::borrow::Cow::Borrowed(data)
+            (false, data.len())
         };
     }
 
-    std::borrow::Cow::Borrowed(data)
+    if let Some(buf) = out {
+        buf.extend_from_slice(data);
+    }
+    (false, data.len())
 }
 
-/// Strip non-caption MPEG-1/2 `user_data` (`0x00 0x00 0x01 0xB2`) payloads
-/// (such as encoder version strings, GPS, or EXIF) while preserving closed
-/// captions (`GA94`, `DTG1`, `CC`, `[0x03, 0x81]`) and all picture/slice data.
-fn strip_mpeg2_non_playback_user_data(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !data.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB2]) {
+#[cfg(test)]
+fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [u8]> {
+    let (changed, clean_len) = process_nal_non_playback_sei(data, hevc, None);
+    if !changed {
         return std::borrow::Cow::Borrowed(data);
     }
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = Vec::with_capacity(clean_len);
+    process_nal_non_playback_sei(data, hevc, Some(&mut out));
+    std::borrow::Cow::Owned(out)
+}
+
+/// Shared zero-allocation scanner and writer for stripping non-caption MPEG-1/2
+/// `user_data` (`0x00 0x00 0x01 0xB2`) payloads while preserving closed
+/// captions (`GA94`, `DTG1`, `CC`, `[0x03, 0x81]`) and all picture/slice data.
+fn process_mpeg2_non_playback_user_data(
+    data: &[u8],
+    mut out: Option<&mut Vec<u8>>,
+) -> (bool, usize) {
+    if !data.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB2]) {
+        if let Some(buf) = out {
+            buf.extend_from_slice(data);
+        }
+        return (false, data.len());
+    }
     let mut pos = 0usize;
     let mut changed = false;
+    let mut out_len = 0usize;
     while pos < data.len() {
         if pos + 4 <= data.len()
             && data[pos] == 0x00
@@ -6543,21 +6718,53 @@ fn strip_mpeg2_non_playback_user_data(data: &[u8]) -> std::borrow::Cow<'_, [u8]>
                 || body.starts_with(b"CC")
                 || body.starts_with(&[0x03, 0x81]);
             if keep_caption {
-                out.extend_from_slice(&data[pos..next]);
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.extend_from_slice(&data[pos..next]);
+                }
+                out_len += next - pos;
             } else {
                 changed = true;
             }
             pos = next;
         } else {
-            out.push(data[pos]);
+            let run_start = pos;
             pos += 1;
+            while pos < data.len() {
+                if pos + 4 <= data.len()
+                    && data[pos] == 0x00
+                    && data[pos + 1] == 0x00
+                    && data[pos + 2] == 0x01
+                    && data[pos + 3] == 0xB2
+                {
+                    break;
+                }
+                pos += 1;
+            }
+            if let Some(buf) = out.as_deref_mut() {
+                buf.extend_from_slice(&data[run_start..pos]);
+            }
+            out_len += pos - run_start;
         }
     }
     if changed {
-        std::borrow::Cow::Owned(out)
+        (true, out_len)
     } else {
-        std::borrow::Cow::Borrowed(data)
+        (false, data.len())
     }
+}
+
+/// Strip non-caption MPEG-1/2 `user_data` (`0x00 0x00 0x01 0xB2`) payloads
+/// (such as encoder version strings, GPS, or EXIF) while preserving closed
+/// captions (`GA94`, `DTG1`, `CC`, `[0x03, 0x81]`) and all picture/slice data.
+#[cfg(test)]
+fn strip_mpeg2_non_playback_user_data(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let (changed, clean_len) = process_mpeg2_non_playback_user_data(data, None);
+    if !changed {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(clean_len);
+    process_mpeg2_non_playback_user_data(data, Some(&mut out));
+    std::borrow::Cow::Owned(out)
 }
 
 /// Strip non-playback metadata from a Vorbis `CodecPrivate` Xiph-laced header
@@ -6609,9 +6816,132 @@ fn strip_vorbis_codec_private_comments(private: &[u8]) -> Vec<u8> {
     out
 }
 
+fn scan_video_packet_sanitization(codec: LegacyCodec, data: &[u8]) -> (bool, usize) {
+    match codec {
+        LegacyCodec::Mjpeg => process_mjpeg_metadata(data, None),
+        LegacyCodec::H264 => process_nal_non_playback_sei(data, false, None),
+        LegacyCodec::Hevc => process_nal_non_playback_sei(data, true, None),
+        LegacyCodec::Mpeg1 | LegacyCodec::Mpeg2 => process_mpeg2_non_playback_user_data(data, None),
+        _ => (false, data.len()),
+    }
+}
+
+fn write_sanitized_video_packet(codec: LegacyCodec, data: &[u8], out: &mut Vec<u8>) {
+    match codec {
+        LegacyCodec::Mjpeg => {
+            process_mjpeg_metadata(data, Some(out));
+        }
+        LegacyCodec::H264 => {
+            process_nal_non_playback_sei(data, false, Some(out));
+        }
+        LegacyCodec::Hevc => {
+            process_nal_non_playback_sei(data, true, Some(out));
+        }
+        LegacyCodec::Mpeg1 | LegacyCodec::Mpeg2 => {
+            process_mpeg2_non_playback_user_data(data, Some(out));
+        }
+        _ => out.extend_from_slice(data),
+    }
+}
+
+fn sanitized_video_packet_len(codec: LegacyCodec, data: &[u8]) -> usize {
+    scan_video_packet_sanitization(codec, data).1
+}
+
+/// Sanitize a video packet under `budget`.
+///
+/// If no metadata needs removal, returns `Cow::Borrowed(data)` with zero extra
+/// heap allocation and zero extra budget reservation. Otherwise reserves the
+/// exact output buffer length (`prefix.len() + clean_len`) in `budget` before
+/// allocating and returns `(Cow::Owned(buf), reserved_bytes)`.
+fn sanitize_video_packet_budgeted<'a>(
+    codec: LegacyCodec,
+    data: &'a [u8],
+    prefix: &[u8],
+    budget: &mut IntakeBudgetTracker,
+    context: &str,
+) -> R<(std::borrow::Cow<'a, [u8]>, u64)> {
+    let (changed, clean_len) = scan_video_packet_sanitization(codec, data);
+    if !changed {
+        return Ok((std::borrow::Cow::Borrowed(data), 0));
+    }
+    let total_len = prefix
+        .len()
+        .checked_add(clean_len)
+        .ok_or_else(|| format!("{context} size overflow"))?;
+    let reserved = total_len as u64;
+    budget.reserve(reserved, context)?;
+    let mut out = Vec::new();
+    if let Err(err) = out.try_reserve_exact(total_len) {
+        budget.release(reserved);
+        return Err(format!("Cannot allocate {context} ({total_len} bytes): {err}"));
+    }
+    out.extend_from_slice(prefix);
+    write_sanitized_video_packet(codec, data, &mut out);
+    Ok((std::borrow::Cow::Owned(out), reserved))
+}
+
+fn process_annexb_to_sanitized_avcc(data: &[u8], mut out: Option<&mut Vec<u8>>) -> usize {
+    let mut total = 0usize;
+    for_each_annexb_nal(data, |_, hdr, end| {
+        let nal = &data[hdr..end];
+        if nal.is_empty() || (nal[0] & 0x1F) == 9 {
+            return;
+        }
+        if (nal[0] & 0x1F) == 6 && nal.len() > 1 {
+            match filter_sei_nal(nal, 1) {
+                None => {}
+                Some(None) => {
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(nal);
+                    }
+                    total += 4 + nal.len();
+                }
+                Some(Some(rebuilt)) => {
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(&rebuilt);
+                    }
+                    total += 4 + rebuilt.len();
+                }
+            }
+        } else {
+            if let Some(buf) = out.as_deref_mut() {
+                buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                buf.extend_from_slice(nal);
+            }
+            total += 4 + nal.len();
+        }
+    });
+    total
+}
+
+fn annexb_to_sanitized_avcc_len(data: &[u8]) -> usize {
+    process_annexb_to_sanitized_avcc(data, None)
+}
+
+fn annexb_to_sanitized_avcc_budgeted(
+    data: &[u8],
+    budget: &mut IntakeBudgetTracker,
+    context: &str,
+) -> R<(Vec<u8>, u64)> {
+    let total_len = process_annexb_to_sanitized_avcc(data, None);
+    let reserved = total_len as u64;
+    budget.reserve(reserved, context)?;
+    let mut out = Vec::new();
+    if let Err(err) = out.try_reserve_exact(total_len) {
+        budget.release(reserved);
+        return Err(format!("Cannot allocate {context} ({total_len} bytes): {err}"));
+    }
+    process_annexb_to_sanitized_avcc(data, Some(&mut out));
+    Ok((out, reserved))
+}
+
 /// Strip non-playback metadata (EXIF, GPS, XMP, JPEG COM/APP segments, H.264/HEVC
 /// unregistered SEI, non-caption MPEG-1/2 user_data) from a video packet while
 /// preserving all playable picture data.
+#[cfg(test)]
 fn sanitize_video_packet(codec: LegacyCodec, data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     match codec {
         LegacyCodec::Mjpeg => strip_mjpeg_metadata(data),
@@ -6765,7 +7095,7 @@ fn build_streaming_plan(
                         if blk.track_number == vt_num && !blk.data.is_empty() {
                             mkv_sanitized_video_lengths.insert(
                                 blk_idx as u64,
-                                sanitize_video_packet(video_survey.codec, &blk.data).len() as u64,
+                                sanitized_video_packet_len(video_survey.codec, &blk.data) as u64,
                             );
                         }
                     }
@@ -6799,11 +7129,10 @@ fn build_streaming_plan(
                                     let start = pkt.offset as usize;
                                     let end = start.saturating_add(pkt.size as usize);
                                     if let Some(slice) = tr.bytes.get(start..end) {
-                                        let avcc = annexb_to_avcc_sample(slice);
-                                        let clean = sanitize_video_packet(LegacyCodec::H264, &avcc);
+                                        let clean_len = annexb_to_sanitized_avcc_len(slice);
                                         ts_sanitized_video_lengths.insert(
                                             pkt_idx,
-                                            clean.len() as u64,
+                                            clean_len as u64,
                                         );
                                     }
                                 }
@@ -6817,10 +7146,13 @@ fn build_streaming_plan(
                                         let start = pkt.offset as usize;
                                         let end = start.saturating_add(pkt.size as usize);
                                         if let Some(slice) = tr.bytes.get(start..end) {
-                                            let clean = sanitize_video_packet(video_survey.codec, slice);
+                                            let clean_len = sanitized_video_packet_len(
+                                                video_survey.codec,
+                                                slice,
+                                            );
                                             ts_sanitized_video_lengths.insert(
                                                 pkt_idx,
-                                                clean.len() as u64,
+                                                clean_len as u64,
                                             );
                                         }
                                     }
@@ -6938,7 +7270,7 @@ fn build_streaming_plan(
                         let got = read_partial(vf, &mut frame_buf)?;
                         frame_buf.truncate(got);
                         let clean_len =
-                            sanitize_video_packet(video_survey.codec, &frame_buf).len() as u64;
+                            sanitized_video_packet_len(video_survey.codec, &frame_buf) as u64;
                         drop(frame_buf);
                         budget.release(raw_len);
                         payload_len = clean_len;
@@ -9738,12 +10070,31 @@ fn stream_write_iso_bmff(
             match pkt.kind {
                 PacketKind::Video => {
                     if let Some(vp) = video {
-                        let out_bytes = sanitize_video_packet(vp.codec, &raw);
-                        writer
-                            .write_all(&out_bytes)
-                            .map_err(|e| format!("write video packet: {e}"))?;
+                        let (out_bytes, extra_reserved) = match sanitize_video_packet_budgeted(
+                            vp.codec,
+                            &raw,
+                            &[],
+                            budget,
+                            "Video packet metadata sanitization",
+                        ) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                drop(raw);
+                                budget.release(raw_len);
+                                return Err(err);
+                            }
+                        };
+                        let write_res = writer.write_all(&out_bytes);
+                        let written_len = out_bytes.len();
+                        drop(out_bytes);
+                        budget.release(extra_reserved);
+                        if let Err(e) = write_res {
+                            drop(raw);
+                            budget.release(raw_len);
+                            return Err(format!("write video packet: {e}"));
+                        }
                         v_offs.push(cursor);
-                        v_sizes.push(out_bytes.len() as u32);
+                        v_sizes.push(written_len as u32);
                         let dur = vp
                             .samples
                             .get(v_sample_cursor)
@@ -9752,7 +10103,7 @@ fn stream_write_iso_bmff(
                         v_durs.push(dur);
                         v_keys.push(pkt.keyframe);
                         v_sample_cursor += 1;
-                        cursor = cursor.saturating_add(out_bytes.len() as u64);
+                        cursor = cursor.saturating_add(written_len as u64);
                     }
                 }
                 PacketKind::Audio => {
@@ -10054,22 +10405,46 @@ fn stream_write_iso_bmff(
             let raw_slice = raw
                 .get(s.strip_prefix..)
                 .ok_or("Video packet truncated while streaming")?;
-            let clean = if vp.codec == LegacyCodec::H264
+            let (clean, extra_reserved) = if vp.codec == LegacyCodec::H264
                 && matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts)
             {
-                let avcc = annexb_to_avcc_sample(raw_slice);
-                std::borrow::Cow::Owned(sanitize_video_packet(LegacyCodec::H264, &avcc).into_owned())
+                match annexb_to_sanitized_avcc_budgeted(
+                    raw_slice,
+                    budget,
+                    "H.264 Annex-B to AVCC metadata sanitization",
+                ) {
+                    Ok((buf, reserved)) => (std::borrow::Cow::Owned(buf), reserved),
+                    Err(err) => {
+                        drop(raw);
+                        budget.release(raw_len);
+                        return Err(err);
+                    }
+                }
             } else if codec_needs_packet_sanitization(vp.codec) {
-                sanitize_video_packet(vp.codec, raw_slice)
+                match sanitize_video_packet_budgeted(
+                    vp.codec,
+                    raw_slice,
+                    &[],
+                    budget,
+                    "Video packet metadata sanitization",
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        drop(raw);
+                        budget.release(raw_len);
+                        return Err(err);
+                    }
+                }
             } else {
                 let end = s.strip_prefix + s.payload_len as usize;
                 let slice = raw
                     .get(s.strip_prefix..end)
                     .ok_or("Video packet truncated while streaming")?;
-                std::borrow::Cow::Borrowed(slice)
+                (std::borrow::Cow::Borrowed(slice), 0)
             };
             let wres = writer.write_all(&clean);
             drop(clean);
+            budget.release(extra_reserved);
             drop(raw);
             budget.release(raw_len);
             wres.map_err(|e| format!("write video sample: {e}"))?;
@@ -10544,7 +10919,20 @@ fn stream_write_matroska(
                             + (f64::from(vp.default_delta) * 1000.0
                                 / f64::from(vp.timescale.max(1)));
                         max_duration_ms = max_duration_ms.max(end_ms);
-                        let clean = sanitize_video_packet(vp.codec, &raw);
+                        let (clean, extra_reserved) = match sanitize_video_packet_budgeted(
+                            vp.codec,
+                            &raw,
+                            &[],
+                            budget,
+                            "Video packet metadata sanitization",
+                        ) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                drop(raw);
+                                budget.release(raw_len);
+                                return Err(err);
+                            }
+                        };
                         let r = push_block(
                             &mut writer,
                             &mut cluster_buf,
@@ -10557,6 +10945,7 @@ fn stream_write_matroska(
                             &clean,
                         );
                         drop(clean);
+                        budget.release(extra_reserved);
                         drop(raw);
                         budget.release(raw_len);
                         r?;
@@ -10664,22 +11053,47 @@ fn stream_write_matroska(
                 .and_then(|(vp, vt)| (vt == tnum).then_some(vp.codec));
             let is_ts_h264_video = video_codec_for_track == Some(LegacyCodec::H264)
                 && matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts);
-            let clean = if is_ts_h264_video {
+            let (clean, extra_reserved) = if is_ts_h264_video {
                 let raw_slice = raw
                     .get(s.strip_prefix..)
                     .ok_or("Packet truncated while streaming Matroska")?;
-                let avcc = annexb_to_avcc_sample(raw_slice);
-                std::borrow::Cow::Owned(sanitize_video_packet(LegacyCodec::H264, &avcc).into_owned())
-            } else if let Some(vc) = video_codec_for_track.filter(|&c| codec_needs_packet_sanitization(c)) {
+                match annexb_to_sanitized_avcc_budgeted(
+                    raw_slice,
+                    budget,
+                    "H.264 Annex-B to AVCC metadata sanitization",
+                ) {
+                    Ok((buf, reserved)) => (std::borrow::Cow::Owned(buf), reserved),
+                    Err(err) => {
+                        drop(raw);
+                        budget.release(raw_len);
+                        return Err(err);
+                    }
+                }
+            } else if let Some(vc) =
+                video_codec_for_track.filter(|&c| codec_needs_packet_sanitization(c))
+            {
                 let raw_slice = raw
                     .get(s.strip_prefix..)
                     .ok_or("Packet truncated while streaming Matroska")?;
-                sanitize_video_packet(vc, raw_slice)
+                match sanitize_video_packet_budgeted(
+                    vc,
+                    raw_slice,
+                    &[],
+                    budget,
+                    "Video packet metadata sanitization",
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        drop(raw);
+                        budget.release(raw_len);
+                        return Err(err);
+                    }
+                }
             } else {
                 let slice = raw
                     .get(s.strip_prefix..s.strip_prefix + s.payload_len as usize)
                     .ok_or("Packet truncated while streaming Matroska")?;
-                std::borrow::Cow::Borrowed(slice)
+                (std::borrow::Cow::Borrowed(slice), 0)
             };
             let r = push_block(
                 &mut writer,
@@ -10693,6 +11107,7 @@ fn stream_write_matroska(
                 &clean,
             );
             drop(clean);
+            budget.release(extra_reserved);
             drop(raw);
             budget.release(raw_len);
             r?;
@@ -14191,6 +14606,426 @@ mod tests {
             shared_intake_resident_bytes() < yolo_held,
             "YOLO reservations must still release cleanly on drop"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intake_and_dispatch_reservations_coordinate_atomically_in_both_directions() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+
+        let dir = scratch("dispatch-intake-coord");
+        const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+        const HEADROOM_BYTES: u64 = 12 * 1024 * 1024;
+        let mut mpeg = vec![
+            0x00, 0x00, 0x01, 0xB3, 0x2D, 0x02, 0x40, 0x23, 0xFF, 0xFF, 0xE0, 0x20,
+            0x00, 0x00, 0x01, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x0F, 0xFF, 0xF8,
+        ];
+        mpeg.resize(CHUNK_BYTES, 0x33);
+        let mpeg_path = put(&dir, "coord.m2v", &mpeg);
+
+        let ledger_used = {
+            let l = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let base = if l.capacity().unified {
+                l.resident_total()
+            } else {
+                l.resident_system()
+            };
+            base.saturating_add(l.dispatch_host_bytes())
+        };
+        let ceiling_bytes = ledger_used.saturating_add(HEADROOM_BYTES);
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(ceiling_bytes),
+            reserve: None,
+        });
+
+        let policy = crate::memory_budget::shared_system_policy();
+
+        // Direction 1: Active DispatchLease blocks concurrent legacy intake above ceiling.
+        let dispatch_lease =
+            crate::memory_budget::reserve_dispatch(&policy, CHUNK_BYTES as u64, None)
+                .expect("initial 8 MiB dispatch lease fits under 12 MiB headroom");
+
+        let read_err = read_file_budgeted(&mpeg_path, 1, "intake vs active dispatch").err();
+        assert!(
+            read_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "read_file_budgeted must respect active DispatchLease bytes, got: {read_err:?}"
+        );
+        let probe_err = probe(&mpeg_path).err();
+        assert!(
+            probe_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "probe() must respect active DispatchLease bytes, got: {probe_err:?}"
+        );
+        let mut tracker = IntakeBudgetTracker::from_active_policy();
+        let tracker_err = tracker.reserve(CHUNK_BYTES as u64, "tracker vs dispatch").err();
+        assert!(
+            tracker_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "IntakeBudgetTracker must respect active DispatchLease bytes, got: {tracker_err:?}"
+        );
+
+        // Once the DispatchLease drops, intake succeeds immediately.
+        drop(dispatch_lease);
+        let intake_buf = read_file_budgeted(&mpeg_path, 1, "intake after dispatch release")
+            .expect("8 MiB intake succeeds after dispatch lease releases");
+        assert_eq!(intake_buf.len(), CHUNK_BYTES);
+
+        // Direction 2: Active intake reservation blocks concurrent reserve_dispatch above ceiling.
+        let dispatch_err =
+            crate::memory_budget::reserve_dispatch(&policy, CHUNK_BYTES as u64, None).err();
+        assert!(
+            dispatch_err
+                .as_deref()
+                .is_some_and(|e| e.contains("host memory ceiling exceeded")),
+            "reserve_dispatch must see live intake bytes in ResidencyLedger, got: {dispatch_err:?}"
+        );
+        // Smaller dispatch that fits in the remaining 4 MiB headroom still succeeds.
+        let small_dispatch =
+            crate::memory_budget::reserve_dispatch(&policy, 2 * 1024 * 1024, None)
+                .expect("2 MiB dispatch fits alongside 8 MiB intake under 12 MiB headroom");
+        drop(small_dispatch);
+        drop(intake_buf);
+
+        // Active IntakeBudgetTracker reservation also blocks reserve_dispatch and releases cleanly.
+        let mut live_tracker = IntakeBudgetTracker::from_active_policy();
+        live_tracker
+            .reserve(CHUNK_BYTES as u64, "live tracker")
+            .expect("8 MiB tracker reservation fits");
+        assert!(
+            crate::memory_budget::reserve_dispatch(&policy, CHUNK_BYTES as u64, None).is_err(),
+            "reserve_dispatch must see live IntakeBudgetTracker reservation"
+        );
+        live_tracker.release(CHUNK_BYTES as u64);
+        let after_release =
+            crate::memory_budget::reserve_dispatch(&policy, CHUNK_BYTES as u64, None)
+                .expect("8 MiB dispatch succeeds once tracker releases");
+        drop(after_release);
+
+        // YOLO mode allows concurrent dispatch + intake above the Standard ceiling.
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Yolo,
+            ceiling: crate::memory_budget::Ceiling::Bytes(ceiling_bytes),
+            reserve: None,
+        });
+        let yolo_policy = crate::memory_budget::shared_system_policy();
+        let yolo_dispatch =
+            crate::memory_budget::reserve_dispatch(&yolo_policy, CHUNK_BYTES as u64, None)
+                .expect("YOLO dispatch succeeds");
+        let yolo_buf = read_file_budgeted(&mpeg_path, 1, "YOLO intake alongside dispatch")
+            .expect("YOLO intake succeeds alongside dispatch above Standard ceiling");
+        assert_eq!(yolo_buf.len(), CHUNK_BYTES);
+        drop(yolo_buf);
+        drop(yolo_dispatch);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packet_sanitization_avoids_copy_on_clean_frames_and_budgets_dirty_copies() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+
+        let dir = scratch("sanitize-budget");
+        let (base_dirty, base_clean) = build_gps_tagged_playable_jpeg();
+
+        // Pad both valid JPEGs to ~4 MiB by extending entropy-coded scan bytes
+        // (0x5A is never a 0xFF marker, so the JPEG structure stays completely valid).
+        const PAD_BYTES: usize = 4 * 1024 * 1024;
+        let pad_jpeg = |src: &[u8]| -> Vec<u8> {
+            let eoi = src
+                .windows(2)
+                .rposition(|w| w == [0xFF, 0xD9])
+                .expect("EOI marker");
+            let mut out = Vec::with_capacity(src.len() + PAD_BYTES);
+            out.extend_from_slice(&src[..eoi]);
+            out.resize(out.len() + PAD_BYTES, 0x5A);
+            out.extend_from_slice(&src[eoi..]);
+            out
+        };
+        let large_clean_jpeg = pad_jpeg(&base_clean);
+        let large_dirty_jpeg = pad_jpeg(&base_dirty);
+
+        // Unit check: clean JPEG / H.264 / MPEG-2 borrow without allocating or reserving.
+        let mut isolated = IntakeBudgetTracker::isolated_for_test(
+            Some(large_clean_jpeg.len() as u64),
+            "Standard",
+        );
+        isolated
+            .reserve(large_clean_jpeg.len() as u64, "raw clean JPEG")
+            .unwrap();
+        let (clean_cow, clean_extra) = sanitize_video_packet_budgeted(
+            LegacyCodec::Mjpeg,
+            &large_clean_jpeg,
+            &[],
+            &mut isolated,
+            "clean JPEG sanitize",
+        )
+        .expect("clean JPEG must not require a second buffer reservation");
+        assert!(matches!(clean_cow, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(clean_extra, 0);
+        assert_eq!(isolated.peak_bytes(), large_clean_jpeg.len() as u64);
+
+        // Dirty JPEG under 1x-only isolated budget must be refused before allocating a copy.
+        let mut tight_dirty = IntakeBudgetTracker::isolated_for_test(
+            Some(large_dirty_jpeg.len() as u64 + 1024),
+            "Standard",
+        );
+        tight_dirty
+            .reserve(large_dirty_jpeg.len() as u64, "raw dirty JPEG")
+            .unwrap();
+        let dirty_err = sanitize_video_packet_budgeted(
+            LegacyCodec::Mjpeg,
+            &large_dirty_jpeg,
+            &[],
+            &mut tight_dirty,
+            "dirty JPEG sanitize",
+        )
+        .err();
+        assert!(
+            dirty_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "dirty JPEG copy must be budgeted and refused when 2x exceeds ceiling, got: {dirty_err:?}"
+        );
+
+        // Build real MJPEG AVI fixtures (clean vs dirty) for end-to-end demux/remux tests.
+        let build_mjpeg_avi = |frame: &[u8]| -> Vec<u8> {
+            let mut avih = vec![0u8; 56];
+            avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+            avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+            avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+            avih[32..36].copy_from_slice(&8u32.to_le_bytes());
+            avih[36..40].copy_from_slice(&8u32.to_le_bytes());
+            let mut strh = vec![0u8; 56];
+            strh[0..4].copy_from_slice(b"vids");
+            strh[4..8].copy_from_slice(b"MJPG");
+            strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+            strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+            strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+            let mut strf = vec![0u8; 40];
+            strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+            strf[4..8].copy_from_slice(&8i32.to_le_bytes());
+            strf[8..12].copy_from_slice(&8i32.to_le_bytes());
+            strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+            strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+            strf[16..20].copy_from_slice(b"MJPG");
+            let mut strl = Vec::new();
+            strl.extend_from_slice(&riff_chunk(b"strh", &strh));
+            strl.extend_from_slice(&riff_chunk(b"strf", &strf));
+            let mut hdrl = Vec::new();
+            hdrl.extend_from_slice(&riff_chunk(b"avih", &avih));
+            hdrl.extend_from_slice(&riff_list(b"strl", &strl));
+            let chunk = riff_chunk(b"00dc", frame);
+            let mut idx1 = Vec::new();
+            idx1.extend_from_slice(b"00dc");
+            idx1.extend_from_slice(&0x10u32.to_le_bytes());
+            idx1.extend_from_slice(&4u32.to_le_bytes());
+            idx1.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            let mut body = Vec::new();
+            body.extend_from_slice(&riff_list(b"hdrl", &hdrl));
+            body.extend_from_slice(&riff_list(b"movi", &chunk));
+            body.extend_from_slice(&riff_chunk(b"idx1", &idx1));
+            let mut avi = b"RIFF".to_vec();
+            avi.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            avi.extend_from_slice(b"AVI ");
+            avi.extend_from_slice(&body);
+            avi
+        };
+        let clean_avi = put(&dir, "clean_4m.avi", &build_mjpeg_avi(&large_clean_jpeg));
+        let dirty_avi = put(&dir, "dirty_4m.avi", &build_mjpeg_avi(&large_dirty_jpeg));
+
+        let ledger_used = {
+            let l = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let base = if l.capacity().unified {
+                l.resident_total()
+            } else {
+                l.resident_system()
+            };
+            base.saturating_add(l.dispatch_host_bytes())
+        };
+        // 1x-only headroom (5 MiB): fits one 4 MiB packet, strictly below 2x (8 MiB).
+        let one_x_ceiling = ledger_used.saturating_add(5 * 1024 * 1024);
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(one_x_ceiling),
+            reserve: None,
+        });
+
+        // Clean MJPEG demux & remux succeed under 1x headroom because no copy is allocated.
+        let clean_demux_dir = dir.join("clean_demux");
+        let clean_res = operation(&json!({
+            "action": "demux",
+            "source": clean_avi.display().to_string(),
+            "output_dir": clean_demux_dir.display().to_string(),
+        }))
+        .expect("clean 4 MiB MJPEG demux must succeed under 5 MiB headroom without 2x copy");
+        assert_eq!(clean_res["video_packets"], 1);
+        assert_eq!(
+            std::fs::read(clean_demux_dir.join("video_000000.bin")).unwrap(),
+            large_clean_jpeg
+        );
+
+        let clean_mkv = dir.join("clean_4m.mkv");
+        let clean_mkv_res = operation(&json!({
+            "action": "remux",
+            "source": clean_avi.display().to_string(),
+            "output": clean_mkv.display().to_string(),
+        }))
+        .expect("clean 4 MiB MJPEG MKV remux must succeed under 5 MiB headroom");
+        assert_eq!(clean_mkv_res["video_packets"], 1);
+
+        // Dirty MJPEG demux under 1x headroom must refuse cleanly instead of exceeding ceiling.
+        let dirty_demux_tight = dir.join("dirty_demux_tight");
+        let dirty_demux_err = operation(&json!({
+            "action": "demux",
+            "source": dirty_avi.display().to_string(),
+            "output_dir": dirty_demux_tight.display().to_string(),
+        }))
+        .err();
+        assert!(
+            dirty_demux_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "dirty 4 MiB MJPEG demux must reserve sanitizer copy and refuse under 5 MiB ceiling, got: {dirty_demux_err:?}"
+        );
+
+        // Under 2x headroom (9 MiB), dirty MJPEG demux succeeds and strips all EXIF/GPS/COM.
+        let two_x_ceiling = ledger_used.saturating_add(9 * 1024 * 1024);
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(two_x_ceiling),
+            reserve: None,
+        });
+        let dirty_demux_ok = dir.join("dirty_demux_ok");
+        let dirty_ok_res = operation(&json!({
+            "action": "demux",
+            "source": dirty_avi.display().to_string(),
+            "output_dir": dirty_demux_ok.display().to_string(),
+        }))
+        .expect("dirty 4 MiB MJPEG demux succeeds under 9 MiB headroom");
+        assert_eq!(dirty_ok_res["video_packets"], 1);
+        let stripped = std::fs::read(dirty_demux_ok.join("video_000000.bin")).unwrap();
+        assert_eq!(stripped, large_clean_jpeg);
+        assert!(!stripped.windows(11).any(|w| w == b"GPSLatitude"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budgeted_file_read_bounds_to_captured_size_and_rejects_growing_source() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+
+        let dir = scratch("growing-source-read");
+
+        // 1. Real MPEG-2 elementary stream fixture.
+        let mut mpeg = vec![
+            0x00, 0x00, 0x01, 0xB3, 0x2D, 0x02, 0x40, 0x23, 0xFF, 0xFF, 0xE0, 0x20,
+            0x00, 0x00, 0x01, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x0F, 0xFF, 0xF8,
+        ];
+        mpeg.resize(64 * 1024, 0x42);
+        let mpeg_path = put(&dir, "growing.m2v", &mpeg);
+
+        // 2. Real DVD IFO fixture (`DVDVIDEO-VTS` header + video/audio attributes).
+        let mut ifo = vec![0u8; 2048];
+        ifo[0..12].copy_from_slice(b"DVDVIDEO-VTS");
+        ifo[0x200] = 0x43; // MPEG-2, NTSC, 4:3
+        ifo[0x201] = 0x00; // 720x480
+        let ifo_path = put(&dir, "VTS_01_0.IFO", &ifo);
+
+        // Unchanged files read cleanly with exact length.
+        let ok_mpeg = read_file_budgeted(&mpeg_path, 1, "MPEG-2 elementary stream probe")
+            .expect("unchanged MPEG-2 reads cleanly");
+        assert_eq!(ok_mpeg.len(), mpeg.len());
+        drop(ok_mpeg);
+        let ok_ifo = read_file_budgeted(&ifo_path, 1, "DVD IFO probe")
+            .expect("unchanged IFO reads cleanly");
+        assert_eq!(ok_ifo.len(), ifo.len());
+        drop(ok_ifo);
+
+        // Set a ceiling right at `baseline + mpeg.len()` so growing bytes cannot fit unreserved.
+        let baseline_dispatch = shared_intake_resident_bytes();
+        let ledger_used = {
+            let l = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let base = if l.capacity().unified {
+                l.resident_total()
+            } else {
+                l.resident_system()
+            };
+            base.saturating_add(l.dispatch_host_bytes())
+        };
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(
+                ledger_used.saturating_add(mpeg.len() as u64),
+            ),
+            reserve: None,
+        });
+
+        for (label, path) in [
+            ("MPEG-2 elementary stream probe", &mpeg_path),
+            ("DVD IFO probe", &ifo_path),
+        ] {
+            let mut reader = File::open(path).expect("open fixture");
+            let captured_len = reader.metadata().expect("metadata").len();
+
+            // Simulate concurrent append after metadata size was captured.
+            {
+                let mut appender = OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .expect("open for append");
+                appender
+                    .write_all(&vec![0xEEu8; 256 * 1024])
+                    .expect("append extra bytes");
+                appender.flush().expect("flush append");
+            }
+
+            let err = read_file_handle_budgeted(&mut reader, captured_len, 1, label)
+                .err()
+                .expect("growing file must be rejected instead of reading past reservation");
+            assert!(
+                err.contains("grew past captured size"),
+                "{label} error must report file growth past captured size, got: {err}"
+            );
+            assert!(
+                shared_intake_resident_bytes() <= baseline_dispatch + 4096,
+                "failed growing-source read must release its reservation cleanly"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
