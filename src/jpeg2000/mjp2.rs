@@ -783,6 +783,9 @@ pub struct Mjp2Reader {
     pub has_provenance: bool,
     sample_offsets: Vec<u64>,
     sample_sizes: Vec<u32>,
+    // Declared after sample tables so heap vectors drop before releasing the lease.
+    #[allow(dead_code)]
+    sample_table_lease: crate::memory_budget::BudgetLease,
     first_frame_sig: Option<CodestreamInfo>,
 }
 
@@ -820,7 +823,7 @@ impl Mjp2Reader {
 
         let mut pos = 0u64;
         let mut major_brand = String::new();
-        let mut moov_bytes: Option<Vec<u8>> = None;
+        let mut moov_bytes: Option<(Vec<u8>, crate::memory_budget::BudgetLease)> = None;
         let mut has_provenance = false;
 
         // Scan top-level boxes (only loading ftyp and moov into memory; mdat is skipped!).
@@ -870,7 +873,7 @@ impl Mjp2Reader {
                     }
                 }
                 b"moov" => {
-                    let (mut body, _moov_lease) = try_alloc_zeroed::<u8>(
+                    let (mut body, moov_lease) = try_alloc_zeroed::<u8>(
                         payload_len,
                         "jpeg2000.mjp2_moov",
                         "MP4/MOV moov box",
@@ -880,7 +883,7 @@ impl Mjp2Reader {
                         .map_err(|e| format!("seek moov failed: {e}"))?;
                     file.read_exact(&mut body)
                         .map_err(|e| format!("read moov failed: {e}"))?;
-                    moov_bytes = Some(body);
+                    moov_bytes = Some((body, moov_lease));
                 }
                 b"udta" | b"meta" | b"uuid" => {
                     has_provenance = true;
@@ -890,7 +893,7 @@ impl Mjp2Reader {
             pos += box_len;
         }
 
-        let moov = moov_bytes.ok_or("MP4/MOV container missing moov box")?;
+        let (moov, _moov_lease) = moov_bytes.ok_or("MP4/MOV container missing moov box")?;
         let moov_boxes = parse_boxes(&moov)?;
 
         // Check mvhd timestamps and udta/meta provenance.
@@ -964,6 +967,7 @@ impl Mjp2Reader {
                     has_provenance: has_provenance || parsed.has_provenance,
                     sample_offsets: parsed.sample_offsets,
                     sample_sizes: parsed.sample_sizes,
+                    sample_table_lease: parsed.sample_table_lease,
                     first_frame_sig: None,
                 });
             }
@@ -1291,6 +1295,7 @@ struct ParsedMjp2Track {
     has_provenance: bool,
     sample_offsets: Vec<u64>,
     sample_sizes: Vec<u32>,
+    sample_table_lease: crate::memory_budget::BudgetLease,
 }
 
 fn parse_mjp2_track(
@@ -1377,6 +1382,7 @@ fn parse_mjp2_track(
     let mut jp2_header: Option<Jp2HeaderInfo> = None;
     let mut sample_delta = 1u32;
     let mut stsc_entries: Vec<(u32, u32)> = Vec::new(); // (first_chunk, samples_per_chunk)
+    let mut sample_table_lease = crate::memory_budget::BudgetLease::empty();
     let mut sample_sizes: Vec<u32> = Vec::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
 
@@ -1469,7 +1475,7 @@ fn parse_mjp2_track(
                         let table_bytes = (count as u64)
                             .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
                             .ok_or("MP4/MOV sample table memory overflow")?;
-                        let _table_lease =
+                        sample_table_lease =
                             reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
                         sample_sizes = Vec::new();
                         sample_sizes
@@ -1490,7 +1496,7 @@ fn parse_mjp2_track(
                         let table_bytes = (count as u64)
                             .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
                             .ok_or("MP4/MOV sample table memory overflow")?;
-                        let _table_lease =
+                        sample_table_lease =
                             reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
                         sample_sizes
                             .try_reserve_exact(count)
@@ -1630,6 +1636,7 @@ fn parse_mjp2_track(
         has_provenance,
         sample_offsets,
         sample_sizes,
+        sample_table_lease,
     }))
 }
 

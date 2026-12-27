@@ -699,6 +699,69 @@ impl CblkState {
     }
 }
 
+/// Retained per-component precinct band slices paired with the R16 decode
+/// memory leases covering their precinct tables and tag trees.
+///
+/// `slices` is declared before `leases` so Rust always frees the heap tables
+/// before releasing their memory-budget reservations.
+struct RetainedPrecincts {
+    slices: Vec<Vec<Vec<PrecinctBandSlice>>>,
+    #[allow(dead_code)]
+    leases: Vec<memory_budget::BudgetLease>,
+}
+
+#[cfg(test)]
+impl RetainedPrecincts {
+    fn reserved_bytes(&self) -> u64 {
+        self.leases.iter().map(|lease| lease.reserved_bytes()).sum()
+    }
+}
+
+/// Retained per-subband code-block state table paired with its R16 decode
+/// memory lease.
+///
+/// `cblks` is declared before `lease` so Rust always frees the heap table
+/// before releasing its memory-budget reservation.
+struct RetainedBandCblks {
+    cblks: Vec<CblkState>,
+    #[allow(dead_code)]
+    lease: memory_budget::BudgetLease,
+}
+
+#[cfg(test)]
+impl RetainedBandCblks {
+    fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
+    }
+}
+
+/// Allocates per-subband code-block state tables for one component of a tile,
+/// keeping each subband's R16 decode memory lease attached to its retained
+/// table for the table's full lifetime.
+fn build_band_cblks(
+    subbands: &[SubbandLayout],
+    yolo: bool,
+) -> Result<Vec<RetainedBandCblks>, String> {
+    let mut band_cblks = Vec::with_capacity(subbands.len());
+    for sb in subbands {
+        let ncb = sb
+            .ncbx
+            .checked_mul(sb.ncby)
+            .ok_or("JPEG 2000 code-block count overflow")?;
+        let cb_bytes = (ncb as u64)
+            .checked_mul(std::mem::size_of::<CblkState>() as u64)
+            .ok_or("JPEG 2000 code-block table byte overflow")?;
+        let lease = reserve_decode_memory("jpeg2000.decode_cblks", cb_bytes, yolo)?;
+        let mut cblks = Vec::new();
+        cblks
+            .try_reserve_exact(ncb)
+            .map_err(|e| format!("cannot allocate code-block state table ({ncb}): {e}"))?;
+        cblks.resize(ncb, CblkState::new());
+        band_cblks.push(RetainedBandCblks { cblks, lease });
+    }
+    Ok(band_cblks)
+}
+
 /// Builds subband & precinct geometry for one component of one tile,
 /// accounting for precinct, tag-tree, and code-block state allocations against
 /// the active runtime memory policy when `check_budget` is enabled (decode).
@@ -711,9 +774,12 @@ fn build_tile_comp_layout(
     yrsiz: usize,
     cc: &CompCodingParams,
     check_budget: Option<bool>,
-) -> Result<(Vec<SubbandLayout>, Vec<Vec<Vec<PrecinctBandSlice>>>, CompResPrecincts), String> {
+) -> Result<(Vec<SubbandLayout>, RetainedPrecincts, CompResPrecincts), String> {
     let nl = cc.nl;
     let num_res = nl + 1;
+    // Declare layout_leases before prec_slices so early error returns drop
+    // prec_slices before releasing their reservations.
+    let mut layout_leases = Vec::new();
     let mut subbands = Vec::with_capacity(1 + 3 * nl);
     let mut prec_slices: Vec<Vec<Vec<PrecinctBandSlice>>> = Vec::with_capacity(num_res);
     let mut prec_counts = Vec::with_capacity(num_res);
@@ -722,7 +788,6 @@ fn build_tile_comp_layout(
     let mut prec_grid = Vec::with_capacity(num_res);
 
     let mut band_idx = 0usize;
-    let mut layout_leases = Vec::new();
     for r in 0..num_res {
         let (rx0, ry0, rx1, ry1) = resolution_bounds(tcx0, tcy0, tcx1, tcy1, nl, r);
         res_bounds.push((rx0, ry0, rx1, ry1));
@@ -878,7 +943,11 @@ fn build_tile_comp_layout(
         res_bounds,
         prec_grid,
     };
-    Ok((subbands, prec_slices, comp_meta))
+    let retained_precs = RetainedPrecincts {
+        slices: prec_slices,
+        leases: layout_leases,
+    };
+    Ok((subbands, retained_precs, comp_meta))
 }
 
 // ---------------------------------------------------------------------------
@@ -1935,9 +2004,9 @@ fn decode_single_tile(
     let num_comps = siz.comps.len();
 
     let mut comp_subbands = Vec::with_capacity(num_comps);
-    let mut comp_precs = Vec::with_capacity(num_comps);
+    let mut comp_precs: Vec<RetainedPrecincts> = Vec::with_capacity(num_comps);
     let mut comp_metas = Vec::with_capacity(num_comps);
-    let mut comp_cblks: Vec<Vec<Vec<CblkState>>> = Vec::with_capacity(num_comps);
+    let mut comp_cblks: Vec<Vec<RetainedBandCblks>> = Vec::with_capacity(num_comps);
     let mut total_precincts: usize = 0;
 
     for c in 0..num_comps {
@@ -1958,22 +2027,7 @@ fn decode_single_tile(
                 .checked_add(pc)
                 .ok_or("JPEG 2000 tile precinct count overflow")?;
         }
-        let mut band_cblks = Vec::with_capacity(subbands.len());
-        for sb in &subbands {
-            let ncb = sb
-                .ncbx
-                .checked_mul(sb.ncby)
-                .ok_or("JPEG 2000 code-block count overflow")?;
-            let cb_bytes = (ncb as u64)
-                .checked_mul(std::mem::size_of::<CblkState>() as u64)
-                .ok_or("JPEG 2000 code-block table byte overflow")?;
-            let _cb_lease = reserve_decode_memory("jpeg2000.decode_cblks", cb_bytes, yolo)?;
-            let mut v = Vec::new();
-            v.try_reserve_exact(ncb)
-                .map_err(|e| format!("cannot allocate code-block state table ({ncb}): {e}"))?;
-            v.resize(ncb, CblkState::new());
-            band_cblks.push(v);
-        }
+        let band_cblks = build_band_cblks(&subbands, yolo)?;
         comp_subbands.push(subbands);
         comp_precs.push(precs);
         comp_metas.push(meta);
@@ -2056,13 +2110,13 @@ fn decode_single_tile(
 
         if non_empty == 1 {
             let cblksty = tile.coding.comp_coding(pkt.comp).cblksty;
-            let precs = &mut comp_precs[pkt.comp][pkt.res][pkt.prec];
+            let precs = &mut comp_precs[pkt.comp].slices[pkt.res][pkt.prec];
             let subbands = &comp_subbands[pkt.comp];
             let cblks = &mut comp_cblks[pkt.comp];
 
             for slice in precs.iter_mut() {
                 let sb = &subbands[slice.band_idx];
-                let sb_cblks = &mut cblks[slice.band_idx];
+                let sb_cblks = &mut cblks[slice.band_idx].cblks;
                 for y in 0..slice.h {
                     for x in 0..slice.w {
                         let cb_x = slice.cb_x0 + x;
@@ -2145,7 +2199,7 @@ fn decode_single_tile(
 
         // Read packet body bytes into code-block segments.
         for (band_idx, cb_idx, segs) in body_plan {
-            let cb = &mut comp_cblks[pkt.comp][band_idx][cb_idx];
+            let cb = &mut comp_cblks[pkt.comp][band_idx].cblks[cb_idx];
             for (sp, len) in segs {
                 let end = (data_pos + len).min(tile.data.len());
                 let chunk = &tile.data[data_pos..end];
@@ -2171,6 +2225,12 @@ fn decode_single_tile(
             }
         }
     }
+
+    // Precinct tag-tree tables and packet schedule are no longer needed once
+    // packet parsing finishes; free each table before releasing its lease.
+    drop(comp_precs);
+    drop(packets);
+    drop(_pkt_lease);
 
     // Tier-1 decode, dequantization, and inverse DWT across all components and
     // independent code-blocks (parallelized within a tile when workers > 1).
@@ -2244,7 +2304,7 @@ fn decode_single_tile(
             };
             for cy in 0..sb.ncby {
                 for cx in 0..sb.ncbx {
-                    let cb = &cblks[sb_idx][cy * sb.ncbx + cx];
+                    let cb = &cblks[sb_idx].cblks[cy * sb.ncbx + cx];
                     if cb.total_passes == 0 || cb.segments.is_empty() {
                         continue;
                     }
@@ -2402,6 +2462,11 @@ fn decode_single_tile(
             }
         }
     }
+
+    // Code-block tables and segment payloads are no longer needed once
+    // Tier-1 decoding and scatter complete; free them before IDWT.
+    drop(decode_jobs);
+    drop(comp_cblks);
 
     // Parallel inverse DWT across components.
     enum InvPlane {
@@ -3118,7 +3183,7 @@ fn encode_single_tile(
         }
 
         comp_subbands.push(subbands);
-        comp_precs.push(precs);
+        comp_precs.push(precs.slices);
         comp_metas.push(meta);
     }
 
@@ -3877,5 +3942,82 @@ mod tests {
             10.0 * (255.0 * 255.0 / mse).log10()
         };
         assert!(psnr > 35.0, "expected high PSNR, got {psnr:.2} dB");
+    }
+
+    #[test]
+    fn retained_decode_tables_keep_memory_leases_alive() {
+        let cc = CompCodingParams {
+            nl: 3,
+            xcb: 2, // 4x4 code-blocks
+            ycb: 2,
+            cblksty: 0,
+            wavelet: WaveletKind::Reversible53,
+            precinct_exps: Vec::new(),
+        };
+
+        let (subbands, prec_slices, _meta) =
+            build_tile_comp_layout(0, 0, 64, 64, 1, 1, &cc, Some(false)).unwrap();
+        let layout_reserved = prec_slices.reserved_bytes();
+        assert!(
+            layout_reserved > 0,
+            "prec_slices must retain positive decode_layout lease bytes"
+        );
+        assert_eq!(
+            prec_slices.leases.len(),
+            cc.nl + 1,
+            "one retained lease per resolution level"
+        );
+        {
+            let ledger = memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let live_layout: u64 = ledger
+                .resident_modules()
+                .iter()
+                .filter(|m| m.name.starts_with("jpeg2000.decode_layout:"))
+                .map(|m| m.system_bytes)
+                .sum();
+            assert!(
+                live_layout >= layout_reserved,
+                "decode_layout leases ({layout_reserved}) must stay pinned while prec_slices is retained, saw {live_layout}"
+            );
+        }
+
+        let band_cblks = build_band_cblks(&subbands, false).unwrap();
+        let cblks_reserved: u64 = band_cblks.iter().map(|b| b.reserved_bytes()).sum();
+        assert!(
+            cblks_reserved > 0,
+            "band_cblks must retain positive decode_cblks lease bytes"
+        );
+        assert_eq!(band_cblks.len(), subbands.len());
+        {
+            let ledger = memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let live_cblks: u64 = ledger
+                .resident_modules()
+                .iter()
+                .filter(|m| m.name.starts_with("jpeg2000.decode_cblks:"))
+                .map(|m| m.system_bytes)
+                .sum();
+            assert!(
+                live_cblks >= cblks_reserved,
+                "decode_cblks leases ({cblks_reserved}) must stay pinned while band_cblks is retained, saw {live_cblks}"
+            );
+        }
+
+        // Dropping the retained tables releases their leases cleanly.
+        drop(band_cblks);
+        drop(prec_slices);
+
+        // YOLO mode keeps software memory caps lifted (0 bytes pinned).
+        let (yolo_subbands, yolo_precs, _) =
+            build_tile_comp_layout(0, 0, 64, 64, 1, 1, &cc, Some(true)).unwrap();
+        assert_eq!(yolo_precs.reserved_bytes(), 0);
+        let yolo_cblks = build_band_cblks(&yolo_subbands, true).unwrap();
+        assert_eq!(
+            yolo_cblks.iter().map(|b| b.reserved_bytes()).sum::<u64>(),
+            0
+        );
     }
 }

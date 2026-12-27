@@ -2095,3 +2095,111 @@ fn regression_inconsistent_mjp2_frame_metadata_rejected() {
         "CLI verify must reject MJP2 file with inconsistent frame metadata"
     );
 }
+
+#[test]
+fn regression_retained_decode_table_leases_enforced_across_components_and_subbands() {
+    // Encode a real 128x128 8-bit 4-component RGBA lossless JP2 using 4x4 code-blocks
+    // and 3 decomposition levels (10 subbands x 4 components = 40 subbands, 4096 code-blocks).
+    // Decoded i64 image planes alone are ~512 KiB and any single component's prec_slices
+    // (~161 KiB) or single subband's band_cblks (~14 KiB) would fit under a 1 MiB ceiling
+    // if leases were dropped early, whereas keeping all retained decode tables' leases alive
+    // simultaneously totals ~1.36 MiB and must be rejected under a 1 MiB Standard ceiling.
+    let img = make_gradient_image(128, 128, 8, 4, 5);
+    let jp2 = encode_jp2(
+        &img,
+        &CodestreamEncodeParams {
+            lossless: true,
+            decomposition_levels: 3,
+            codeblock_width: 4,
+            codeblock_height: 4,
+            workers: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let dir = ScratchDir::new("decode-retained-leases");
+    let jp2_path = dir.file("dense_cblks_128.jp2");
+    fs::write(&jp2_path, &jp2).unwrap();
+    let out_pam = dir.file("decoded.pam");
+
+    // 1 MiB Standard ceiling: exceeds upfront 512 KiB + any single component/subband,
+    // but is below the true combined peak (~1.36 MiB) when prec_slices and band_cblks
+    // leases stay alive across all 4 components and 40 subbands.
+    cli_json(&dir, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_json(
+        &dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=1048576"],
+    );
+
+    let fail_out = cli_cmd(&dir)
+        .args([
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": jp2_path,
+                "output": out_pam
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run 1 MiB constrained decode_image");
+    assert!(
+        !fail_out.status.success(),
+        "decode_image whose retained prec_slices + band_cblks exceed 1 MiB ceiling must fail cleanly, got stdout: {}",
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("memory budget") || stderr.contains("decode_layout") || stderr.contains("decode_cblks"),
+        "expected memory budget refusal for retained decode tables, got stderr: {stderr}"
+    );
+
+    // Raising the Standard ceiling above the combined peak (~2 MiB) succeeds bit-exactly.
+    cli_json(
+        &dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=2097152"],
+    );
+    let ok_std = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": jp2_path,
+                "output": out_pam
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ok_std["width"], 128);
+    assert_eq!(ok_std["height"], 128);
+    let dec_std = read_image_file(&out_pam, 1).unwrap();
+    let cmp_std = compare_images(&img, &dec_std).unwrap();
+    assert_eq!(cmp_std["bit_exact"], true);
+
+    // Restoring 1 MiB Standard ceiling + passing yolo: true lifts software caps and succeeds bit-exactly.
+    cli_json(
+        &dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=1048576"],
+    );
+    let out_yolo = dir.file("decoded_yolo.pam");
+    let ok_yolo = cli_json(
+        &dir,
+        &[
+            "--jpeg2000",
+            &json!({
+                "action": "decode_image",
+                "source": jp2_path,
+                "output": out_yolo,
+                "yolo": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ok_yolo["width"], 128);
+    assert_eq!(ok_yolo["height"], 128);
+    let dec_yolo = read_image_file(&out_yolo, 1).unwrap();
+    let cmp_yolo = compare_images(&img, &dec_yolo).unwrap();
+    assert_eq!(cmp_yolo["bit_exact"], true);
+}
