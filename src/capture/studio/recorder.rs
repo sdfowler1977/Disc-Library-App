@@ -935,7 +935,8 @@ fn run(
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
     }
-    register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+    let mut scene_notes =
+        register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
     let runtime_reg = Some(registry);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
@@ -1484,7 +1485,13 @@ fn run(
                 .ok_or_else(|| format!("Scene {name:?} is unavailable to the capture"))?;
             session.scenes_mut().active = index;
             resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
-            register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+            scene_notes.extend(register_scene_sources(
+                &mut session,
+                settings,
+                &clock,
+                pre_resolved_display,
+                &stop,
+            )?);
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
                     pts_ms: pts,
@@ -2034,6 +2041,7 @@ fn run(
             }
         })
         .collect();
+    warnings.extend(scene_notes);
     let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
@@ -4368,6 +4376,16 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::GameCapture => {
+                // A desktop that reports no window leaves this layer unfed;
+                // the rest of the scene keeps recording.
+                if let Ok(source) = crate::game_capture::source::GameCaptureSource::open(
+                    crate::game_capture::Preferences::default(),
+                    clock.clone(),
+                ) {
+                    session.registry_mut().register(&id, Box::new(source));
+                }
+            }
             _ => {}
         }
     }
@@ -4380,7 +4398,8 @@ fn register_scene_sources(
     clock: &Clock,
     pre_resolved: Option<CaptureRect>,
     stop: &Arc<AtomicBool>,
-) -> R<()> {
+) -> R<Vec<String>> {
+    let mut game_capture_notes = Vec::new();
     let active_idx = session.scenes().active;
     let all_visible: Vec<_> = session
         .scenes()
@@ -4452,6 +4471,33 @@ fn register_scene_sources(
                     );
                 }
             }
+            SourceKind::GameCapture if !session.registry_mut().contains(&id) => {
+                // The layer's id names the window to follow; an empty id takes
+                // the window the settings name. A desktop that reports no
+                // window leaves this layer unfed instead of failing the scene.
+                let mut preferences = crate::game_capture::Preferences::default();
+                if !id.trim().is_empty() {
+                    preferences.target = id.trim().to_owned();
+                }
+                match crate::game_capture::source::GameCaptureSource::open(
+                    preferences,
+                    clock.clone(),
+                ) {
+                    Ok(source) => {
+                        if let Some(note) = source.note() {
+                            let described = source.describe();
+                            game_capture_notes.push(format!(
+                                "game capture '{}' follows {:?} through {}: {note}",
+                                id, described["title"], described["method"]
+                            ));
+                        }
+                        session.registry_mut().register(&id, Box::new(source));
+                    }
+                    Err(reason) => game_capture_notes.push(format!(
+                        "game capture '{id}' is unavailable: {reason}"
+                    )),
+                }
+            }
             SourceKind::Srt if is_active => {
                 // A scene refresh can reference the same running listener.
                 // Keep its socket and decoder state across layer changes.
@@ -4506,7 +4552,7 @@ fn register_scene_sources(
         }
     }
 
-    Ok(())
+    Ok(game_capture_notes)
 }
 
 struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }

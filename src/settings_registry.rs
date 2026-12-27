@@ -1517,6 +1517,10 @@ const AUDIO_FORMAT_CHOICES: &[&str] = &[
     "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
 ];
 
+/// The capture methods a game capture target accepts. `auto` lets the engine
+/// pick from what the desktop and the target allow.
+const GAME_CAPTURE_METHODS: &[&str] = &["auto", "graphics", "hook", "window"];
+
 /// The bound a rule implies.
 fn bound_for(rule: &Rule) -> UpperBound {
     match rule {
@@ -2738,6 +2742,66 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Rule::BoundedInt { min: 0, max: 64 },
             BOTH_MODES,
             1,
+        ),
+        descriptor(
+            "capture.game_capture_method",
+            "Game capture method",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(GAME_CAPTURE_METHODS),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "capture.game_capture_target",
+            "Game capture target",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_cursor",
+            "Game capture cursor",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_fallback",
+            "Game capture window fallback",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_follow",
+            "Game capture follow",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_poll_ms",
+            "Game capture poll interval",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(33),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
         ),
     ];
     studio_entries(&mut entries);
@@ -4240,6 +4304,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "per_app_audio",
         "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
+        "{}",
+    ),
+    (
+        "game_capture",
+        "Native game capture source: follow one game or application window into the studio (action list_targets, status or capture; target, method, cursor, fallback, follow, poll_ms, output, width, height, fps)",
         "{}",
     ),
     (

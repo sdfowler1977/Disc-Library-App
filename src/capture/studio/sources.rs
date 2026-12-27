@@ -450,6 +450,20 @@ impl SourceRegistry {
         self.sources.insert(id.into(), source);
     }
 
+    /// Register a scene source that follows one game or application window.
+    /// A desktop that reports no window at all leaves the layer unfed rather
+    /// than failing the whole scene.
+    pub fn register_game_capture(
+        &mut self,
+        id: &str,
+        preferences: crate::game_capture::Preferences,
+        clock: crate::game_capture::source::Clock,
+    ) -> R<()> {
+        let source = crate::game_capture::source::GameCaptureSource::open(preferences, clock)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
     pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
         self.register(id, Box::new(SrtFrameSource::new(source)));
     }

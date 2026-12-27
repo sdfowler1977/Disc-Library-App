@@ -6844,6 +6844,7 @@ impl App {
             } else if value == "memory_budget"
                 || value == "library_catalog"
                 || value == "per_app_audio"
+                || value == "game_capture"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
                 || value == "radio_hub"
@@ -7096,6 +7097,32 @@ impl App {
                 let mute = settings.get_bool("capture.mute_speakers_while_recording")
                     .map_err(|e| e.to_string())?;
                 self.operation.bool_defaults.insert("mute_speakers".into(), mute);
+            }
+            if value == "game_capture" {
+                // The panel opens with the saved capture preferences, so what
+                // the operator sees is what the engine will use, and every
+                // setting stays runtime-configurable from here.
+                let settings = crate::engine_cli::runtime_settings()?;
+                let method = settings
+                    .get_text("capture.game_capture_method")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("method".into(), method);
+                let target = settings
+                    .get_text("capture.game_capture_target")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("target".into(), target);
+                let poll_ms = settings
+                    .get_int("capture.game_capture_poll_ms")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("poll_ms".into(), poll_ms.to_string());
+                for (field, key) in [
+                    ("cursor", "capture.game_capture_cursor"),
+                    ("fallback", "capture.game_capture_fallback"),
+                    ("follow", "capture.game_capture_follow"),
+                ] {
+                    let saved = settings.get_bool(key).map_err(|e| e.to_string())?;
+                    self.operation.bool_defaults.insert(field.into(), saved);
+                }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "dvd_remote" {

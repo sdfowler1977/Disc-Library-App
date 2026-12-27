@@ -386,6 +386,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_mastering"
                 | "audio_route"
                 | "per_app_audio"
+                | "game_capture"
         ) {
             return;
         }

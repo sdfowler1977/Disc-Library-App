@@ -2742,7 +2742,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game, camera, microphone, media, srt, sdi or color"
             )
         })?;
         let (result, event) = {
@@ -5545,7 +5545,7 @@ impl Desktop {
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. A game layer follows the window its id names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -5738,6 +5738,21 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
                     "mute_speakers": {"type": "boolean"},
                     "duration_ms": {"type": "integer", "minimum": 1}
+                });
+            } else if name == "game_capture" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list_targets", "status", "capture"]},
+                    "target": {"type": "string", "minLength": 1},
+                    "method": {"type": "string", "enum": ["auto", "graphics", "hook", "window"]},
+                    "cursor": {"type": "boolean"},
+                    "fallback": {"type": "boolean"},
+                    "follow": {"type": "boolean"},
+                    "poll_ms": {"type": "integer", "minimum": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "width": {"type": "integer", "minimum": 1},
+                    "height": {"type": "integer", "minimum": 1}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
