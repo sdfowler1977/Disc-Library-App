@@ -2568,7 +2568,7 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
             );
         }
     }
-    if response["selected"] == true {
+    if response["selected"] == true || response["sessions"].is_array() {
         if let Some(sel) = response.get("studio_selection") {
             let enabled = sel["enabled"].as_bool().unwrap_or(true);
             let target = sel["device_name"]
@@ -2589,7 +2589,10 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
         let running = response["running"].as_bool().unwrap_or(false);
         let frames = response["frames"].as_u64().unwrap_or(0);
         let bytes = response["bytes"].as_u64().unwrap_or(0);
-        let state = if running { "running" } else { "stopped" };
+        let state = if let Some(error) = response["error"].as_str() {
+            push_wrapped(&mut lines, format!("Capture failed: {error}"));
+            "failed"
+        } else if running { "running" } else { "stopped" };
         push_wrapped(
             &mut lines,
             format!("Session {label}: {state} ({frames} frames, {bytes} bytes)"),
@@ -2613,7 +2616,10 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
         lines.push(format!("Active/recorded sessions: {}", sessions.len()));
         for s in sessions {
             let label = s["label"].as_str().unwrap_or("desktop-audio");
-            let state = if s["running"].as_bool().unwrap_or(false) {
+            let state = if let Some(error) = s["error"].as_str() {
+                push_wrapped(&mut lines, format!("{label} failed: {error}"));
+                "failed"
+            } else if s["running"].as_bool().unwrap_or(false) {
                 "running"
             } else {
                 "stopped"
@@ -7851,6 +7857,23 @@ impl App {
             self.operation.result = "An operation is running".into();
             return Ok(());
         }
+        if let Some(index) = key.strip_prefix("op:desktop-source:") {
+            if self.operation.kind != "desktop_audio_loopback" || self.operation.action != "list" {
+                return Err("List desktop audio sources before choosing a device.".into());
+            }
+            let index = index.parse::<usize>().map_err(|_| "Invalid audio source")?;
+            let device = self.operation.last_response.as_ref()
+                .and_then(|response| response["devices"].get(index))
+                .ok_or("Refresh desktop audio sources to choose a device.")?;
+            let id = device["id"].as_str().ok_or("Missing audio device identifier")?.to_owned();
+            let kind = device["kind"].as_str().ok_or("Missing source kind")?.to_owned();
+            self.operation_action_inner("op:action:select")?;
+            self.operation.fields.insert("device".into(), id);
+            self.operation.fields.insert("kind".into(), kind);
+            self.operation.fields.remove("device_name");
+            self.operation.fields.insert("enabled".into(), "true".into());
+            return Ok(());
+        }
         if let Some(selection) = key.strip_prefix("op:audio-session:") {
             if self.operation.kind != "per_app_audio" || self.operation.action != "list_sessions" {
                 return Err("List audio sessions before choosing an application.".into());
@@ -8169,6 +8192,12 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "desktop_audio_loopback" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [("enabled", true), ("native_format", false)] {
+                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                }
+            }
             if value == "time_remap" {
                 let cfr = self
                     .operation
@@ -8622,6 +8651,10 @@ impl App {
                 self.operation.last_response = None;
                 self.operation.result.clear();
                 self.operation.picture_open = false;
+            }
+            if self.operation.kind == "desktop_audio_loopback" && self.operation.action != value {
+                self.operation.last_response = None;
+                self.operation.result.clear();
             }
             if self.operation.kind == "per_app_audio" && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
@@ -9193,6 +9226,38 @@ impl App {
             );
         }
     }
+    fn draw_desktop_sources(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
+        let Some(devices) = self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
+        else { return };
+        let count = devices.len();
+        let per_page = ((bottom - y - 38) / 38).max(1) as usize;
+        let page = self.operation.job_page.min(count.saturating_sub(1) / per_page);
+        let rows: Vec<_> = devices.iter().enumerate().skip(page * per_page).take(per_page)
+            .map(|(index, device)| {
+                let name = device["name"].as_str().unwrap_or_default();
+                let kind = if let Some(pid) = device["process_id"].as_str() {
+                    format!("Application {pid}")
+                } else if device["is_default"] == true {
+                    "Default output".to_owned()
+                } else {
+                    "Output".to_owned()
+                };
+                let label = format!("{kind}  ?  {name}  ?  {} ch at {} Hz", device["channels"], device["sample_rate"]);
+                (format!("op:desktop-source:{index}"), label)
+            }).collect();
+        let heading = format!("Choose a source  ?  Page {} of {}", page + 1, count.div_ceil(per_page));
+        c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
+        if page > 0 {
+            self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);
+        }
+        if (page + 1) * per_page < count {
+            self.btn(c, x + width - 100, y, 70, 32, &format!("op:jobs:{}", page + 1), "Next", 0);
+        }
+        for (i, (action, label)) in rows.iter().enumerate() {
+            self.btn(c, x + 24, y + 38 + i as i32 * 38, width - 48, 33, action, label, 0);
+        }
+    }
+
     fn draw_audio_sessions(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
         let Some(sessions) = self.operation.last_response.as_ref()
             .and_then(|v| v["sessions"].as_array())
@@ -10640,6 +10705,14 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "desktop_audio_loopback" && self.operation.action == "list"
+                && result_bottom - result_y >= 76
+                && self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
+                    .is_some_and(|devices| !devices.is_empty())
+            {
+                self.draw_desktop_sources(c, x, result_y, width, result_bottom);
+                return;
+            }
             if self.operation.kind == "per_app_audio"
                 && self.operation.action == "list_sessions"
                 && self.operation.last_response.as_ref().is_some_and(|v| v["sessions"].is_array())
@@ -18776,7 +18849,25 @@ mod operation_tests {
             "list action should show zero clutter fields"
         );
 
+        #[cfg(windows)]
+        {
+            execute(&mut app, &mut canvas);
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, "desktop-sources");
+            let devices = app.operation.last_response.as_ref().unwrap()["devices"].as_array().unwrap();
+            if let Some(device) = devices.first() {
+                let id = device["id"].as_str().unwrap().to_owned();
+                assert!(app.hits.iter().any(|h| h.action == "op:desktop-source:0"));
+                app.action("op:desktop-source:0").unwrap();
+                assert_eq!(app.operation.action, "select");
+                assert_eq!(app.operation.field("device"), id);
+                assert!(app.operation.effective_bool("enabled"));
+                app.operation.fields.clear();
+            }
+        }
         app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "desktop-capture");
         let start_keys: Vec<&str> = app
             .operation
             .visible_fields()

@@ -138,6 +138,7 @@ fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
+    desktop_audio_loopback::hydrate_studio_source_from_dir(&queue::home());
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
         Ok(clean) => clean,
@@ -169,6 +170,7 @@ fn main() {
         }
         let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
         let served = bridge::headless(port.map(u64::from));
+        desktop_audio_loopback::shutdown();
         let recordings = per_app_audio::shutdown();
         if let Err(e) = served.and(recordings) {
             eprintln!("{e}");

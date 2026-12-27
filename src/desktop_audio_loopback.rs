@@ -1,4 +1,4 @@
-//! OBS-style desktop audio loopback capture.
+//! Desktop audio loopback capture.
 //!
 //! Captures the machine's output audio as a studio source: either the whole OS
 //! output mix (a monitor device) or one application's own output stream. The
@@ -332,20 +332,17 @@ impl StudioDesktopSelection {
         fs::create_dir_all(dir)
             .map_err(|e| format!("create studio selection directory {}: {e}", dir.display()))?;
         let path = dir.join("desktop_audio_selection.json");
+        static FILE_ID: AtomicU64 = AtomicU64::new(0);
         let tmp = dir.join(format!(
-            ".desktop_audio_selection.{}.tmp",
-            std::process::id()
+            ".desktop_audio_selection.{}.{}.tmp",
+            std::process::id(),
+            FILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("serialize desktop audio selection: {e}"))?;
         fs::write(&tmp, &json)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        if let Err(err) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path)
-                .map_err(|_| format!("replace {}: {err}", path.display()))?;
-        }
-        Ok(())
+        fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
     }
 
     /// Load a previously persisted selection from `dir/desktop_audio_selection.json`.
@@ -379,7 +376,8 @@ pub fn selected_studio_source() -> StudioDesktopSelection {
 
 /// Set the active Studio desktop/app audio source selection.
 pub fn select_studio_source(selection: StudioDesktopSelection) {
-    *lock(studio_selection_cell()) = selection;
+    let mut active = lock(studio_selection_cell());
+    *active = selection;
     STUDIO_SELECTION_EXPLICIT.store(true, Ordering::Release);
 }
 
@@ -394,7 +392,10 @@ pub fn clear_studio_source() {
 pub fn hydrate_studio_source_from_dir(dir: &Path) {
     if !STUDIO_SELECTION_EXPLICIT.load(Ordering::Acquire) {
         if let Some(loaded) = StudioDesktopSelection::load_from_dir(dir) {
-            *lock(studio_selection_cell()) = loaded;
+            let mut active = lock(studio_selection_cell());
+            if !STUDIO_SELECTION_EXPLICIT.load(Ordering::Acquire) {
+                *active = loaded;
+            }
         }
     }
 }
@@ -455,7 +456,7 @@ pub fn resolve_write_buffer_bytes(
     mode_override: Option<ResourceMode>,
 ) -> usize {
     if let Some(bytes) = explicit_bytes {
-        return bytes.max(4_096);
+        return bytes;
     }
     let policy = memory_budget::shared_system_policy();
     let mode = mode_override.unwrap_or(policy.mode);
@@ -1047,7 +1048,9 @@ mod platform {
             // transfers directly to the caller; `WasapiSource` retains no
             // separate internal sample queue, so `queued_memory_bytes()` stays
             // 0 and the returned Vec is counted once by the capture loop.
-            let samples = self.loopback.read_native_f32();
+            let samples = self.loopback.try_read_native_f32().inspect_err(|_| {
+                self.running.store(false, Ordering::Release);
+            })?;
             let limit = self.sample_limit.load(Ordering::Acquire);
             if limit > 0 && samples.len() > limit {
                 self.running.store(false, Ordering::Release);
@@ -1204,7 +1207,7 @@ pub fn open_source_with_budget_and_format(
 
 /// Resample interleaved audio to a new rate with linear interpolation.
 pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32, channels: usize) -> Vec<f32> {
-    if from_rate == to_rate || channels == 0 || samples.is_empty() {
+    if from_rate == to_rate || from_rate == 0 || channels == 0 || samples.is_empty() {
         return samples.to_vec();
     }
     let in_frames = samples.len() / channels;
@@ -1231,9 +1234,9 @@ pub struct StreamingResampler {
     from_rate: u32,
     to_rate: u32,
     channels: usize,
-    phase: f64,
+    // Position in units of 1/to_rate input frames, relative to the next block.
+    phase: i64,
     prev_frame: Vec<f32>,
-    has_prev: bool,
 }
 
 impl StreamingResampler {
@@ -1242,9 +1245,8 @@ impl StreamingResampler {
             from_rate: from_rate.max(1),
             to_rate: to_rate.max(1),
             channels: channels.max(1),
-            phase: 0.0,
+            phase: 0,
             prev_frame: vec![0.0; channels.max(1)],
-            has_prev: false,
         }
     }
 
@@ -1259,44 +1261,37 @@ impl StreamingResampler {
             let usable = (samples.len() / ch) * ch;
             return samples[..usable].to_vec();
         }
-        let in_frames = samples.len() / ch;
-        let step = self.from_rate as f64 / self.to_rate as f64;
-        let est_frames = ((in_frames as f64) / step).ceil() as usize + 2;
-        let mut out = Vec::with_capacity(est_frames * ch);
-
-        if !self.has_prev {
-            self.prev_frame.copy_from_slice(&samples[..ch]);
-            self.has_prev = true;
-        }
-
-        // Virtual timeline for this call: index 0 is `prev_frame`, indices
-        // `1..=in_frames` are the frames in `samples`.
-        let total = in_frames + 1;
-        while self.phase < in_frames as f64 {
-            let pos = self.phase + 1.0;
-            let idx0 = (pos.floor() as usize).min(total - 1);
-            let idx1 = (idx0 + 1).min(total - 1);
-            let frac = (pos - pos.floor()) as f32;
-            for c in 0..ch {
-                let s0 = if idx0 == 0 {
-                    self.prev_frame[c]
+        let rate = i64::from(self.to_rate);
+        let step = i64::from(self.from_rate);
+        let mut out = Vec::new();
+        // Wait for the right-hand sample instead of duplicating each packet's
+        // last frame. Integer phase keeps the clock independent of packet size.
+        for frame in samples.chunks_exact(ch) {
+            while self.phase <= 0 {
+                if self.phase == 0 {
+                    out.extend_from_slice(frame);
                 } else {
-                    samples[(idx0 - 1) * ch + c]
-                };
-                let s1 = if idx1 == 0 {
-                    self.prev_frame[c]
-                } else {
-                    samples[(idx1 - 1) * ch + c]
-                };
-                out.push(s0 + (s1 - s0) * frac);
+                    let fraction = (rate + self.phase) as f32 / rate as f32;
+                    for (&left, &right) in self.prev_frame.iter().zip(frame) {
+                        out.push(left + (right - left) * fraction);
+                    }
+                }
+                self.phase += step;
             }
-            self.phase += step;
+            self.phase -= rate;
+            self.prev_frame.copy_from_slice(frame);
         }
-        self.phase -= in_frames as f64;
-        let last_start = (in_frames - 1) * ch;
-        self.prev_frame
-            .copy_from_slice(&samples[last_start..last_start + ch]);
         out
+    }
+
+    /// Extend only the final sample to the end of a finite stream.
+    pub fn finish(&mut self) -> Vec<f32> {
+        let mut tail = Vec::new();
+        while self.phase < 0 {
+            tail.extend_from_slice(&self.prev_frame);
+            self.phase += i64::from(self.from_rate);
+        }
+        tail
     }
 }
 
@@ -1454,9 +1449,7 @@ impl CaptureRequest {
             None => None,
         };
         let write_buffer_bytes = match optional_number(input, "write_buffer_bytes")? {
-            Some(v) if v < 4_096 => {
-                return Err(format!("write_buffer_bytes must be at least 4096, found {v}"));
-            }
+            Some(0) => return Err("write_buffer_bytes must be positive".into()),
             Some(v) => Some(
                 usize::try_from(v).map_err(|_| format!("write_buffer_bytes overflow: {v}"))?,
             ),
@@ -1635,7 +1628,7 @@ fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) {
         }
         _ => {
             for &sample in samples {
-                scratch.extend_from_slice(&sample.clamp(-1.0, 1.0).to_le_bytes());
+                scratch.extend_from_slice(&sample.to_le_bytes());
             }
         }
     }
@@ -1703,6 +1696,13 @@ impl StreamingWavWriter {
         if channels == 0 {
             return Err("channels must be positive".into());
         }
+        let align = channels.checked_mul(bytes_per_sample as u16)
+            .ok_or("Channel count exceeds the WAV block alignment field")?;
+        sample_rate.checked_mul(u32::from(align))
+            .ok_or("Sample rate and channel count exceed the WAV byte rate field")?;
+        if write_buffer_bytes > isize::MAX as usize {
+            return Err("WAV write buffer exceeds the address space".into());
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1714,7 +1714,7 @@ impl StreamingWavWriter {
             .truncate(true)
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut writer = BufWriter::with_capacity(write_buffer_bytes.max(4_096), file);
+        let mut writer = BufWriter::with_capacity(write_buffer_bytes, file);
         let initial_header = Self::build_header(
             sample_rate,
             channels,
@@ -1765,14 +1765,14 @@ impl StreamingWavWriter {
         frames: u64,
         use_rf64: bool,
     ) -> Vec<u8> {
-        let block_align = channels.saturating_mul(bytes_per_sample as u16);
-        let byte_rate = sample_rate
-            .saturating_mul(channels as u32)
-            .saturating_mul(bytes_per_sample as u32);
+        let block_align = channels * bytes_per_sample as u16;
+        let byte_rate = sample_rate * u32::from(block_align);
+        // RIFF includes the final word-alignment byte, the data chunk does not.
+        let padded = data_bytes + (data_bytes & 1);
         let mut hdr = Vec::with_capacity(EXTENDED_WAV_HEADER_BYTES as usize);
         match mode {
             WavFormatMode::Wav => {
-                let riff_size = (data_bytes + 36).min(u32::MAX as u64) as u32;
+                let riff_size = (padded + 36).min(u32::MAX as u64) as u32;
                 let data_size = data_bytes.min(u32::MAX as u64) as u32;
                 hdr.extend_from_slice(b"RIFF");
                 hdr.extend_from_slice(&riff_size.to_le_bytes());
@@ -1789,7 +1789,7 @@ impl StreamingWavWriter {
                 hdr.extend_from_slice(&data_size.to_le_bytes());
             }
             WavFormatMode::Auto | WavFormatMode::Rf64 => {
-                let riff_payload = (EXTENDED_WAV_HEADER_BYTES - 8).saturating_add(data_bytes);
+                let riff_payload = (EXTENDED_WAV_HEADER_BYTES - 8).saturating_add(padded);
                 if use_rf64 || mode == WavFormatMode::Rf64 {
                     hdr.extend_from_slice(b"RF64");
                     hdr.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -1831,6 +1831,9 @@ impl StreamingWavWriter {
     /// Stream one interleaved float chunk to disk.
     pub fn write_samples(&mut self, samples: &[f32]) -> R<()> {
         let ch = usize::from(self.channels);
+        if samples.len() % ch != 0 {
+            return Err("WAV input ends in a partial frame".into());
+        }
         let frames = samples.len() / ch;
         if frames == 0 {
             return Ok(());
@@ -1841,7 +1844,7 @@ impl StreamingWavWriter {
             .data_bytes
             .checked_add(self.scratch.len() as u64)
             .ok_or("WAV/RF64 byte counter overflow")?;
-        if self.mode == WavFormatMode::Wav && next_bytes + 36 > u32::MAX as u64 {
+        if self.mode == WavFormatMode::Wav && next_bytes.saturating_add(36 + (next_bytes & 1)) > u32::MAX as u64 {
             return Err(
                 "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
                     .into(),
@@ -1858,8 +1861,11 @@ impl StreamingWavWriter {
     /// Stream `frames` of silence directly to disk in bounded chunks.
     pub fn write_silence_frames(&mut self, mut frames: u64, chunk_frames: usize) -> R<()> {
         let ch = usize::from(self.channels);
-        let step = chunk_frames.max(1);
-        let zeros = vec![0.0f32; step * ch];
+        let step = chunk_frames.max(1).min(frames as usize);
+        let len = step.checked_mul(ch).ok_or("Silence buffer size overflow")?;
+        let mut zeros = Vec::new();
+        zeros.try_reserve_exact(len).map_err(|e| format!("Silence buffer: {e}"))?;
+        zeros.resize(len, 0.0f32);
         while frames > 0 {
             let take = (frames as usize).min(step);
             self.write_samples(&zeros[..take * ch])?;
@@ -1895,11 +1901,11 @@ impl StreamingWavWriter {
             WavFormatMode::Wav => false,
             WavFormatMode::Auto => {
                 self.data_bytes > self.rf64_threshold_bytes
-                    || self.data_bytes.saturating_add(EXTENDED_WAV_HEADER_BYTES - 8)
+                    || self.data_bytes.saturating_add(EXTENDED_WAV_HEADER_BYTES - 8 + (self.data_bytes & 1))
                         > u32::MAX as u64
             }
         };
-        if self.mode == WavFormatMode::Wav && self.data_bytes.saturating_add(36) > u32::MAX as u64 {
+        if self.mode == WavFormatMode::Wav && self.data_bytes.saturating_add(36 + (self.data_bytes & 1)) > u32::MAX as u64 {
             return Err(
                 "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
                     .into(),
@@ -2050,8 +2056,21 @@ pub fn capture_to_file_with_progress(
     stop: &AtomicBool,
     progress: Option<&CaptureProgress>,
 ) -> R<CaptureReport> {
-    let started = Instant::now();
-    let src_rate = source.sample_rate().max(1);
+    capture_stream(source, request, duration, stop, progress, || {})
+}
+
+fn capture_stream(
+    source: &dyn CaptureSource,
+    request: &CaptureRequest,
+    duration: Option<Duration>,
+    stop: &AtomicBool,
+    progress: Option<&CaptureProgress>,
+    ready: impl FnOnce(),
+) -> R<CaptureReport> {
+    if source.sample_rate() == 0 || source.channels() == 0 {
+        return Err("The audio source returned an invalid stream format".into());
+    }
+    let src_rate = source.sample_rate();
     let src_channels = source.channels().max(1);
     let dst_rate = request.effective_rate(src_rate);
     let dst_channels = request.effective_channels(src_channels);
@@ -2105,6 +2124,10 @@ pub fn capture_to_file_with_progress(
         duration.map(|d| ((d.as_secs_f64() * dst_rate as f64).round() as u64).max(1));
     let grace = duration.map(|d| d + Duration::from_secs(2));
 
+    let offset = (request.sync_offset_ms / 1_000.0 * f64::from(dst_rate)).round();
+    if !offset.is_finite() || offset.abs() >= i64::MAX as f64 {
+        return Err("Sync offset exceeds the representable sample timeline".into());
+    }
     let mut writer = StreamingWavWriter::create(
         &request.output,
         dst_rate,
@@ -2116,15 +2139,21 @@ pub fn capture_to_file_with_progress(
 
     // Streaming sync offset: positive offsets stream leading silence directly
     // to disk; negative offsets discard leading converted frames on the fly.
-    let offset_frames_signed =
-        ((request.sync_offset_ms / 1_000.0) * dst_rate as f64).round() as i64;
+    let started = Instant::now();
+    ready();
+    let offset_frames_signed = offset as i64;
     let mut skip_frames_remaining: u64 = if offset_frames_signed < 0 {
         (-offset_frames_signed) as u64
     } else {
         0
     };
     if offset_frames_signed > 0 {
-        writer.write_silence_frames(offset_frames_signed as u64, chunk_frames)?;
+        let mut remaining = offset_frames_signed as u64;
+        while remaining > 0 && !stop.load(Ordering::Acquire) {
+            let part = remaining.min(chunk_frames as u64);
+            writer.write_silence_frames(part, chunk_frames)?;
+            remaining -= part;
+        }
         if let Some(p) = progress {
             p.record(writer.frames_written(), writer.total_bytes(), 0.0);
         }
@@ -2266,7 +2295,11 @@ pub fn capture_to_file_with_progress(
                 if poll_sleep.is_zero() {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(poll_sleep);
+                    let wait = duration.map_or(poll_sleep, |d| {
+                        let remaining = d.saturating_sub(started.elapsed());
+                        if remaining.is_zero() { Duration::from_millis(DEFAULT_POLL_INTERVAL_MS) } else { remaining }
+                    });
+                    std::thread::park_timeout(poll_sleep.min(wait));
                 }
             }
             Err(error) => {
@@ -2276,8 +2309,21 @@ pub fn capture_to_file_with_progress(
         }
     }
 
+    if captured_dst_frames > 0 && target_frames.is_none_or(|n| captured_dst_frames < n) {
+        let tail = resampler.finish();
+        if !tail.is_empty() {
+            let tail = convert_channels(&tail, usize::from(src_channels), dst_channels_usize);
+            let available = tail.len() / dst_channels_usize;
+            let frames = target_frames.map_or(available, |n| available.min((n - captured_dst_frames) as usize));
+            let skip = skip_frames_remaining.min(frames as u64) as usize;
+            writer.write_samples(&tail[skip * dst_channels_usize..frames * dst_channels_usize])?;
+        }
+    }
     let frames = writer.frames_written();
     let (bytes, actual_wav_format) = writer.finalize()?;
+    if captured_dst_frames == 0 || frames == 0 || frames <= offset_frames_signed.max(0) as u64 {
+        return Err("Desktop audio capture produced no source frames".into());
+    }
     if let Some(p) = progress {
         p.record(frames, bytes, peak);
         p.record_memory(0, peak_memory_bytes, peak_reserved_bytes);
@@ -2543,6 +2589,7 @@ fn finish_and_join_session(session: Arc<Mutex<Session>>) -> Option<CaptureReport
         (guard.handle.take(), guard.report.clone())
     };
     if let Some(handle) = handle {
+        handle.thread().unpark();
         let _ = handle.join();
     }
     lock(&session).running.store(false, Ordering::Release);
@@ -2560,132 +2607,7 @@ pub fn start_with_source(
     source: Box<dyn CaptureSource>,
     duration: Option<Duration>,
 ) -> R<CaptureReport> {
-    let _lifecycle = lock(lifecycle_lock());
-    let previous = lock(sessions()).remove(&label);
-    if let Some(old) = previous {
-        let _ = finish_and_join_session(old);
-    }
-
-    let describe = source.describe();
-    let native_sample_rate = source.sample_rate().max(1);
-    let native_channels = source.channels().max(1);
-    let dst_rate = request.effective_rate(native_sample_rate);
-    let dst_channels = request.effective_channels(native_channels);
-    let (effective_mode, queue_limit_samples) = resolve_queue_limit_samples(
-        native_sample_rate,
-        native_channels,
-        request.queue_limit_ms,
-        request.resource_mode,
-    );
-    source.set_queue_limit_samples(queue_limit_samples);
-    let queue_unlimited = queue_limit_samples.is_none();
-
-    let started = Instant::now();
-    let stop = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicBool::new(true));
-    let progress = Arc::new(CaptureProgress::default());
-    let finished_elapsed_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-    let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
-    let finished_cvar = Arc::new(Condvar::new());
-
-    let worker_source = source;
-    let worker_stop = stop.clone();
-    let worker_running = running.clone();
-    let worker_progress = progress.clone();
-    let worker_finished_elapsed = finished_elapsed_ms.clone();
-    let worker_report = report.clone();
-    let worker_cvar = finished_cvar.clone();
-    let worker_request = request.clone();
-    let worker_describe = describe.clone();
-    let worker_mode = effective_mode.key().to_string();
-
-    let handle = std::thread::Builder::new()
-        .name(format!("desktop-audio-{label}"))
-        .spawn(move || {
-            let result = capture_to_file_with_progress(
-                &*worker_source,
-                &worker_request,
-                duration,
-                &worker_stop,
-                Some(&worker_progress),
-            );
-            let final_report = match result {
-                Ok(report) => report,
-                Err(error) => {
-                    let (frames, bytes, peak, _cur_mem, peak_mem, res_mem) =
-                        worker_progress.snapshot();
-                    CaptureReport {
-                        label: worker_request.label.clone(),
-                        output: worker_request.output.clone(),
-                        source: worker_describe,
-                        sample_rate: dst_rate,
-                        channels: dst_channels,
-                        native_sample_rate,
-                        native_channels,
-                        bit_depth: worker_request.bit_depth,
-                        sync_offset_ms: worker_request.sync_offset_ms,
-                        frames,
-                        duration_ms: (frames.saturating_mul(1_000)) / u64::from(dst_rate),
-                        peak,
-                        bytes,
-                        wav_format: worker_request.wav_format.label().to_string(),
-                        resource_mode: worker_mode,
-                        queue_limit_samples,
-                        queue_unlimited,
-                        peak_memory_bytes: peak_mem,
-                        reserved_memory_bytes: res_mem,
-                        running: false,
-                        error: Some(error),
-                    }
-                }
-            };
-            *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
-            *lock(&worker_report) = Some(final_report);
-            worker_running.store(false, Ordering::Release);
-            worker_cvar.notify_all();
-        })
-        .map_err(|e| format!("desktop audio worker: {e}"))?;
-
-    let session = Session {
-        id: next_session_id(),
-        label: label.clone(),
-        source: describe.clone(),
-        output: request.output.clone(),
-        queue_limit_samples,
-        queue_unlimited,
-        stop,
-        running,
-        progress,
-        finished_elapsed_ms,
-        report,
-        finished_cvar,
-        handle: Some(handle),
-        started,
-    };
-    lock(sessions()).insert(label.clone(), Arc::new(Mutex::new(session)));
-    Ok(CaptureReport {
-        label,
-        output: request.output,
-        source: describe,
-        sample_rate: dst_rate,
-        channels: dst_channels,
-        native_sample_rate,
-        native_channels,
-        bit_depth: request.bit_depth,
-        sync_offset_ms: request.sync_offset_ms,
-        frames: 0,
-        duration_ms: 0,
-        peak: 0.0,
-        bytes: 0,
-        wav_format: request.wav_format.label().to_string(),
-        resource_mode: effective_mode.key().to_string(),
-        queue_limit_samples,
-        queue_unlimited,
-        peak_memory_bytes: 0,
-        reserved_memory_bytes: 0,
-        running: true,
-        error: None,
-    })
+    start_worker(label, request, duration, move |_| Ok(source))
 }
 
 fn start(
@@ -2696,6 +2618,29 @@ fn start(
     target_kind: SourceTargetKind,
     duration: Option<Duration>,
 ) -> R<CaptureReport> {
+    start_worker(label, request, duration, move |request| {
+        open_source_with_budget_and_format(
+            device.as_deref(),
+            device_name.as_deref(),
+            target_kind,
+            request.queue_limit_ms,
+            request.resource_mode,
+            request.channels,
+            request.sample_rate,
+        )
+    })
+}
+
+fn start_worker(
+    label: String,
+    mut request: CaptureRequest,
+    duration: Option<Duration>,
+    open: impl FnOnce(&CaptureRequest) -> R<Box<dyn CaptureSource>> + Send + 'static,
+) -> R<CaptureReport> {
+    if label.trim().is_empty() || label.contains(char::is_control) {
+        return Err("Desktop audio requires a printable session label".into());
+    }
+    request.label = label.clone();
     let _lifecycle = lock(lifecycle_lock());
     if let Some(old) = lock(sessions()).remove(&label) {
         let _ = finish_and_join_session(old);
@@ -2727,15 +2672,7 @@ fn start(
     let handle = std::thread::Builder::new()
         .name(format!("desktop-audio-{label}"))
         .spawn(move || {
-            let source = match open_source_with_budget_and_format(
-                device.as_deref(),
-                device_name.as_deref(),
-                target_kind,
-                worker_request.queue_limit_ms,
-                worker_request.resource_mode,
-                worker_request.channels,
-                worker_request.sample_rate,
-            ) {
+            let source = match open(&worker_request) {
                 Ok(src) => src,
                 Err(err) => {
                     worker_running.store(false, Ordering::Release);
@@ -2758,24 +2695,32 @@ fn start(
             let queue_unlimited = queue_limit_samples.is_none();
             let worker_mode = effective_mode.key().to_string();
 
-            let _ = ready_tx.send(Ok((
-                describe.clone(),
-                native_sample_rate,
-                native_channels,
-                dst_rate,
-                dst_channels,
-                worker_mode.clone(),
-                queue_limit_samples,
-                queue_unlimited,
-            )));
-
-            let result = capture_to_file_with_progress(
+            let mut opened = false;
+            let result = capture_stream(
                 &*source,
                 &worker_request,
                 duration,
                 &worker_stop,
                 Some(&worker_progress),
+                || {
+                    opened = true;
+                    let _ = ready_tx.send(Ok((
+                        describe.clone(),
+                        native_sample_rate,
+                        native_channels,
+                        dst_rate,
+                        dst_channels,
+                        worker_mode.clone(),
+                        queue_limit_samples,
+                        queue_unlimited,
+                    )));
+                },
             );
+            if !opened {
+                worker_running.store(false, Ordering::Release);
+                let _ = ready_tx.send(Err(result.unwrap_err()));
+                return;
+            }
             let final_report = match result {
                 Ok(report) => report,
                 Err(error) => {
@@ -2806,6 +2751,7 @@ fn start(
                     }
                 }
             };
+            worker_progress.current_memory_bytes.store(0, Ordering::Release);
             *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
             *lock(&worker_report) = Some(final_report);
             worker_running.store(false, Ordering::Release);
@@ -2975,6 +2921,7 @@ pub fn session_status(label: &str) -> R<Value> {
         "current_memory_bytes": current_memory_bytes,
         "peak_memory_bytes": peak_memory_bytes,
         "reserved_memory_bytes": reserved_memory_bytes,
+        "error": captured.as_ref().and_then(|r| r.error.as_deref()),
         "report": captured.map(|r| r.to_json()),
     }))
 }
@@ -2993,14 +2940,15 @@ fn list_sessions() -> Vec<Value> {
                 peak_memory_bytes,
                 reserved_memory_bytes,
             ) = guard.progress.snapshot();
-            let has_report = lock(&guard.report).is_some();
+            let report = lock(&guard.report);
             json!({
                 "session_id": guard.id,
                 "label": guard.label,
                 "source": guard.source,
                 "output": guard.output.display().to_string(),
                 "running": is_running,
-                "completed": has_report,
+                "completed": report.is_some(),
+                "error": report.as_ref().and_then(|r| r.error.as_deref()),
                 "elapsed_ms": guard.elapsed_ms(),
                 "frames": frames,
                 "bytes": bytes,
@@ -3013,6 +2961,94 @@ fn list_sessions() -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Resolve a Studio preference without publishing a partially saved selection.
+pub fn studio_selection(input: &Value) -> R<StudioDesktopSelection> {
+    let device = text(input, "device")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let device_name = text(input, "device_name")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let disabled = device
+        .as_deref()
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"))
+        || device_name
+            .as_deref()
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"));
+    let enabled = flag(input, "enabled", !disabled)?;
+    let sync_offset_ms = floating(input, "sync_offset_ms", 0.0)?;
+    if !sync_offset_ms.is_finite() {
+        return Err("sync_offset_ms must be finite".into());
+    }
+    let sample_rate = optional_number(input, "sample_rate")?
+        .map(|v| u32::try_from(v).map_err(|_| format!("sample_rate exceeds u32: {v}")))
+        .transpose()?
+        .unwrap_or(0);
+    let channels = optional_number(input, "channels")?
+        .map(|v| u16::try_from(v).map_err(|_| format!("channels exceeds u16: {v}")))
+        .transpose()?
+        .unwrap_or(0);
+    let queue_limit_ms = optional_number(input, "queue_limit_ms")?;
+    let resource_mode = match text(input, "resource_mode")? {
+        None => None,
+        Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => {
+            None
+        }
+        Some(raw) => Some(
+            ResourceMode::parse(raw)
+                .ok_or_else(|| {
+                    format!(
+                        "resource_mode must be auto, standard, performance or yolo, found {raw}"
+                    )
+                })?
+                .key()
+                .to_string(),
+        ),
+    };
+    let mut resolved_device = if disabled { None } else { device };
+    let mut resolved_name = if disabled { None } else { device_name };
+    let mut resolved_kind = match text(input, "kind")?.map(SourceTargetKind::parse).transpose()? {
+        Some(SourceTargetKind::Application) => Some("application".to_string()),
+        Some(SourceTargetKind::Monitor) => Some("monitor".to_string()),
+        _ => None,
+    };
+    if enabled && resolved_kind.as_deref() == Some("application")
+        && resolved_device.as_deref().or(resolved_name.as_deref())
+            .is_none_or(|s| s.eq_ignore_ascii_case("default"))
+    {
+        return Err("Application audio requires an application name or process identifier".into());
+    }
+    if enabled {
+        if let Ok(devices) = list_devices() {
+            if let Some(sel) = resolved_device.as_deref().or(resolved_name.as_deref()) {
+                if !sel.eq_ignore_ascii_case("default") {
+                    if let Some(found) = devices.iter().filter(|d| {
+                        resolved_kind.as_ref().is_none_or(|kind| *kind == d.kind)
+                    }).find(|d| {
+                        d.id == sel
+                            || d.name == sel
+                            || d.description == sel
+                            || d.application.as_deref() == Some(sel)
+                            || d.name.eq_ignore_ascii_case(sel)
+                    }) {
+                        resolved_device = Some(found.id.clone());
+                        resolved_name = Some(found.name.clone());
+                        resolved_kind = Some(found.kind.clone());
+                    }
+                }
+            }
+        }
+    }
+    let selection = StudioDesktopSelection {
+        enabled,
+        device: resolved_device,
+        device_name: resolved_name,
+        kind: resolved_kind,
+        sync_offset_ms,
+        sample_rate,
+        channels,
+        queue_limit_ms,
+        resource_mode,
+    };
+    Ok(selection)
 }
 
 /// Run one desktop audio loopback operation.
@@ -3034,77 +3070,7 @@ pub fn operation(input: &Value) -> R<Value> {
             }))
         }
         "select" => {
-            let device = text(input, "device")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let device_name = text(input, "device_name")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let disabled = device
-                .as_deref()
-                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"))
-                || device_name
-                    .as_deref()
-                    .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"));
-            let enabled = flag(input, "enabled", !disabled)?;
-            let sync_offset_ms = floating(input, "sync_offset_ms", 0.0)?;
-            if !sync_offset_ms.is_finite() {
-                return Err("sync_offset_ms must be finite".into());
-            }
-            let sample_rate = optional_number(input, "sample_rate")?
-                .map(|v| u32::try_from(v).map_err(|_| format!("sample_rate exceeds u32: {v}")))
-                .transpose()?
-                .unwrap_or(0);
-            let channels = optional_number(input, "channels")?
-                .map(|v| u16::try_from(v).map_err(|_| format!("channels exceeds u16: {v}")))
-                .transpose()?
-                .unwrap_or(0);
-            let queue_limit_ms = optional_number(input, "queue_limit_ms")?;
-            let resource_mode = match text(input, "resource_mode")? {
-                None => None,
-                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => {
-                    None
-                }
-                Some(raw) => Some(
-                    ResourceMode::parse(raw)
-                        .ok_or_else(|| {
-                            format!(
-                                "resource_mode must be auto, standard, performance or yolo, found {raw}"
-                            )
-                        })?
-                        .key()
-                        .to_string(),
-                ),
-            };
-            let mut resolved_device = if disabled { None } else { device };
-            let mut resolved_name = if disabled { None } else { device_name };
-            let mut resolved_kind = text(input, "kind")?.map(str::to_string);
-            if enabled {
-                if let Ok(devices) = list_devices() {
-                    if let Some(sel) = resolved_device.as_deref().or(resolved_name.as_deref()) {
-                        if !sel.eq_ignore_ascii_case("default") {
-                            if let Some(found) = devices.iter().find(|d| {
-                                d.id == sel
-                                    || d.name == sel
-                                    || d.description == sel
-                                    || d.application.as_deref() == Some(sel)
-                                    || d.name.eq_ignore_ascii_case(sel)
-                            }) {
-                                resolved_device = Some(found.id.clone());
-                                resolved_name = Some(found.name.clone());
-                                resolved_kind = Some(found.kind.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            let selection = StudioDesktopSelection {
-                enabled,
-                device: resolved_device,
-                device_name: resolved_name,
-                kind: resolved_kind,
-                sync_offset_ms,
-                sample_rate,
-                channels,
-                queue_limit_ms,
-                resource_mode,
-            };
+            let selection = studio_selection(input)?;
             select_studio_source(selection.clone());
             Ok(json!({
                 "selected": true,
@@ -3120,7 +3086,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 None => SourceTargetKind::Any,
             };
             let output = match text(input, "output")? {
+                Some(value) if value.trim().is_empty() => return Err("Output path cannot be empty".into()),
                 Some(value) => PathBuf::from(value),
+                None if label.contains(['/', '\\', ':']) => return Err("Provide an output path for this label".into()),
                 None => PathBuf::from(format!("desktop-audio-{label}.wav")),
             };
             let request = CaptureRequest::from_input(input, output)?;
@@ -3129,7 +3097,11 @@ pub fn operation(input: &Value) -> R<Value> {
         }
         "stop" => {
             let label = text(input, "label")?.unwrap_or("desktop-audio");
-            Ok(stop_session(label)?.to_json())
+            let report = stop_session(label)?;
+            if let Some(error) = report.error {
+                return Err(error);
+            }
+            Ok(report.to_json())
         }
         "status" => match text(input, "label")? {
             Some(label) => {
@@ -3156,6 +3128,63 @@ pub fn operation(input: &Value) -> R<Value> {
 mod tests {
     use super::*;
     use crate::studio_audio_mixer::{BusSettings, Route};
+
+    #[test]
+    fn resampling_is_independent_of_packet_boundaries() {
+        let input: Vec<_> = (0..441).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        let mut converter = StreamingResampler::new(44_100, 48_000, 2);
+        let mut stream = Vec::new();
+        for block in input.chunks(14) {
+            stream.extend(converter.process(block));
+        }
+        stream.extend(converter.finish());
+        let whole = resample(&input, 44_100, 48_000, 2);
+        assert_eq!(stream.len(), whole.len());
+        for (actual, expected) in stream.into_iter().zip(whole) {
+            assert!((actual - expected).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn wav_padding_precision_and_layout_errors_are_reported_before_truncation() {
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio", "formats");
+        let path = dir.join("odd.wav");
+        for mode in [WavFormatMode::Wav, WavFormatMode::Auto, WavFormatMode::Rf64] {
+            let mut writer = StreamingWavWriter::create(&path, 48_000, 1, 24, mode, 32).unwrap();
+            writer.write_samples(&[0.25, -0.25, 0.5]).unwrap();
+            let (size, _) = writer.finalize().unwrap();
+            let raw = fs::read(&path).unwrap();
+            assert_eq!(parse_wav_header(&raw).unwrap().data_size, 9);
+            let riff = if mode == WavFormatMode::Rf64 {
+                u64::from_le_bytes(raw[20..28].try_into().unwrap())
+            } else {
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()).into()
+            };
+            assert_eq!(riff + 8, size);
+            assert_eq!(size, raw.len() as u64);
+        }
+        write_wav(&path, &[1.25, -1.5], 48_000, 2, 32).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(raw.ends_with(&[1.25f32.to_le_bytes(), (-1.5f32).to_le_bytes()].concat()));
+        assert!(StreamingWavWriter::create(&path, 96_000, u16::MAX, 32, WavFormatMode::Auto, 128).is_err());
+        assert_eq!(fs::read(path).unwrap(), raw);
+    }
+
+    #[test]
+    fn failed_session_open_and_empty_input_cannot_report_success() {
+        let _ledger_guard = ledger_test_lock();
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio", "failures");
+        let label = "invalid-output";
+        let mut request = CaptureRequest::simple(dir.clone(), 48_000, 2, 16, 0.0, label);
+        let source = FixtureSource::tone(0.1, 48_000, 2, 220.0, 0.2);
+        assert!(start_with_source(label.into(), request.clone(), Box::new(source), None).is_err());
+        assert!(session_status(label).is_err());
+        request.output = dir.join("empty.wav");
+        request.sync_offset_ms = 20.0;
+        let mut source = FixtureSource::tone(0.1, 48_000, 2, 440.0, 0.2);
+        source.buffer.clear();
+        assert!(capture_to_file(&source, &request, Some(Duration::from_millis(15)), &AtomicBool::new(false)).is_err());
+    }
 
     #[test]
     fn stereo_to_mono_averages_the_channels() {

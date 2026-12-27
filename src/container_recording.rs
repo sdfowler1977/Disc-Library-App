@@ -4689,6 +4689,10 @@ impl ContainerMediaSink {
             match effective_audio_codec {
                 RecordingAudioCodec::Ac3 => desired_channels.clamp(1, 6),
                 RecordingAudioCodec::Aac => desired_channels.clamp(1, 6),
+                RecordingAudioCodec::Pcm if options.container != RecordingContainer::Flv => {
+                    u16::try_from(desired_channels.max(1))
+                        .map_err(|_| "PCM channel count exceeds the container field")? as usize
+                }
                 RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => {
                     if options.container == RecordingContainer::Flv {
                         desired_channels.clamp(1, 2)
@@ -4706,6 +4710,8 @@ impl ContainerMediaSink {
                 } else {
                     48_000
                 }
+            } else if effective_audio_codec == RecordingAudioCodec::Pcm && requested_rate > 0 {
+                requested_rate
             } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                 ac3::resolve_sample_rate(requested_rate)
             } else if matches!(
@@ -4742,7 +4748,7 @@ impl ContainerMediaSink {
                     options.audio_bitrate_kbps.max(64),
                 )))
             } else {
-                let ch = audio_channels.clamp(1, 6);
+                let ch = audio_channels;
                 Some(match effective_audio_codec {
                     RecordingAudioCodec::Aac => {
                         let enc = AacEncoder::new(output_rate, ch as u16, options.audio_bitrate_kbps.max(64));
@@ -4790,9 +4796,9 @@ impl ContainerMediaSink {
                     match effective_audio_codec {
                         RecordingAudioCodec::Ac3 => extra.channels.clamp(1, 6),
                         RecordingAudioCodec::Aac => extra.channels.clamp(1, 6),
-                        RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => {
-                            extra.channels.clamp(1, 8)
-                        }
+                        RecordingAudioCodec::Pcm => u16::try_from(extra.channels)
+                            .map_err(|_| "PCM track channel count exceeds the container field")? as usize,
+                        RecordingAudioCodec::Flac => extra.channels.clamp(1, 8),
                     }
                 };
                 let ex_rate = if options.container == RecordingContainer::WebM {
@@ -4801,6 +4807,8 @@ impl ContainerMediaSink {
                     } else {
                         48_000
                     }
+                } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                    extra.sample_rate
                 } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                     ac3::resolve_sample_rate(extra.sample_rate)
                 } else if matches!(
@@ -4818,7 +4826,7 @@ impl ContainerMediaSink {
                         options.audio_bitrate_kbps.max(64),
                     ))
                 } else {
-                    let ch = ex_channels.clamp(1, 6);
+                    let ch = ex_channels;
                     match effective_audio_codec {
                         RecordingAudioCodec::Aac => {
                             let enc = AacEncoder::new(

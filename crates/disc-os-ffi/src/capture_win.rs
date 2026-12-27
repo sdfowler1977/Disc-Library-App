@@ -280,7 +280,7 @@ unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
     } else {
         (format_tag == 3, 0u32)
     };
-    (channels.max(1), samples_per_sec.max(8_000), bits_per_sample, is_float, channel_mask)
+    (channels.max(1), samples_per_sec, bits_per_sample, is_float, channel_mask)
 }
 
 /// Decode one WASAPI capture packet of `frames` frames across all native
@@ -356,7 +356,7 @@ pub fn decode_wasapi_packet_f32(
     if is_float && bits == 32 {
         for chunk in raw.chunks_exact(4).take(total_samples) {
             let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            out.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
+            out.push(if v.is_finite() { v } else { 0.0 });
         }
     } else if bits == 16 {
         for chunk in raw.chunks_exact(2).take(total_samples) {
@@ -1925,9 +1925,9 @@ impl WasapiLoopback {
                 pref_channels.max(1)
             };
             let req_rate = if requested_sample_rate > 0 {
-                requested_sample_rate.max(8_000)
+                requested_sample_rate
             } else {
-                pref_rate.max(8_000)
+                pref_rate
             };
             let req_mask = if req_ch == pref_channels && pref_mask != 0 {
                 pref_mask
@@ -1936,7 +1936,7 @@ impl WasapiLoopback {
             };
             candidates.push((req_ch, req_rate, req_mask));
         }
-        let pref_candidate = (pref_channels.max(1), pref_rate.max(8_000), pref_mask);
+        let pref_candidate = (pref_channels.max(1), pref_rate, pref_mask);
         if !candidates.contains(&pref_candidate) {
             candidates.push(pref_candidate);
         }
@@ -1948,8 +1948,8 @@ impl WasapiLoopback {
         let mut initialized = None;
         let mut last_hr = E_FAIL;
         'outer: for (ch, rate, mask) in candidates {
-            let block_align = ch.saturating_mul(4);
-            let avg_bytes = rate.saturating_mul(u32::from(block_align));
+            let Some(block_align) = ch.checked_mul(4) else { continue };
+            let Some(avg_bytes) = rate.checked_mul(u32::from(block_align)) else { continue };
             let ext = WaveFormatExtensible {
                 format: WaveFormatEx {
                     format_tag: 0xFFFE,
@@ -2217,13 +2217,22 @@ impl WasapiLoopback {
     /// native sample rate, and full 32-bit float dynamic range without folding to
     /// stereo or resampling to 48 kHz.
     pub fn read_native_f32(&self) -> Vec<f32> {
+        self.try_read_native_f32().unwrap_or_default()
+    }
+
+    /// Unlike a polling read with no pending packet, a device failure ends capture.
+    pub fn try_read_native_f32(&self) -> R<Vec<f32>> {
         ensure_com_initialized();
+        if !matches!((self.is_float, self.bits), (true, 32) | (false, 16 | 24 | 32)) {
+            return Err(format!("Unsupported loopback sample format ({} bits)", self.bits));
+        }
         let mut native_src: Vec<f32> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
-            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+            ck(vcall!(self.capture, 5, *mut u32 => &mut pkt_len), "Loopback packet query")?;
+            if pkt_len == 0 {
                 break;
             }
             let mut data_ptr: P = nil();
@@ -2240,10 +2249,15 @@ impl WasapiLoopback {
                 *mut u64 => &mut dev_pos,
                 *mut u64 => &mut qpc_pos
             );
-            if hr < 0 {
+            ck(hr, "Loopback buffer read")?;
+            if num_frames == 0 {
                 break;
             }
-            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            let silent = flags & 2 != 0;
+            if !silent && data_ptr.is_null() {
+                let _ = vcall!(self.capture, 4, u32 => num_frames);
+                return Err("Missing loopback packet data".into());
+            }
             let raw_len = (num_frames as usize)
                 .saturating_mul(ch)
                 .saturating_mul(bytes_per_sample);
@@ -2271,9 +2285,9 @@ impl WasapiLoopback {
                     &mut native_src,
                 );
             }
-            let _ = vcall!(self.capture, 4, u32 => num_frames);
+            ck(vcall!(self.capture, 4, u32 => num_frames), "Loopback buffer release")?;
         }
-        native_src
+        Ok(native_src)
     }
 
     fn drain_native_i16(&self) -> Vec<i16> {

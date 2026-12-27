@@ -701,6 +701,25 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{call_select}");
     assert_ne!(call_select["result"]["isError"], json!(true), "{call_select}");
 
+    // A refused capture leaves this server, the selection and scene tools usable.
+    let (code, failed) = server.post_rpc(&json!({
+        "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+        "params": {"name": "desktop_audio_loopback", "arguments": {
+            "action": "start", "device": "missing-audio-endpoint-for-test",
+            "label": "missing", "output": scratch.path().join("missing.wav")
+        }}
+    }));
+    assert!(code >= 400 || failed["result"]["isError"] == true || failed.get("error").is_some(), "{failed}");
+    assert!(!scratch.path().join("missing.wav").exists());
+    let (code, recovered) = server.post_rpc(&json!({
+        "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+        "params": {"name": "desktop_audio_loopback", "arguments": {"action": "status"}}
+    }));
+    assert_eq!(code, 200, "{recovered}");
+    let status: Value = serde_json::from_str(recovered["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(status["studio_selection"]["resource_mode"], "performance");
+    assert_eq!(status["sessions"], json!([]));
+
     // source_switch accepts Windows WASAPI-style GUIDs and PipeWire-style names for audio_output & app_audio.
     let (code, sw_resp) = server.post_rpc(&json!({
         "jsonrpc": "2.0",
@@ -718,6 +737,7 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{sw_resp}");
     assert_ne!(sw_resp["result"]["isError"], json!(true), "{sw_resp}");
 
+    assert!(sw_resp["result"]["content"][0]["text"].as_str().is_some(), "{sw_resp}");
     let (code, app_resp) = server.post_rpc(&json!({
         "jsonrpc": "2.0",
         "id": 5,
@@ -733,6 +753,8 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     }));
     assert_eq!(code, 200, "{app_resp}");
     assert_ne!(app_resp["result"]["isError"], json!(true), "{app_resp}");
+
+    assert!(app_resp["result"]["content"][0]["text"].as_str().is_some(), "{app_resp}");
 
     // Windows per-process loopback E2E via CLI & served MCP:
     // - dead PID surfaces an explicit error (never silently falls back to desktop monitor)
@@ -1135,7 +1157,7 @@ fn cli_select_persists_sample_rate_and_uncapped_channels_across_processes() {
         .args([
             "--desktop-audio-loopback",
             "select",
-            r#"{"device":"Default","sample_rate":96000,"channels":6,"sync_offset_ms":25.0,"resource_mode":"yolo"}"#,
+            r#"{"device":"Default","sample_rate":96000,"channels":6,"sync_offset_ms":25.375,"resource_mode":"yolo"}"#,
         ])
         .output()
         .expect("run CLI select 6ch");
@@ -1148,7 +1170,11 @@ fn cli_select_persists_sample_rate_and_uncapped_channels_across_processes() {
         serde_json::from_str(&fs::read_to_string(data.join("studio.json")).unwrap()).unwrap();
     assert_eq!(saved["overrides"]["audio.sample_rate_hz"], json!(96000));
     assert_eq!(saved["overrides"]["audio.channels"], json!("surround_5_1"));
-    assert_eq!(saved["overrides"]["audio.sync_offset_ms"], json!(25));
+    assert!(saved["overrides"]["audio.sync_offset_ms"].is_null());
+    let selected: Value = serde_json::from_slice(
+        &fs::read(data.join("desktop_audio_selection.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(selected["sync_offset_ms"], json!(25.375));
 
     // 2. Above-8-channel selection (12 channels @ 96 kHz) persists cleanly without capping at 8.
     let sel_12ch = Command::new(binary())
