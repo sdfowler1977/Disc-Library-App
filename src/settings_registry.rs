@@ -5110,6 +5110,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
+    // pixel-verification window and tolerance).
+    entries.push(descriptor(
+        "hardware_decode.enabled",
+        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_enabled",
+        "Enable Vulkan Video AV1 hardware decoding",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_window_frames",
+        "AV1 hardware decode verification window in frames (zero disables startup check)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_max_plane_mae",
+        "Maximum AV1 hardware verification per-plane MAE (8-bit equivalent)",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(0.25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(
@@ -7010,6 +7052,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("render.")
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
+        || key.starts_with("hardware_decode.")
         || key.starts_with("network_delivery.")
         || key.starts_with("output_projector.")
     {

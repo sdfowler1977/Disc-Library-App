@@ -13546,6 +13546,35 @@ mod operation_tests {
         let after = crate::memory_budget::shared_status();
         assert_eq!(after.mode, crate::memory_budget::ResourceMode::Standard);
         assert_eq!(after.system_ceiling, after.measured_system_total / 2);
+
+        // Verify hardware_decode.* settings render on Tab 4 (Disc, Tape & Compute),
+        // persist to studio.json, and sync live HardwareDecodeConfig.
+        app.action("cfg:tab:4").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("hardware_decode.");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "cfg:toggle:hardware_decode.av1_enabled"),
+            "Settings Tab 4 must expose toggle for hardware_decode.av1_enabled"
+        );
+        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("hardware_decode.av1_enabled")
+                .unwrap(),
+            false
+        );
+        assert!(
+            !crate::media_pipeline::hardware_decode::hardware_decode_config().av1_enabled,
+            "GUI toggle must update live HardwareDecodeConfig"
+        );
+        let disk_after_hw = fs::read_to_string(data.path.join("studio.json")).unwrap();
+        assert!(
+            disk_after_hw.contains("hardware_decode.av1_enabled"),
+            "GUI toggle must persist hardware_decode.av1_enabled to studio.json: {disk_after_hw}"
+        );
+        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        assert!(crate::media_pipeline::hardware_decode::hardware_decode_config().av1_enabled);
     }
 
     #[test]
