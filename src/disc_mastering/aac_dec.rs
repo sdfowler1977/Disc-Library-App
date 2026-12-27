@@ -64,6 +64,12 @@ enum Mp4VideoDecoderState {
         ready: VecDeque<hevc::dec::DecodedHevcFrame>,
         flushed: bool,
     },
+    ProRes {
+        rank_to_decode: Vec<usize>,
+    },
+    Dnxhr {
+        rank_to_decode: Vec<usize>,
+    },
 }
 
 /// Bounded O(DPB) streaming MP4 video decoder delivering display-ordered YUV420p frames
@@ -112,6 +118,11 @@ impl Mp4MediaStream {
 
     pub fn display_timings(&self) -> &[(u64, u64)] {
         &self.display_timings
+    }
+
+    /// Continue reading other tracks on the same source handle.
+    pub(crate) fn into_file(self) -> File {
+        self.file
     }
 
     pub fn take_audio(&mut self) -> Option<DecodedMp4Audio> {
@@ -172,6 +183,24 @@ impl Mp4MediaStream {
                 Ok(ready
                     .pop_front()
                     .map(|f| (f.width, f.height, f.y, f.u, f.v)))
+            }
+            Mp4VideoDecoderState::ProRes { rank_to_decode } => {
+                let idx = *rank_to_decode
+                    .get(self.next_display_rank)
+                    .ok_or_else(|| "MP4 ProRes display index out of range".to_owned())?;
+                let sample = mp4::read_sample(&mut self.file, &self.video, idx)?;
+                let decoded = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                let (y, u, v) = decoded.to_yuv420p_8bit();
+                Ok(Some((decoded.width, decoded.height, y, u, v)))
+            }
+            Mp4VideoDecoderState::Dnxhr { rank_to_decode } => {
+                let idx = *rank_to_decode
+                    .get(self.next_display_rank)
+                    .ok_or_else(|| "MP4 DNxHR display index out of range".to_owned())?;
+                let sample = mp4::read_sample(&mut self.file, &self.video, idx)?;
+                let decoded = crate::premiere_ingest::dnxhr::decode_dnxhr_frame(&sample)?;
+                let (y, u, v) = decoded.to_yuv420p_8bit();
+                Ok(Some((decoded.width, decoded.height, y, u, v)))
             }
         }
     }
@@ -264,6 +293,12 @@ fn extract_mp4_audio(
                 samples: interleaved,
             })))
         }
+    } else if atrack.pcm.is_some() {
+        Ok(Some(DecodedMp4Audio::Pcm(DecodedPcm {
+            sample_rate: atrack.sample_rate.max(1),
+            channels: usize::from(atrack.channels),
+            samples: atrack.read_pcm_samples(file)?,
+        })))
     } else if atrack.codec == "mp4a" {
         let asc = atrack.aac_config();
         let (sr, ch) = if asc == [0, 0] {
@@ -323,6 +358,19 @@ fn extract_mp4_audio(
 /// Open an MP4 container as an O(DPB) streaming presentation-ordered YUV420p decoder
 /// plus decoded/passthrough audio.
 pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
+    open_mp4_stream(path, true)
+}
+
+/// Open an MP4 container as an O(DPB) streaming picture-only decoder.
+///
+/// The sound track is not read at all, so a caller that takes the sound
+/// another way does not pay for a second decode of the whole sound track.
+pub fn open_mp4_video_stream(path: &Path) -> Result<Mp4MediaStream, String> {
+    open_mp4_stream(path, false)
+}
+
+/// Open an MP4 container as a streaming decoder, with or without the sound.
+fn open_mp4_stream(path: &Path, with_audio: bool) -> Result<Mp4MediaStream, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
@@ -330,6 +378,25 @@ pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
         .cloned()
         .ok_or_else(|| format!("MP4 input {} contains no video track", path.display()))?;
 
+    let timeline = video.presentation_timeline()?;
+    let mut file = File::open(path)
+        .map_err(|e| format!("Cannot open MP4 input {}: {e}", path.display()))?;
+    let audio = if with_audio {
+        extract_mp4_audio(&mut file, &tracks, path)?
+    } else {
+        None
+    };
+    video_stream(path, file, video, timeline, audio)
+}
+
+/// Use the very same presentation intervals as the ingest frame plan.
+pub(crate) fn video_stream(
+    path: &Path,
+    file: File,
+    video: mp4::Mp4Track,
+    timeline: mp4::PresentationTimeline,
+    audio: Option<DecodedMp4Audio>,
+) -> Result<Mp4MediaStream, String> {
     if video.sizes.is_empty() || video.timescale == 0 {
         return Err(format!(
             "MP4 input {} video track contains zero decodable pictures",
@@ -337,45 +404,18 @@ pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
         ));
     }
 
-    let mut file = File::open(path)
-        .map_err(|e| format!("Cannot open MP4 input {}: {e}", path.display()))?;
-
-    // Build exact presentation timestamps from `stts` + `ctts` (lightweight integer table only).
-    let ts = u128::from(video.timescale.max(1));
-    let mut decode_tick = 0i128;
-    let mut sample_pts = Vec::with_capacity(video.sizes.len());
-    for idx in 0..video.sizes.len() {
-        let dur_ticks = video
-            .sample_durations
-            .get(idx)
-            .copied()
-            .unwrap_or(video.sample_delta.max(1));
-        let ctts = i128::from(video.composition_offsets.get(idx).copied().unwrap_or(0));
-        let pts_tick = decode_tick + ctts;
-        sample_pts.push((pts_tick, idx, dur_ticks));
-        decode_tick += i128::from(dur_ticks.max(1));
-    }
-    sample_pts.sort_by_key(|&(tick, idx, _)| (tick, idx));
-    let min_tick = sample_pts.first().map_or(0, |t| t.0);
+    let ts = u128::from(video.timescale);
+    let millis = |ticks: u64| ((u128::from(ticks) * 1000 + ts / 2) / ts) as u64;
     let mut decode_to_rank = vec![0usize; video.sizes.len()];
-    let mut display_timings = Vec::with_capacity(sample_pts.len());
-    for (rank, &(pts_tick, decode_idx, dur_ticks)) in sample_pts.iter().enumerate() {
-        decode_to_rank[decode_idx] = rank;
-        let rel_ticks = (pts_tick - min_tick).max(0) as u128;
-        let pts_ms = ((rel_ticks * 1000 + ts / 2) / ts) as u64;
-        let duration_ms = ((u128::from(dur_ticks.max(1)) * 1000 + ts / 2) / ts).max(1) as u64;
-        display_timings.push((pts_ms, duration_ms));
+    let mut rank_to_decode = Vec::with_capacity(timeline.samples.len());
+    let mut display_timings = Vec::with_capacity(timeline.samples.len());
+    for (rank, sample) in timeline.samples.into_iter().enumerate() {
+        decode_to_rank[sample.decode_index] = rank;
+        rank_to_decode.push(sample.decode_index);
+        display_timings.push((millis(sample.pts), millis(sample.duration)));
     }
-
-    let total_ticks = if video.duration_ticks > 0 {
-        u128::from(video.duration_ticks)
-    } else {
-        u128::from(video.sample_delta.max(1)) * (display_timings.len() as u128)
-    };
-    let last_end = display_timings
-        .last()
-        .map_or(0, |&(p, d)| p.saturating_add(d));
-    let duration_ms = (((total_ticks * 1000 + ts / 2) / ts).max(1) as u64).max(last_end);
+    let total_ticks = u128::from(timeline.duration_ticks);
+    let duration_ms = millis(timeline.duration_ticks).max(1);
 
     let fps_num = video.timescale.max(1);
     let fps_den = if video.sample_delta > 0 {
@@ -395,16 +435,18 @@ pub fn open_mp4_media_stream(path: &Path) -> Result<Mp4MediaStream, String> {
             ready: VecDeque::new(),
             flushed: false,
         },
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => {
+            Mp4VideoDecoderState::ProRes { rank_to_decode }
+        }
+        "AVdh" | "AVdn" | "AVds" => Mp4VideoDecoderState::Dnxhr { rank_to_decode },
         other => {
             return Err(format!(
-                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1)",
+                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1/apch/apcn/apcs/apco/AVdh/AVdn/AVds)",
                 other,
                 path.display()
             ));
         }
     };
-
-    let audio = extract_mp4_audio(&mut file, &tracks, path)?;
 
     let mut stream = Mp4MediaStream {
         file,

@@ -449,28 +449,32 @@ impl App {
                 &mut tips,
                 );
                 y += 52;
-                // Row 51: FFmpeg path
-                let r51 = crate::overrides::resolve_engine("DISC_FFMPEG", &ex);
+                // Row 51: Built-in video engine (external binary override disabled per R1/R12)
                 self.draw_adv_row(
                     c, x, y, s,
                     crate::overrides::LBL_VIDEO_ENGINE,
-                    &r51.value,
-                    r51.source.badge(),
-                    "adv:ffmpeg_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_VIDEO_ENGINE, DVD engines.txt", &r51.source),
-                &mut tips,
+                    "Built-in engine active",
+                    Some("Built-in".into()),
+                    "", "",
+                    &[
+                        "Built-in in-process video engine is active.".into(),
+                        "External video binaries are never launched.".into(),
+                    ],
+                    &mut tips,
                 );
                 y += 52;
-                // Row 52: VLC path
-                let r52 = crate::overrides::resolve_engine("DISC_VLC", &ex);
+                // Row 52: Built-in playback engine (external binary override disabled per R1/R12)
                 self.draw_adv_row(
                     c, x, y, s,
                     crate::overrides::LBL_PLAYBACK_ENGINE,
-                    &r52.value,
-                    r52.source.badge(),
-                    "adv:vlc_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_PLAYBACK_ENGINE, DVD engines.txt", &r52.source),
-                &mut tips,
+                    "Built-in engine active",
+                    Some("Built-in".into()),
+                    "", "",
+                    &[
+                        "Built-in in-process playback engine is active.".into(),
+                        "External playback binaries are never launched.".into(),
+                    ],
+                    &mut tips,
                 );
                 y += 52;
                 #[cfg(target_os = "linux")]
@@ -637,16 +641,18 @@ impl App {
                 &mut tips,
                 );
                 y += 52;
-                // Row 53: FFprobe path (node)
-                let r53 = crate::overrides::resolve_engine("DISC_FFPROBE", &ex);
+                // Row 53: Built-in media probe (external binary override disabled per R1/R12)
                 self.draw_adv_row(
                     c, x, y, col_w,
                     crate::overrides::LBL_MEDIA_PROBE,
-                    &r53.value,
-                    r53.source.badge(),
-                    "adv:ffprobe_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_MEDIA_PROBE, DVD engines.txt", &r53.source),
-                &mut tips,
+                    "Built-in engine active",
+                    Some("Built-in".into()),
+                    "", "",
+                    &[
+                        "Built-in in-process media probe is active.".into(),
+                        "External probe binaries are never launched.".into(),
+                    ],
+                    &mut tips,
                 );
                 y += 52;
                 // Row 63: Node home / weights / bind IP / advertise
@@ -987,25 +993,10 @@ impl App {
                 }
                 Some(Ok(()))
             }
-            "adv:ffmpeg_path" => {
-                if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
-                    self.edit.extra.ffmpeg_path = p;
-                    self.status = "Video engine path updated. Click Save & Apply.".into();
-                }
-                Some(Ok(()))
-            }
-            "adv:vlc_path" => {
-                if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
-                    self.edit.extra.vlc_path = p;
-                    self.status = "Playback engine path updated. Click Save & Apply.".into();
-                }
-                Some(Ok(()))
-            }
-            "adv:ffprobe_path" => {
-                if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
-                    self.edit.extra.ffprobe_path = p;
-                    self.status = "Media probe path updated. Click Save & Apply.".into();
-                }
+            "adv:ffmpeg_path" | "adv:vlc_path" | "adv:ffprobe_path" => {
+                self.status =
+                    "Built-in in-process engines are active; external binary paths are disabled."
+                        .into();
                 Some(Ok(()))
             }
             "adv:planner_runner" => {

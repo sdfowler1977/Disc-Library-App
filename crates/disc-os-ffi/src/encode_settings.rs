@@ -27,11 +27,11 @@ pub enum EncodeRateControl {
     /// Two-pass variable bitrate: Pass 1 analyzes complexity and Pass 2 allocates
     /// bits globally against target and maximum bitrate.
     VariableBitrate2Pass,
-    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
-    ConstantRateFactor,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
+    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
+    ConstantRateFactor,
     /// The encoder spends what the picture needs with no rate held.
     Lossless,
 }
@@ -43,8 +43,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
             Self::VariableBitrate2Pass => "vbr_2pass",
-            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
+            Self::ConstantRateFactor => "crf",
             Self::Lossless => "lossless",
         }
     }
@@ -55,8 +55,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "CBR",
             Self::VariableBitrate => "VBR 1-Pass",
             Self::VariableBitrate2Pass => "VBR 2-Pass",
-            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
+            Self::ConstantRateFactor => "CRF",
             Self::Lossless => "Lossless",
         }
     }
@@ -65,13 +65,12 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "vbr_1pass" | "vbr1pass" | "vbr-1pass" | "1pass" | "variable"
+            "vbr" | "vbr_1pass" | "vbr-1pass" | "vbr1pass" | "1pass" | "abr" | "variable"
             | "variablebitrate" => Some(Self::VariableBitrate),
-            "vbr_2pass" | "vbr2pass" | "vbr-2pass" | "2pass" | "two_pass" | "twopass" => {
-                Some(Self::VariableBitrate2Pass)
-            }
-            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
+            "vbr_2pass" | "vbr-2pass" | "vbr2" | "vbr2pass" | "2pass" | "two_pass" | "twopass"
+            | "variablebitratetwopass" => Some(Self::VariableBitrate2Pass),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "lossless" => Some(Self::Lossless),
             _ => None,
         }
@@ -82,8 +81,8 @@ impl EncodeRateControl {
         Self::ConstantBitrate,
         Self::VariableBitrate,
         Self::VariableBitrate2Pass,
-        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
+        Self::ConstantRateFactor,
         Self::Lossless,
     ];
 }
@@ -91,7 +90,7 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec edited natively by non-linear editors without transcode.
     H264,
     /// Edit-ready all-intra H.264 (every frame is an IDR keyframe).
     H264Intra,
