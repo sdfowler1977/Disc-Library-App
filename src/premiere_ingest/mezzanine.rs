@@ -158,7 +158,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     // Phase 3: open streaming video decoder, create output renditions, and
     // stream-encode bounded batches.
     let mut source = prepared.open_stream(&input)?;
-    let mut primary = Rendition::new(&output, &timing, rate, codec, primary_divisor)?;
+    let mut primary = Rendition::new(&output, &timing, rate, codec, primary_divisor, mode)?;
     let mut linked = if let Some((path, scale)) = linked_spec.as_ref() {
         Some(Rendition::new(
             path,
@@ -166,6 +166,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             rate,
             MezzanineCodec::ProRes(ProResProfile::Proxy),
             *scale,
+            mode,
         )?)
     } else {
         None
@@ -375,6 +376,7 @@ impl Rendition {
         rate: FrameRate,
         codec: MezzanineCodec,
         divisor: u32,
+        mode: ResourceMode,
     ) -> R<Self> {
         let divisor = divisor.max(1);
         let width = (timing.width / divisor) & !1;
@@ -390,6 +392,7 @@ impl Rendition {
             &MediaTags::default(),
             &[],
         )?;
+        writer.set_yolo(mode.is_yolo())?;
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(rate.num, rate.den)?;
         if codec.is_intra() {

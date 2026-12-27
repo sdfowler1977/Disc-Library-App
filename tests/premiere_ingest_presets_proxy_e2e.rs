@@ -4348,3 +4348,169 @@ fn matroska_metadata_limit_is_configurable_across_core_cli_mcp_settings_and_lift
     assert_eq!(mcp_yolo["result"]["isError"], false, "{mcp_yolo}");
     assert_eq!(mcp_yolo["result"]["structuredContent"]["frames"], json!(4));
 }
+
+#[test]
+fn per_request_yolo_lifts_mp4_writer_budget_under_tight_standard_ceiling() {
+    let dir = scratch("per-request-yolo-writer");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).expect("isolated data dir");
+    let exe = binary();
+    let source = dir.join("source.mov");
+    build_source(&source);
+
+    // Tight process-wide Standard ceiling (1 KiB) is strictly below Mp4Writer's
+    // internal sample tables, moov_tables, and 64 KiB mdat copy buffer, as well
+    // as mezzanine/stem reservations.
+    let tight_env = [
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024"),
+    ];
+
+    // 1. Standard mode under the 1 KiB ceiling must refuse cleanly without output.
+    let refused_out = dir.join("standard_refused.mov");
+    let mut cmd_std = Command::new(&exe);
+    cmd_std.env("DISC_LIBRARY_DATA", &data);
+    for (k, v) in tight_env {
+        cmd_std.env(k, v);
+    }
+    let std_run = cmd_std
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": source,
+                "output": refused_out,
+                "codec": "prores_422",
+                "resource_mode": "standard",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("CLI Standard render runs");
+    assert!(
+        !std_run.status.success(),
+        "Standard mode must be refused under a 1 KiB ceiling"
+    );
+    let std_err = String::from_utf8_lossy(&std_run.stderr);
+    assert!(
+        std_err.contains("memory budget") || std_err.contains("ceiling"),
+        "expected truthful memory budget refusal, got: {std_err}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "refused Standard render must not leave an output file"
+    );
+
+    // 2. Per-request YOLO render with linked proxy companion must propagate YOLO
+    //    to both primary and linked Mp4Writer instances and produce real decodable
+    //    movies with audio tracks intact even while process-wide mode is Standard
+    //    with a 1 KiB ceiling.
+    let yolo_master = dir.join("yolo_master.mov");
+    let yolo_proxy = dir.join("yolo_proxy.mov");
+    let mut cmd_yolo = Command::new(&exe);
+    cmd_yolo.env("DISC_LIBRARY_DATA", &data);
+    for (k, v) in tight_env {
+        cmd_yolo.env(k, v);
+    }
+    let yolo_run = cmd_yolo
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": source,
+                "output": yolo_master,
+                "proxy_output": yolo_proxy,
+                "proxy_scale": "half",
+                "codec": "prores_422",
+                "frame_rate": "24",
+                "resource_mode": "yolo",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("CLI per-request YOLO linked render runs");
+    assert!(
+        yolo_run.status.success(),
+        "per-request YOLO render must pass YOLO to Mp4Writer: {}",
+        String::from_utf8_lossy(&yolo_run.stderr)
+    );
+    let yolo_report: Value =
+        serde_json::from_slice(&yolo_run.stdout).expect("YOLO render JSON");
+    assert_eq!(yolo_report["resource_mode"], json!("yolo"));
+    assert!(yolo_master.is_file());
+    assert!(yolo_proxy.is_file());
+
+    let master_video = video_track(&yolo_master);
+    assert_eq!(master_video.codec, "apcn");
+    assert_eq!(audio_tracks(&yolo_master).len(), 2);
+    let master_frame = first_sample(&yolo_master, &master_video);
+    let master_decoded =
+        decode_prores_frame(&master_frame).expect("YOLO master first frame decodes");
+    assert_eq!((master_decoded.width, master_decoded.height), (WIDTH, HEIGHT));
+
+    let proxy_video = video_track(&yolo_proxy);
+    assert_eq!(proxy_video.codec, "apco");
+    assert_eq!(audio_tracks(&yolo_proxy).len(), 2);
+    let proxy_frame = first_sample(&yolo_proxy, &proxy_video);
+    let proxy_decoded =
+        decode_prores_frame(&proxy_frame).expect("YOLO proxy first frame decodes");
+    assert_eq!((proxy_decoded.width, proxy_decoded.height), (WIDTH / 2, HEIGHT / 2));
+
+    // 3. Per-request YOLO standalone proxy and H.264 render also succeed under the
+    //    same tight process-wide Standard ceiling.
+    let standalone_proxy = dir.join("yolo_standalone_proxy.mov");
+    let mut cmd_proxy = Command::new(&exe);
+    cmd_proxy.env("DISC_LIBRARY_DATA", &data);
+    for (k, v) in tight_env {
+        cmd_proxy.env(k, v);
+    }
+    let proxy_run = cmd_proxy
+        .args([
+            "--premiere-ingest",
+            "proxy",
+            &json!({
+                "input": source,
+                "output": standalone_proxy,
+                "proxy_scale": "half",
+                "resource_mode": "yolo",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("CLI per-request YOLO proxy runs");
+    assert!(
+        proxy_run.status.success(),
+        "per-request YOLO proxy must pass YOLO to Mp4Writer: {}",
+        String::from_utf8_lossy(&proxy_run.stderr)
+    );
+    assert_eq!(video_track(&standalone_proxy).codec, "apco");
+
+    let yolo_h264 = dir.join("yolo_h264.mov");
+    let mut cmd_h264 = Command::new(&exe);
+    cmd_h264.env("DISC_LIBRARY_DATA", &data);
+    for (k, v) in tight_env {
+        cmd_h264.env(k, v);
+    }
+    let h264_run = cmd_h264
+        .args([
+            "--premiere-ingest",
+            "render",
+            &json!({
+                "input": source,
+                "output": yolo_h264,
+                "codec": "h264",
+                "rate_control": "vbr_1pass",
+                "target_bitrate": 2000,
+                "resource_mode": "yolo",
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("CLI per-request YOLO H.264 render runs");
+    assert!(
+        h264_run.status.success(),
+        "per-request YOLO H.264 render must pass YOLO to Mp4Writer: {}",
+        String::from_utf8_lossy(&h264_run.stderr)
+    );
+    assert_eq!(video_track(&yolo_h264).codec, "avc1");
+}
