@@ -1989,3 +1989,94 @@ fn shared_scheduler_max_workers_is_configurable_across_settings_cli_and_rpc() {
 
     drop(server);
 }
+
+#[test]
+fn mcp_source_switch_web_page_requires_url_and_isolates_failure() {
+    let dir = scratch_dir("mcp-source-switch-web-page");
+    let page = write_page(&dir);
+    let url = page.to_str().unwrap();
+
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let port = pick_port();
+    let server = Server::start(&home, port);
+
+    let switch = |args: Value| -> Value {
+        server
+            .rpc("tools/call", json!({"name": "source_switch", "arguments": args}))
+            .get("result")
+            .cloned()
+            .expect("source_switch result")
+    };
+
+    // Seed a valid scene layer so we can verify scoped failure isolation.
+    let seeded = switch(json!({"kind": "color", "id": "backdrop", "layer": "Backdrop"}));
+    assert_eq!(seeded["isError"], false, "{seeded}");
+    let baseline_layers = seeded["structuredContent"]["layers"]
+        .as_array()
+        .expect("layers array")
+        .clone();
+    assert_eq!(baseline_layers.len(), 1);
+
+    // 1. Missing URL (no id, blank id, or bare "web_page" placeholder) with no
+    //    saved web_page.url setting must return a scoped error.
+    for bad_args in [
+        json!({"kind": "web_page"}),
+        json!({"kind": "web_page", "id": "   "}),
+        json!({"kind": "web_page", "id": "web_page"}),
+    ] {
+        let failed = switch(bad_args.clone());
+        assert_eq!(
+            failed["isError"], true,
+            "source_switch with {bad_args} must fail when no URL exists: {failed}"
+        );
+        let msg = failed["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            msg.contains("url") || msg.contains("document") || msg.contains("path"),
+            "expected URL/path error for {bad_args}, got: {failed}"
+        );
+    }
+    let empty_id = switch(json!({"kind": "web_page", "id": ""}));
+    assert_eq!(
+        empty_id["isError"], true,
+        "source_switch with empty id must fail: {empty_id}"
+    );
+
+    // 2. Unrelated operations and existing scene state remain unaffected.
+    let status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(status["isError"], false, "{status}");
+
+    // 3. Providing a valid URL succeeds and preserves the earlier layer.
+    let added = switch(json!({"kind": "web_page", "id": url, "layer": "Overlay"}));
+    assert_eq!(added["isError"], false, "{added}");
+    let layers = added["structuredContent"]["layers"]
+        .as_array()
+        .expect("layers array");
+    assert_eq!(layers.len(), 2, "{added}");
+    assert_eq!(layers[0]["name"], "Backdrop");
+    assert_eq!(layers[1]["name"], "Overlay");
+    assert_eq!(layers[1]["kind"], "web_page");
+    assert_eq!(layers[1]["source"], url);
+
+    // 4. When web_page.url is configured in settings, omitting id uses that saved URL.
+    let set_url = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.url", "value": url}}),
+    );
+    assert_eq!(set_url["result"]["isError"], false, "{set_url}");
+    let fallback = switch(json!({"kind": "web_page", "layer": "DefaultOverlay"}));
+    assert_eq!(fallback["isError"], false, "{fallback}");
+    let layers_after = fallback["structuredContent"]["layers"]
+        .as_array()
+        .expect("layers array");
+    assert_eq!(layers_after.len(), 3, "{fallback}");
+    assert_eq!(layers_after[2]["name"], "DefaultOverlay");
+    assert_eq!(layers_after[2]["kind"], "web_page");
+    assert_eq!(layers_after[2]["source"], url);
+
+    drop(server);
+}

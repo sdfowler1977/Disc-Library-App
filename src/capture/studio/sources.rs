@@ -1139,3 +1139,169 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
+    use std::time::SystemTime;
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dl-nested-web-resources-{suffix}"));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let make_bmp = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&58u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&[b, g, r, 0]);
+        out
+    };
+
+    std::fs::write(dir.join("imported.css"), "body { margin: 0; padding: 0; }").unwrap();
+    std::fs::write(
+        dir.join("theme.css"),
+        "@import \"imported.css\"; html, body { background: #ff0000; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("layout.css"),
+        ".row { display: flex; } .bg { width: 16px; height: 16px; background-image: url(\"bg.bmp\"); }",
+    )
+    .unwrap();
+    std::fs::write(dir.join("icon1.bmp"), make_bmp(255, 0, 0)).unwrap();
+    std::fs::write(dir.join("icon2.bmp"), make_bmp(0, 255, 0)).unwrap();
+    std::fs::write(dir.join("bg.bmp"), make_bmp(0, 0, 255)).unwrap();
+    std::fs::write(dir.join("child.css"), "html, body { margin: 0; background: #ffff00; }").unwrap();
+    std::fs::write(
+        dir.join("frame.html"),
+        "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"child.css\"></head>\
+         <body><img src=\"icon1.bmp\" width=\"8\" height=\"8\"><img src=\"icon2.bmp\" width=\"8\" height=\"8\"></body></html>",
+    )
+    .unwrap();
+
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut sources = Vec::new();
+    for idx in 0..6usize {
+        let p = dir.join(format!("rich-{idx}.html"));
+        std::fs::write(
+            &p,
+            "<!DOCTYPE html><html><head>\
+             <link rel=\"stylesheet\" href=\"theme.css\">\
+             <link rel=\"stylesheet\" href=\"layout.css\">\
+             </head><body><div class=\"row\">\
+             <img src=\"icon1.bmp\" width=\"16\" height=\"16\">\
+             <img src=\"icon2.bmp\" width=\"16\" height=\"16\">\
+             <div class=\"bg\"></div>\
+             <iframe src=\"frame.html\" width=\"16\" height=\"16\"></iframe>\
+             </div></body></html>",
+        )
+        .unwrap();
+        let src = WebPageFrameSource::open(
+            WebPageRequest {
+                url: p.to_str().unwrap().to_owned(),
+                width: 64,
+                height: 16,
+                fps: 60,
+                refresh_ms: 10,
+                transparent: false,
+                max_workers: 2,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap();
+        sources.push(src);
+    }
+
+    // Mutate external stylesheet & bitmap resources and trigger multiple rounds of
+    // concurrent background refreshes where every refresh calls nested run_batch
+    // for stylesheets, @import, images, background-image, and iframe subdocuments.
+    for round in 0..3u8 {
+        let (r, g, b) = match round {
+            0 => (0u8, 255u8, 0u8),
+            1 => (0u8, 0u8, 255u8),
+            _ => (255u8, 0u8, 255u8),
+        };
+        std::fs::write(
+            dir.join("theme.css"),
+            format!("@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("icon1.bmp"), make_bmp(r, g, b)).unwrap();
+        std::fs::write(dir.join("bg.bmp"), make_bmp(r, g, b)).unwrap();
+
+        let stale = Instant::now() - Duration::from_millis(100);
+        for src in &mut sources {
+            src.rendered_at = stale;
+            src.read_frame().unwrap();
+            assert!(src.pending.is_some());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut any_pending = false;
+            for src in &mut sources {
+                src.read_frame().unwrap();
+                if src.pending.is_some() {
+                    any_pending = true;
+                }
+            }
+            if !any_pending {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "concurrent resource-bearing refreshes deadlocked or timed out on round {round}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        for src in &sources {
+            // Pixel (4, 4) sits inside icon1.bmp (BGRA = [b, g, r, 255])
+            let off = (4 * 64 + 4) * 4;
+            assert_eq!(
+                &src.picture.bgra[off..off + 4],
+                &[b, g, r, 255],
+                "round {round}: icon1 external bitmap must render after concurrent refresh"
+            );
+            // Pixel (36, 4) sits inside .bg background-image (BGRA = [b, g, r, 255])
+            let bg_off = (4 * 64 + 36) * 4;
+            assert_eq!(
+                &src.picture.bgra[bg_off..bg_off + 4],
+                &[b, g, r, 255],
+                "round {round}: external CSS background-image must render after concurrent refresh"
+            );
+        }
+    }
+
+    // Verify helper panic inside run_batch propagates cleanly instead of deadlocking.
+    let panic_res = std::panic::catch_unwind(|| {
+        crate::web_page::scheduler::run_batch(Some(2), vec![0usize, 1, 2, 3], |i| {
+            if i == 1 {
+                panic!("synthetic batch item failure");
+            }
+            i * 2
+        })
+    });
+    assert!(
+        panic_res.is_err(),
+        "helper panic must propagate without deadlocking run_batch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

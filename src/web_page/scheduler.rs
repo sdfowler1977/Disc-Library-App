@@ -7,9 +7,11 @@
 //! multicore baseline, `Performance` full usable host cores, `YOLO` uncapped)
 //! and honors runtime `web_page.max_workers` overrides in Standard/Performance.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -18,6 +20,8 @@ use std::time::Duration;
 use crate::memory_budget::{BudgetPolicy, ResourceMode};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static IN_WEB_PAGE_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -60,6 +64,7 @@ pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) ->
 }
 
 struct ScheduledTask {
+    batch_id: Option<u64>,
     limit: Option<usize>,
     run: Box<dyn FnOnce() + Send + 'static>,
 }
@@ -134,21 +139,8 @@ impl SharedWebPageScheduler {
         })
     }
 
-    fn enqueue(self: &Arc<Self>, limit: Option<usize>, run: Box<dyn FnOnce() + Send + 'static>) {
-        let mut spawn_new = false;
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.submitted_jobs = inner.submitted_jobs.saturating_add(1);
-            inner.queue.push_back(ScheduledTask { limit, run });
-            let target_live = inner.desired_live_workers();
-            if inner.live_workers < target_live {
-                inner.live_workers += 1;
-                inner.spawned_workers = inner.spawned_workers.saturating_add(1);
-                spawn_new = true;
-            }
-            self.ready.notify_one();
-        }
-        if spawn_new {
+    fn spawn_workers(self: &Arc<Self>, count: usize) {
+        for _ in 0..count {
             let pool = Arc::clone(self);
             let builder = thread::Builder::new().name("web-page-worker".into());
             if builder.spawn(move || pool.worker_loop()).is_err() {
@@ -157,6 +149,104 @@ impl SharedWebPageScheduler {
                 self.ready.notify_all();
             }
         }
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        batch_id: Option<u64>,
+        limit: Option<usize>,
+        run: Box<dyn FnOnce() + Send + 'static>,
+    ) {
+        let spawn_count = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.submitted_jobs = inner.submitted_jobs.saturating_add(1);
+            inner.queue.push_back(ScheduledTask {
+                batch_id,
+                limit,
+                run,
+            });
+            let target_live = inner.desired_live_workers();
+            let to_spawn = target_live.saturating_sub(inner.live_workers);
+            if to_spawn > 0 {
+                inner.live_workers += to_spawn;
+                inner.spawned_workers = inner.spawned_workers.saturating_add(to_spawn as u64);
+            }
+            self.ready.notify_one();
+            to_spawn
+        };
+        if spawn_count > 0 {
+            self.spawn_workers(spawn_count);
+        }
+    }
+
+    /// Atomically enqueue up to `max_helpers` batch helpers. When invoked from
+    /// inside an existing pool worker (`in_worker == true`), only spare worker
+    /// capacity (when no top-level jobs are waiting) is enlisted so nested
+    /// `run_batch` calls never starve the pool, pile up ghost helpers, or
+    /// deadlock when concurrent refreshes saturate `limit`.
+    fn enqueue_batch_helpers<F>(
+        self: &Arc<Self>,
+        batch_id: u64,
+        limit: Option<usize>,
+        max_helpers: usize,
+        in_worker: bool,
+        mut make_helper: F,
+    ) -> usize
+    where
+        F: FnMut() -> Box<dyn FnOnce() + Send + 'static>,
+    {
+        if max_helpers == 0 {
+            return 0;
+        }
+        let (enqueued, spawn_count) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let allowed = if in_worker {
+                if !inner.queue.is_empty() {
+                    0
+                } else {
+                    match limit {
+                        None => max_helpers,
+                        Some(max) => max.max(1).saturating_sub(inner.active_jobs).min(max_helpers),
+                    }
+                }
+            } else {
+                max_helpers
+            };
+            if allowed == 0 {
+                return 0;
+            }
+            for _ in 0..allowed {
+                inner.submitted_jobs = inner.submitted_jobs.saturating_add(1);
+                inner.queue.push_back(ScheduledTask {
+                    batch_id: Some(batch_id),
+                    limit,
+                    run: make_helper(),
+                });
+            }
+            let target_live = inner.desired_live_workers();
+            let to_spawn = target_live.saturating_sub(inner.live_workers);
+            if to_spawn > 0 {
+                inner.live_workers += to_spawn;
+                inner.spawned_workers = inner.spawned_workers.saturating_add(to_spawn as u64);
+            }
+            if allowed == 1 {
+                self.ready.notify_one();
+            } else {
+                self.ready.notify_all();
+            }
+            (allowed, to_spawn)
+        };
+        if spawn_count > 0 {
+            self.spawn_workers(spawn_count);
+        }
+        enqueued
+    }
+
+    /// Remove any unstarted helper tasks for a completed batch so stale
+    /// closures never accumulate in the global scheduler queue.
+    fn cancel_batch(&self, batch_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.retain(|task| task.batch_id != Some(batch_id));
     }
 
     fn worker_loop(self: Arc<Self>) {
@@ -195,7 +285,7 @@ impl SharedWebPageScheduler {
             let Some(task) = task else {
                 break;
             };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task.run));
+            let _ = catch_unwind(AssertUnwindSafe(task.run));
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_jobs = inner.active_jobs.saturating_sub(1);
             inner.completed_jobs = inner.completed_jobs.saturating_add(1);
@@ -240,6 +330,7 @@ where
 {
     let (tx, rx) = mpsc::sync_channel(1);
     global_scheduler().enqueue(
+        None,
         limit,
         Box::new(move || {
             let value = task();
@@ -252,9 +343,11 @@ where
 /// Execute a batch of independent items concurrently on the shared scheduler
 /// while preserving deterministic input-order output assembly.
 ///
-/// The calling thread participates in the shared work queue so nested batches
-/// (e.g., sub-resource fetches inside a scheduled page refresh) can never
-/// deadlock even when all worker slots are occupied.
+/// The calling thread participates in the shared work queue and nested calls
+/// from pool workers only enlist currently idle spare capacity, purging any
+/// unstarted helpers on completion and guarding against helper panics. This
+/// guarantees nested batches (e.g., sub-resource fetches inside concurrent
+/// Studio background refreshes) can never deadlock.
 pub fn run_batch<T, O, F>(limit: Option<usize>, items: Vec<T>, work: F) -> Vec<O>
 where
     T: Send + 'static,
@@ -269,11 +362,11 @@ where
         return items.into_iter().map(work).collect();
     }
 
-    let helpers = match limit {
+    let max_helpers = match limit {
         None => total.saturating_sub(1),
         Some(max) => max.saturating_sub(1).min(total.saturating_sub(1)),
     };
-    if helpers == 0 {
+    if max_helpers == 0 {
         return items.into_iter().map(work).collect();
     }
 
@@ -282,14 +375,31 @@ where
         results: Vec<Option<O>>,
         in_flight: usize,
         remaining: usize,
+        panic: Option<Box<dyn Any + Send>>,
     }
 
+    struct BatchCleanup<'a> {
+        scheduler: &'a SharedWebPageScheduler,
+        batch_id: u64,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Drop for BatchCleanup<'_> {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            self.scheduler.cancel_batch(self.batch_id);
+        }
+    }
+
+    let in_worker = IN_WEB_PAGE_WORKER.with(|flag| flag.get());
+    let batch_id = NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed);
     let state = Arc::new((
         Mutex::new(BatchState {
             queue: items.into_iter().enumerate().collect(),
             results: (0..total).map(|_| None).collect(),
             in_flight: 0,
             remaining: total,
+            panic: None,
         }),
         Condvar::new(),
     ));
@@ -297,16 +407,23 @@ where
     let done = Arc::new(AtomicBool::new(false));
     let scheduler = global_scheduler();
 
-    for _ in 0..helpers {
+    let _cleanup = BatchCleanup {
+        scheduler,
+        batch_id,
+        done: Arc::clone(&done),
+    };
+
+    let enqueued = scheduler.enqueue_batch_helpers(batch_id, limit, max_helpers, in_worker, || {
         let state = Arc::clone(&state);
         let work = Arc::clone(&work);
         let done = Arc::clone(&done);
-        scheduler.enqueue(
-            limit,
-            Box::new(move || {
-                while !done.load(Ordering::Acquire) {
-                    let next = {
-                        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        Box::new(move || {
+            while !done.load(Ordering::Acquire) {
+                let next = {
+                    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.panic.is_some() {
+                        None
+                    } else {
                         match guard.queue.pop_front() {
                             Some(item) => {
                                 guard.in_flight += 1;
@@ -314,39 +431,63 @@ where
                             }
                             None => None,
                         }
-                    };
-                    let Some((idx, item)) = next else {
-                        break;
-                    };
-                    let output = work(item);
-                    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.results[idx] = Some(output);
-                    guard.in_flight = guard.in_flight.saturating_sub(1);
-                    guard.remaining = guard.remaining.saturating_sub(1);
-                    if guard.remaining == 0 {
+                    }
+                };
+                let Some((idx, item)) = next else {
+                    break;
+                };
+                let outcome = catch_unwind(AssertUnwindSafe(|| work(item)));
+                let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Ok(output) => {
+                        guard.results[idx] = Some(output);
+                    }
+                    Err(payload) => {
+                        if guard.panic.is_none() {
+                            guard.panic = Some(payload);
+                        }
                         done.store(true, Ordering::Release);
-                        state.1.notify_all();
                     }
                 }
-            }),
-        );
-    }
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.remaining = guard.remaining.saturating_sub(1);
+                if guard.remaining == 0 || (guard.panic.is_some() && guard.in_flight == 0) {
+                    done.store(true, Ordering::Release);
+                    state.1.notify_all();
+                }
+            }
+        })
+    });
 
     // Calling thread participates in draining the batch queue so nested batches
-    // always make forward progress without risking pool starvation/deadlock.
+    // always make forward progress even when zero helpers were enlisted.
     loop {
         let next = {
             let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-            guard.queue.pop_front()
+            if guard.panic.is_some() {
+                None
+            } else {
+                guard.queue.pop_front()
+            }
         };
         let Some((idx, item)) = next else {
             break;
         };
-        let output = work(item);
+        let outcome = catch_unwind(AssertUnwindSafe(|| work(item)));
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.results[idx] = Some(output);
+        match outcome {
+            Ok(output) => {
+                guard.results[idx] = Some(output);
+            }
+            Err(payload) => {
+                if guard.panic.is_none() {
+                    guard.panic = Some(payload);
+                }
+                done.store(true, Ordering::Release);
+            }
+        }
         guard.remaining = guard.remaining.saturating_sub(1);
-        if guard.remaining == 0 {
+        if guard.remaining == 0 || (guard.panic.is_some() && guard.in_flight == 0) {
             done.store(true, Ordering::Release);
             state.1.notify_all();
         }
@@ -354,8 +495,14 @@ where
 
     // Wait for any helper still running an item it already popped.
     let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-    while guard.remaining > 0 || guard.in_flight > 0 {
-        guard = state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+    if enqueued > 0 {
+        while (guard.remaining > 0 && guard.panic.is_none()) || guard.in_flight > 0 {
+            guard = state.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    if let Some(payload) = guard.panic.take() {
+        drop(guard);
+        resume_unwind(payload);
     }
     guard
         .results

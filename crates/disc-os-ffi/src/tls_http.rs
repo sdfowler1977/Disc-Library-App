@@ -1,9 +1,8 @@
-//! OS-native HTTPS client transport.
+//! Encrypted HTTPS and TLS client transport.
 //!
-//! Windows reaches the peer through the operating system HTTP client and Linux
-//! through the system TLS library, both through link-time bindings. No TLS
-//! implementation is bundled and no external program is started, so an
-//! encrypted peer needs nothing beyond the operating system it runs on.
+//! Windows reaches the peer through the operating system HTTP/Schannel stack
+//! and Linux uses the product's in-house pure-Rust TLS 1.2/1.3 implementation
+//! (no third-party TLS library linked). No external program is started.
 //!
 //! Both paths verify the peer certificate against the operating system trust
 //! store, name the host being verified, and stop at the connect timeout, the
@@ -87,9 +86,9 @@ pub fn send_cancellable(request: &Request<'_>, cancel: &AtomicBool) -> Result<Re
     }
 }
 
-/// An OS-native TLS 1.2/1.3 client stream over TCP with SNI and system Root CA
-/// verification (Schannel on Windows, system `libssl` on Linux). Used for
-/// encrypted live streaming protocols such as `rtmps://`.
+/// A verified TLS 1.2/1.3 client stream over TCP with SNI and system Root CA
+/// verification (Schannel on Windows, in-house pure-Rust TLS on Linux). Used
+/// for encrypted protocols such as `https://` and `rtmps://`.
 pub struct TlsStream {
     #[cfg(windows)]
     inner: win_schannel::SchannelStream,
@@ -1296,27 +1295,15 @@ mod winhttp {
 #[cfg(target_os = "linux")]
 mod system_tls {
     use super::{Reply, Request};
+    use crate::tls_rust::client::TlsConn;
     use std::{
-        ffi::{c_void, CString},
-        io::ErrorKind,
-        net::{TcpStream, ToSocketAddrs},
+        io::{self, ErrorKind, Read, Write},
+        net::{Shutdown, TcpStream, ToSocketAddrs},
         os::unix::io::AsRawFd,
-        ptr,
         sync::atomic::{AtomicBool, Ordering},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
-    const SSL_VERIFY_PEER: i32 = 0x01;
-    const X509_V_OK: isize = 0;
-    const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55;
-    const TLSEXT_NAMETYPE_HOST_NAME: i32 = 0;
-    const SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = 123;
-    const SSL_CTRL_SET_MAX_PROTO_VERSION: i32 = 124;
-    const TLS_VERSION_1_2: i32 = 0x0303;
-    const TLS_VERSION_1_3: i32 = 0x0304;
-    const SSL_ERROR_WANT_READ: i32 = 2;
-    const SSL_ERROR_WANT_WRITE: i32 = 3;
-    const SSL_ERROR_ZERO_RETURN: i32 = 6;
     const POLLIN: i16 = 0x0001;
     const POLLOUT: i16 = 0x0004;
     const HEAD_LIMIT: usize = 64 * 1024;
@@ -1338,14 +1325,17 @@ mod system_tls {
         events: i16,
         deadline: Instant,
         cancel: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
+                return Err(io::Error::new(ErrorKind::ConnectionAborted, "Cancelled"));
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err("The peer did not answer in time".into());
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "The peer did not answer in time",
+                ));
             }
             let slice_ms = deadline
                 .saturating_duration_since(now)
@@ -1362,40 +1352,64 @@ mod system_tls {
                 return Ok(());
             }
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
-                return Err("The encrypted connection closed".into());
+                return Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "The encrypted connection closed",
+                ));
             }
         }
     }
 
-    #[link(name = "ssl")]
-    #[link(name = "crypto")]
-    extern "C" {
-        fn TLS_client_method() -> *const c_void;
-        fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
-        fn SSL_CTX_ctrl(
-            context: *mut c_void,
-            command: i32,
-            value: isize,
-            argument: *mut c_void,
-        ) -> isize;
-        fn SSL_CTX_set_default_verify_paths(context: *mut c_void) -> i32;
-        fn SSL_CTX_set_verify(context: *mut c_void, mode: i32, callback: *mut c_void) -> i32;
-        fn SSL_CTX_free(context: *mut c_void);
-        fn SSL_new(context: *mut c_void) -> *mut c_void;
-        fn SSL_set_fd(ssl: *mut c_void, descriptor: i32) -> i32;
-        fn SSL_set1_host(ssl: *mut c_void, hostname: *const std::ffi::c_char) -> i32;
-        fn SSL_ctrl(ssl: *mut c_void, command: i32, value: isize, argument: *mut c_void) -> isize;
-        fn SSL_connect(ssl: *mut c_void) -> i32;
-        fn SSL_read(ssl: *mut c_void, buffer: *mut u8, count: i32) -> i32;
-        fn SSL_write(ssl: *mut c_void, buffer: *const u8, count: i32) -> i32;
-        fn SSL_get_error(ssl: *mut c_void, code: i32) -> i32;
-        fn SSL_get_verify_result(ssl: *mut c_void) -> isize;
-        fn SSL_shutdown(ssl: *mut c_void) -> i32;
-        fn SSL_free(ssl: *mut c_void);
+    /// Non-blocking TCP wrapper that polls with deadline and cancellation checks.
+    struct CancellableSocket<'a> {
+        socket: &'a TcpStream,
+        fd: i32,
+        deadline: Instant,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Read for CancellableSocket<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "Cancelled"));
+                }
+                match (&*self.socket).read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        wait_ready(self.fd, POLLIN, self.deadline, self.cancel)?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    impl Write for CancellableSocket<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            loop {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "Cancelled"));
+                }
+                match (&*self.socket).write(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        wait_ready(self.fd, POLLOUT, self.deadline, self.cancel)?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     /// How the body of an answer is framed.
@@ -1405,407 +1419,113 @@ mod system_tls {
         UntilEnd,
     }
 
-    /// An encrypted connection to one peer.
-    ///
-    /// The caller keeps the socket alive for the life of the connection: the
-    /// TLS library borrows the descriptor and does not close it.
-    struct Connection {
-        context: *mut c_void,
-        ssl: *mut c_void,
+    fn map_tls_io_error(e: io::Error) -> String {
+        if e.kind() == ErrorKind::TimedOut {
+            return "The peer did not answer in time".into();
+        }
+        let s = e.to_string();
+        if s == "Cancelled" || s == "The peer did not answer in time" {
+            return s;
+        }
+        "The encrypted connection closed".into()
     }
 
-    impl Connection {
-        fn open_cancellable(
-            socket: &TcpStream,
-            host_name: &str,
-            deadline: Instant,
-            cancel: &AtomicBool,
-        ) -> Result<Connection, String> {
-            let clean_host = host_name.trim_start_matches('[').trim_end_matches(']');
-            let host = CString::new(clean_host).map_err(|_| "The endpoint host is not valid")?;
-            // SAFETY: the method table is a static table owned by the TLS library.
-            let method = unsafe { TLS_client_method() };
-            // SAFETY: the method table outlives the context built from it.
-            let context = unsafe { SSL_CTX_new(method) };
-            if context.is_null() {
-                return Err("The encrypted transport did not start".into());
+    /// Read one complete HTTP answer over an encrypted TLS connection, bounded
+    /// by the caller's size limit and aborting promptly when `cancel` fires.
+    fn read_http_answer<R: Read>(
+        conn: &mut R,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Reply, String> {
+        let mut raw = Vec::new();
+        let head_end = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
             }
-            // SAFETY: the context is live, the control numbers and the values
-            // they take are constants, and the callback argument is null.
-            unsafe {
-                SSL_CTX_ctrl(
-                    context,
-                    SSL_CTRL_SET_MIN_PROTO_VERSION,
-                    TLS_VERSION_1_2 as isize,
-                    ptr::null_mut(),
-                );
-                SSL_CTX_ctrl(
-                    context,
-                    SSL_CTRL_SET_MAX_PROTO_VERSION,
-                    TLS_VERSION_1_3 as isize,
-                    ptr::null_mut(),
-                );
-                SSL_CTX_set_default_verify_paths(context);
-                SSL_CTX_set_verify(context, SSL_VERIFY_PEER, ptr::null_mut());
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
             }
-            // SAFETY: the context is live.
-            let ssl = unsafe { SSL_new(context) };
-            if ssl.is_null() {
-                // SAFETY: the context is live and is used nowhere else.
-                unsafe { SSL_CTX_free(context) };
-                return Err("The encrypted transport did not start".into());
+            if raw.len() >= HEAD_LIMIT {
+                return Err("The peer sent an incomplete answer".into());
             }
-            let fd = socket.as_raw_fd();
-            // SAFETY: the descriptor belongs to the socket, which outlives
-            // this connection, and the TLS library does not close it.
-            if unsafe { SSL_set_fd(ssl, fd) } != 1 {
-                // SAFETY: both handles are live.
-                unsafe {
-                    SSL_free(ssl);
-                    SSL_CTX_free(context);
-                }
-                return Err("The encrypted connection could not be prepared".into());
+            let mut block = [0u8; READ_BLOCK];
+            let count = conn.read(&mut block).map_err(map_tls_io_error)?;
+            if count == 0 {
+                return Err("The peer sent an incomplete answer".into());
             }
-            // SAFETY: the connection is live and the host is a NUL-terminated
-            // C string; enforce both SNI and certificate hostname matching.
-            unsafe {
-                SSL_ctrl(
-                    ssl,
-                    SSL_CTRL_SET_TLSEXT_HOSTNAME,
-                    TLSEXT_NAMETYPE_HOST_NAME as isize,
-                    host.as_ptr().cast_mut().cast(),
-                );
-                let _ = SSL_set1_host(ssl, host.as_ptr());
+            raw.extend_from_slice(&block[..count]);
+        };
+        let head = &raw[..head_end];
+        let code = status_code(head).ok_or("The peer sent an incomplete answer")?;
+        let read_more = |conn: &mut R, raw: &mut Vec<u8>| -> Result<usize, String> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
             }
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    unsafe {
-                        SSL_free(ssl);
-                        SSL_CTX_free(context);
-                    }
-                    return Err("Cancelled".into());
-                }
-                // SAFETY: the connection is bound to a live non-blocking descriptor.
-                let established = unsafe { SSL_connect(ssl) };
-                if established == 1 {
-                    return Ok(Connection { context, ssl });
-                }
-                // SAFETY: the connection is live and the code came from SSL_connect above.
-                let code = unsafe { SSL_get_error(ssl, established) };
-                let wait = match code {
-                    SSL_ERROR_WANT_READ => wait_ready(fd, POLLIN, deadline, cancel),
-                    SSL_ERROR_WANT_WRITE => wait_ready(fd, POLLOUT, deadline, cancel),
-                    _ => {
-                        let reason = if unsafe { SSL_get_verify_result(ssl) } != X509_V_OK {
-                            "The peer certificate is not trusted".to_owned()
-                        } else {
-                            stall()
-                        };
-                        unsafe {
-                            SSL_free(ssl);
-                            SSL_CTX_free(context);
-                        }
-                        return Err(reason);
-                    }
-                };
-                if let Err(reason) = wait {
-                    unsafe {
-                        SSL_free(ssl);
-                        SSL_CTX_free(context);
-                    }
-                    return Err(reason);
-                }
-            }
-        }
-
-        fn open_host(socket: &TcpStream, host_name: &str) -> Result<Connection, String> {
-            let clean_host = host_name.trim_start_matches('[').trim_end_matches(']');
-            let host = CString::new(clean_host).map_err(|_| "The endpoint host is not valid")?;
-            // SAFETY: the method table is a static table owned by the TLS library.
-            let method = unsafe { TLS_client_method() };
-            // SAFETY: the method table outlives the context built from it.
-            let context = unsafe { SSL_CTX_new(method) };
-            if context.is_null() {
-                return Err("The encrypted transport did not start".into());
-            }
-            // SAFETY: the context is live, the control numbers and the values
-            // they take are constants, and the callback argument is null.
-            unsafe {
-                SSL_CTX_ctrl(
-                    context,
-                    SSL_CTRL_SET_MIN_PROTO_VERSION,
-                    TLS_VERSION_1_2 as isize,
-                    ptr::null_mut(),
-                );
-                SSL_CTX_ctrl(
-                    context,
-                    SSL_CTRL_SET_MAX_PROTO_VERSION,
-                    TLS_VERSION_1_3 as isize,
-                    ptr::null_mut(),
-                );
-                SSL_CTX_set_default_verify_paths(context);
-                SSL_CTX_set_verify(context, SSL_VERIFY_PEER, ptr::null_mut());
-            }
-            // SAFETY: the context is live.
-            let ssl = unsafe { SSL_new(context) };
-            if ssl.is_null() {
-                // SAFETY: the context is live and is used nowhere else.
-                unsafe { SSL_CTX_free(context) };
-                return Err("The encrypted transport did not start".into());
-            }
-            // SAFETY: the descriptor belongs to the socket, which outlives
-            // this connection, and the TLS library does not close it.
-            if unsafe { SSL_set_fd(ssl, socket.as_raw_fd()) } != 1 {
-                // SAFETY: both handles are live.
-                unsafe {
-                    SSL_free(ssl);
-                    SSL_CTX_free(context);
-                }
-                return Err("The encrypted connection could not be prepared".into());
-            }
-            // SAFETY: the connection is live and the host is a NUL-terminated
-            // C string; enforce both SNI and certificate hostname matching.
-            unsafe {
-                SSL_ctrl(
-                    ssl,
-                    SSL_CTRL_SET_TLSEXT_HOSTNAME,
-                    TLSEXT_NAMETYPE_HOST_NAME as isize,
-                    host.as_ptr().cast_mut().cast(),
-                );
-                let _ = SSL_set1_host(ssl, host.as_ptr());
-            }
-            // SAFETY: the connection is bound to a live descriptor.
-            let established = unsafe { SSL_connect(ssl) };
-            if established != 1 {
-                // SAFETY: the connection is live and the verify result and
-                // the operating system error belong to the call above.
-                let reason = if unsafe { SSL_get_verify_result(ssl) } != X509_V_OK {
-                    "The peer certificate is not trusted".to_owned()
-                } else {
-                    stall()
-                };
-                // SAFETY: both handles are live.
-                unsafe {
-                    SSL_free(ssl);
-                    SSL_CTX_free(context);
-                }
-                return Err(reason);
-            }
-            Ok(Connection { context, ssl })
-        }
-
-        fn write(&self, bytes: &[u8]) -> Result<(), String> {
-            let mut sent = 0usize;
-            while sent < bytes.len() {
-                let count = (bytes.len() - sent).min(i32::MAX as usize) as i32;
-                // SAFETY: the connection is live and the buffer is valid for
-                // the whole count.
-                let written = unsafe { SSL_write(self.ssl, bytes[sent..].as_ptr(), count) };
-                if written <= 0 {
-                    return Err(stalled(self.ssl, written));
-                }
-                sent += written as usize;
-            }
-            Ok(())
-        }
-
-        fn read(&self, buffer: &mut [u8]) -> Result<usize, String> {
-            // SAFETY: the connection is live and the buffer is valid for the
-            // whole count.
-            let count = unsafe { SSL_read(self.ssl, buffer.as_mut_ptr(), buffer.len() as i32) };
-            if count > 0 {
-                return Ok(count as usize);
-            }
-            // SAFETY: the connection is live and the code came from the call above.
-            if unsafe { SSL_get_error(self.ssl, count) } == SSL_ERROR_ZERO_RETURN {
-                return Ok(0);
-            }
-            Err(stalled(self.ssl, count))
-        }
-
-        fn write_cancellable(
-            &self,
-            fd: i32,
-            bytes: &[u8],
-            deadline: Instant,
-            cancel: &AtomicBool,
-        ) -> Result<(), String> {
-            let mut sent = 0usize;
-            while sent < bytes.len() {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Cancelled".into());
-                }
-                let count = (bytes.len() - sent).min(i32::MAX as usize) as i32;
-                // SAFETY: the connection is live and the buffer is valid for
-                // the whole count.
-                let written = unsafe { SSL_write(self.ssl, bytes[sent..].as_ptr(), count) };
-                if written > 0 {
-                    sent += written as usize;
-                    continue;
-                }
-                // SAFETY: the connection is live and the code came from SSL_write above.
-                match unsafe { SSL_get_error(self.ssl, written) } {
-                    SSL_ERROR_WANT_READ => wait_ready(fd, POLLIN, deadline, cancel)?,
-                    SSL_ERROR_WANT_WRITE => wait_ready(fd, POLLOUT, deadline, cancel)?,
-                    _ => return Err(stalled(self.ssl, written)),
-                }
-            }
-            Ok(())
-        }
-
-        fn read_cancellable(
-            &self,
-            fd: i32,
-            buffer: &mut [u8],
-            deadline: Instant,
-            cancel: &AtomicBool,
-        ) -> Result<usize, String> {
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Cancelled".into());
-                }
-                // SAFETY: the connection is live and the buffer is valid for
-                // the whole count.
-                let count =
-                    unsafe { SSL_read(self.ssl, buffer.as_mut_ptr(), buffer.len() as i32) };
-                if count > 0 {
-                    return Ok(count as usize);
-                }
-                // SAFETY: the connection is live and the code came from SSL_read above.
-                match unsafe { SSL_get_error(self.ssl, count) } {
-                    SSL_ERROR_ZERO_RETURN => return Ok(0),
-                    SSL_ERROR_WANT_READ => wait_ready(fd, POLLIN, deadline, cancel)?,
-                    SSL_ERROR_WANT_WRITE => wait_ready(fd, POLLOUT, deadline, cancel)?,
-                    _ => return Err(stalled(self.ssl, count)),
-                }
-            }
-        }
-
-        /// Read one complete answer, bounded by the caller's size limit and
-        /// aborting promptly when `cancel` becomes true.
-        fn answer_cancellable(
-            &self,
-            fd: i32,
-            limit: usize,
-            deadline: Instant,
-            cancel: &AtomicBool,
-        ) -> Result<Reply, String> {
-            let mut raw = Vec::new();
-            let head_end = loop {
-                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break end + 4;
-                }
-                if raw.len() >= HEAD_LIMIT {
-                    return Err("The peer sent an incomplete answer".into());
-                }
-                let mut block = [0u8; READ_BLOCK];
-                let count = self.read_cancellable(fd, &mut block, deadline, cancel)?;
-                if count == 0 {
-                    return Err("The peer sent an incomplete answer".into());
-                }
-                raw.extend_from_slice(&block[..count]);
-            };
-            let head = &raw[..head_end];
-            let code = status_code(head).ok_or("The peer sent an incomplete answer")?;
-            let body = if code == 204 || code == 304 {
-                Vec::new()
-            } else {
-                match framing(head) {
-                    Framing::Length(length) => {
-                        while raw.len() < head_end + length {
-                            if self.read_block_cancellable(fd, &mut raw, limit, deadline, cancel)?
-                                == 0
-                            {
-                                break;
-                            }
-                        }
-                        raw[head_end..].to_vec()
-                    }
-                    Framing::Chunked => {
-                        while !chunked_complete(&raw, head_end) {
-                            if self.read_block_cancellable(fd, &mut raw, limit, deadline, cancel)?
-                                == 0
-                            {
-                                break;
-                            }
-                        }
-                        dechunk(&raw, head_end).ok_or("The peer sent an incomplete answer")?
-                    }
-                    Framing::UntilEnd => {
-                        while self.read_block_cancellable(fd, &mut raw, limit, deadline, cancel)?
-                            > 0
-                        {}
-                        raw[head_end..].to_vec()
-                    }
-                }
-            };
-            let mut resp_headers = Vec::new();
-            if let Ok(head_text) = std::str::from_utf8(&raw[..head_end]) {
-                for line in head_text.split("\r\n").skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let key = k.trim();
-                        if !key.is_empty() {
-                            resp_headers.push((key.to_owned(), v.trim().to_owned()));
-                        }
-                    }
-                }
-            }
-            Ok(Reply {
-                code,
-                headers: resp_headers,
-                body,
-            })
-        }
-
-        /// Read one block of answer data, stopping at the size limit.
-        fn read_block_cancellable(
-            &self,
-            fd: i32,
-            raw: &mut Vec<u8>,
-            limit: usize,
-            deadline: Instant,
-            cancel: &AtomicBool,
-        ) -> Result<usize, String> {
             if raw.len() >= limit {
                 return Ok(0);
             }
             let mut block = [0u8; READ_BLOCK];
-            let count = self
-                .read_cancellable(fd, &mut block, deadline, cancel)?
+            let count = conn
+                .read(&mut block)
+                .map_err(map_tls_io_error)?
                 .min(limit - raw.len());
             raw.extend_from_slice(&block[..count]);
             Ok(count)
-        }
-    }
-
-    impl Drop for Connection {
-        fn drop(&mut self) {
-            // SAFETY: both handles are live; the shutdown closes the peer
-            // direction and the free releases both objects. The caller keeps
-            // the descriptor, which the TLS library does not own.
-            unsafe {
-                SSL_shutdown(self.ssl);
-                SSL_free(self.ssl);
-                SSL_CTX_free(self.context);
+        };
+        let body = if code == 204 || code == 304 {
+            Vec::new()
+        } else {
+            match framing(head) {
+                Framing::Length(length) => {
+                    while raw.len() < head_end + length {
+                        if read_more(conn, &mut raw)? == 0 {
+                            break;
+                        }
+                    }
+                    raw[head_end..].to_vec()
+                }
+                Framing::Chunked => {
+                    while !chunked_complete(&raw, head_end) {
+                        if read_more(conn, &mut raw)? == 0 {
+                            break;
+                        }
+                    }
+                    dechunk(&raw, head_end).ok_or("The peer sent an incomplete answer")?
+                }
+                Framing::UntilEnd => {
+                    while read_more(conn, &mut raw)? > 0 {}
+                    raw[head_end..].to_vec()
+                }
+            }
+        };
+        let mut resp_headers = Vec::new();
+        if let Ok(head_text) = std::str::from_utf8(&raw[..head_end]) {
+            for line in head_text.split("\r\n").skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        resp_headers.push((key.to_owned(), v.trim().to_owned()));
+                    }
+                }
             }
         }
+        Ok(Reply {
+            code,
+            headers: resp_headers,
+            body,
+        })
     }
 
     pub(super) struct LinuxTlsStream {
-        // Declared first so Connection drops (SSL_shutdown/SSL_free) BEFORE TcpStream closes its fd.
-        conn: Option<Connection>,
-        socket: TcpStream,
+        conn: Option<TlsConn<TcpStream>>,
+        shutdown_socket: Option<TcpStream>,
     }
-
-    // SAFETY: LinuxTlsStream owns its SSL_CTX, SSL, and TcpStream exclusively and
-    // never shares raw OpenSSL handles across threads concurrently.
-    unsafe impl Send for LinuxTlsStream {}
 
     impl LinuxTlsStream {
         pub(super) fn connect(
             host: &str,
             port: u16,
-            timeout: std::time::Duration,
+            timeout: Duration,
             low_latency: bool,
         ) -> Result<Self, String> {
             let clean_host = host.trim_start_matches('[').trim_end_matches(']');
@@ -1827,40 +1547,45 @@ mod system_tls {
         }
 
         pub(super) fn from_tcp(clean_host: &str, socket: TcpStream) -> Result<Self, String> {
-            let conn = Connection::open_host(&socket, clean_host)?;
+            let shutdown_socket = socket.try_clone().ok();
+            let conn = TlsConn::connect(socket, clean_host)?;
             Ok(Self {
                 conn: Some(conn),
-                socket,
+                shutdown_socket,
             })
         }
 
-        pub(super) fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let Some(ref conn) = self.conn else {
+        pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(ref mut conn) = self.conn else {
                 return Ok(0);
             };
             conn.read(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
         }
 
-        pub(super) fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let Some(ref conn) = self.conn else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
+        pub(super) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(ref mut conn) = self.conn else {
+                return Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
                     "TLS connection is closed",
                 ));
             };
             conn.write(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            Ok(buf.len())
         }
 
-        pub(super) fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        pub(super) fn flush(&mut self) -> io::Result<()> {
+            let Some(ref mut conn) = self.conn else {
+                return Ok(());
+            };
+            conn.flush()
         }
 
         pub(super) fn shutdown(&mut self) {
-            self.conn.take();
-            let _ = self.socket.shutdown(std::net::Shutdown::Write);
+            if let Some(mut conn) = self.conn.take() {
+                conn.shutdown();
+            }
+            if let Some(sock) = self.shutdown_socket.take() {
+                let _ = sock.shutdown(Shutdown::Write);
+            }
         }
     }
 
@@ -1883,13 +1608,21 @@ mod system_tls {
         socket.set_nonblocking(true).map_err(|e| e.to_string())?;
         let fd = socket.as_raw_fd();
         let deadline = Instant::now() + request.timeout;
-        let connection = Connection::open_cancellable(&socket, request.host, deadline, cancel)?;
+        let transport = CancellableSocket {
+            socket: &socket,
+            fd,
+            deadline,
+            cancel,
+        };
+        let mut connection = TlsConn::connect(transport, request.host)?;
         let mut wire = head(request);
         if !request.body.is_empty() {
             wire.extend_from_slice(request.body);
         }
-        connection.write_cancellable(fd, &wire, deadline, cancel)?;
-        let reply = connection.answer_cancellable(fd, request.max_reply, deadline, cancel)?;
+        connection.write_all(&wire).map_err(map_tls_io_error)?;
+        let _ = connection.flush();
+        let reply = read_http_answer(&mut connection, request.max_reply, cancel)?;
+        connection.shutdown();
         drop(connection);
         drop(socket);
         Ok(reply)
@@ -2013,57 +1746,19 @@ mod system_tls {
             .ok()
     }
 
-    /// The reason a call stopped before the handshake completed.
-    fn stall() -> String {
-        match std::io::Error::last_os_error().kind() {
-            ErrorKind::TimedOut => "The peer did not answer in time".to_owned(),
-            _ => "The encrypted connection could not be established".to_owned(),
-        }
-    }
-
-    /// The reason a read or a write stopped before it completed.
-    fn stalled(ssl: *mut c_void, code: i32) -> String {
-        // SAFETY: the connection is live and the code came from the call that
-        // stopped, and the operating system error belongs to it.
-        match unsafe { SSL_get_error(ssl, code) } {
-            SSL_ERROR_ZERO_RETURN => "The peer closed the encrypted connection".into(),
-            _ => match std::io::Error::last_os_error().kind() {
-                ErrorKind::TimedOut => "The peer did not answer in time".to_owned(),
-                _ => "The encrypted connection closed".to_owned(),
-            },
-        }
-    }
-
     #[cfg(test)]
     mod tests {
-        use super::super::send;
+        use super::super::{send, TlsStream};
         use super::*;
+        use crate::tls_rust::client::TestTlsServer;
         use std::{
-            ffi::{c_char, c_void, CString},
             fs,
             net::{TcpListener, TcpStream},
-            os::unix::io::AsRawFd,
             path::{Path, PathBuf},
             thread,
             time::{Duration, SystemTime, UNIX_EPOCH},
         };
 
-        #[link(name = "ssl")]
-        extern "C" {
-            fn TLS_server_method() -> *const c_void;
-            fn SSL_CTX_use_certificate_chain_file(
-                context: *mut c_void,
-                file: *const c_char,
-            ) -> i32;
-            fn SSL_CTX_use_PrivateKey_file(
-                context: *mut c_void,
-                file: *const c_char,
-                kind: i32,
-            ) -> i32;
-            fn SSL_accept(ssl: *mut c_void) -> i32;
-        }
-
-        const PEM_FILE: i32 = 1;
         static SSL_CERT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
         /// A certificate for the test peer, trusted through SSL_CERT_FILE.
@@ -2147,10 +1842,6 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             fn certificate(&self) -> PathBuf {
                 self.directory.join("certificate.pem")
             }
-
-            fn key(&self) -> PathBuf {
-                self.directory.join("key.pem")
-            }
         }
 
         impl Drop for Fixture {
@@ -2159,46 +1850,16 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             }
         }
 
-        /// Answer one encrypted request and close the connection.
-        fn serve(peer: TcpStream, certificate: &Path, key: &Path, answer: &[u8]) {
-            // SAFETY: the method table is a static table owned by the TLS library.
-            let method = unsafe { TLS_server_method() };
-            // SAFETY: the method table outlives the context built from it.
-            let context = unsafe { SSL_CTX_new(method) };
-            assert!(!context.is_null(), "the peer context did not start");
-            let certificate = CString::new(certificate.to_str().unwrap()).unwrap();
-            let key = CString::new(key.to_str().unwrap()).unwrap();
-            // SAFETY: the context is live and the file holds PEM certificate text.
-            assert_eq!(
-                unsafe { SSL_CTX_use_certificate_chain_file(context, certificate.as_ptr()) },
-                1,
-                "the peer certificate did not load"
-            );
-            // SAFETY: the context is live, the file holds a PEM key and the
-            // file type is a constant.
-            assert_eq!(
-                unsafe { SSL_CTX_use_PrivateKey_file(context, key.as_ptr(), PEM_FILE) },
-                1,
-                "the peer key did not load"
-            );
-            // SAFETY: the context is live.
-            let ssl = unsafe { SSL_new(context) };
-            assert!(!ssl.is_null(), "the peer connection did not start");
-            // SAFETY: the descriptor belongs to the peer and outlives the connection.
-            assert_eq!(unsafe { SSL_set_fd(ssl, peer.as_raw_fd()) }, 1);
-            // SAFETY: the connection is bound to a live descriptor.
-            assert_eq!(
-                unsafe { SSL_accept(ssl) },
-                1,
-                "the encrypted handshake did not complete"
-            );
+        /// Answer one encrypted request using the pure-Rust TLS 1.3 test server.
+        fn serve(peer: TcpStream, answer: &[u8]) {
+            let mut srv = TestTlsServer::accept(peer, CERTIFICATE, KEY)
+                .expect("the encrypted handshake did not complete");
             let mut request = Vec::new();
             let mut block = [0u8; 1024];
             loop {
-                // SAFETY: the connection is live and the buffer holds the block size.
-                let count = unsafe { SSL_read(ssl, block.as_mut_ptr(), block.len() as i32) };
+                let count = srv.read(&mut block).expect("the peer sent no request");
                 assert!(count > 0, "the peer sent no request");
-                request.extend_from_slice(&block[..count as usize]);
+                request.extend_from_slice(&block[..count]);
                 if request.windows(4).any(|window| window == b"\r\n\r\n")
                     || request.len() > 64 * 1024
                 {
@@ -2210,18 +1871,8 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             assert!(request.contains("Host: localhost:"));
             assert!(request.contains("Authorization: Bearer test\r\n"));
             assert!(request.contains("Content-Length: 2\r\n"));
-            // SAFETY: the connection is live and the buffer is valid for the whole length.
-            assert_eq!(
-                unsafe { SSL_write(ssl, answer.as_ptr(), answer.len() as i32) },
-                answer.len() as i32
-            );
-            // SAFETY: both handles are live; the shutdown closes the peer
-            // direction and the free releases both objects.
-            unsafe {
-                SSL_shutdown(ssl);
-                SSL_free(ssl);
-                SSL_CTX_free(context);
-            }
+            srv.write_all(answer).expect("write encrypted answer");
+            srv.shutdown();
         }
 
         #[test]
@@ -2230,13 +1881,11 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             let fixture = Fixture::new();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let certificate = fixture.certificate();
-            let key = fixture.key();
             let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
             let served = answer.clone();
             let peer = thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                serve(stream, &certificate, &key, &served);
+                serve(stream, &served);
             });
             std::env::set_var("SSL_CERT_FILE", fixture.certificate());
             let reply = send(&Request {
@@ -2255,6 +1904,82 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             let reply = reply.expect("the encrypted peer answered");
             assert_eq!(reply.code, 200);
             assert_eq!(reply.body, b"hello");
+        }
+
+        #[test]
+        fn an_untrusted_certificate_is_rejected() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::remove_var("SSL_CERT_DIR");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = TestTlsServer::accept(stream, CERTIFICATE, KEY);
+            });
+            let err = send(&Request {
+                verb: "GET",
+                host: "localhost",
+                port,
+                path: "/",
+                headers: &[],
+                body: b"",
+                connect_timeout: Duration::from_secs(5),
+                timeout: Duration::from_secs(5),
+                max_reply: 4096,
+            })
+            .expect_err("self-signed certificate not in system trust store must be rejected");
+            peer.join().unwrap();
+            assert_eq!(err, "The peer certificate is not trusted");
+        }
+
+        #[test]
+        fn a_mismatched_hostname_certificate_is_rejected() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = TestTlsServer::accept(stream, CERTIFICATE, KEY);
+            });
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let socket = TcpStream::connect(addr).unwrap();
+            let err = match TlsStream::from_tcp("wrong.example", socket) {
+                Ok(_) => panic!("certificate for localhost must be rejected for wrong.example"),
+                Err(e) => e,
+            };
+            std::env::remove_var("SSL_CERT_FILE");
+            peer.join().unwrap();
+            assert_eq!(err, "The peer certificate is not trusted");
+        }
+
+        #[test]
+        fn a_verified_tls_stream_round_trips_application_data() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut srv = TestTlsServer::accept(stream, CERTIFICATE, KEY).unwrap();
+                let mut buf = [0u8; 16];
+                let n = srv.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"ping-tls");
+                srv.write_all(b"pong-tls").unwrap();
+                srv.shutdown();
+            });
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let socket = TcpStream::connect(addr).unwrap();
+            let mut client = TlsStream::from_tcp("localhost", socket).unwrap();
+            client.write_all(b"ping-tls").unwrap();
+            client.flush().unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            client.shutdown();
+            std::env::remove_var("SSL_CERT_FILE");
+            peer.join().unwrap();
+            assert_eq!(reply, b"pong-tls");
         }
 
         #[test]
@@ -2345,36 +2070,19 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             let fixture = Fixture::new();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let certificate = fixture.certificate();
-            let key = fixture.key();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let peer = thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                // Complete the TLS handshake and read request headers + body, then
-                // intentionally stall until the test releases the server.
-                let method = unsafe { TLS_server_method() };
-                let context = unsafe { SSL_CTX_new(method) };
-                let cert_c = CString::new(certificate.to_str().unwrap()).unwrap();
-                let key_c = CString::new(key.to_str().unwrap()).unwrap();
-                assert_eq!(
-                    unsafe { SSL_CTX_use_certificate_chain_file(context, cert_c.as_ptr()) },
-                    1
-                );
-                assert_eq!(
-                    unsafe { SSL_CTX_use_PrivateKey_file(context, key_c.as_ptr(), PEM_FILE) },
-                    1
-                );
-                let ssl = unsafe { SSL_new(context) };
-                assert_eq!(unsafe { SSL_set_fd(ssl, stream.as_raw_fd()) }, 1);
-                assert_eq!(unsafe { SSL_accept(ssl) }, 1);
+                let mut srv = TestTlsServer::accept(stream, CERTIFICATE, KEY).unwrap();
                 let mut req = Vec::new();
                 let mut block = [0u8; 1024];
                 while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = unsafe { SSL_read(ssl, block.as_mut_ptr(), block.len() as i32) };
-                    if n <= 0 {
+                    let n = srv.read(&mut block).unwrap_or(0);
+                    if n == 0 {
                         break;
                     }
-                    req.extend_from_slice(&block[..n as usize]);
+                    req.extend_from_slice(&block[..n]);
                 }
                 let head_end = req
                     .windows(4)
@@ -2382,26 +2090,24 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
                     .map(|p| p + 4)
                     .unwrap_or(req.len());
                 while req.len() < head_end + 2 {
-                    let n = unsafe { SSL_read(ssl, block.as_mut_ptr(), block.len() as i32) };
-                    if n <= 0 {
+                    let n = srv.read(&mut block).unwrap_or(0);
+                    if n == 0 {
                         break;
                     }
-                    req.extend_from_slice(&block[..n as usize]);
+                    req.extend_from_slice(&block[..n]);
                 }
                 assert_eq!(&req[head_end..head_end + 2], b"{}", "HTTPS POST body must be sent");
+                let _ = ready_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                unsafe {
-                    SSL_shutdown(ssl);
-                    SSL_free(ssl);
-                    SSL_CTX_free(context);
-                }
+                srv.shutdown();
             });
 
             std::env::set_var("SSL_CERT_FILE", fixture.certificate());
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
             let cancel_trigger = cancel.clone();
             let trigger = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(120));
+                let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(50));
                 cancel_trigger.store(true, Ordering::Relaxed);
             });
             let t0 = Instant::now();

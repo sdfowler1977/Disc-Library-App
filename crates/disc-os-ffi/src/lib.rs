@@ -11,6 +11,8 @@ pub mod fs;
 pub mod optical_burn;
 pub mod signal;
 pub mod tls_http;
+#[cfg(target_os = "linux")]
+pub(crate) mod tls_rust;
 pub mod tray_win;
 pub mod umask;
 #[cfg(windows)]
