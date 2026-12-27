@@ -2647,6 +2647,98 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        descriptor(
+            "capture.audio_source",
+            "Capture audio source",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("system_loopback".to_owned()),
+            Rule::Choice(&["system_loopback", "per_application"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_mode",
+            "Per-app audio process mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(if cfg!(windows) { "include_tree" } else { "single_pid" }.to_owned()),
+            Rule::Choice(&["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.mute_speakers_while_recording",
+            "Mute speakers while recording",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.app_audio_inputs", "Application audio tracks", ValueType::Text, Unit::None,
+            SettingValue::Text("[]".to_owned()), Rule::Text, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_bit_depth", "Application PCM bit depth", ValueType::Int, Unit::None,
+            SettingValue::Int(16), Rule::BoundedInt { min: 16, max: 32 }, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_bitrate_kbps", "Application AAC bitrate (kbps)", ValueType::Int, Unit::KilobitsPerSecond,
+            SettingValue::Int(192), Rule::BoundedInt { min: 16, max: 4608 }, BOTH_MODES, 1,
+        ),
+        descriptor(
+            "capture.per_app_audio_format",
+            "Per-app audio output format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("wav".to_owned()),
+            Rule::Choice(&["wav", "flac", "aac"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_sample_rate_hz",
+            "Per-app audio sample rate (0 preserves source)",
+            ValueType::Int,
+            Unit::Hertz,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_channel_layout",
+            "Per-app audio channel layout",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("source".to_owned()),
+            Rule::Choice(&[
+                "source",
+                "mono",
+                "stereo",
+                "surround_2_1",
+                "surround_3_0",
+                "surround_4_0",
+                "surround_5_0",
+                "surround_5_1",
+                "surround_7_1",
+            ]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_channels",
+            "Per-app audio channel count (0 follows layout or source)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 64 },
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     entries
@@ -3815,6 +3907,12 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "capture.per_app_audio_bit_depth" && !matches!(value.as_int(), Some(16 | 24 | 32)) {
+        return Err("PCM bit depth must be 16, 24 or 32".into());
+    }
+    if descriptor.key == "capture.app_audio_inputs" {
+        disc_library::studio_audio_mixer::application_inputs(value.as_text().ok_or("Expected a track list")?)?;
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -4116,6 +4214,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "library_catalog",
         "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, source, destination, file_name, directory)",
+        "{}",
+    ),
+    (
+        "per_app_audio",
+        "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
         "{}",
     ),
     (
@@ -4585,21 +4688,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         (
             "rist.rtcp_interval_ms",
-            "RIST RTCP sender/receiver report interval in milliseconds (TR-06-1 default 50)",
+            "RIST RTCP sender/receiver report interval in milliseconds (VSF TR-06-1: 1..=100, default 50)",
             50,
-            Rule::Positive,
+            Rule::BoundedInt { min: 1, max: 100 },
         ),
         (
             "rist.keepalive_ms",
-            "RIST Main profile GRE keepalive interval in milliseconds",
+            "RIST Main profile GRE keepalive interval in milliseconds (VSF TR-06-2: 1000..=10000, default 1000)",
             1000,
-            Rule::Positive,
+            Rule::BoundedInt { min: 1000, max: 10000 },
         ),
         (
             "rist.keepalive_startup_burst",
-            "RIST Main profile startup keepalive burst count (zero disables burst)",
+            "RIST Main profile startup keepalive burst count (VSF TR-06-2: 3..=10, default 3)",
             3,
-            Rule::NonNegative,
+            Rule::BoundedInt { min: 3, max: 10 },
         ),
         (
             "rist.keepalive_startup_interval_ms",
@@ -4623,6 +4726,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "rist.reassembly_timeout_ms",
             "RIST incomplete message reassembly expiration timeout in milliseconds (zero disables)",
             5000,
+            Rule::NonNegative,
+        ),
+        (
+            "rist.drain_ms",
+            "RIST post-send recovery drain duration in milliseconds (zero derives from buffer and retry horizon)",
+            0,
             Rule::NonNegative,
         ),
         (

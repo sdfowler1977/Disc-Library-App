@@ -1161,10 +1161,41 @@ fn finding1_tr06_1_range_nack_wire_encoding_and_incremental_non_allocating_proce
         vec![RtcpPacket::NackRange { ssrc, ranges }]
     );
 
-    // 2. Adversarial single UDP control packet carrying 14,000 full-range [0, additional=65535]
-    //    entries (~1.8 GB if naively expanded!) sent over real UDP to a live Simple Profile sender
-    //    retaining 8 real MPEG-TS packets. Must complete quickly with bounded memory and retransmit
-    //    each of the 8 retained packets EXACTLY once!
+    // 2. Encoder enforces VSF TR-06-1 §5.3.2.2 (max 16 range requests per Range NACK APP packet),
+    //    and an adversarial ~60 KB compound UDP control packet carrying 800 conformant 16-entry
+    //    full-span Range NACK packets (12,800 full-span entries, ~1.6 GB if naively expanded!)
+    //    sent over real UDP to a live Simple Profile sender retaining 8 real MPEG-TS packets
+    //    must complete quickly with bounded memory and retransmit each of the 8 packets ONCE!
+    let seventeen_ranges: Vec<RangeNackEntry> = (0..17u16)
+        .map(|i| RangeNackEntry {
+            start: i * 2,
+            additional: 0,
+        })
+        .collect();
+    let over_limit_err = encode_compound_rtcp(&[RtcpPacket::NackRange {
+        ssrc,
+        ranges: seventeen_ranges,
+    }])
+    .expect_err("encode_compound_rtcp must reject > 16 Range NACK entries per TR-06-1 §5.3.2.2");
+    assert!(
+        over_limit_err.contains("16"),
+        "expected 16-entry TR-06-1 error, got: {over_limit_err}"
+    );
+    let huge_ranges: Vec<RangeNackEntry> = (0..14_000)
+        .map(|i| RangeNackEntry {
+            start: (i % 65_536) as u16,
+            additional: u16::MAX,
+        })
+        .collect();
+    assert!(
+        encode_compound_rtcp(&[RtcpPacket::NackRange {
+            ssrc,
+            ranges: huge_ranges,
+        }])
+        .is_err(),
+        "encode_compound_rtcp must reject 14,000-entry single Range NACK packet"
+    );
+
     let port = reserve_even_udp_port();
     let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
@@ -1206,18 +1237,20 @@ fn finding1_tr06_1_range_nack_wire_encoding_and_incremental_non_allocating_proce
     }
     assert_eq!(orig_seen, 8);
 
-    // Construct a ~56 KB UDP datagram with 14,000 full-span Range NACK entries!
-    let huge_ranges: Vec<RangeNackEntry> = (0..14_000)
-        .map(|i| RangeNackEntry {
-            start: (i % 65_536) as u16,
-            additional: u16::MAX,
+    // Construct a ~60.8 KB compound RTCP datagram with 800 TR-06-1-compliant 16-entry
+    // Range NACK APP packets (= 12,800 full-span entries).
+    let attack_packets: Vec<RtcpPacket> = (0..800u32)
+        .map(|chunk_idx| RtcpPacket::NackRange {
+            ssrc: sender.ssrc(),
+            ranges: (0..RIST_MAX_RANGE_NACK_ENTRIES)
+                .map(|j| RangeNackEntry {
+                    start: ((chunk_idx as usize * RIST_MAX_RANGE_NACK_ENTRIES + j) % 65_536) as u16,
+                    additional: u16::MAX,
+                })
+                .collect(),
         })
         .collect();
-    let attack_rtcp = encode_compound_rtcp(&[RtcpPacket::NackRange {
-        ssrc: sender.ssrc(),
-        ranges: huge_ranges,
-    }])
-    .unwrap();
+    let attack_rtcp = encode_compound_rtcp(&attack_packets).unwrap();
     assert!(attack_rtcp.len() > 50_000 && attack_rtcp.len() < 65_000);
     raw_rtcp.send_to(&attack_rtcp, sender_rtcp).unwrap();
 
@@ -1240,6 +1273,144 @@ fn finding1_tr06_1_range_nack_wire_encoding_and_incremental_non_allocating_proce
         "each of the 8 retained packets must be retransmitted exactly once, got {:?}",
         sender.stats()
     );
+}
+
+#[test]
+fn receiver_splits_disjoint_range_nacks_at_tr06_1_16_entry_limit_and_recovers() {
+    // 1. Wire-level proof over real loopback UDP: 25 disjoint missing packets (2, 4, ..., 50)
+    //    must be split into compliant Range NACK APP packets of <= 16 entries each.
+    let rx_port = reserve_even_udp_port();
+    let rx_rtp_addr: SocketAddr = format!("127.0.0.1:{rx_port}").parse().unwrap();
+    let tx_port = reserve_even_udp_port();
+    let tx_rtp_addr: SocketAddr = format!("127.0.0.1:{tx_port}").parse().unwrap();
+    let tx_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", tx_port + 1).parse().unwrap();
+
+    let raw_tx_rtp = UdpSocket::bind(tx_rtp_addr).unwrap();
+    let raw_tx_rtcp = UdpSocket::bind(tx_rtcp_addr).unwrap();
+    raw_tx_rtcp.set_nonblocking(true).unwrap();
+
+    let mut rx_cfg = RistConfig::default();
+    rx_cfg.profile = RistProfile::Simple;
+    rx_cfg.nack_mode = NackMode::Range;
+    rx_cfg.buffer_ms = 250;
+    rx_cfg.nack_interval_ms = 200;
+    rx_cfg.rtcp_interval_ms = 50;
+    let mut receiver = RistReceiver::open(
+        RistRole::Listener,
+        rx_rtp_addr,
+        Some(tx_rtp_addr),
+        rx_cfg,
+    )
+    .unwrap();
+
+    let dropped: BTreeSet<u16> = (1..=25u16).map(|k| k * 2).collect(); // 25 disjoint gaps
+    let media_ssrc = 0x2244_6688u32;
+    for seq in 1..=55u16 {
+        if dropped.contains(&seq) {
+            continue;
+        }
+        let wire = RtpPacket::new(
+            RTP_PT_MPEG_TS,
+            seq,
+            u32::from(seq) * 3000,
+            media_ssrc,
+            seq == 55,
+            vec![0x47; 188],
+        )
+        .encode()
+        .unwrap();
+        raw_tx_rtp.send_to(&wire, rx_rtp_addr).unwrap();
+    }
+
+    let _ = receiver.receive_rtp(Duration::from_millis(60)).unwrap();
+
+    let mut observed_nack_packets = Vec::new();
+    let mut observed_seqs = BTreeSet::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        match raw_tx_rtcp.recv_from(&mut buf) {
+            Ok((n, _)) => {
+                let decoded = decode_compound_rtcp(&buf[..n]).expect("valid compound RTCP");
+                for pkt in decoded {
+                    if let RtcpPacket::NackRange { ranges, .. } = pkt {
+                        assert!(
+                            !ranges.is_empty() && ranges.len() <= RIST_MAX_RANGE_NACK_ENTRIES,
+                            "TR-06-1 §5.3.2.2 forbids > 16 Range NACK entries per packet, got {}",
+                            ranges.len()
+                        );
+                        for r in &ranges {
+                            for s in r.expand() {
+                                observed_seqs.insert(s);
+                            }
+                        }
+                        observed_nack_packets.push(ranges.len());
+                    }
+                }
+                if observed_seqs == dropped {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = receiver.receive_rtp(Duration::from_millis(5)).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    assert!(
+        observed_nack_packets.len() >= 2,
+        "25 disjoint missing ranges must be split across >= 2 Range NACK packets, got {observed_nack_packets:?}"
+    );
+    assert_eq!(
+        observed_seqs, dropped,
+        "split Range NACK packets must cover all 25 disjoint missing sequences"
+    );
+
+    // 2. End-to-end recovery over real loopback UDP with 25 disjoint drops for Range & Both modes.
+    for mode in [NackMode::Range, NackMode::Both] {
+        let port = reserve_even_udp_port();
+        let recv_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Simple;
+        cfg.nack_mode = mode;
+        cfg.buffer_ms = 250;
+        cfg.nack_interval_ms = 40;
+        cfg.rtcp_interval_ms = 50;
+
+        let mut rx = RistReceiver::open(RistRole::Listener, recv_addr, None, cfg.clone()).unwrap();
+        let proxy = TestUdpLossProxy::start_simple(recv_addr, dropped.iter().copied());
+        let mut tx = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(proxy.addr()),
+            cfg,
+        )
+        .unwrap();
+
+        let total = 55u16;
+        let mut got = Vec::new();
+        let started = Instant::now();
+        for i in 1..=total {
+            let mut ts = vec![0x47u8; 188];
+            ts[1] = i as u8;
+            tx.send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3000, i == total, &ts)
+                .unwrap();
+            got.extend(rx.receive_rtp(Duration::from_millis(2)).unwrap());
+            tx.pump().unwrap();
+        }
+        while got.len() < total as usize && started.elapsed() < Duration::from_secs(4) {
+            tx.pump().unwrap();
+            got.extend(rx.receive_rtp(Duration::from_millis(10)).unwrap());
+        }
+        let seqs: Vec<u16> = got.iter().map(|p| p.sequence).collect();
+        assert_eq!(
+            seqs,
+            (1..=total).collect::<Vec<u16>>(),
+            "all 55 packets including 25 disjoint gaps must recover in order for {mode:?}"
+        );
+        assert!(rx.stats().nacks_sent >= 2);
+        assert!(tx.stats().retransmitted_packets >= 25);
+    }
 }
 
 #[test]
@@ -1342,6 +1513,21 @@ fn finding2_message_reassembler_accounts_bytes_and_expires_incomplete_messages()
 
 #[test]
 fn finding3_invalid_rist_url_errors_never_echo_passphrases_or_credentials() {
+    // Whole userinfo (both username and password) must be redacted while preserving
+    // the leading `@` listener marker.
+    assert_eq!(
+        redact_rist_url("rist://operator:RIST_AUDIT_SECRET_543@127.0.0.1:1968"),
+        "rist://<redacted>@127.0.0.1:1968"
+    );
+    assert_eq!(
+        redact_rist_url("rist://solo_account_user@127.0.0.1:1968"),
+        "rist://<redacted>@127.0.0.1:1968"
+    );
+    assert_eq!(
+        redact_rist_url("rist://@0.0.0.0:1968"),
+        "rist://@0.0.0.0:1968"
+    );
+
     let cases = [
         (
             "http://127.0.0.1:1968?secret=ULTRA_SECRET_TOKEN_1&passphrase=ULTRA_SECRET_TOKEN_2",
@@ -1349,7 +1535,11 @@ fn finding3_invalid_rist_url_errors_never_echo_passphrases_or_credentials() {
         ),
         (
             "rist://operator:ULTRA_SECRET_TOKEN_3@127.0.0.1:1968?profile=main",
-            &["ULTRA_SECRET_TOKEN_3"][..],
+            &["operator", "ULTRA_SECRET_TOKEN_3"][..],
+        ),
+        (
+            "rist://solo_account_user@127.0.0.1:1968?profile=main",
+            &["solo_account_user"][..],
         ),
         (
             "rist://127.0.0.1:notaport&secret=ULTRA_SECRET_TOKEN_4",
@@ -1396,7 +1586,8 @@ fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_p
     assert_eq!(def.keepalive_startup_interval_ms, 100);
     assert_eq!(def.peer_idle_timeout_ms, 60_000);
 
-    // 2. Startup burst + periodic keep-alives sent independently of RTP media!
+    // 2. Startup burst + periodic keep-alives sent independently of RTP media using
+    //    conformant TR-06-1/TR-06-2 timings (rtcp <= 100 ms, keepalive 1..=10 s, burst 3..=10).
     let raw_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     raw_peer.set_nonblocking(true).unwrap();
     let peer_addr = raw_peer.local_addr().unwrap();
@@ -1405,8 +1596,8 @@ fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_p
     cfg.profile = RistProfile::Main;
     cfg.keepalive_startup_burst = 3;
     cfg.keepalive_startup_interval_ms = 25;
-    cfg.keepalive_ms = 110;
-    cfg.rtcp_interval_ms = 500;
+    cfg.keepalive_ms = 1_000;
+    cfg.rtcp_interval_ms = 50;
     let mut tx_tunnel_check = GreTunnel::new(&cfg).unwrap();
 
     let mut sender = RistSender::open(
@@ -1417,11 +1608,11 @@ fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_p
     )
     .unwrap();
 
-    // Pump for 340 ms WITHOUT sending a single RTP packet!
+    // Pump for 1,250 ms WITHOUT sending a single RTP packet!
     let mut ka_times = Vec::new();
     let start = Instant::now();
     let mut buf = [0u8; 2048];
-    while start.elapsed() < Duration::from_millis(340) {
+    while start.elapsed() < Duration::from_millis(1_250) {
         sender.pump().unwrap();
         while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
             if let Ok(TunnelPayload::Keepalive { .. }) = tx_tunnel_check.unwrap(&buf[..n]) {
@@ -1432,7 +1623,7 @@ fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_p
     }
     assert!(
         ka_times.len() >= 4,
-        "Main profile must send 3 startup burst keep-alives plus periodic keep-alives with zero RTP; saw {} at {:?}",
+        "Main profile must send 3 startup burst keep-alives plus periodic 1s keep-alive with zero RTP; saw {} at {:?}",
         ka_times.len(),
         ka_times
     );
@@ -1445,9 +1636,9 @@ fn finding4_main_profile_startup_keepalive_burst_independent_periodic_and_idle_p
     // 3. Idle peer timeout clears unresponsive Listener peer; Disconnect (D=1) acks and marks disconnected.
     let mut idle_cfg = RistConfig::default();
     idle_cfg.profile = RistProfile::Main;
-    idle_cfg.keepalive_startup_burst = 2;
+    idle_cfg.keepalive_startup_burst = 3;
     idle_cfg.keepalive_startup_interval_ms = 15;
-    idle_cfg.keepalive_ms = 40;
+    idle_cfg.keepalive_ms = 1_000;
     idle_cfg.peer_idle_timeout_ms = 120;
 
     let mut rx = RistReceiver::open(
@@ -1815,6 +2006,302 @@ fn finding8_sender_reports_count_rtp_payload_octets_not_wire_bytes() {
             oct_cnt, expected_octets,
             "RTCP SenderReport octet_count ({oct_cnt}) for {profile:?} must equal RTP payload octets ({expected_octets}), not wire bytes ({})",
             sender.stats().bytes_sent
+        );
+    }
+}
+
+#[test]
+fn protocol_conformance_rejects_nonconformant_rtcp_keepalive_and_burst_consistently() {
+    // Valid boundary values pass core validate(), URL parsing, and operation("inspect").
+    for (rtcp, ka, burst) in [(1, 1_000, 3), (50, 5_000, 6), (100, 10_000, 10)] {
+        let mut cfg = RistConfig::default();
+        cfg.rtcp_interval_ms = rtcp;
+        cfg.keepalive_ms = ka;
+        cfg.keepalive_startup_burst = burst;
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("expected ({rtcp},{ka},{burst}) valid: {e}"));
+
+        let url = format!(
+            "rist://127.0.0.1:1968?rtcp_interval_ms={rtcp}&keepalive_ms={ka}&keepalive_startup_burst={burst}"
+        );
+        let parsed = RistUrl::parse(&url).unwrap();
+        assert_eq!(parsed.rtcp_interval_ms, Some(rtcp));
+        assert_eq!(parsed.keepalive_ms, Some(ka));
+        assert_eq!(parsed.keepalive_startup_burst, Some(burst));
+
+        let inspected = operation(&json!({
+            "action": "inspect",
+            "rtcp_interval_ms": rtcp,
+            "keepalive_ms": ka,
+            "keepalive_startup_burst": burst
+        }))
+        .unwrap();
+        assert_eq!(inspected["config"]["rtcp_interval_ms"], json!(rtcp));
+        assert_eq!(inspected["config"]["keepalive_ms"], json!(ka));
+        assert_eq!(inspected["config"]["keepalive_startup_burst"], json!(burst));
+    }
+
+    // Invalid values outside TR-06-1 §5.2.1 (1..=100) and TR-06-2 §5.6.2 (1000..=10000, 3..=10).
+    for bad_rtcp in [0u32, 101, 500] {
+        let mut cfg = RistConfig::default();
+        cfg.rtcp_interval_ms = bad_rtcp;
+        assert!(cfg.validate().is_err(), "rtcp_interval_ms={bad_rtcp} must fail");
+        assert!(
+            RistUrl::parse(&format!("rist://127.0.0.1:1968?rtcp_interval_ms={bad_rtcp}")).is_err()
+        );
+        assert!(operation(&json!({"action": "inspect", "rtcp_interval_ms": bad_rtcp})).is_err());
+    }
+    for bad_ka in [0u32, 40, 999, 10_001, 30_000] {
+        let mut cfg = RistConfig::default();
+        cfg.keepalive_ms = bad_ka;
+        assert!(cfg.validate().is_err(), "keepalive_ms={bad_ka} must fail");
+        assert!(RistUrl::parse(&format!("rist://127.0.0.1:1968?keepalive_ms={bad_ka}")).is_err());
+        assert!(operation(&json!({"action": "inspect", "keepalive_ms": bad_ka})).is_err());
+    }
+    for bad_burst in [0u32, 1, 2, 11, 20] {
+        let mut cfg = RistConfig::default();
+        cfg.keepalive_startup_burst = bad_burst;
+        assert!(
+            cfg.validate().is_err(),
+            "keepalive_startup_burst={bad_burst} must fail"
+        );
+        assert!(RistUrl::parse(&format!(
+            "rist://127.0.0.1:1968?keepalive_startup_burst={bad_burst}"
+        ))
+        .is_err());
+        assert!(
+            operation(&json!({"action": "inspect", "keepalive_startup_burst": bad_burst})).is_err()
+        );
+    }
+}
+
+#[test]
+fn configurable_send_drain_and_retry_horizon_never_cut_short_over_real_udp() {
+    // 1. Unit verification of uncapped effective_drain_ms() and retry_horizon_ms().
+    let def = RistConfig::default();
+    assert_eq!(def.drain_ms, 0);
+    assert_eq!(def.retry_horizon_ms(), 200);
+    assert_eq!(def.effective_drain_ms(), 400);
+
+    let mut long_retry = RistConfig::default();
+    long_retry.buffer_ms = 200;
+    long_retry.nack_interval_ms = 500;
+    long_retry.max_retransmits = 6; // 3,000 ms retry horizon (> old 2,000 ms & 1,500 ms caps)
+    assert_eq!(long_retry.retry_horizon_ms(), 3_000);
+    assert_eq!(long_retry.effective_drain_ms(), 3_000);
+
+    let mut big_buf = RistConfig::default();
+    big_buf.buffer_ms = 2_500; // 5,000 ms 2x buffer
+    assert_eq!(big_buf.effective_drain_ms(), 5_000);
+
+    let mut explicit_drain = RistConfig::default();
+    explicit_drain.drain_ms = 4_200;
+    assert_eq!(explicit_drain.effective_drain_ms(), 4_200);
+
+    let mut short_explicit = RistConfig::default();
+    short_explicit.drain_ms = 80;
+    assert_eq!(short_explicit.effective_drain_ms(), 80);
+
+    // 2. Real loopback UDP live-send test: configure a 2,100 ms retry horizon (700 ms * 3,
+    //    exceeding the old 1,500 ms live-send cap), drop initial packet 1 on the wire,
+    //    wait 1,700 ms before sending a Range NACK, and verify live-send STILL retransmits
+    //    packet 1 before BYE!
+    {
+        let port = reserve_even_udp_port();
+        let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+        let raw_rtp = UdpSocket::bind(recv_rtp_addr).unwrap();
+        let raw_rtcp = UdpSocket::bind(recv_rtcp_addr).unwrap();
+        raw_rtp.set_nonblocking(true).unwrap();
+        raw_rtcp.set_nonblocking(true).unwrap();
+
+        let tx_handle = thread::spawn(move || {
+            operation(&json!({
+                "action": "live-send",
+                "profile": "simple",
+                "role": "caller",
+                "peer": recv_rtp_addr.to_string(),
+                "buffer_ms": 200,
+                "nack_interval_ms": 700,
+                "max_retransmits": 3,
+                "packets": [
+                    {"kind": 1, "pts_ms": 0, "payload_base64": "AAAA"},
+                    {"kind": 2, "pts_ms": 33, "payload_base64": "BBBB"}
+                ]
+            }))
+        });
+
+        let mut buf = [0u8; 4096];
+        let mut sender_ssrc = None;
+        let mut sender_rtcp_addr = None;
+        let mut saw_orig_seq1 = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            if let Ok((n, _)) = raw_rtp.recv_from(&mut buf) {
+                if let Ok(pkt) = RtpPacket::decode(&buf[..n]) {
+                    sender_ssrc = Some(pkt.original_ssrc());
+                    if pkt.sequence == 1 && !pkt.is_retransmission() {
+                        saw_orig_seq1 = true;
+                    }
+                }
+            }
+            if let Ok((_, from)) = raw_rtcp.recv_from(&mut buf) {
+                sender_rtcp_addr = Some(from);
+            }
+            if saw_orig_seq1 && sender_rtcp_addr.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_orig_seq1, "must receive initial RTP seq 1");
+        let ssrc = sender_ssrc.expect("sender ssrc");
+        let peer_rtcp = sender_rtcp_addr.expect("sender rtcp addr");
+
+        // Wait 1,700 ms (past the old hidden 1,500 ms live-send drain ceiling!), then send Range NACK for seq 1.
+        thread::sleep(Duration::from_millis(1_700));
+        let nack_wire = encode_compound_rtcp(&[
+            RtcpPacket::ReceiverReport {
+                ssrc: 0x9988_7766,
+                reports: Vec::new(),
+            },
+            RtcpPacket::Sdes {
+                chunks: vec![(0x9988_7766, "late-nack-test".to_string())],
+            },
+            RtcpPacket::NackRange {
+                ssrc,
+                ranges: vec![RangeNackEntry {
+                    start: 1,
+                    additional: 0,
+                }],
+            },
+        ])
+        .unwrap();
+        raw_rtcp.send_to(&nack_wire, peer_rtcp).unwrap();
+
+        let mut saw_late_rtx = false;
+        let rtx_deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < rtx_deadline {
+            if let Ok((n, _)) = raw_rtp.recv_from(&mut buf) {
+                if let Ok(pkt) = RtpPacket::decode(&buf[..n]) {
+                    if pkt.sequence == 1 && pkt.is_retransmission() {
+                        saw_late_rtx = true;
+                        break;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let tx_res = tx_handle.join().unwrap().expect("live-send succeeds");
+        assert_eq!(tx_res["drain_ms"], json!(2_100));
+        assert!(
+            saw_late_rtx,
+            "live-send with 2,100 ms retry horizon must retransmit late NACK at 1,700 ms (not cut short at 1,500 ms)"
+        );
+    }
+
+    // 3. Real loopback UDP file-send test: explicit `drain_ms = 2_300` (exceeding old 2,000 ms cap)
+    //    must keep draining and answer a Range NACK sent at 2,100 ms before BYE!
+    {
+        let scratch = std::env::temp_dir().join(format!(
+            "dl-rist-drain-file-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let src_file = scratch.join("payload.bin");
+        std::fs::write(&src_file, vec![0x5Au8; 4096]).unwrap();
+
+        let port = reserve_even_udp_port();
+        let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+        let raw_rtp = UdpSocket::bind(recv_rtp_addr).unwrap();
+        let raw_rtcp = UdpSocket::bind(recv_rtcp_addr).unwrap();
+        raw_rtp.set_nonblocking(true).unwrap();
+        raw_rtcp.set_nonblocking(true).unwrap();
+
+        let src_str = src_file.to_string_lossy().to_string();
+        let tx_handle = thread::spawn(move || {
+            operation(&json!({
+                "action": "send",
+                "profile": "simple",
+                "role": "caller",
+                "peer": recv_rtp_addr.to_string(),
+                "source": src_str,
+                "buffer_ms": 200,
+                "drain_ms": 2_300
+            }))
+        });
+
+        let mut buf = [0u8; 4096];
+        let mut sender_ssrc = None;
+        let mut sender_rtcp_addr = None;
+        let mut saw_seq1 = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            if let Ok((n, _)) = raw_rtp.recv_from(&mut buf) {
+                if let Ok(pkt) = RtpPacket::decode(&buf[..n]) {
+                    sender_ssrc = Some(pkt.original_ssrc());
+                    if pkt.sequence == 1 && !pkt.is_retransmission() {
+                        saw_seq1 = true;
+                    }
+                }
+            }
+            if let Ok((_, from)) = raw_rtcp.recv_from(&mut buf) {
+                sender_rtcp_addr = Some(from);
+            }
+            if saw_seq1 && sender_rtcp_addr.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_seq1, "must receive initial file RTP seq 1");
+        let ssrc = sender_ssrc.expect("sender ssrc");
+        let peer_rtcp = sender_rtcp_addr.expect("sender rtcp addr");
+
+        // Wait 2,100 ms (past the old hidden 2,000 ms file-send ceiling!), then send Range NACK.
+        thread::sleep(Duration::from_millis(2_100));
+        let nack_wire = encode_compound_rtcp(&[
+            RtcpPacket::ReceiverReport {
+                ssrc: 0x8877_6655,
+                reports: Vec::new(),
+            },
+            RtcpPacket::Sdes {
+                chunks: vec![(0x8877_6655, "late-file-nack-test".to_string())],
+            },
+            RtcpPacket::NackRange {
+                ssrc,
+                ranges: vec![RangeNackEntry {
+                    start: 1,
+                    additional: 0,
+                }],
+            },
+        ])
+        .unwrap();
+        raw_rtcp.send_to(&nack_wire, peer_rtcp).unwrap();
+
+        let mut saw_late_rtx = false;
+        let rtx_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < rtx_deadline {
+            if let Ok((n, _)) = raw_rtp.recv_from(&mut buf) {
+                if let Ok(pkt) = RtpPacket::decode(&buf[..n]) {
+                    if pkt.sequence == 1 && pkt.is_retransmission() {
+                        saw_late_rtx = true;
+                        break;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let tx_res = tx_handle.join().unwrap().expect("file send succeeds");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(tx_res["drain_ms"], json!(2_300));
+        assert!(
+            saw_late_rtx,
+            "file-send with explicit drain_ms=2300 must retransmit late NACK at 2,100 ms (not cut short at 2,000 ms)"
         );
     }
 }

@@ -601,9 +601,18 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         .iter()
         .find(|t| t["name"] == "transport_rist")
         .expect("transport_rist registered in MCP tools/list");
-    assert_eq!(
-        rist_tool["inputSchema"]["properties"]["passphrase"]["writeOnly"],
-        json!(true)
+    let rist_props = &rist_tool["inputSchema"]["properties"];
+    assert_eq!(rist_props["passphrase"]["writeOnly"], json!(true));
+    assert_eq!(rist_props["rtcp_interval_ms"]["minimum"], json!(1));
+    assert_eq!(rist_props["rtcp_interval_ms"]["maximum"], json!(100));
+    assert_eq!(rist_props["keepalive_ms"]["minimum"], json!(1000));
+    assert_eq!(rist_props["keepalive_ms"]["maximum"], json!(10000));
+    assert_eq!(rist_props["keepalive_startup_burst"]["minimum"], json!(3));
+    assert_eq!(rist_props["keepalive_startup_burst"]["maximum"], json!(10));
+    assert_eq!(rist_props["drain_ms"]["minimum"], json!(0));
+    assert!(
+        rist_props["drain_ms"].get("maximum").is_none(),
+        "drain_ms must have no artificial upper cap in MCP schema"
     );
     let so_tool = tools
         .iter()
@@ -631,12 +640,28 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     srv.call("settings_set", json!({"key": "rist.peer_idle_timeout_ms", "value": 45000}));
     srv.call("settings_set", json!({"key": "rist.reassembly_max_bytes", "value": 4194304}));
     srv.call("settings_set", json!({"key": "rist.reassembly_timeout_ms", "value": 3000}));
+    srv.call("settings_set", json!({"key": "rist.drain_ms", "value": 3500}));
     srv.call("settings_set", json!({"key": "rist.nack_mode", "value": "both"}));
     srv.call("settings_set", json!({"key": "rist.bandwidth_kbps", "value": 250000}));
     srv.call("settings_set", json!({"key": "stream.protocol", "value": "rist"}));
 
+    // Nonconformant TR-06-1 / TR-06-2 timing & startup burst values are refused in settings_set
+    // and in transport_rist RPC calls, while valid boundary values are accepted.
+    let _ = srv.fails("settings_set", json!({"key": "rist.rtcp_interval_ms", "value": 101}));
+    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_ms", "value": 999}));
+    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_ms", "value": 10001}));
+    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 2}));
+    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 11}));
+    let _ = srv.fails("transport_rist", json!({"action": "inspect", "rtcp_interval_ms": 101}));
+    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_ms": 999}));
+    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_ms": 10001}));
+    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_startup_burst": 2}));
+    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_startup_burst": 11}));
+
     let got_buf = srv.call("settings_get", json!({"key": "rist.buffer_ms"}));
     assert_eq!(got_buf["value"], json!(350));
+    let got_drain = srv.call("settings_get", json!({"key": "rist.drain_ms"}));
+    assert_eq!(got_drain["value"], json!(3500));
     let got_proto = srv.call("settings_get", json!({"key": "stream.protocol"}));
     assert_eq!(got_proto["value"], json!("rist"));
 
@@ -657,11 +682,28 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     assert_eq!(inspected["config"]["peer_idle_timeout_ms"], json!(45000));
     assert_eq!(inspected["config"]["reassembly_max_bytes"], json!(4194304));
     assert_eq!(inspected["config"]["reassembly_timeout_ms"], json!(3000));
+    assert_eq!(inspected["config"]["drain_ms"], json!(3500));
+    assert_eq!(inspected["config"]["effective_drain_ms"], json!(3500));
     assert_eq!(inspected["config"]["nack_mode"], json!("both"));
     assert_eq!(inspected["config"]["bandwidth_kbps"], json!(250000));
     assert!(!inspected.to_string().contains(secret));
 
-    // 4. Scoped failure isolation: invalid URL redacts secret, Simple + AES fails cleanly, server stays healthy!
+    // When drain_ms is 0 (auto), a configured retry horizon above the old caps is preserved.
+    let retry_inspected = srv.call(
+        "transport_rist",
+        json!({
+            "action": "inspect",
+            "passphrase": secret,
+            "buffer_ms": 200,
+            "nack_interval_ms": 500,
+            "max_retransmits": 6,
+            "drain_ms": 0
+        }),
+    );
+    assert_eq!(retry_inspected["config"]["drain_ms"], json!(0));
+    assert_eq!(retry_inspected["config"]["effective_drain_ms"], json!(3000));
+
+    // 4. Scoped failure isolation: invalid URL redacts whole userinfo & secret, Simple + AES fails cleanly, server stays healthy!
     let url_secret = "mcp-url-secret-must-redact-999";
     let bad_url_err = srv.fails(
         "transport_rist",
@@ -670,6 +712,14 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     assert!(
         !bad_url_err.contains(url_secret),
         "MCP invalid RIST URL error must redact secret: {bad_url_err}"
+    );
+    let userinfo_err = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "url": "rist://audit_operator:RIST_AUDIT_SECRET_543@127.0.0.1:1968"}),
+    );
+    assert!(
+        !userinfo_err.contains("audit_operator") && !userinfo_err.contains("RIST_AUDIT_SECRET_543"),
+        "MCP invalid RIST URL error must redact entire userinfo (username and password): {userinfo_err}"
     );
     let err = srv.fails(
         "transport_rist",
@@ -766,6 +816,12 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
     }
     assert!(ops["controls"]["transport_rist"].is_object());
+    assert!(ops["controls"]["transport_rist"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f.as_str() == Some("drain_ms:uint")));
+    assert!(ops["controls"]["per_app_audio"].is_object());
     assert!(ops["controls"]["streaming_outputs"]["fields"]
         .as_array()
         .unwrap()
