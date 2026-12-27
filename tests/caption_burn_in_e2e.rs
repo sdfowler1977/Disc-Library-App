@@ -29,6 +29,17 @@ pub mod h264_cabac;
 pub mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 pub mod h264;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_cdf.rs"]
+pub mod av1_cdf;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_dsp.rs"]
+pub mod av1_dsp;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+pub mod av1;
+#[path = "../src/media_pipeline/hardware_decode.rs"]
+pub mod hardware_decode;
 #[path = "../src/media_pipeline/aac_lc.rs"]
 pub mod aac_lc;
 #[path = "../src/media_pipeline/aac.rs"]
@@ -1100,6 +1111,7 @@ fn the_operations_widget_carries_the_operation() {
         "legacy_intake",
         "radio_podcast",
         "alpha_channel_export",
+        "jpeg2000",
     ] {
         assert!(
             document["controls"][master_control].is_object(),
@@ -2042,4 +2054,90 @@ fn burning_into_mp4_honors_low_requested_bitrate_without_silent_floor() {
         bright_frame25 > bright_frame0 + 10,
         "low-bitrate burned MP4 frame at 1000 ms must carry burned caption pixels (frame0={bright_frame0}, frame25={bright_frame25})"
     );
+}
+
+#[test]
+fn analysis_decodes_burned_h264_mp4_and_av1_mp4_through_hardware_decode() {
+    let dir = scratch("analysis-hw-decode-av1");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+    let burned = dir.join("burned_for_analysis.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": burned.to_str().unwrap(),
+            "fill_color": "#FFFFFF",
+            "position": "bottom",
+            "font_size": 14,
+        }),
+    );
+    assert_eq!(receipt["action"], json!("burn"));
+    assert_eq!(receipt["burned"], json!(true));
+    assert_eq!(
+        analysis::count_decoded_frames(&burned).expect("analysis counts burned H.264 frames"),
+        VIDEO_FRAMES as u64
+    );
+    let decoded_h264 =
+        analysis::decode_video(&burned).expect("analysis decodes burned H.264 MP4");
+    assert_eq!(decoded_h264.frames.len(), VIDEO_FRAMES);
+    assert_eq!(
+        (decoded_h264.width, decoded_h264.height),
+        (VIDEO_WIDTH as usize, VIDEO_HEIGHT as usize)
+    );
+    let bright_in_caption_band = |frame: &h264::DecodedYuvFrame| -> usize {
+        let mut count = 0usize;
+        for row in 60..frame.height {
+            for col in 0..frame.width {
+                if frame.y[row * frame.width + col] >= 180 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let bright0 = bright_in_caption_band(&decoded_h264.frames[0]);
+    let bright25 = bright_in_caption_band(&decoded_h264.frames[25]);
+    assert!(
+        bright25 > bright0 + 10,
+        "analysis-decoded burned H.264 frame at 1000 ms must carry caption pixels (frame0={bright0}, frame25={bright25})"
+    );
+
+    // Exercise the AV1 analysis and hardware_decode path on a real AV1 MP4.
+    let (w, h) = (64usize, 64usize);
+    let mut enc = av1::RealAv1Encoder::new(w, h, 30, 18, 0);
+    let y0 = vec![144u8; w * h];
+    let u0 = vec![112u8; (w / 2) * (h / 2)];
+    let v0 = vec![148u8; (w / 2) * (h / 2)];
+    let y1 = vec![96u8; w * h];
+    let u1 = vec![140u8; (w / 2) * (h / 2)];
+    let v1 = vec![104u8; (w / 2) * (h / 2)];
+    let tu0 = enc.encode_yuv420p(&y0, &u0, &v0, true, true, 0xFF).unwrap();
+    let tu1 = enc.encode_yuv420p(&y1, &u1, &v1, false, true, 1).unwrap();
+    let av1_mp4 = dir.join("av1_analysis_check.mp4");
+    let mut writer = mp4::Mp4Writer::create(
+        &av1_mp4,
+        w as u32,
+        h as u32,
+        30,
+        &types::MediaTags::default(),
+        &[],
+    )
+    .expect("create av01 MP4");
+    writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+    writer.write_video_sample(&tu0, true).expect("write av01 keyframe");
+    writer.write_video_sample(&tu1, false).expect("write av01 inter");
+    writer.finish().expect("finish av01 MP4");
+
+    assert_eq!(
+        analysis::count_decoded_frames(&av1_mp4).expect("analysis counts AV1 frames"),
+        2
+    );
+    let decoded_av1 = analysis::decode_video(&av1_mp4).expect("analysis decodes AV1 MP4");
+    assert_eq!(decoded_av1.frames.len(), 2);
+    assert_eq!((decoded_av1.width, decoded_av1.height), (w, h));
+    assert!((f64::from(decoded_av1.frames[0].y[0]) - 144.0).abs() < 4.0);
+    assert!((f64::from(decoded_av1.frames[1].y[0]) - 96.0).abs() < 4.0);
 }
