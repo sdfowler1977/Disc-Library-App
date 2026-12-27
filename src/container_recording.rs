@@ -39,6 +39,7 @@ use crate::media_pipeline::{
         RealH264Encoder, TextureCleanup, TwoPassTelemetry,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
+    mxf,
     prores::{ProResColorInfo, ProResEncoder, ProResProfile},
     types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
     vorbis::VorbisStreamEncoder,
@@ -66,11 +67,13 @@ pub enum RecordingContainer {
     MpegTs,
     /// Flash Video (`.flv`).
     Flv,
+    /// SMPTE ST 377-1 / ST 378 MXF OP1a (`.mxf`).
+    Mxf,
 }
 
 impl RecordingContainer {
     #[cfg(test)]
-    pub const ALL: [RecordingContainer; 8] = [
+    pub const ALL: [RecordingContainer; 9] = [
         Self::HybridMp4,
         Self::Mp4,
         Self::Matroska,
@@ -79,6 +82,7 @@ impl RecordingContainer {
         Self::MpegTs,
         Self::Flv,
         Self::FragmentedMp4,
+        Self::Mxf,
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -91,6 +95,7 @@ impl RecordingContainer {
             "mov" | "qt" | "quicktime" => Some(Self::QuickTime),
             "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some(Self::MpegTs),
             "flv" => Some(Self::Flv),
+            "mxf" | "op1a" | "mxf_op1a" => Some(Self::Mxf),
             _ => None,
         }
     }
@@ -105,6 +110,7 @@ impl RecordingContainer {
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
+            Self::Mxf => "mxf",
         }
     }
 
@@ -116,6 +122,7 @@ impl RecordingContainer {
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
+            Self::Mxf => "mxf",
         }
     }
 
@@ -129,6 +136,7 @@ impl RecordingContainer {
             Self::QuickTime => "QuickTime (MOV)",
             Self::MpegTs => "MPEG-TS",
             Self::Flv => "FLV",
+            Self::Mxf => "MXF OP1a",
         }
     }
 }
@@ -3434,6 +3442,237 @@ enum MuxBackend {
     QuickTime(QuickTimeWriter),
     MpegTs(MpegTsWriter),
     Flv(FlvWriter),
+    Mxf(Box<MxfRecordingMuxer>),
+}
+
+struct MxfRecordingMuxer {
+    writer: mxf::MxfWriter,
+    video_codec: mxf::MxfVideoCodec,
+    avcc_config: Vec<u8>,
+    edit_rate: mxf::Rational,
+    audio_tracks: Vec<(mxf::MxfAudioCodec, u32, u32)>, // (codec, sample_rate, channels)
+    pending_video: std::collections::VecDeque<(Vec<u8>, bool)>,
+    pending_audio: Vec<std::collections::VecDeque<Vec<u8>>>,
+    pending_pcm_bytes: Vec<Vec<u8>>,
+    written_frames: u64,
+}
+
+impl MxfRecordingMuxer {
+    fn create(
+        file: File,
+        options: &ContainerEncodeOptions,
+        video_coder: &VideoCoder,
+        v_config: &[u8],
+        audio_coder: Option<&AudioCoder>,
+        extra_audio: &[ExtraAudioTrackState],
+        output_rate: u32,
+        audio_channels: u16,
+    ) -> R<Self> {
+        let edit_rate = mxf::Rational::new(
+            options.fps.0.max(1) as i32,
+            options.fps.1.max(1) as i32,
+        );
+        let video_codec = match video_coder {
+            VideoCoder::H264(_) => {
+                if options.video_codec == RecordingVideoCodec::AvcIntra
+                    || options.video_codec == RecordingVideoCodec::H264Intra
+                {
+                    mxf::MxfVideoCodec::AvcIntra
+                } else {
+                    mxf::MxfVideoCodec::H264
+                }
+            }
+            VideoCoder::Hevc(_) => mxf::MxfVideoCodec::Hevc,
+            VideoCoder::ProRes(enc) => match enc.profile {
+                ProResProfile::Proxy => mxf::MxfVideoCodec::ProResProxy,
+                ProResProfile::Lt => mxf::MxfVideoCodec::ProResLt,
+                ProResProfile::Standard => mxf::MxfVideoCodec::ProRes422,
+                ProResProfile::Hq => mxf::MxfVideoCodec::ProRes422Hq,
+            },
+            VideoCoder::Ffv1(_) => mxf::MxfVideoCodec::Ffv1,
+            _ => mxf::MxfVideoCodec::H264,
+        };
+        let mut vspec = mxf::MxfVideoTrackSpec::new(
+            video_codec,
+            options.width as u32,
+            options.height as u32,
+            edit_rate,
+        );
+        vspec.codec_private = v_config.to_vec();
+        vspec.color_space = match (options.transfer_characteristics, options.color_primaries) {
+            (16, _) => mxf::MxfColorSpace::PqBt2020,
+            (18, _) => mxf::MxfColorSpace::HlgBt2020,
+            (_, 9) => mxf::MxfColorSpace::Bt2020Sdr,
+            (_, 5 | 6) => mxf::MxfColorSpace::Bt601,
+            _ => mxf::MxfColorSpace::Bt709,
+        };
+
+        let map_audio_codec = |ac: &AudioCoder| -> (mxf::MxfAudioCodec, Vec<u8>) {
+            match ac {
+                AudioCoder::Pcm { bits_per_sample, .. } => {
+                    let c = if *bits_per_sample >= 24 {
+                        mxf::MxfAudioCodec::Pcm24Le
+                    } else {
+                        mxf::MxfAudioCodec::Pcm16Le
+                    };
+                    (c, Vec::new())
+                }
+                AudioCoder::Ac3 { .. } => (mxf::MxfAudioCodec::Ac3, Vec::new()),
+                AudioCoder::Aac { asc, .. } => (mxf::MxfAudioCodec::Aac, asc.to_vec()),
+                AudioCoder::Flac(_) => (mxf::MxfAudioCodec::Flac, Vec::new()),
+                AudioCoder::Vorbis(_) => (mxf::MxfAudioCodec::Pcm24Le, Vec::new()),
+            }
+        };
+
+        let mut audio_specs = Vec::new();
+        let mut audio_tracks = Vec::new();
+        if let Some(ac) = audio_coder {
+            let (codec, priv_cfg) = map_audio_codec(ac);
+            let name = if options.primary_audio_name.trim().is_empty() {
+                "Sound 1".to_owned()
+            } else {
+                options.primary_audio_name.clone()
+            };
+            let mut spec = mxf::MxfAudioTrackSpec::new(
+                name,
+                codec,
+                output_rate.max(1),
+                u32::from(audio_channels.max(1)),
+            );
+            spec.codec_private = priv_cfg;
+            audio_tracks.push((codec, spec.sample_rate, spec.channels));
+            audio_specs.push(spec);
+        }
+        for ex in extra_audio {
+            let (codec, priv_cfg) = map_audio_codec(&ex.coder);
+            let mut spec = mxf::MxfAudioTrackSpec::new(
+                ex.name.clone(),
+                codec,
+                ex.output_rate.max(1),
+                ex.audio_channels.max(1) as u32,
+            );
+            spec.codec_private = priv_cfg;
+            audio_tracks.push((codec, spec.sample_rate, spec.channels));
+            audio_specs.push(spec);
+        }
+
+        let track_n = audio_tracks.len();
+        let writer = mxf::MxfWriter::create_with_file(
+            file,
+            mxf::MxfWriterConfig {
+                title: String::new(),
+                video: Some(vspec),
+                audio_tracks: audio_specs,
+                start_timecode: mxf::SmpteTimecode::default(),
+                kag_size: 512,
+                index_mode: mxf::IndexMode::Auto,
+                body_partition_interval_frames: 0,
+                include_system_item: true,
+                write_rip: true,
+            },
+        )?;
+
+        Ok(Self {
+            writer,
+            video_codec,
+            avcc_config: v_config.to_vec(),
+            edit_rate,
+            audio_tracks,
+            pending_video: std::collections::VecDeque::new(),
+            pending_audio: vec![std::collections::VecDeque::new(); track_n],
+            pending_pcm_bytes: vec![Vec::new(); track_n],
+            written_frames: 0,
+        })
+    }
+
+    fn write_video(&mut self, sample: &[u8], keyframe: bool) -> R<()> {
+        let payload = if matches!(
+            self.video_codec,
+            mxf::MxfVideoCodec::H264 | mxf::MxfVideoCodec::AvcIntra
+        ) {
+            mxf::avcc_to_annexb_clean(sample, Some(&self.avcc_config), keyframe)
+        } else {
+            sample.to_vec()
+        };
+        self.pending_video.push_back((payload, keyframe));
+        self.flush_ready(false)
+    }
+
+    fn write_audio_track(&mut self, track_index: usize, data: &[u8]) -> R<()> {
+        let Some(&(codec, _, _)) = self.audio_tracks.get(track_index) else {
+            return Ok(());
+        };
+        if codec.is_pcm() {
+            self.pending_pcm_bytes[track_index].extend_from_slice(data);
+        } else {
+            self.pending_audio[track_index].push_back(data.to_vec());
+        }
+        self.flush_ready(false)
+    }
+
+    fn flush_ready(&mut self, drain_all: bool) -> R<()> {
+        while let Some((vbytes, keyframe)) = self.pending_video.front() {
+            let eu = self.written_frames;
+            // Check if all PCM tracks have enough bytes for this edit unit (unless draining at EOF)
+            if !drain_all {
+                let mut ready = true;
+                for (idx, &(codec, sr, ch)) in self.audio_tracks.iter().enumerate() {
+                    if codec.is_pcm() {
+                        let need_samples = mxf::audio_samples_for_edit_unit(sr, self.edit_rate, eu);
+                        let need_bytes =
+                            need_samples * ch as usize * codec.bytes_per_sample() as usize;
+                        if self.pending_pcm_bytes[idx].len() < need_bytes {
+                            ready = false;
+                            break;
+                        }
+                    } else if self.pending_audio[idx].is_empty() {
+                        ready = false;
+                        break;
+                    }
+                }
+                if !ready {
+                    break;
+                }
+            }
+            let (vbytes, keyframe) = (vbytes.clone(), *keyframe);
+            self.pending_video.pop_front();
+            let mut audio_pkts: Vec<Vec<u8>> = Vec::with_capacity(self.audio_tracks.len());
+            for (idx, &(codec, sr, ch)) in self.audio_tracks.iter().enumerate() {
+                if codec.is_pcm() {
+                    let need_samples = mxf::audio_samples_for_edit_unit(sr, self.edit_rate, eu);
+                    let need_bytes =
+                        need_samples * ch as usize * codec.bytes_per_sample() as usize;
+                    let avail = self.pending_pcm_bytes[idx].len();
+                    let take = avail.min(need_bytes);
+                    let mut pkt = vec![0u8; need_bytes];
+                    if take > 0 {
+                        pkt[..take].copy_from_slice(&self.pending_pcm_bytes[idx][..take]);
+                        self.pending_pcm_bytes[idx].drain(..take);
+                    }
+                    audio_pkts.push(pkt);
+                } else {
+                    let mut pkt = self.pending_audio[idx].pop_front().unwrap_or_default();
+                    if drain_all && self.pending_video.is_empty() {
+                        while let Some(rest) = self.pending_audio[idx].pop_front() {
+                            pkt.extend_from_slice(&rest);
+                        }
+                    }
+                    audio_pkts.push(pkt);
+                }
+            }
+            let refs: Vec<&[u8]> = audio_pkts.iter().map(Vec::as_slice).collect();
+            self.writer
+                .write_content_package(Some(&vbytes), &refs, keyframe)?;
+            self.written_frames += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> R<()> {
+        self.flush_ready(true)?;
+        self.writer.finish()?;
+        Ok(())
+    }
 }
 
 pub struct ContainerMediaSink {
@@ -4458,6 +4697,16 @@ impl ContainerMediaSink {
                 output_rate,
                 audio_channels as u16,
             )?)),
+            RecordingContainer::Mxf => Ok(MuxBackend::Mxf(Box::new(MxfRecordingMuxer::create(
+                file,
+                options,
+                video_coder,
+                &v_config,
+                audio_coder,
+                extra_audio,
+                output_rate,
+                audio_channels as u16,
+            )?))),
         }
     }
 
@@ -4854,6 +5103,9 @@ impl ContainerMediaSink {
             }
             MuxBackend::Flv(flv) => {
                 flv.write_video(sample_bytes, seg_pts_ms as u32, keyframe)?;
+            }
+            MuxBackend::Mxf(mxf_mux) => {
+                mxf_mux.write_video(sample_bytes, keyframe)?;
             }
         }
         self.frame_index += 1;
@@ -5285,6 +5537,10 @@ impl ContainerMediaSink {
                     ts.write_extra_audio(extra_index, &data, pts_us)?;
                 }
                 MuxBackend::Flv(_) => {}
+                MuxBackend::Mxf(mxf_mux) => {
+                    let offset = usize::from(self.audio_coder.is_some());
+                    mxf_mux.write_audio_track(offset + extra_index, &data)?;
+                }
             }
         }
         Ok(())
@@ -5357,6 +5613,9 @@ impl ContainerMediaSink {
                 }
                 MuxBackend::Flv(flv) => {
                     flv.write_audio(&data, pts_ms as u32)?;
+                }
+                MuxBackend::Mxf(mxf_mux) => {
+                    mxf_mux.write_audio_track(0, &data)?;
                 }
             }
         }
@@ -5762,6 +6021,7 @@ impl ContainerMediaSink {
             MuxBackend::QuickTime(qt) => qt.finish(),
             MuxBackend::MpegTs(ts) => ts.finish(),
             MuxBackend::Flv(flv) => flv.finish(total_video_ms / 1_000.0),
+            MuxBackend::Mxf(mxf_mux) => mxf_mux.finish(),
         }
     }
 }
@@ -8192,6 +8452,13 @@ mod tests {
                     let audit = crate::output_audit::audit_file(&out).unwrap();
                     assert!(audit.clean, "FLV must audit clean: {:?}", audit.findings);
                 }
+                RecordingContainer::Mxf => {
+                    assert!(mxf::is_mxf_bytes(&bytes), "MXF must begin with Header Partition Pack");
+                    let reader = mxf::MxfReader::open(&out).expect("open recorded MXF");
+                    assert!(reader.edit_unit_count() >= 1);
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "MXF must audit clean: {:?}", audit.findings);
+                }
             }
         }
 
@@ -9713,6 +9980,66 @@ mod tests {
             "post-sync MP4 must align within +-20 ms of reference (got {:+} ms)",
             post.offset_ms
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mxf_op1a_multitrack_recording_sink_produces_clean_seekable_file() {
+        let dir = crate::media_pipeline::scratch_dir("container-rec", "mxf-op1a");
+        let out_mxf = dir.join("broadcast_capture.mxf");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mxf,
+            64,
+            48,
+            (25, 1),
+            4_000,
+            Some((48_000, 2)),
+        );
+        opts.video_codec = RecordingVideoCodec::ProRes422;
+        opts.audio_codec = RecordingAudioCodec::Pcm;
+        opts.audio_bit_depth = 24;
+        opts.primary_audio_name = "Program Mix".into();
+        opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+            name: "Isolated Mic".into(),
+            language: *b"eng",
+            sample_rate: 48_000,
+            channels: 2,
+        });
+
+        let mut sink = ContainerMediaSink::create(&out_mxf, opts).expect("create MXF sink");
+        let samples_per_frame = 1920usize * 2;
+        let audio_a: Vec<f32> = (0..samples_per_frame)
+            .map(|i| ((i as f32 * 0.04).sin()) * 0.35)
+            .collect();
+        let audio_b: Vec<f32> = (0..samples_per_frame)
+            .map(|i| ((i as f32 * 0.09).sin()) * 0.25)
+            .collect();
+        for f in 0..6usize {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&audio_a).unwrap();
+            sink.push_extra_audio(0, &audio_b).unwrap();
+        }
+        sink.finish().expect("finalize MXF recording");
+
+        let raw = std::fs::read(&out_mxf).unwrap();
+        let mut reader = mxf::MxfReader::open(&out_mxf).expect("open recorded MXF");
+        let report = reader.validate(Some(&raw));
+        assert!(report.is_valid(), "MXF recording findings: {:?}", report.findings);
+        assert_eq!(reader.edit_unit_count(), 6);
+        assert_eq!(reader.metadata().audio_tracks.len(), 2);
+        let seek = reader.seek_frame(4).expect("seek recorded MXF");
+        assert!(seek.via_index_table);
+        let frame = reader.decode_video_frame(4).expect("decode recorded ProRes MXF frame");
+        assert_eq!((frame.width, frame.height), (64, 48));
+        let t0 = reader.decode_audio_track(0, 0, None).unwrap();
+        let t1 = reader.decode_audio_track(1, 0, None).unwrap();
+        assert!(!t0.pcm_i16.is_empty());
+        assert!(!t1.pcm_i16.is_empty());
+
+        let audit = crate::output_audit::audit_file(&out_mxf).unwrap();
+        assert!(audit.clean, "output_audit findings: {:?}", audit.findings);
+        assert_eq!(audit.container, "mxf");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

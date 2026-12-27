@@ -82,6 +82,7 @@ pub enum CaptureFormat {
     Webm,
     Mov,
     Wmv,
+    Mxf,
 }
 
 impl CaptureFormat {
@@ -93,6 +94,7 @@ impl CaptureFormat {
             Self::Webm => "webm",
             Self::Mov => "mov",
             Self::Wmv => "wmv",
+            Self::Mxf => "mxf",
         }
     }
 
@@ -104,6 +106,7 @@ impl CaptureFormat {
             "webm" => Some(Self::Webm),
             "mov" => Some(Self::Mov),
             "wmv" | "asf" => Some(Self::Wmv),
+            "mxf" | "op1a" | "mxf_op1a" => Some(Self::Mxf),
             _ => None,
         }
     }

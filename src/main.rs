@@ -108,6 +108,7 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod captions_operation;
+mod mxf_operation;
 mod edit;
 mod sound;
 mod picture;

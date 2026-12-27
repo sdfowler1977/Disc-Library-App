@@ -19,6 +19,8 @@ pub enum SourceKind {
     Mp4,
     /// A Matroska file.
     Matroska,
+    /// An MXF OP1a container (SMPTE ST 377-1 / ST 378).
+    Mxf,
     /// An AVI file.
     Avi,
     /// An advanced systems format file, which is what a WMV file is.
@@ -71,6 +73,9 @@ pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const VIDEO_VP8: u32 = 0x3038_5056; // 'VP80'
 pub const VIDEO_VP9: u32 = 0x3039_5056; // 'VP90'
 pub const VIDEO_AV1: u32 = 0x3130_5641; // 'AV01'
+pub const VIDEO_PRORES: u32 = 0x6E63_7061; // 'apcn'
+pub const VIDEO_FFV1: u32 = 0x3156_4646; // 'FFV1'
+pub const VIDEO_UNCOMPRESSED: u32 = 0x5956_5955; // 'UYVY'
 pub const AUDIO_MP2: u32 = 0x0000_0050;
 pub const AUDIO_MP3: u32 = 0x0000_0055;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
@@ -111,6 +116,9 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_VP8 => "vp8",
         VIDEO_VP9 => "vp9",
         VIDEO_AV1 => "av1",
+        VIDEO_PRORES => "prores",
+        VIDEO_FFV1 => "ffv1",
+        VIDEO_UNCOMPRESSED => "rawvideo",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -178,6 +186,9 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Ok(SourceKind::Matroska);
     }
+    if super::mxf::is_mxf_bytes(&bytes) {
+        return Ok(SourceKind::Mxf);
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
         return Ok(SourceKind::Avi);
     }
@@ -203,6 +214,9 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     }
     // A bare MPEG-2 elementary stream starts with a sequence header.
     let window = head(path, 64 * 1024)?;
+    if super::mxf::is_mxf_bytes(&window) {
+        return Ok(SourceKind::Mxf);
+    }
     if window.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB3]) {
         return Ok(SourceKind::Mpeg2Elementary);
     }
@@ -422,6 +436,7 @@ pub fn probe(path: &Path) -> R<Info> {
     match detect(path)? {
         SourceKind::Mp4 => probe_mp4(path),
         SourceKind::Matroska => super::containers::probe_matroska(path),
+        SourceKind::Mxf => probe_mxf(path),
         SourceKind::Avi => super::containers::probe_avi(path),
         SourceKind::Asf => super::containers::probe_asf(path),
         SourceKind::ProgramStream => probe_program_stream(path),
@@ -437,6 +452,53 @@ pub fn probe(path: &Path) -> R<Info> {
             super::legacy::Legacy::Dv => super::legacy::probe_dv(path),
         },
     }
+}
+
+/// Read the track tables of an MXF OP1a source.
+fn probe_mxf(path: &Path) -> R<Info> {
+    let reader = super::mxf::MxfReader::open(path)?;
+    let meta = reader.metadata();
+    let (width, height, par, video_code) = if let Some(v) = &meta.video {
+        let code = match v.codec {
+            Some(super::mxf::MxfVideoCodec::H264 | super::mxf::MxfVideoCodec::AvcIntra) => VIDEO_H264,
+            Some(super::mxf::MxfVideoCodec::Mpeg2) => VIDEO_MPEG2,
+            Some(
+                super::mxf::MxfVideoCodec::ProResProxy
+                | super::mxf::MxfVideoCodec::ProResLt
+                | super::mxf::MxfVideoCodec::ProRes422
+                | super::mxf::MxfVideoCodec::ProRes422Hq,
+            ) => VIDEO_PRORES,
+            Some(super::mxf::MxfVideoCodec::Hevc) => VIDEO_HEVC,
+            Some(super::mxf::MxfVideoCodec::Ffv1) => VIDEO_FFV1,
+            Some(super::mxf::MxfVideoCodec::Dv) => VIDEO_DV,
+            Some(super::mxf::MxfVideoCodec::UncompressedYuv422) => VIDEO_UNCOMPRESSED,
+            None => 0,
+        };
+        (v.width, v.height, (1, 1), code)
+    } else {
+        (0, 0, (1, 1), 0)
+    };
+    let audio_code = meta
+        .audio_tracks
+        .first()
+        .map(|a| match a.codec {
+            super::mxf::MxfAudioCodec::Ac3 => AUDIO_AC3,
+            super::mxf::MxfAudioCodec::Aac => AUDIO_AAC,
+            super::mxf::MxfAudioCodec::Mp2 => AUDIO_MP2,
+            super::mxf::MxfAudioCodec::Flac => AUDIO_FLAC,
+            _ => AUDIO_PCM,
+        })
+        .unwrap_or(0);
+    let fps = reader.edit_rate().to_u32_pair();
+    let ticks = (reader.duration_seconds() * 10_000_000.0).round() as u64;
+    Ok(Info {
+        size: (width, height),
+        par,
+        fps,
+        ticks,
+        video: video_code,
+        audio: audio_code,
+    })
 }
 
 /// Read the track tables of an MP4 source.

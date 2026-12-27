@@ -21,6 +21,7 @@ use crate::media_pipeline::containers;
 use crate::media_pipeline::h264;
 use crate::media_pipeline::metadata;
 use crate::media_pipeline::mp4;
+use crate::media_pipeline::mxf;
 use crate::media_pipeline::ps;
 use crate::media_pipeline::transport;
 
@@ -32,6 +33,7 @@ type R<T> = Result<T, String>;
 pub enum ContainerKind {
     Mp4,
     Matroska,
+    Mxf,
     ProgramStream,
     TransportStream,
     Flv,
@@ -43,6 +45,7 @@ impl ContainerKind {
         match self {
             ContainerKind::Mp4 => "mp4",
             ContainerKind::Matroska => "matroska",
+            ContainerKind::Mxf => "mxf",
             ContainerKind::ProgramStream => "program-stream",
             ContainerKind::TransportStream => "mpeg-ts",
             ContainerKind::Flv => "flv",
@@ -61,6 +64,10 @@ pub fn detect_container(bytes: &[u8]) -> ContainerKind {
     // A Matroska or WebM stream opens with the EBML header element.
     if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return ContainerKind::Matroska;
+    }
+    // An MXF container opens with an SMPTE ST 377-1 Header Partition Pack.
+    if mxf::is_mxf_bytes(bytes) {
+        return ContainerKind::Mxf;
     }
     // An MPEG program stream opens with a pack header.
     if bytes.len() >= 4 && bytes[0..4] == [0x00, 0x00, 0x01, 0xBA] {
@@ -121,6 +128,7 @@ pub fn audit_file(path: &Path) -> R<AuditReceipt> {
         match container {
             ContainerKind::Mp4 => audit_mp4(path, &bytes, &mut findings),
             ContainerKind::Matroska => audit_matroska(path, &bytes, &mut findings),
+            ContainerKind::Mxf => audit_mxf(path, &bytes, &mut findings),
             ContainerKind::ProgramStream => audit_program_stream(path, &bytes, &mut findings),
             ContainerKind::TransportStream => audit_transport_stream(&bytes, &mut findings),
             ContainerKind::Flv => audit_flv(&bytes, &mut findings),
@@ -145,6 +153,42 @@ pub fn audit_file(path: &Path) -> R<AuditReceipt> {
         digest,
         ..receipt
     })
+}
+
+// ---------------------------------------------------------------------------
+// The MXF OP1a container file (SMPTE ST 377-1 / ST 378)
+// ---------------------------------------------------------------------------
+
+fn audit_mxf(path: &Path, bytes: &[u8], findings: &mut Vec<String>) {
+    if let Err(fault) = metadata::verify_clean_metadata(bytes) {
+        findings.push(fault);
+    }
+    match mxf::MxfReader::open(path) {
+        Err(e) => findings.push(format!("the MXF container could not be parsed: {e}")),
+        Ok(mut reader) => {
+            let report = reader.validate(Some(bytes));
+            findings.extend(report.findings);
+            if reader.edit_unit_count() == 0 {
+                findings.push("the MXF container carries no duration".to_string());
+            } else if let Some(v) = reader.metadata().video.clone() {
+                if matches!(
+                    v.codec,
+                    Some(mxf::MxfVideoCodec::H264 | mxf::MxfVideoCodec::AvcIntra)
+                ) {
+                    if let Ok(cp) = reader.read_content_package(0) {
+                        if let Some(raw) = cp.video {
+                            let (avcc, _) = mxf::annexb_to_avcc_clean(&raw);
+                            if let Err(fault) = h264::verify_avcc_sample_clean(&avcc) {
+                                findings.push(format!(
+                                    "the first MXF H.264 picture carries non-playback data: {fault}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

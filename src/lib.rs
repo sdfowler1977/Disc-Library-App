@@ -89,6 +89,8 @@ pub mod media_pipeline {
     pub mod mpeg2;
     #[path = "mux.rs"]
     pub mod mux;
+    #[path = "mxf.rs"]
+    pub mod mxf;
     #[path = "opus_celt.rs"]
     pub mod opus_celt;
     #[path = "picture_clock.rs"]

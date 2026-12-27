@@ -93,6 +93,7 @@ pub fn profile(path: &Path) -> R<Profile> {
                 interlaced: false,
             })
         }
+        SourceKind::Mxf => profile_mxf(path),
         SourceKind::Avi => profile_container(path, super::containers::probe_avi(path)?),
         SourceKind::Asf => profile_container(path, super::containers::probe_asf(path)?),
         SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => {
@@ -150,6 +151,85 @@ pub fn profile(path: &Path) -> R<Profile> {
             })
         }
     }
+}
+
+/// Read what an MXF OP1a source holds.
+fn profile_mxf(path: &Path) -> R<Profile> {
+    let reader = super::mxf::MxfReader::open(path)?;
+    let meta = reader.metadata();
+    let duration = {
+        let secs = reader.duration_seconds();
+        if secs > 0.0 { Some(secs) } else { None }
+    };
+    let (width, height, video, colour, format, interlaced) = if let Some(v) = &meta.video {
+        let video_name = v
+            .codec
+            .map(|c| c.key().to_owned())
+            .unwrap_or_default();
+        let colour = match v.color_space {
+            super::mxf::MxfColorSpace::Bt709 => Colour {
+                transfer: Some("bt709".into()),
+                primaries: Some("bt709".into()),
+                space: Some("bt709".into()),
+                range: Some("tv".into()),
+            },
+            super::mxf::MxfColorSpace::Bt601 => Colour {
+                transfer: Some("smpte170m".into()),
+                primaries: Some("smpte170m".into()),
+                space: Some("smpte170m".into()),
+                range: Some("tv".into()),
+            },
+            super::mxf::MxfColorSpace::PqBt2020 => Colour {
+                transfer: Some("smpte2084".into()),
+                primaries: Some("bt2020".into()),
+                space: Some("bt2020nc".into()),
+                range: Some("tv".into()),
+            },
+            super::mxf::MxfColorSpace::HlgBt2020 => Colour {
+                transfer: Some("arib-std-b67".into()),
+                primaries: Some("bt2020".into()),
+                space: Some("bt2020nc".into()),
+                range: Some("tv".into()),
+            },
+            super::mxf::MxfColorSpace::Bt2020Sdr => Colour {
+                transfer: Some("bt2020-10".into()),
+                primaries: Some("bt2020".into()),
+                space: Some("bt2020nc".into()),
+                range: Some("tv".into()),
+            },
+        };
+        let is_422 = v.horiz_subsampling == 2 && v.vert_subsampling == 1;
+        let fmt = match (is_422, v.component_depth) {
+            (true, 10) => "yuv422p10le",
+            (true, 12) => "yuv422p12le",
+            (true, _) => "yuv422p",
+            (false, 10) => "yuv420p10le",
+            (false, 12) => "yuv420p12le",
+            (false, _) => "yuv420p",
+        };
+        (v.width, v.height, video_name, colour, fmt.to_owned(), v.interlaced)
+    } else {
+        (0, 0, String::new(), Colour::default(), "s24le".to_owned(), false)
+    };
+    let audio = meta
+        .audio_tracks
+        .first()
+        .map(|a| a.codec.key().to_owned())
+        .unwrap_or_default();
+    Ok(Profile {
+        width,
+        height,
+        video,
+        audio,
+        audio_tracks: meta.audio_tracks.len() as u64,
+        subtitles: 0,
+        duration,
+        colour,
+        format,
+        frame_rate: Some(reader.edit_rate().to_u32_pair()),
+        pixel_aspect: Some((1, 1)),
+        interlaced,
+    })
 }
 
 /// Read what a container holds, using the probe for the parts it already knows.

@@ -4405,6 +4405,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "mxf_container" {
+            let lines = format_mxf_container_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "MXF OP1a"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -4490,6 +4496,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "color_scopes"
+                | "mxf_container"
                 | "streaming_outputs"
                 | "recording_pause"
                 | "scene_collections"
@@ -4504,6 +4511,146 @@ fn operation_result_lines(
         }
     }
     None
+}
+
+fn format_mxf_container_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = resp["action"].as_str().unwrap_or("inspect");
+    match action {
+        "inspect" => {
+            let is_op1a = resp["is_op1a"].as_bool().unwrap_or(false);
+            let bytes = resp["file_bytes"].as_u64().unwrap_or(0);
+            let units = resp["edit_units"].as_u64().unwrap_or(0);
+            let dur = resp["duration_seconds"].as_f64().unwrap_or(0.0);
+            let tc = resp["start_timecode"].as_str().unwrap_or("00:00:00:00");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "MXF {} · {} · {} edit units ({:.2}s) · TC {}",
+                    if is_op1a { "OP1a" } else { "Container" },
+                    format_byte_count(bytes),
+                    units,
+                    dur,
+                    tc
+                ),
+            );
+            if let Some(v) = resp["video"].as_object() {
+                let codec = v.get("codec").and_then(OperationValue::as_str).unwrap_or("unknown");
+                let w = v.get("width").and_then(OperationValue::as_u64).unwrap_or(0);
+                let h = v.get("height").and_then(OperationValue::as_u64).unwrap_or(0);
+                let depth = v.get("component_depth").and_then(OperationValue::as_u64).unwrap_or(8);
+                let colour = v.get("colour").and_then(OperationValue::as_str).unwrap_or("bt709");
+                push_wrapped(
+                    &mut lines,
+                    format!("Picture: {codec} · {w}x{h} · {depth}-bit · {colour}"),
+                );
+            }
+            if let Some(tracks) = resp["audio_tracks"].as_array() {
+                push_wrapped(&mut lines, format!("Sound tracks: {}", tracks.len()));
+                for t in tracks {
+                    let idx = t["track_index"].as_u64().unwrap_or(0) + 1;
+                    let name = t["track_name"].as_str().unwrap_or("Sound");
+                    let codec = t["codec"].as_str().unwrap_or("pcm");
+                    let sr = t["sample_rate"].as_u64().unwrap_or(48_000);
+                    let ch = t["channels"].as_u64().unwrap_or(2);
+                    let bits = t["bits_per_sample"].as_u64().unwrap_or(24);
+                    push_wrapped(
+                        &mut lines,
+                        format!("  Track {idx} ({name}): {codec} · {sr} Hz · {ch} ch · {bits}-bit"),
+                    );
+                }
+            }
+            let parts = resp["partitions"].as_array().map_or(0, Vec::len);
+            let rip = resp["rip_entries"].as_u64().unwrap_or(0);
+            let idx_n = resp["index_segments"].as_array().map_or(0, Vec::len);
+            let clean = resp["validation"]["clean_metadata"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Structure: {parts} partition(s) · {idx_n} index segment(s) · RIP {rip} · Clean metadata: {}",
+                    if clean { "yes" } else { "no" }
+                ),
+            );
+        }
+        "wrap" => {
+            let out = resp["output"].as_str().unwrap_or("");
+            let units = resp["edit_units"].as_u64().unwrap_or(0);
+            let bytes = resp["total_bytes"].as_u64().unwrap_or(0);
+            let codec = resp["video_codec"].as_str().unwrap_or("mxf");
+            let atracks = resp["audio_tracks"].as_u64().unwrap_or(0);
+            let tc = resp["start_timecode"].as_str().unwrap_or("01:00:00:00");
+            let cbr = resp["index_cbr"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrapped MXF OP1a: {codec} · {units} frames · {atracks} audio track(s) · {} index",
+                    if cbr { "CBR" } else { "VBR" }
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Output: {out} ({}) · Start TC {tc}", format_byte_count(bytes)),
+            );
+        }
+        "seek" => {
+            let req = resp["requested_edit_unit"].as_u64().unwrap_or(0);
+            let res = resp["resolved_edit_unit"].as_u64().unwrap_or(0);
+            let kf = resp["keyframe_edit_unit"].as_u64().unwrap_or(0);
+            let off = resp["file_offset"].as_u64().unwrap_or(0);
+            let tc = resp["timecode"].as_str().unwrap_or("");
+            let via_idx = resp["via_index_table"].as_bool().unwrap_or(false);
+            let vbytes = resp["video_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Seek edit unit {req} -> {res} (keyframe {kf}) · TC {tc} · {}",
+                    if via_idx { "index table" } else { "body scan" }
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Offset: {off} bytes · Video payload: {vbytes} bytes"),
+            );
+            if let Some(prev) = resp["decoded"]["preview_output"].as_str() {
+                push_wrapped(&mut lines, format!("Preview saved: {prev}"));
+            }
+        }
+        "unwrap" => {
+            let start = resp["start_frame"].as_u64().unwrap_or(0);
+            let end = resp["end_frame"].as_u64().unwrap_or(0);
+            let acount = resp["audio_outputs"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Unwrapped MXF frames {start}..{end} · {acount} audio track(s) exported"),
+            );
+            if let Some(vo) = resp["video_output"].as_str() {
+                push_wrapped(&mut lines, format!("Video output: {vo}"));
+            }
+        }
+        "validate" => {
+            let valid = resp["valid"].as_bool().unwrap_or(false);
+            let clean = resp["clean"].as_bool().unwrap_or(false);
+            let parts = resp["partition_count"].as_u64().unwrap_or(0);
+            let indexed = resp["indexed_edit_units"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Validation: {} · Clean metadata: {} · {parts} partition(s) · {indexed} indexed edit units",
+                    if valid { "PASS" } else { "FAIL" },
+                    if clean { "yes" } else { "no" }
+                ),
+            );
+            if let Some(findings) = resp["findings"].as_array() {
+                for f in findings {
+                    if let Some(s) = f.as_str() {
+                        push_wrapped(&mut lines, format!("Finding: {s}"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
 }
 
 fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String> {
@@ -4997,6 +5144,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "mxf_container" {
+            if let Ok(allowed) = crate::mxf_operation::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -5076,6 +5231,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "mxf_container"
                 | "captions"
                 | "streaming_outputs"
                 | "live_chapter_markers"
@@ -5358,6 +5514,12 @@ impl OperationPanel {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "mxf_container"
+                && !crate::mxf_operation::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -5891,7 +6053,7 @@ impl App {
                 || value == "live_chapter_markers"
             {
                 "status"
-            } else if value == "dvd_remote" {
+            } else if value == "dvd_remote" || value == "mxf_container" {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
@@ -6274,7 +6436,11 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
-                "inspect" if self.operation.kind == "dvd_remote" => "inspect",
+                "inspect" if self.operation.kind == "dvd_remote" || self.operation.kind == "mxf_container" => "inspect",
+                "wrap" if self.operation.kind == "mxf_container" => "wrap",
+                "seek" if self.operation.kind == "mxf_container" => "seek",
+                "unwrap" if self.operation.kind == "mxf_container" => "unwrap",
+                "validate" if self.operation.kind == "mxf_container" => "validate",
                 "press" if self.operation.kind == "dvd_remote" => "press",
                 "jump" if self.operation.kind == "dvd_remote" => "jump",
                 "keymap" if self.operation.kind == "dvd_remote" => "keymap",

@@ -40,7 +40,7 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
         if let Some(container) = container {
             if crate::container_recording::RecordingContainer::parse(container).is_none() {
                 return Err(format!(
-                    "--capture-container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
+                    "--capture-container must be one of hybrid_mp4, mp4, mkv, mov, mxf, ts, flv or fmp4, not {container:?}"
                 ));
             }
         }
@@ -153,7 +153,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes"
+            | "legacy_intake" | "restore_presets" | "color_scopes" | "mxf_container"
             | "streaming_outputs" | "disc_mastering") {
             return Err("Unknown studio action".into());
         }

@@ -6094,6 +6094,60 @@ impl Desktop {
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "mxf_container" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "wrap", "seek", "unwrap", "validate"]
+                    },
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "video_codec": {
+                        "type": "string",
+                        "enum": ["copy", "h264", "avc_intra", "mpeg2", "prores_proxy", "prores_lt", "prores_422", "prores_422_hq", "hevc", "ffv1", "dv", "uncompressed"]
+                    },
+                    "audio_codec": {
+                        "type": "string",
+                        "enum": ["copy", "pcm16", "pcm24", "pcm32", "pcm16be", "pcm24be", "ac3", "aac", "mp2", "flac"]
+                    },
+                    "audio_tracks": {"type": "integer", "minimum": 0},
+                    "audio_sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "track_name": {"type": "string"},
+                                "codec": {"type": "string"}
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    "sample_rate": {"type": "integer", "minimum": 1},
+                    "channels": {"type": "integer", "minimum": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "kag_size": {"type": "integer", "minimum": 1},
+                    "index_mode": {"type": "string", "enum": ["auto", "vbr", "cbr"]},
+                    "body_partition_interval_frames": {"type": "integer", "minimum": 0},
+                    "include_system_item": {"type": "boolean"},
+                    "write_rip": {"type": "boolean"},
+                    "timecode_start": {"type": "string"},
+                    "timecode_drop_frame": {"type": "boolean"},
+                    "colour": {"type": "string", "enum": ["bt709", "bt601", "pq", "hlg", "bt2020"]},
+                    "title": {"type": "string"},
+                    "frame": {"type": "integer", "minimum": 0},
+                    "timecode": {"type": "string"},
+                    "timestamp_ms": {"type": "integer", "minimum": 0},
+                    "keyframe_only": {"type": "boolean"},
+                    "decode": {"type": "boolean"},
+                    "preview_output": {"type": "string"},
+                    "audio_track": {"type": "integer", "minimum": 0},
+                    "extract_video": {"type": "string"},
+                    "extract_audio_dir": {"type": "string"},
+                    "start_frame": {"type": "integer", "minimum": 0},
+                    "frame_count": {"type": "integer", "minimum": 1}
+                });
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"] = json!({
@@ -6694,6 +6748,7 @@ impl App for Desktop {
                             | "scene_collections"
                             | "whep_studio"
                             | "color_scopes"
+                            | "mxf_container"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

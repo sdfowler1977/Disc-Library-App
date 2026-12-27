@@ -1153,6 +1153,7 @@ impl App {
             ("pro:container:mp4", "MP4", container == "mp4"),
             ("pro:container:mkv", "MKV", container == "mkv"),
             ("pro:container:mov", "MOV", container == "mov"),
+            ("pro:container:mxf", "MXF", container == "mxf"),
             ("pro:container:ts", "MPEG-TS", container == "ts"),
         ];
 

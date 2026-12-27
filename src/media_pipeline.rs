@@ -861,6 +861,7 @@ fn encode_with_pool_inner(
             }
         }
         SourceKind::Matroska => encode_matroska(request, pool),
+        SourceKind::Mxf => encode_mxf(request),
         SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
@@ -967,6 +968,7 @@ fn transcode_with_pool_inner(
     match kind {
         SourceKind::Mp4 => encode_movie(request, pool),
         SourceKind::Matroska => encode_matroska(request, pool),
+        SourceKind::Mxf => encode_mxf(request),
         SourceKind::ProgramStream => encode_program_stream(request, pool, None),
         SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
@@ -984,6 +986,123 @@ fn transcode_with_pool_inner(
         }
         .into()),
     }
+}
+
+/// Encode an MXF OP1a source into an H.264 MP4 file in process, preserving
+/// audio tracks and applying clean-up / scaling.
+fn encode_mxf(request: &mut EncodeRequest) -> R<String> {
+    let mut reader = mxf::MxfReader::open(request.source)?;
+    let meta = reader.metadata().clone();
+    let vid = meta
+        .video
+        .clone()
+        .ok_or_else(|| "MXF source has no picture track".to_owned())?;
+    let total = reader.edit_unit_count();
+    if total == 0 {
+        return Err("MXF source has no frames".into());
+    }
+    let edit_rate = reader.edit_rate();
+    let (ts, delta) = edit_rate.to_u32_pair();
+    let fps = edit_rate.rounded_timecode_base().max(1) as u32;
+    let scaled = output_size(request, (vid.width, vid.height))?;
+    let (out_size, pad) = padded_size(request, scaled);
+    let topology = active_topology(false);
+    let tags = metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        out_size.0,
+        out_size.1,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_picture_rate(ts * 1000, delta * 1000)?;
+    let bitrate = if request.bitrate_kbps > 0 {
+        request.bitrate_kbps
+    } else {
+        8_000
+    };
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        out_size.0 as usize,
+        out_size.1 as usize,
+        fps,
+        bitrate,
+    ));
+    writer.set_video_config(encoder.avcc_record());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    for eu in 0..total {
+        let pic = reader.decode_video_frame(eu)?;
+        let (y, u, v) = prepare(
+            &pic.y,
+            &pic.u,
+            &pic.v,
+            pic.width,
+            pic.height,
+            scaled.0 as usize,
+            scaled.1 as usize,
+            pad,
+            &topology,
+            &request.cleanup,
+            request.resampler,
+            &mut state,
+        )?;
+        let pts_us = (eu * u64::from(delta) * 1_000_000) / u64::from(ts.max(1));
+        let (sample, _) = encoder.try_encode_yuv420p(&topology, y, u, v, pts_us, eu == 0)?;
+        writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        request.progress((eu as f32 + 1.0) / total as f32 * 0.85)?;
+    }
+    for (ti, at) in meta.audio_tracks.iter().enumerate() {
+        let decoded = reader.decode_audio_track(ti, 0, None)?;
+        if decoded.pcm_i16.is_empty() {
+            continue;
+        }
+        let out_ch = if at.channels == 1 { 1u16 } else { 2u16 };
+        let out_sr = aac::AacEncoder::nearest_sample_rate(at.sample_rate);
+        let mut pcm = if at.channels as u16 == out_ch {
+            decoded.pcm_i16
+        } else {
+            let sc = at.channels.max(1) as usize;
+            let mut down = Vec::new();
+            for fr in decoded.pcm_i16.chunks_exact(sc) {
+                if out_ch == 2 {
+                    down.push(fr[0]);
+                    down.push(*fr.get(1).unwrap_or(&fr[0]));
+                } else {
+                    down.push(fr[0]);
+                }
+            }
+            down
+        };
+        if at.sample_rate != out_sr {
+            pcm = aac::resample_pcm_i16(&pcm, usize::from(out_ch), at.sample_rate, out_sr);
+        }
+        let frame_len = 1024 * usize::from(out_ch);
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        let aenc = aac::AacEncoder::new(out_sr, out_ch, 192);
+        let asc = aenc.audio_specific_config();
+        let aidx = writer.add_audio(AudioTrackSpec::aac(
+            &at.track_name,
+            *b"eng",
+            out_sr,
+            out_ch,
+            asc,
+        ));
+        for f in aenc.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(aidx, 1024);
+            writer.write_audio_sample(aidx, &f.data)?;
+        }
+    }
+    writer.finish()?;
+    request.progress(1.0)?;
+    Ok(format!(
+        "{} × {}   ·   {} MXF frames   ·   {} sound track(s)",
+        out_size.0,
+        out_size.1,
+        total,
+        meta.audio_tracks.len()
+    ))
 }
 
 /// The picture work a restoration plan asks for.

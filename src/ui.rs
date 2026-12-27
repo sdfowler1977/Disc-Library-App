@@ -3342,6 +3342,7 @@ mod ui_tests {
             "pro:container:hybrid_mp4",
             "pro:container:mkv",
             "pro:container:mov",
+            "pro:container:mxf",
             "pro:replay_toggle",
             "pro:vcam_toggle",
             "capture_toggle",
@@ -3375,6 +3376,11 @@ mod ui_tests {
         assert!(
             app.mcp.studio_audio_snapshot().1[0].2 > 0.0,
             "pro:gain_up:1 must raise track 1 gain"
+        );
+        app.action("pro:container:mxf").unwrap();
+        assert_eq!(
+            app.studio_settings.get_text("output.container").unwrap(),
+            "mxf"
         );
         app.action("pro:container:mov").unwrap();
         assert_eq!(

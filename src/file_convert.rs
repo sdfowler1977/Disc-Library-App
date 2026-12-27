@@ -16,7 +16,7 @@
 
 use crate::audio_mastering::{MasteringRequest, Soundtrack};
 use crate::disc::R;
-use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, profile, ps, source};
+use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, mxf, profile, ps, source};
 use crate::quality::Quality;
 use std::fs::{self, File};
 use std::io::Write;
@@ -128,6 +128,7 @@ pub enum TargetFormat {
     Mp4,
     Mov,
     Mkv,
+    Mxf,
     Wav,
     Flac,
     M4a,
@@ -136,10 +137,11 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Mp4,
         Self::Mkv,
         Self::Mov,
+        Self::Mxf,
         Self::Flac,
         Self::Wav,
         Self::M4a,
@@ -152,13 +154,14 @@ impl TargetFormat {
             "mp4" | "m4v" => Ok(Self::Mp4),
             "mov" => Ok(Self::Mov),
             "mkv" => Ok(Self::Mkv),
+            "mxf" => Ok(Self::Mxf),
             "wav" => Ok(Self::Wav),
             "flac" => Ok(Self::Flac),
             "m4a" => Ok(Self::M4a),
             "ac3" => Ok(Self::Ac3),
             "srt" => Ok(Self::Srt),
             other => Err(format!(
-                "Unsupported output format '.{other}'. Supported formats: .mp4, .m4v, .mov, .mkv, .wav, .flac, .m4a, .ac3, .srt"
+                "Unsupported output format '.{other}'. Supported formats: .mp4, .m4v, .mov, .mkv, .mxf, .wav, .flac, .m4a, .ac3, .srt"
             )),
         }
     }
@@ -176,6 +179,7 @@ impl TargetFormat {
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
             Self::Mkv => "mkv",
+            Self::Mxf => "mxf",
             Self::Wav => "wav",
             Self::Flac => "flac",
             Self::M4a => "m4a",
@@ -189,6 +193,7 @@ impl TargetFormat {
             Self::Mp4 => "MP4",
             Self::Mov => "MOV",
             Self::Mkv => "MKV",
+            Self::Mxf => "MXF",
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::M4a => "M4A",
@@ -224,6 +229,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "m4v"
             | "mov"
             | "mkv"
+            | "mxf"
             | "m2ts"
             | "ts"
             | "mts"
@@ -336,6 +342,12 @@ pub fn convert_file(
     if fmt.is_audio_only() {
         return convert_audio_only(req, fmt, progress);
     }
+    if fmt == TargetFormat::Mxf {
+        return convert_to_mxf(req, &mut progress);
+    }
+    if source::detect(&req.source).ok() == Some(source::SourceKind::Mxf) {
+        return convert_from_mxf(req, fmt, progress);
+    }
 
     let info = source::probe(&req.source)?;
     let eff_height = if req.height == 0 {
@@ -442,6 +454,329 @@ pub fn convert_file(
         let _ = fs::remove_file(&stage_mp4);
     }
     transcode_res
+}
+
+/// Remux or transcode any supported media source into an MXF OP1a `.mxf` container.
+fn convert_to_mxf(req: &ConvertRequest, progress: &mut dyn FnMut(f32) -> R<()>) -> R<String> {
+    let kind = source::detect(&req.source)?;
+    let title = req
+        .tags
+        .title
+        .trim()
+        .is_empty()
+        .then(|| {
+            req.source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_else(|| req.tags.title.clone());
+
+    match kind {
+        source::SourceKind::Mp4 => {
+            let tracks = mp4::read_tracks(&req.source)?;
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .ok_or("MP4 source has no video track")?;
+            let edit_rate = if video.timescale > 0 && video.sample_delta > 0 {
+                mxf::Rational::new(video.timescale as i32, video.sample_delta as i32).normalized()
+            } else {
+                mxf::Rational::new(25, 1)
+            };
+            let vcodec = match video.codec.as_str() {
+                "avc1" | "avc3" => mxf::MxfVideoCodec::H264,
+                "hvc1" | "hev1" => mxf::MxfVideoCodec::Hevc,
+                "apco" => mxf::MxfVideoCodec::ProResProxy,
+                "apcs" => mxf::MxfVideoCodec::ProResLt,
+                "apcn" => mxf::MxfVideoCodec::ProRes422,
+                "apch" => mxf::MxfVideoCodec::ProRes422Hq,
+                "FFV1" => mxf::MxfVideoCodec::Ffv1,
+                other => return Err(format!("Unsupported MP4 video codec {other:?} for MXF wrap")),
+            };
+            let mut vspec = mxf::MxfVideoTrackSpec::new(vcodec, video.width, video.height, edit_rate);
+            vspec.codec_private = video.avcc_record.clone();
+
+            let audio_tracks: Vec<&mp4::Mp4Track> =
+                tracks.iter().filter(|t| t.is_audio()).collect();
+            let mut audio_specs = Vec::with_capacity(audio_tracks.len());
+            let mut file = File::open(&req.source).map_err(|e| format!("Open MP4: {e}"))?;
+            let mut per_track_samples: Vec<Vec<Vec<u8>>> = Vec::with_capacity(audio_tracks.len());
+            let total_v = video.sizes.len().max(1);
+            for (idx, at) in audio_tracks.iter().enumerate() {
+                let acodec = if at.is_ac3 {
+                    mxf::MxfAudioCodec::Ac3
+                } else if at.codec == "mp4a" {
+                    mxf::MxfAudioCodec::Aac
+                } else if at.codec == ".mp2" {
+                    mxf::MxfAudioCodec::Mp2
+                } else {
+                    mxf::MxfAudioCodec::Pcm16Le
+                };
+                let mut aspec = mxf::MxfAudioTrackSpec::new(
+                    format!("Sound {}", idx + 1),
+                    acodec,
+                    at.sample_rate.max(48_000),
+                    u32::from(at.channels.max(1)),
+                );
+                if acodec == mxf::MxfAudioCodec::Aac {
+                    aspec.codec_private = at.audio_specific_config.to_vec();
+                }
+                audio_specs.push(aspec);
+                let mut buckets = vec![Vec::new(); total_v];
+                let total_a = at.sizes.len();
+                for ai in 0..total_a {
+                    let s = mp4::read_sample(&mut file, at, ai)?;
+                    let eu = ((ai * total_v) / total_a.max(1)).min(total_v - 1);
+                    buckets[eu].extend_from_slice(&s);
+                }
+                per_track_samples.push(buckets);
+            }
+
+            let mut writer = mxf::MxfWriter::create(
+                &req.output,
+                mxf::MxfWriterConfig {
+                    title,
+                    video: Some(vspec),
+                    audio_tracks: audio_specs,
+                    start_timecode: mxf::SmpteTimecode::default(),
+                    kag_size: 512,
+                    index_mode: mxf::IndexMode::Auto,
+                    body_partition_interval_frames: 0,
+                    include_system_item: true,
+                    write_rip: true,
+                },
+            )?;
+            for vi in 0..video.sizes.len() {
+                let raw = mp4::read_sample(&mut file, video, vi)?;
+                let kf = video.sync_samples.is_empty()
+                    || video.sync_samples.contains(&((vi + 1) as u32));
+                let payload = if matches!(vcodec, mxf::MxfVideoCodec::H264 | mxf::MxfVideoCodec::AvcIntra)
+                {
+                    mxf::avcc_to_annexb_clean(&raw, Some(&video.avcc_record), kf)
+                } else {
+                    raw
+                };
+                let ap_refs: Vec<&[u8]> = per_track_samples
+                    .iter()
+                    .map(|b| b[vi].as_slice())
+                    .collect();
+                writer.write_content_package(Some(&payload), &ap_refs, kf)?;
+                if vi % 10 == 0 {
+                    progress((vi as f32 / total_v as f32).clamp(0.0, 0.95))?;
+                }
+            }
+            let sum = writer.finish()?;
+            progress(1.0)?;
+            Ok(format!(
+                "MXF OP1a · {}x{} · {} frames · {} audio track(s) · {} bytes",
+                video.width,
+                video.height,
+                sum.edit_units,
+                audio_tracks.len(),
+                sum.total_bytes
+            ))
+        }
+        source::SourceKind::Mxf => {
+            fs::copy(&req.source, &req.output).map_err(|e| format!("Copy MXF: {e}"))?;
+            progress(1.0)?;
+            Ok("MXF OP1a copied unchanged".to_owned())
+        }
+        _ => {
+            // Stage non-MP4 sources through our pure-Rust pipeline to MP4, then wrap cleanly into MXF OP1a
+            let stage = req.output.with_extension("mxf-stage.mp4");
+            let info = source::probe(&req.source)?;
+            let media_info = crate::media::Info {
+                size: info.size,
+                par: info.par,
+                fps: info.fps,
+                ticks: info.ticks,
+                video: info.video,
+                audio: info.audio,
+            };
+            let res = (|| -> R<String> {
+                let mut p1 = |f: f32| progress(f * 0.8);
+                crate::quality::encode_with_upscale_mode(
+                    &req.source,
+                    &stage,
+                    &media_info,
+                    req.height,
+                    req.quality,
+                    req.detail,
+                    req.upscale_mode.as_deref(),
+                    &mut p1,
+                )?;
+                let mut stage_req = req.clone();
+                stage_req.source = stage.clone();
+                let mut p2 = |f: f32| progress(0.8 + f * 0.2);
+                convert_to_mxf(&stage_req, &mut p2)
+            })();
+            let _ = fs::remove_file(&stage);
+            res
+        }
+    }
+}
+
+/// Convert an MXF OP1a `.mxf` input into MP4, MOV, or MKV using our in-house codecs.
+fn convert_from_mxf(
+    req: &ConvertRequest,
+    fmt: TargetFormat,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    let mut reader = mxf::MxfReader::open(&req.source)?;
+    let meta = reader.metadata().clone();
+    let vid = meta
+        .video
+        .clone()
+        .ok_or("MXF source has no video track; select an audio target format")?;
+    let total = reader.edit_unit_count();
+    if total == 0 {
+        return Err("MXF source has zero frames".into());
+    }
+    let edit_rate = reader.edit_rate();
+    let fps = edit_rate.rounded_timecode_base().max(1) as u32;
+    let stage_mp4 = if fmt == TargetFormat::Mkv {
+        req.output.with_extension("mxf-out-stage.mp4")
+    } else {
+        req.output.clone()
+    };
+
+    let res = (|| -> R<String> {
+        let mtags = media_pipeline::MediaTags {
+            title: meta.title.clone(),
+            ..Default::default()
+        };
+        let mut writer = mp4::Mp4Writer::create(
+            &stage_mp4,
+            vid.width,
+            vid.height,
+            fps,
+            &media_pipeline::metadata::playback_tags(&mtags),
+            &[],
+        )?;
+        let (ts, delta) = edit_rate.to_u32_pair();
+        writer.set_picture_rate(ts * 1000, delta * 1000)?;
+
+        let direct_h264 = matches!(
+            vid.codec,
+            Some(mxf::MxfVideoCodec::H264 | mxf::MxfVideoCodec::AvcIntra)
+        );
+        if direct_h264 {
+            let mut avcc_set = false;
+            if !vid.codec_private.is_empty() {
+                writer.set_video_config(vid.codec_private.clone());
+                avcc_set = true;
+            }
+            for eu in 0..total {
+                let cp = reader.read_content_package(eu)?;
+                let raw = cp.video.ok_or("Missing MXF video payload")?;
+                let (avcc_sample, inline_rec) = mxf::annexb_to_avcc_clean(&raw);
+                if !avcc_set {
+                    if let Some(rec) = inline_rec {
+                        writer.set_video_config(rec);
+                        avcc_set = true;
+                    }
+                }
+                writer.write_video_sample(&avcc_sample, cp.keyframe)?;
+                progress((eu as f32 / total as f32) * 0.7)?;
+            }
+        } else {
+            // Decode MXF frames (ProRes / FFV1 / MPEG-2 / Uncompressed) and encode to H.264
+            let mut enc = media_pipeline::h264::RealH264Encoder::with_config(
+                media_pipeline::h264::H264EncoderConfig::new(
+                    vid.width as usize,
+                    vid.height as usize,
+                    fps,
+                    8_000,
+                ),
+            );
+            let topo = media_pipeline::compute::ComputeTopology::discover(
+                media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            );
+            writer.set_video_config(enc.avcc_record());
+            for eu in 0..total {
+                let frame = reader.decode_video_frame(eu)?;
+                let pts_us = (eu * u64::from(delta) * 1_000_000) / u64::from(ts.max(1));
+                let (sample, _) =
+                    enc.try_encode_yuv420p(&topo, &frame.y, &frame.u, &frame.v, pts_us, eu == 0)?;
+                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                progress((eu as f32 / total as f32) * 0.7)?;
+            }
+        }
+
+        // Carry every MXF audio track into MP4 (transcoding PCM/FLAC to AAC-LC or keeping AC-3/AAC)
+        for (ti, at) in meta.audio_tracks.iter().enumerate() {
+            let decoded = reader.decode_audio_track(ti, 0, None)?;
+            if decoded.pcm_i16.is_empty() {
+                continue;
+            }
+            let out_ch = if at.channels == 1 { 1u16 } else { 2u16 };
+            let out_sr = aac::AacEncoder::nearest_sample_rate(at.sample_rate);
+            let mut pcm = if at.channels as u16 == out_ch {
+                decoded.pcm_i16
+            } else {
+                let sc = at.channels.max(1) as usize;
+                let mut down = Vec::new();
+                for fr in decoded.pcm_i16.chunks_exact(sc) {
+                    if out_ch == 2 {
+                        down.push(fr[0]);
+                        down.push(*fr.get(1).unwrap_or(&fr[0]));
+                    } else {
+                        down.push(fr[0]);
+                    }
+                }
+                down
+            };
+            if at.sample_rate != out_sr {
+                pcm = aac::resample_pcm_i16(&pcm, usize::from(out_ch), at.sample_rate, out_sr);
+            }
+            let frame_len = 1024 * usize::from(out_ch);
+            if pcm.len() % frame_len != 0 {
+                pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+            }
+            let enc = aac::AacEncoder::new(out_sr, out_ch, req.audio_bitrate_kbps.max(128));
+            let asc = enc.audio_specific_config();
+            let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
+                &at.track_name,
+                *b"eng",
+                out_sr,
+                out_ch,
+                asc,
+            ));
+            for f in enc.encode_pcm(&pcm, 0) {
+                writer.set_audio_frame_samples(aidx, 1024);
+                writer.write_audio_sample(aidx, &f.data)?;
+            }
+        }
+        writer.finish()?;
+
+        if fmt == TargetFormat::Mkv {
+            let (frames, _) = mkv::remux_mp4_to_mkv(
+                &stage_mp4,
+                &req.output,
+                &meta.title,
+                &profile::Colour::default(),
+                |f| progress(0.85 + f * 0.15),
+            )?;
+            Ok(format!("MXF -> MKV · {}x{} · {frames} frames", vid.width, vid.height))
+        } else {
+            progress(1.0)?;
+            Ok(format!(
+                "MXF -> {} · {}x{} · {total} frames · {} audio track(s)",
+                fmt.label(),
+                vid.width,
+                vid.height,
+                meta.audio_tracks.len()
+            ))
+        }
+    })();
+
+    if fmt == TargetFormat::Mkv {
+        let _ = fs::remove_file(&stage_mp4);
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +984,30 @@ fn extract_audio_track(path: &Path, track_index: Option<usize>) -> R<ExtractedAu
                     "Audio codec {codec_id} extraction to PCM/AAC is not yet decoded in process"
                 ))
             }
+        }
+        source::SourceKind::Mxf => {
+            let mut reader = mxf::MxfReader::open(path)?;
+            let count = reader.metadata().audio_tracks.len();
+            if count == 0 {
+                return Err("MXF source contains no audio track".into());
+            }
+            if wanted >= count {
+                return Err(format!(
+                    "Requested audio track {} out of range ({count} track(s) found)",
+                    wanted + 1
+                ));
+            }
+            let decoded = reader.decode_audio_track(wanted, 0, None)?;
+            Ok(ExtractedAudio::Pcm {
+                sample_rate: decoded.sample_rate,
+                channels: decoded.channels as u16,
+                bit_depth: if decoded.bits_per_sample >= 24 { 24 } else { 16 },
+                samples: if decoded.bits_per_sample >= 24 {
+                    decoded.pcm_i32
+                } else {
+                    decoded.pcm_i16.into_iter().map(i32::from).collect()
+                },
+            })
         }
         source::SourceKind::TransportStream => {
             let bytes = fs::read(path).map_err(|e| e.to_string())?;

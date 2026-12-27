@@ -4291,6 +4291,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "mxf_container",
+        "MXF OP1a container reader, writer, seeker and validator (SMPTE ST 377-1 / ST 378: inspect, wrap, unwrap, seek, validate; source, output, video_codec, audio_codec, audio_tracks, audio_sources, sample_rate, channels, bitrate_kbps, kag_size, index_mode, body_partition_interval_frames, include_system_item, write_rip, timecode_start, timecode_drop_frame, colour, title, frame, timecode, timestamp_ms, keyframe_only, preview_output, audio_track, extract_video, extract_audio_dir)",
+        "{}",
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
@@ -4357,7 +4362,114 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // MXF OP1a container settings (SMPTE ST 377-1 / ST 378)
+    for (key, label, default, choices) in [
+        ("mxf.operational_pattern", "MXF operational pattern", "op1a", &["op1a"][..]),
+        (
+            "mxf.video_codec",
+            "MXF picture essence codec",
+            "prores_422",
+            &[
+                "h264",
+                "avc_intra",
+                "mpeg2",
+                "prores_proxy",
+                "prores_lt",
+                "prores_422",
+                "prores_422_hq",
+                "hevc",
+                "ffv1",
+                "dv",
+                "uncompressed",
+            ][..],
+        ),
+        (
+            "mxf.audio_codec",
+            "MXF sound essence codec",
+            "pcm24",
+            &[
+                "pcm16",
+                "pcm24",
+                "pcm32",
+                "pcm16be",
+                "pcm24be",
+                "ac3",
+                "aac",
+                "mp2",
+                "flac",
+            ][..],
+        ),
+        (
+            "mxf.index_mode",
+            "MXF index table mode",
+            "auto",
+            &["auto", "vbr", "cbr"][..],
+        ),
+        (
+            "mxf.transfer_characteristic",
+            "MXF colour transfer characteristic",
+            "bt709",
+            &["bt709", "bt601", "pq", "hlg", "bt2020"][..],
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(default.into()),
+            Rule::Choice(choices),
+            BOTH_MODES,
+            2,
+        ));
+    }
+    entries.push(descriptor(
+        "mxf.timecode_start",
+        "MXF start timecode (HH:MM:SS:FF or HH:MM:SS;FF)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("01:00:00:00".into()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "mxf.timecode_drop_frame",
+        "MXF drop-frame timecode",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "mxf.include_system_item",
+        "MXF SMPTE ST 385 system item timecode pack",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "mxf.write_rip",
+        "MXF Random Index Pack at end of file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
     for (key, label, value, rule) in [
+        ("mxf.audio_tracks", "MXF audio track count", 1, Rule::Positive),
+        ("mxf.audio_sample_rate_hz", "MXF audio sample rate (Hz)", 48_000, Rule::Positive),
+        ("mxf.audio_channels_per_track", "MXF audio channels per track", 2, Rule::Positive),
+        ("mxf.kag_size", "MXF KLV alignment grid bytes", 512, Rule::Positive),
+        ("mxf.body_partition_interval_frames", "MXF body partition interval in frames (0 for single body)", 0, Rule::NonNegative),
+        ("mxf.video_bitrate_kbps", "MXF video bitrate in kbps", 50_000, Rule::Positive),
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
@@ -5127,7 +5239,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
+            &["hybrid_mp4", "mp4", "mkv", "mov", "mxf", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
@@ -5901,6 +6013,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
+        || key.starts_with("mxf.")
+        || key == "mxf_container"
         || key.starts_with("srt.")
         || key.starts_with("captions.")
         || key.starts_with("studio.")
@@ -5993,6 +6107,7 @@ pub fn normalize_recording_container(raw: &str) -> Option<&'static str> {
         "fmp4" | "fragmented_mp4" => Some("fmp4"),
         "mkv" | "matroska" => Some("mkv"),
         "mov" | "qt" | "quicktime" => Some("mov"),
+        "mxf" | "op1a" | "mxf_op1a" => Some("mxf"),
         "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some("ts"),
         "flv" => Some("flv"),
         _ => None,
