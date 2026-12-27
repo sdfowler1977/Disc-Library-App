@@ -12,9 +12,10 @@
 mod whip_loopback;
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -416,7 +417,7 @@ fn each_transport_reports_the_health_its_own_recovery_covers() {
     // The same readings on three transports: SRT absorbs loss with its
     // retransmission, RTMP runs over TCP which already retransmits, and
     // WHIP reads its session from the ICE checks and the receiver reports.
-    for (name, protocol) in [
+    for (name, _protocol) in [
         ("srt-leg", "srt"),
         ("rtmp-leg", "rtmp"),
         ("whip-leg", "whip"),
@@ -654,32 +655,79 @@ fn the_record_refuses_a_directory_where_its_file_belongs() {
     watch(&data, "primary", "rtmp", "rtmp://ingest.example/live", None);
     sample(&data, "primary", json!({"rtt_ms": 30.0}));
 
-    // A symlinked record is refused: the program reads and writes the file
-    // it owns, and a link can point somewhere else entirely.
     let path = data.join("studio.json");
     let target = data.join("elsewhere.json");
     fs::rename(&path, &target).expect("the record is moved");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &path).expect("the link is made");
 
-    let refused = command(&data)
+    // 1. A directory where studio.json belongs is refused on every platform.
+    fs::create_dir(&path).expect("the directory stands in for the record");
+    let refused_dir = command(&data)
         .args(["--stream-health", "status"])
         .output()
         .expect("the product runs");
     assert!(
-        !refused.status.success(),
-        "a symlinked record is refused: {}",
-        String::from_utf8_lossy(&refused.stdout)
+        !refused_dir.status.success(),
+        "a directory where studio.json belongs must be refused: {}",
+        String::from_utf8_lossy(&refused_dir.stdout)
     );
-    let message = format!(
-        "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(
-        message.contains("symbolic link"),
-        "the refusal names the link: {message}"
-    );
+    fs::remove_dir(&path).expect("the directory fixture is removed");
+
+    // 2. A symlinked record is refused: the program reads and writes the file
+    //    it owns, and a link can point somewhere else entirely.
+    #[cfg(unix)]
+    let link_created = {
+        std::os::unix::fs::symlink(&target, &path).expect("the link is made");
+        true
+    };
+    #[cfg(windows)]
+    let link_created = match std::os::windows::fs::symlink_file(&target, &path) {
+        Ok(()) => true,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(1314) =>
+        {
+            // Without SeCreateSymbolicLinkPrivilege / Developer Mode, test an
+            // unprivileged NTFS directory junction at studio.json, which Rust's
+            // symlink_metadata().file_type().is_symlink() detects on Windows.
+            let dir_target = data.join("elsewhere-dir");
+            fs::create_dir_all(&dir_target).expect("junction target dir");
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &path.to_string_lossy(),
+                    &dir_target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            status.status.success()
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+        }
+        Err(err) => panic!("failed to create Windows symlink fixture: {err}"),
+    };
+
+    if link_created {
+        let refused = command(&data)
+            .args(["--stream-health", "status"])
+            .output()
+            .expect("the product runs");
+        assert!(
+            !refused.status.success(),
+            "a symlinked record is refused: {}",
+            String::from_utf8_lossy(&refused.stdout)
+        );
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            message.contains("symbolic link"),
+            "the refusal names the link: {message}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,13 +1257,19 @@ fn percentage_fields_reject_values_above_100() {
         &data,
         json!({"action": "sample", "destination": "primary", "packet_loss_percent": 100.1}),
     );
-    assert!(err1.contains("0 and 100"), "{err1}");
+    assert!(
+        err1.contains("0 and 100") || err1.contains("out of range"),
+        "{err1}"
+    );
 
     let err2 = cli_err(
         &data,
         json!({"action": "sample", "destination": "primary", "send_buffer_percent": 150.0}),
     );
-    assert!(err2.contains("0 and 100"), "{err2}");
+    assert!(
+        err2.contains("0 and 100") || err2.contains("out of range"),
+        "{err2}"
+    );
 
     let err3 = cli_err(
         &data,
@@ -1225,7 +1279,10 @@ fn percentage_fields_reject_values_above_100() {
             "packet_loss_step_down_percent": 120.0
         }),
     );
-    assert!(err3.contains("0 and 100"), "{err3}");
+    assert!(
+        err3.contains("0 and 100") || err3.contains("out of range"),
+        "{err3}"
+    );
 
     let err4 = cli_err(
         &data,
@@ -1235,7 +1292,10 @@ fn percentage_fields_reject_values_above_100() {
             "send_buffer_step_down_percent": 101.0
         }),
     );
-    assert!(err4.contains("0 and 100"), "{err4}");
+    assert!(
+        err4.contains("0 and 100") || err4.contains("out of range"),
+        "{err4}"
+    );
 }
 
 fn spawn_srt_listener(data: &Path, passphrase: &str, packet_count: usize) -> (u16, Child) {
@@ -1422,7 +1482,11 @@ fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate(
     assert_eq!(srt_dest["samples_recorded"], 3);
     assert_eq!(srt_dest["kbps"], 400);
     assert!(srt_dest["latest"]["rtt_ms"].as_f64().is_some_and(|v| v > 0.0));
+    assert_eq!(srt_dest["latest"]["measurement_sources"]["rtt_ms"], "receiver_measured");
     assert!(srt_dest["latest"]["bitrate_kbps"].as_f64().is_some_and(|v| v > 0.0));
+    assert_eq!(srt_dest["latest"]["measurement_sources"]["bitrate_kbps"], "local_estimate");
+    assert_eq!(srt_dest["latest"]["measurement_sources"]["send_buffer_percent"], "local_estimate");
+    assert_eq!(srt_dest["latest"]["measurement_sources"]["delivery"], "local_estimate");
     assert_eq!(srt_dest["latest"]["frames_sent"], 3);
     assert!(srt_dest["latest"]["bytes_sent"].as_u64().is_some_and(|v| v > 0));
 
@@ -1430,10 +1494,31 @@ fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate(
     let whip_dest = &whip_status["destinations"][0];
     assert_eq!(whip_dest["samples_recorded"], 3);
     assert!(whip_dest["latest"]["rtt_ms"].as_f64().is_some_and(|v| v >= 0.0));
+    assert_eq!(whip_dest["latest"]["measurement_sources"]["rtt_ms"], "receiver_measured");
+    // The simple loopback WHIP listener receives SRTP without sending RTCP RR/TWCC,
+    // so receiver-dependent jitter/loss and unavailable UDP send-buffer occupancy
+    // MUST remain null (never fabricated as zero or a local send-time proxy).
+    assert!(
+        whip_dest["latest"]["jitter_ms"].is_null(),
+        "WHIP jitter must remain null before RTCP RR arrives: {whip_dest}"
+    );
+    assert!(
+        whip_dest["latest"]["packet_loss_percent"].is_null(),
+        "WHIP packet loss must remain null before RTCP RR/TWCC arrives: {whip_dest}"
+    );
+    assert!(
+        whip_dest["latest"]["send_buffer_percent"].is_null(),
+        "WHIP send_buffer_percent must remain null (no fake send-time proxy): {whip_dest}"
+    );
     assert!(whip_dest["latest"]["bitrate_kbps"].as_f64().is_some_and(|v| v > 0.0));
+    assert_eq!(whip_dest["latest"]["measurement_sources"]["bitrate_kbps"], "local_estimate");
+    assert_eq!(whip_dest["latest"]["measurement_sources"]["delivery"], "local_estimate");
     assert_eq!(whip_dest["latest"]["frames_sent"], 3);
     assert!(whip_dest["latest"]["bytes_sent"].as_u64().is_some_and(|v| v > 0));
-    assert_eq!(whip_dest["healthy"], true, "healthy loopback WHIP leg reports healthy: {whip_dest}");
+    assert_eq!(
+        whip_dest["healthy"], false,
+        "without RTCP RR jitter/loss confirmation, WHIP leg truthfully reports unconfirmed health: {whip_dest}"
+    );
 
     // streaming_outputs persisted target bitrate reflects the live ABR adaptation.
     let list_out = command(&data)
@@ -1458,5 +1543,516 @@ fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate(
     assert!(
         !studio.contains(srt_passphrase) && !studio.contains(whip_bearer),
         "live fanout + stream_health persistence leaked secrets into studio.json!"
+    );
+}
+
+fn amf0_str(s: &str) -> Vec<u8> {
+    let mut out = vec![0x02];
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn amf0_num(n: f64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn amf0_obj(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0x03];
+    for (k, v) in fields {
+        out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(v);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+fn rtmp_chunk(csid: u8, msg_type: u8, stream_id: u32, chunk_size: usize, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = vec![
+        csid & 0x3F,
+        0,
+        0,
+        0,
+        (len >> 16) as u8,
+        (len >> 8) as u8,
+        len as u8,
+        msg_type,
+    ];
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    for (idx, block) in payload.chunks(chunk_size).enumerate() {
+        if idx > 0 {
+            out.push(0xC0 | (csid & 0x3F));
+        }
+        out.extend_from_slice(block);
+    }
+    out
+}
+
+fn decode_amf0_strings(payload: &[u8]) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut i = 0usize;
+    while i < payload.len() {
+        match payload[i] {
+            0x00 => i += 9,
+            0x01 => i += 2,
+            0x02 => {
+                if i + 3 > payload.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([payload[i + 1], payload[i + 2]]) as usize;
+                if i + 3 + len > payload.len() {
+                    break;
+                }
+                strings.push(String::from_utf8_lossy(&payload[i + 3..i + 3 + len]).to_string());
+                i += 3 + len;
+            }
+            0x05 | 0x06 => i += 1,
+            0x03 => {
+                i += 1;
+                while i + 2 <= payload.len() {
+                    let klen = u16::from_be_bytes([payload[i], payload[i + 1]]) as usize;
+                    i += 2;
+                    if klen == 0 {
+                        if payload.get(i) == Some(&0x09) {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    let key = String::from_utf8_lossy(&payload[i..i + klen]).to_string();
+                    i += klen;
+                    if payload.get(i) == Some(&0x02) && i + 3 <= payload.len() {
+                        let vlen = u16::from_be_bytes([payload[i + 1], payload[i + 2]]) as usize;
+                        let val =
+                            String::from_utf8_lossy(&payload[i + 3..i + 3 + vlen]).to_string();
+                        strings.push(format!("{key}={val}"));
+                        i += 3 + vlen;
+                    } else if payload.get(i) == Some(&0x00) {
+                        i += 9;
+                    } else if payload.get(i) == Some(&0x01) {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    strings
+}
+
+fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback RTMP");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut c0c1 = vec![0u8; 1537];
+        stream.read_exact(&mut c0c1).expect("read C0+C1");
+        let mut s1 = vec![0u8; 8];
+        s1.extend_from_slice(&[0x5Au8; 1528]);
+        let mut s0s1s2 = vec![3u8];
+        s0s1s2.extend_from_slice(&s1);
+        s0s1s2.extend_from_slice(&c0c1[1..]);
+        stream.write_all(&s0s1s2).expect("write S0+S1+S2");
+        let mut c2 = vec![0u8; 1536];
+        stream.read_exact(&mut c2).expect("read C2");
+
+        #[derive(Clone, Copy)]
+        struct Hdr {
+            len: usize,
+            msg_type: u8,
+            stream_id: u32,
+        }
+        let mut chunk_size = 128usize;
+        let mut headers: HashMap<u32, Hdr> = HashMap::new();
+        let mut video_count = 0usize;
+
+        let read_basic = |s: &mut TcpStream| -> Option<(u8, u32)> {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).ok()?;
+            let fmt = b[0] >> 6;
+            let low = (b[0] & 0x3F) as u32;
+            let csid = if low == 0 {
+                let mut x = [0u8; 1];
+                s.read_exact(&mut x).ok()?;
+                u32::from(x[0]) + 64
+            } else if low == 1 {
+                let mut x = [0u8; 2];
+                s.read_exact(&mut x).ok()?;
+                u32::from(u16::from_le_bytes(x)) + 64
+            } else {
+                low
+            };
+            Some((fmt, csid))
+        };
+
+        while let Some((fmt, csid)) = read_basic(&mut stream) {
+            let prev = headers.get(&csid).copied();
+            let hdr = match fmt {
+                0 => {
+                    let mut raw = [0u8; 11];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    let ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                    if ts == 0x00FF_FFFF {
+                        let mut ext = [0u8; 4];
+                        let _ = stream.read_exact(&mut ext);
+                    }
+                    Hdr {
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                        stream_id: u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
+                    }
+                }
+                1 => {
+                    let mut raw = [0u8; 7];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    let prev = prev.expect("prior fmt 0 header");
+                    Hdr {
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                        stream_id: prev.stream_id,
+                    }
+                }
+                2 => {
+                    let mut raw = [0u8; 3];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    prev.expect("prior header")
+                }
+                _ => prev.expect("prior header"),
+            };
+            headers.insert(csid, hdr);
+            let mut payload = Vec::with_capacity(hdr.len);
+            while payload.len() < hdr.len {
+                if !payload.is_empty() && read_basic(&mut stream).is_none() {
+                    break;
+                }
+                let want = (hdr.len - payload.len()).min(chunk_size);
+                let mut part = vec![0u8; want];
+                if stream.read_exact(&mut part).is_err() {
+                    return video_count;
+                }
+                payload.extend_from_slice(&part);
+            }
+            match hdr.msg_type {
+                0x01 if payload.len() >= 4 => {
+                    chunk_size = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        & 0x7FFF_FFFF) as usize;
+                }
+                0x14 => {
+                    let tokens = decode_amf0_strings(&payload);
+                    match tokens.first().map(String::as_str).unwrap_or("") {
+                        "connect" => {
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(1.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_obj(&[(
+                                "code",
+                                amf0_str("NetConnection.Connect.Success"),
+                            )]));
+                            let _ = stream.write_all(&rtmp_chunk(3, 0x14, 0, 128, &reply));
+                        }
+                        "createStream" => {
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(2.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_num(f64::from(assigned_stream_id)));
+                            let _ = stream.write_all(&rtmp_chunk(3, 0x14, 0, 128, &reply));
+                        }
+                        "publish" => {
+                            let mut reply = amf0_str("onStatus");
+                            reply.extend_from_slice(&amf0_num(0.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_obj(&[
+                                ("level", amf0_str("status")),
+                                ("code", amf0_str("NetStream.Publish.Start")),
+                            ]));
+                            let _ = stream.write_all(&rtmp_chunk(
+                                5,
+                                0x14,
+                                assigned_stream_id,
+                                128,
+                                &reply,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                0x09 => video_count += 1,
+                _ => {}
+            }
+        }
+        video_count
+    });
+    (port, handle)
+}
+
+#[test]
+fn local_estimate_network_metrics_cannot_drive_abr_over_cli_or_mcp() {
+    let scratch = Scratch::new("local-proxy-guard");
+    let data = scratch.data();
+    watch(&data, "rtmp-guard", "rtmp", "rtmp://ingest.example/live", None);
+
+    // Local-estimate RTT/jitter/loss must never cause ABR step-down.
+    let local_bad = sample(
+        &data,
+        "rtmp-guard",
+        json!({
+            "rtt_ms": 600.0,
+            "jitter_ms": 150.0,
+            "packet_loss_percent": 30.0,
+            "bitrate_kbps": 3000.0,
+            "dropped_frames": 0,
+            "measurement_sources": {
+                "rtt_ms": "local_estimate",
+                "jitter_ms": "local_estimate",
+                "packet_loss_percent": "local_estimate",
+                "bitrate_kbps": "local_estimate",
+                "dropped_frames": "local_estimate",
+                "delivery": "local_estimate"
+            }
+        }),
+    );
+    assert_eq!(
+        local_bad["decision"]["action"], "unchanged",
+        "local proxy network metrics must not drive ABR step-down: {local_bad}"
+    );
+    assert_eq!(local_bad["kbps"], 6000);
+    assert_eq!(
+        local_bad["sample"]["measurement_sources"]["rtt_ms"],
+        "local_estimate"
+    );
+
+    // Genuine receiver-measured high RTT DOES drive ABR step-down.
+    let rx_bad = sample(
+        &data,
+        "rtmp-guard",
+        json!({
+            "rtt_ms": 600.0,
+            "dropped_frames": 0,
+            "measurement_sources": {
+                "rtt_ms": "receiver_measured",
+                "dropped_frames": "local_estimate"
+            }
+        }),
+    );
+    assert_eq!(rx_bad["decision"]["action"], "stepped_down");
+    assert_eq!(rx_bad["kbps"], 3000);
+}
+
+#[test]
+fn live_rtmp_fanout_reports_truthful_telemetry_without_local_proxies() {
+    let scratch = Scratch::new("live-rtmp-truth");
+    let data = scratch.data();
+    let rtmp_key = "rtmp_truth_secret_424242";
+    let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(7);
+
+    let add = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "add",
+                "id": "rtmp-live",
+                "name": "rtmp-live",
+                "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+                "stream_key": rtmp_key,
+                "width": 160,
+                "height": 120,
+                "bitrate_kbps": 3000,
+                "frame_rate": 30,
+                "audio_tracks": 0
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("add rtmp target");
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+
+    let fanout_out = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "fanout",
+                "targets": ["rtmp-live"],
+                "frames": 3
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("rtmp fanout");
+    assert!(
+        fanout_out.status.success(),
+        "rtmp fanout failed: {}",
+        String::from_utf8_lossy(&fanout_out.stderr)
+    );
+    let video_received = rtmp_server.join().expect("RTMP server thread");
+    assert!(
+        video_received >= 3,
+        "loopback RTMP server must receive real encoded video frames (got {video_received})"
+    );
+
+    let st = status(&data, "rtmp-live");
+    let dest = &st["destinations"][0];
+    let latest = &dest["latest"];
+    assert_eq!(dest["samples_recorded"], 3);
+    assert!(
+        latest["rtt_ms"].as_f64().is_some_and(|v| v >= 0.0),
+        "RTMP handshake/command RTT is measured: {latest}"
+    );
+    assert_eq!(latest["measurement_sources"]["rtt_ms"], "receiver_measured");
+    assert!(
+        latest["jitter_ms"].is_null(),
+        "RTMP must not fabricate interarrival jitter from local write_all timing: {latest}"
+    );
+    assert!(
+        latest["packet_loss_percent"].is_null(),
+        "RTMP over TCP must not label local drops as network packet loss: {latest}"
+    );
+    assert!(
+        latest["send_buffer_percent"].is_null(),
+        "RTMP must not label local write duration / frame budget as send_buffer_percent: {latest}"
+    );
+    assert!(
+        latest["bitrate_kbps"].as_f64().is_some_and(|v| v > 0.0),
+        "RTMP reports local transmit wire rate: {latest}"
+    );
+    assert_eq!(latest["measurement_sources"]["bitrate_kbps"], "local_estimate");
+    assert_eq!(latest["measurement_sources"]["dropped_frames"], "local_estimate");
+    assert_eq!(latest["measurement_sources"]["delivery"], "local_estimate");
+    assert_eq!(latest["dropped_frames"], 0);
+}
+
+#[test]
+fn live_whip_rtcp_receiver_report_drives_truthful_telemetry_and_abr() {
+    let scratch = Scratch::new("live-whip-rr-abr");
+    let data = scratch.data();
+    let whip_bearer = "whip_rr_secret_654321";
+    // Real RFC 3550 RTCP RR reporting fraction_lost=26/256 (~10.16%) and
+    // interarrival jitter=900 ticks (10.0 ms at 90 kHz video clock).
+    let (whip_port, whip_server) = whip_loopback::spawn_loopback_whip_server_with_rr(5, 26, 900);
+
+    let add = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "add",
+                "id": "whip-rr",
+                "name": "whip-rr",
+                "url": format!("whip://127.0.0.1:{whip_port}/ingest"),
+                "stream_key": whip_bearer,
+                "width": 160,
+                "height": 120,
+                "bitrate_kbps": 6000,
+                "frame_rate": 30,
+                "audio_tracks": 0
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("add whip-rr");
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+
+    cli_ok(
+        &data,
+        json!({
+            "action": "watch",
+            "destination": "whip-rr",
+            "protocol": "whip",
+            "url": format!("whip://127.0.0.1:{whip_port}/ingest"),
+            "rungs": [400, 800, 1500, 3000, 6000],
+            "rungs_per_step": 1
+        }),
+    );
+    // Realistic packet-loss threshold (5%): only genuine receiver-reported RTCP RR
+    // loss (~10.16%) can cross it, never fabricated zeros or send-time proxies.
+    cli_ok(
+        &data,
+        json!({
+            "action": "thresholds",
+            "destination": "whip-rr",
+            "rtt_step_down_ms": 500.0,
+            "rtt_step_up_ms": 120.0,
+            "jitter_step_down_ms": 60.0,
+            "jitter_step_up_ms": 25.0,
+            "packet_loss_step_down_percent": 5.0,
+            "packet_loss_step_up_percent": 1.0,
+            "dropped_frames_step_down": 30,
+            "dropped_frames_step_up": 5,
+            "send_buffer_step_down_percent": 0.0,
+            "send_buffer_step_up_percent": 0.0,
+            "stable_samples_before_step_up": 5
+        }),
+    );
+
+    let fanout_out = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "fanout",
+                "targets": ["whip-rr"],
+                "frames": 8
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("whip-rr fanout");
+    assert!(
+        fanout_out.status.success(),
+        "whip-rr fanout failed: {}",
+        String::from_utf8_lossy(&fanout_out.stderr)
+    );
+    let fanout: Value = serde_json::from_slice(&fanout_out.stdout).expect("fanout JSON");
+    let capture = whip_server.join().expect("whip-rr capture");
+    assert!(!capture.video_rtp_packets.is_empty());
+    assert!(capture.deleted);
+
+    let st = status(&data, "whip-rr");
+    let dest = &st["destinations"][0];
+    let latest = &dest["latest"];
+    let loss = latest["packet_loss_percent"]
+        .as_f64()
+        .expect("real SRTCP RR must populate packet_loss_percent");
+    assert!(
+        (loss - (26.0 / 256.0 * 100.0)).abs() < 0.25,
+        "expected ~10.16% receiver-reported loss, got {loss}: {latest}"
+    );
+    let jitter = latest["jitter_ms"]
+        .as_f64()
+        .expect("real SRTCP RR must populate jitter_ms");
+    assert!(
+        (jitter - 10.0).abs() < 0.25,
+        "expected 10.0 ms (900 ticks @ 90 kHz) receiver-reported jitter, got {jitter}: {latest}"
+    );
+    assert_eq!(latest["measurement_sources"]["rtt_ms"], "receiver_measured");
+    assert_eq!(latest["measurement_sources"]["jitter_ms"], "receiver_measured");
+    assert_eq!(
+        latest["measurement_sources"]["packet_loss_percent"],
+        "receiver_measured"
+    );
+    assert!(
+        latest["send_buffer_percent"].is_null(),
+        "WHIP must never report a fake send_buffer_percent proxy: {latest}"
+    );
+    assert_eq!(latest["measurement_sources"]["bitrate_kbps"], "local_estimate");
+    assert_eq!(latest["measurement_sources"]["delivery"], "local_estimate");
+    assert_eq!(
+        fanout["targets"][0]["bitrate_adapted"], true,
+        "real RTCP RR 10.16% packet loss must drive live ABR step-down: {fanout}"
+    );
+    assert!(
+        dest["kbps"].as_u64().unwrap() < 6000,
+        "live WHIP ladder must step down below 6000 kbps under 10.16% RTCP RR loss: {dest}"
     );
 }

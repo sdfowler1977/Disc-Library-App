@@ -121,16 +121,169 @@ pub const DEFAULT_SEND_BUFFER_STEP_DOWN_PERCENT: f64 = 80.0;
 pub const DEFAULT_SEND_BUFFER_STEP_UP_PERCENT: f64 = 40.0;
 
 // ---------------------------------------------------------------------------
+// Measurement provenance
+// ---------------------------------------------------------------------------
+
+/// How a telemetry measurement was obtained.
+///
+/// Distinguishes measurements backed by receiver feedback or a peer
+/// round-trip exchange from local sender-side estimates or counters so
+/// operators and ABR logic never mistake a local send proxy for confirmed
+/// destination delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricOrigin {
+    /// Confirmed by receiver feedback or a peer round-trip exchange
+    /// (e.g. SRT ACK/NAK/handshake, RTMP handshake/command/ping RTT,
+    /// WHIP ICE/STUN/RTCP RR/TWCC).
+    ReceiverMeasured,
+    /// Measured locally on the sender side without receiver confirmation
+    /// (e.g. local wire transmit rate, SRT send-window occupancy, locally
+    /// dropped frames, locally accepted frame/byte counts).
+    LocalEstimate,
+}
+
+impl MetricOrigin {
+    /// The origin by its wire name.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::ReceiverMeasured => "receiver_measured",
+            Self::LocalEstimate => "local_estimate",
+        }
+    }
+
+    /// Parse an origin by its wire name.
+    pub fn parse(name: &str) -> R<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "receiver_measured" => Ok(Self::ReceiverMeasured),
+            "local_estimate" => Ok(Self::LocalEstimate),
+            other => Err(format!(
+                "unknown metric origin '{other}', expected receiver_measured or local_estimate"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for MetricOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.wire_name())
+    }
+}
+
+/// Per-metric provenance carried alongside a [`HealthSample`] or
+/// [`ProtocolCounters`] snapshot.
+///
+/// An absent metric always carries `None` provenance. `delivery` indicates
+/// whether `frames_sent` and `bytes_sent` reflect receiver-acknowledged
+/// totals or locally accepted sender counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MetricSources {
+    pub rtt_ms: Option<MetricOrigin>,
+    pub jitter_ms: Option<MetricOrigin>,
+    pub packet_loss_percent: Option<MetricOrigin>,
+    pub bitrate_kbps: Option<MetricOrigin>,
+    pub dropped_frames: Option<MetricOrigin>,
+    pub send_buffer_percent: Option<MetricOrigin>,
+    pub delivery: Option<MetricOrigin>,
+}
+
+impl MetricSources {
+    /// Whether no provenance field is populated.
+    pub fn is_empty(&self) -> bool {
+        self.rtt_ms.is_none()
+            && self.jitter_ms.is_none()
+            && self.packet_loss_percent.is_none()
+            && self.bitrate_kbps.is_none()
+            && self.dropped_frames.is_none()
+            && self.send_buffer_percent.is_none()
+            && self.delivery.is_none()
+    }
+
+    /// Clear provenance entries for any metric that is absent (`None`).
+    fn sanitize(
+        self,
+        rtt_ms: Option<f64>,
+        jitter_ms: Option<f64>,
+        packet_loss_percent: Option<f64>,
+        bitrate_kbps: Option<f64>,
+        dropped_frames: Option<u64>,
+        send_buffer_percent: Option<f64>,
+    ) -> Self {
+        Self {
+            rtt_ms: rtt_ms.and(self.rtt_ms),
+            jitter_ms: jitter_ms.and(self.jitter_ms),
+            packet_loss_percent: packet_loss_percent.and(self.packet_loss_percent),
+            bitrate_kbps: bitrate_kbps.and(self.bitrate_kbps),
+            dropped_frames: dropped_frames.and(self.dropped_frames),
+            send_buffer_percent: send_buffer_percent.and(self.send_buffer_percent),
+            delivery: self.delivery,
+        }
+    }
+
+    /// The provenance map as a JSON object.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "rtt_ms": self.rtt_ms.map(MetricOrigin::wire_name),
+            "jitter_ms": self.jitter_ms.map(MetricOrigin::wire_name),
+            "packet_loss_percent": self.packet_loss_percent.map(MetricOrigin::wire_name),
+            "bitrate_kbps": self.bitrate_kbps.map(MetricOrigin::wire_name),
+            "dropped_frames": self.dropped_frames.map(MetricOrigin::wire_name),
+            "send_buffer_percent": self.send_buffer_percent.map(MetricOrigin::wire_name),
+            "delivery": self.delivery.map(MetricOrigin::wire_name),
+        })
+    }
+
+    /// Read provenance back from a JSON object.
+    pub fn from_json(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "measurement_sources must be a JSON object".to_owned())?;
+        reject_unknown_keys(
+            object,
+            "measurement_sources",
+            &[
+                "rtt_ms",
+                "jitter_ms",
+                "packet_loss_percent",
+                "bitrate_kbps",
+                "dropped_frames",
+                "send_buffer_percent",
+                "delivery",
+            ],
+        )?;
+        let read_origin = |key: &str| -> R<Option<MetricOrigin>> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => MetricOrigin::parse(s).map(Some),
+                Some(_) => Err(format!(
+                    "measurement_sources.{key} must be 'receiver_measured' or 'local_estimate'"
+                )),
+            }
+        };
+        Ok(Self {
+            rtt_ms: read_origin("rtt_ms")?,
+            jitter_ms: read_origin("jitter_ms")?,
+            packet_loss_percent: read_origin("packet_loss_percent")?,
+            bitrate_kbps: read_origin("bitrate_kbps")?,
+            dropped_frames: read_origin("dropped_frames")?,
+            send_buffer_percent: read_origin("send_buffer_percent")?,
+            delivery: read_origin("delivery")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The sample
 // ---------------------------------------------------------------------------
 
 /// One telemetry observation of one destination.
 ///
-/// Every metric field is a wire reading the transport actually measured,
+/// Every metric field is a reading the transport actually measured,
 /// normalised onto one scale so a status report can compare an SRT leg with
 /// an RTMP leg. A metric that was not measured is carried as `None` — never
 /// fabricated as zero — so missing telemetry cannot masquerade as a clean
-/// reading or trigger a false bitrate step-up.
+/// reading or trigger a false bitrate step-up. [`MetricSources`] records
+/// whether each reading came from receiver feedback / peer round-trip
+/// measurement or from a local sender-side measurement/estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HealthSample {
     /// The position of this sample inside its destination's ring, counting
@@ -140,20 +293,30 @@ pub struct HealthSample {
     pub protocol: StreamProtocol,
     /// The round-trip time to the destination, in milliseconds.
     pub rtt_ms: Option<f64>,
-    /// The interarrival jitter of the received stream, in milliseconds.
+    /// The interarrival / receiver jitter, in milliseconds.
     pub jitter_ms: Option<f64>,
     /// The share of packets that did not arrive, in percent (`0.0..=100.0`).
     pub packet_loss_percent: Option<f64>,
-    /// The rate the destination is receiving, in kilobits per second.
+    /// Measured stream bitrate in kilobits per second. Check
+    /// `measurement_sources.bitrate_kbps` for whether this is receiver-confirmed
+    /// throughput or a local wire transmit-rate estimate.
     pub bitrate_kbps: Option<f64>,
-    /// The pictures the encoder handed over and the destination did not take.
+    /// Frames or packets dropped during transmission.
     pub dropped_frames: Option<u64>,
-    /// How full the destination's send buffer is, in percent (`0.0..=100.0`).
+    /// Measured transport send-buffer occupancy in percent (`0.0..=100.0`),
+    /// `None` when the transport does not expose true buffer occupancy.
     pub send_buffer_percent: Option<f64>,
-    /// The pictures the destination acknowledged.
+    /// Frames transmitted to or acknowledged by the destination. Check
+    /// `measurement_sources.delivery` for receiver-acknowledged vs locally
+    /// accepted counts.
     pub frames_sent: u64,
-    /// The bytes the destination acknowledged.
+    /// Wire bytes transmitted to or acknowledged by the destination. Check
+    /// `measurement_sources.delivery` for receiver-acknowledged vs locally
+    /// accepted counts.
     pub bytes_sent: u64,
+    /// Provenance distinguishing receiver-measured telemetry from local
+    /// sender-side estimates and counters.
+    pub measurement_sources: MetricSources,
     /// When the transport took the reading, in milliseconds since the Unix
     /// epoch. The caller supplies it, so a report is reproducible.
     pub recorded_at_ms: u64,
@@ -179,6 +342,39 @@ impl HealthSample {
         bytes_sent: u64,
         recorded_at_ms: u64,
     ) -> R<Self> {
+        Self::with_sources(
+            sequence,
+            protocol,
+            rtt_ms,
+            jitter_ms,
+            packet_loss_percent,
+            bitrate_kbps,
+            dropped_frames,
+            send_buffer_percent,
+            frames_sent,
+            bytes_sent,
+            MetricSources::default(),
+            recorded_at_ms,
+        )
+    }
+
+    /// A sample carrying explicit per-metric provenance distinguishing
+    /// receiver-confirmed measurements from local sender estimates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sources(
+        sequence: u64,
+        protocol: StreamProtocol,
+        rtt_ms: Option<f64>,
+        jitter_ms: Option<f64>,
+        packet_loss_percent: Option<f64>,
+        bitrate_kbps: Option<f64>,
+        dropped_frames: Option<u64>,
+        send_buffer_percent: Option<f64>,
+        frames_sent: u64,
+        bytes_sent: u64,
+        measurement_sources: MetricSources,
+        recorded_at_ms: u64,
+    ) -> R<Self> {
         if rtt_ms.is_none()
             && jitter_ms.is_none()
             && packet_loss_percent.is_none()
@@ -192,7 +388,7 @@ impl HealthSample {
             ("the round-trip time", rtt_ms, false),
             ("the jitter", jitter_ms, false),
             ("the packet loss", packet_loss_percent, true),
-            ("the delivered bitrate", bitrate_kbps, false),
+            ("the bitrate", bitrate_kbps, false),
             ("the send-buffer depth", send_buffer_percent, true),
         ] {
             if let Some(value) = value {
@@ -207,6 +403,14 @@ impl HealthSample {
                 }
             }
         }
+        let measurement_sources = measurement_sources.sanitize(
+            rtt_ms,
+            jitter_ms,
+            packet_loss_percent,
+            bitrate_kbps,
+            dropped_frames,
+            send_buffer_percent,
+        );
         Ok(Self {
             sequence,
             protocol,
@@ -218,6 +422,7 @@ impl HealthSample {
             send_buffer_percent,
             frames_sent,
             bytes_sent,
+            measurement_sources,
             recorded_at_ms,
         })
     }
@@ -266,6 +471,7 @@ impl HealthSample {
             "send_buffer_percent": self.send_buffer_percent,
             "frames_sent": self.frames_sent,
             "bytes_sent": self.bytes_sent,
+            "measurement_sources": self.measurement_sources.to_json(),
             "recorded_at_ms": self.recorded_at_ms,
         })
     }
@@ -289,6 +495,7 @@ impl HealthSample {
                 "send_buffer_percent",
                 "frames_sent",
                 "bytes_sent",
+                "measurement_sources",
                 "recorded_at_ms",
             ],
         )?;
@@ -299,7 +506,11 @@ impl HealthSample {
             .ok_or_else(|| "a health sample must name its protocol".to_owned())?;
         let protocol = StreamProtocol::parse(protocol)
             .ok_or_else(|| format!("the sample protocol '{protocol}' is unknown"))?;
-        Self::new(
+        let measurement_sources = match object.get("measurement_sources") {
+            None | Some(Value::Null) => MetricSources::default(),
+            Some(v) => MetricSources::from_json(v)?,
+        };
+        Self::with_sources(
             sequence,
             protocol,
             read_opt_f64(object, "rtt_ms")?,
@@ -310,6 +521,7 @@ impl HealthSample {
             read_opt_f64(object, "send_buffer_percent")?,
             read_u64(object, "frames_sent")?,
             read_u64(object, "bytes_sent")?,
+            measurement_sources,
             read_u64(object, "recorded_at_ms")?,
         )
     }
@@ -408,25 +620,27 @@ impl TelemetryRing {
 
 /// The wire counters one transport reported, before normalisation.
 ///
-/// Every transport reports the same five quantities under its own name: SRT
-/// calls the round-trip time `pktRecvAge`, RTMP carries it in the handshake
-/// and ping round trip, and WHIP reads it from the ICE checks and the RTCP
-/// receiver reports. This type is the normalised form; the protocol
-/// specific names stay on the wire.
+/// Every metric is optional so a transport that has not yet received peer
+/// feedback or does not expose a given measurement preserves it as `None`
+/// rather than fabricating zero. [`MetricSources`] records whether each
+/// supplied value came from receiver feedback / peer round-trip measurement
+/// or from a local sender-side estimate/counter.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct ProtocolCounters {
-    /// The round-trip time to the destination, in milliseconds.
-    pub rtt_ms: f64,
-    /// The interarrival jitter, in milliseconds.
-    pub jitter_ms: f64,
-    /// The share of packets that did not arrive, in percent.
-    pub packet_loss_percent: f64,
-    /// The rate the destination is receiving, in kilobits per second.
-    pub bitrate_kbps: f64,
-    /// The pictures the destination did not take.
-    pub dropped_frames: u64,
-    /// How full the send buffer is, in percent.
-    pub send_buffer_percent: f64,
+    /// Round-trip time to the destination, in milliseconds (`None` if unmeasured).
+    pub rtt_ms: Option<f64>,
+    /// Interarrival / receiver jitter, in milliseconds (`None` if unmeasured).
+    pub jitter_ms: Option<f64>,
+    /// Share of packets lost in transit, in percent (`None` if unmeasured).
+    pub packet_loss_percent: Option<f64>,
+    /// Measured stream bitrate, in kilobits per second (`None` if unmeasured).
+    pub bitrate_kbps: Option<f64>,
+    /// Dropped frames or packets (`None` if not tracked).
+    pub dropped_frames: Option<u64>,
+    /// Measured send-buffer occupancy, in percent (`None` if not exposed by the transport).
+    pub send_buffer_percent: Option<f64>,
+    /// Provenance of each supplied measurement and of delivery counts.
+    pub measurement_sources: MetricSources,
 }
 
 impl ProtocolCounters {
@@ -436,7 +650,8 @@ impl ProtocolCounters {
     }
 
     /// The counters plus live transport delivery counts as one sample of
-    /// `sequence` taken at `recorded_at_ms`.
+    /// `sequence` taken at `recorded_at_ms`, preserving every unavailable
+    /// metric as `None` and retaining measurement provenance.
     pub fn to_sample_with_delivery(
         &self,
         sequence: u64,
@@ -445,7 +660,7 @@ impl ProtocolCounters {
         bytes_sent: u64,
         recorded_at_ms: u64,
     ) -> R<HealthSample> {
-        HealthSample::measured(
+        HealthSample::with_sources(
             sequence,
             protocol,
             self.rtt_ms,
@@ -456,6 +671,7 @@ impl ProtocolCounters {
             self.send_buffer_percent,
             frames_sent,
             bytes_sent,
+            self.measurement_sources,
             recorded_at_ms,
         )
     }
@@ -494,9 +710,16 @@ impl ProtocolVerdict {
             *healthy = false;
         };
 
+        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
+
         match protocol {
             StreamProtocol::Srt => {
                 match sample.rtt_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.rtt_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "SRT round-trip time is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(rtt_ms) if rtt_ms >= DEFAULT_RTT_STEP_DOWN_MS => note(
                         &mut advisories,
                         &mut healthy,
@@ -515,6 +738,11 @@ impl ProtocolVerdict {
                     _ => {}
                 }
                 match sample.jitter_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.jitter_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "SRT jitter is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(jitter_ms) if jitter_ms >= DEFAULT_JITTER_STEP_DOWN_MS => note(
                         &mut advisories,
                         &mut healthy,
@@ -532,6 +760,11 @@ impl ProtocolVerdict {
                     _ => {}
                 }
                 match sample.packet_loss_percent {
+                    Some(_) if is_local_only(sample.measurement_sources.packet_loss_percent) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "SRT packet loss is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(packet_loss_percent)
                         if packet_loss_percent >= DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT =>
                     {
@@ -575,6 +808,22 @@ impl ProtocolVerdict {
                 }
             }
             StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
+                if let Some(rtt_ms) = sample.rtt_ms {
+                    if !is_local_only(sample.measurement_sources.rtt_ms)
+                        && rtt_ms >= DEFAULT_RTT_STEP_DOWN_MS
+                    {
+                        note(
+                            &mut advisories,
+                            &mut healthy,
+                            format!(
+                                "{} round-trip time is {rtt_ms:.1} ms, at or above the {:.1} ms ceiling; \
+                                 the TCP ingest path is congested",
+                                protocol.label(),
+                                DEFAULT_RTT_STEP_DOWN_MS
+                            ),
+                        );
+                    }
+                }
                 match sample.dropped_frames {
                     Some(dropped_frames) if dropped_frames >= DEFAULT_DROPPED_FRAMES_STEP_DOWN => {
                         note(
@@ -604,12 +853,17 @@ impl ProtocolVerdict {
                         if bitrate_kbps > 0.0
                             && bitrate_kbps < DEFAULT_LADDER_RUNGS[0] as f64 =>
                     {
+                        let rate_kind = if is_local_only(sample.measurement_sources.bitrate_kbps) {
+                            "local transmit rate"
+                        } else {
+                            "delivered rate"
+                        };
                         note(
                             &mut advisories,
                             &mut healthy,
                             format!(
-                                "{} is receiving {bitrate_kbps:.1} kbps, below the lowest rung of the ladder; \
-                                 the destination is not taking the program at any configured rate",
+                                "{} {rate_kind} is {bitrate_kbps:.1} kbps, below the lowest rung of the ladder; \
+                                 the stream is running below every configured rung",
                                 protocol.label(),
                             ),
                         );
@@ -618,7 +872,7 @@ impl ProtocolVerdict {
                         &mut advisories,
                         &mut healthy,
                         format!(
-                            "{} delivered bitrate was not measured; health cannot be confirmed",
+                            "{} bitrate was not measured; health cannot be confirmed",
                             protocol.label()
                         ),
                     ),
@@ -652,6 +906,11 @@ impl ProtocolVerdict {
             }
             StreamProtocol::Whip => {
                 match sample.rtt_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.rtt_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "WHIP round-trip time is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(rtt_ms) if rtt_ms >= DEFAULT_RTT_STEP_DOWN_MS => note(
                         &mut advisories,
                         &mut healthy,
@@ -669,6 +928,11 @@ impl ProtocolVerdict {
                     _ => {}
                 }
                 match sample.jitter_ms {
+                    Some(_) if is_local_only(sample.measurement_sources.jitter_ms) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "WHIP jitter is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(jitter_ms) if jitter_ms >= DEFAULT_JITTER_STEP_DOWN_MS => note(
                         &mut advisories,
                         &mut healthy,
@@ -686,6 +950,11 @@ impl ProtocolVerdict {
                     _ => {}
                 }
                 match sample.packet_loss_percent {
+                    Some(_) if is_local_only(sample.measurement_sources.packet_loss_percent) => note(
+                        &mut advisories,
+                        &mut healthy,
+                        "WHIP packet loss is a local estimate, not a receiver measurement; health cannot be confirmed".into(),
+                    ),
                     Some(packet_loss_percent)
                         if packet_loss_percent >= DEFAULT_PACKET_LOSS_STEP_DOWN_PERCENT =>
                     {
@@ -898,9 +1167,14 @@ impl AbrThresholds {
     }
 
     /// The quantities this sample breaches its step-down levels on.
+    ///
+    /// Receiver/network metrics (`rtt_ms`, `jitter_ms`, `packet_loss_percent`)
+    /// only drive step-down when they are receiver-measured (or operator
+    /// supplied), never when tagged as local-only estimates/proxies.
     pub fn breached_step_down(&self, sample: &HealthSample) -> Vec<String> {
+        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
         let mut breached = Vec::new();
-        if self.rtt_step_down_ms > 0.0 {
+        if self.rtt_step_down_ms > 0.0 && !is_local_only(sample.measurement_sources.rtt_ms) {
             if let Some(rtt_ms) = sample.rtt_ms {
                 if rtt_ms >= self.rtt_step_down_ms {
                     breached.push(format!(
@@ -910,7 +1184,7 @@ impl AbrThresholds {
                 }
             }
         }
-        if self.jitter_step_down_ms > 0.0 {
+        if self.jitter_step_down_ms > 0.0 && !is_local_only(sample.measurement_sources.jitter_ms) {
             if let Some(jitter_ms) = sample.jitter_ms {
                 if jitter_ms >= self.jitter_step_down_ms {
                     breached.push(format!(
@@ -920,7 +1194,9 @@ impl AbrThresholds {
                 }
             }
         }
-        if self.packet_loss_step_down_percent > 0.0 {
+        if self.packet_loss_step_down_percent > 0.0
+            && !is_local_only(sample.measurement_sources.packet_loss_percent)
+        {
             if let Some(packet_loss_percent) = sample.packet_loss_percent {
                 if packet_loss_percent >= self.packet_loss_step_down_percent {
                     breached.push(format!(
@@ -953,14 +1229,21 @@ impl AbrThresholds {
         breached
     }
 
-    /// Whether a step up is held back by any step-up level or by an
-    /// unmeasured watched metric.
+    /// Whether a step up is held back by any step-up level, by an unmeasured
+    /// watched metric, or by a local-only estimate standing in for a watched
+    /// receiver measurement.
     pub fn holds_step_up(&self, sample: &HealthSample) -> Option<String> {
+        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
         if self.rtt_step_down_ms > 0.0 || self.rtt_step_up_ms > 0.0 {
             match sample.rtt_ms {
                 None => {
                     return Some(
                         "round-trip time was not measured; cannot step up without a reading".into(),
+                    );
+                }
+                Some(_) if is_local_only(sample.measurement_sources.rtt_ms) => {
+                    return Some(
+                        "round-trip time is a local estimate, not a receiver measurement; cannot confirm step up".into(),
                     );
                 }
                 Some(rtt_ms) if self.rtt_step_up_ms > 0.0 && rtt_ms > self.rtt_step_up_ms => {
@@ -979,6 +1262,11 @@ impl AbrThresholds {
                         "jitter was not measured; cannot step up without a reading".into(),
                     );
                 }
+                Some(_) if is_local_only(sample.measurement_sources.jitter_ms) => {
+                    return Some(
+                        "jitter is a local estimate, not a receiver measurement; cannot confirm step up".into(),
+                    );
+                }
                 Some(jitter_ms)
                     if self.jitter_step_up_ms > 0.0 && jitter_ms > self.jitter_step_up_ms =>
                 {
@@ -995,6 +1283,11 @@ impl AbrThresholds {
                 None => {
                     return Some(
                         "packet loss was not measured; cannot step up without a reading".into(),
+                    );
+                }
+                Some(_) if is_local_only(sample.measurement_sources.packet_loss_percent) => {
+                    return Some(
+                        "packet loss is a local estimate, not a receiver measurement; cannot confirm step up".into(),
                     );
                 }
                 Some(packet_loss_percent)
@@ -2230,6 +2523,7 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
             "send_buffer_percent",
             "frames_sent",
             "bytes_sent",
+            "measurement_sources",
             "recorded_at_ms",
         ],
         "ladder" => &[
@@ -2449,7 +2743,11 @@ pub fn operation_with_state(request: &Value, state: &mut StreamHealthState) -> R
         "sample" => {
             let destination = require_destination_mut(state, &destination_name)?;
             let protocol = destination.protocol;
-            let sample = HealthSample::new(
+            let measurement_sources = match object.get("measurement_sources") {
+                None | Some(Value::Null) => MetricSources::default(),
+                Some(v) => MetricSources::from_json(v)?,
+            };
+            let sample = HealthSample::with_sources(
                 destination.next_sequence,
                 protocol,
                 read_opt_f64(object, "rtt_ms")?,
@@ -2460,6 +2758,7 @@ pub fn operation_with_state(request: &Value, state: &mut StreamHealthState) -> R
                 read_opt_f64(object, "send_buffer_percent")?,
                 read_u64_or(object, "frames_sent", 0)?,
                 read_u64_or(object, "bytes_sent", 0)?,
+                measurement_sources,
                 read_u64_or(object, "recorded_at_ms", 0)?,
             )?;
             destination.next_sequence += 1;
@@ -3208,5 +3507,201 @@ mod tests {
         assert_eq!(destination.protocol, StreamProtocol::Rtmp);
         assert_eq!(destination.ring.len(), 1);
         assert_eq!(destination.samples_recorded, 1);
+    }
+
+    #[test]
+    fn protocol_counters_preserve_none_and_local_estimates_never_drive_abr() {
+        // 1. All-unavailable ProtocolCounters must be rejected rather than fabricating zeros.
+        let empty = ProtocolCounters::default();
+        assert!(empty
+            .to_sample_with_delivery(1, StreamProtocol::Whip, 1, 512, 100)
+            .is_err());
+
+        // 2. Partial counters preserve unavailable metrics as None and carry provenance.
+        let partial_counters = ProtocolCounters {
+            rtt_ms: Some(12.5),
+            jitter_ms: None,
+            packet_loss_percent: None,
+            bitrate_kbps: Some(2500.0),
+            dropped_frames: Some(0),
+            send_buffer_percent: None,
+            measurement_sources: MetricSources {
+                rtt_ms: Some(MetricOrigin::ReceiverMeasured),
+                jitter_ms: Some(MetricOrigin::ReceiverMeasured), // must be sanitized to None!
+                packet_loss_percent: None,
+                bitrate_kbps: Some(MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: None,
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+        };
+        let sample = partial_counters
+            .to_sample_with_delivery(1, StreamProtocol::Whip, 3, 4096, 100)
+            .unwrap();
+        assert_eq!(sample.rtt_ms, Some(12.5));
+        assert_eq!(sample.jitter_ms, None);
+        assert_eq!(sample.packet_loss_percent, None);
+        assert_eq!(sample.send_buffer_percent, None);
+        assert_eq!(sample.bitrate_kbps, Some(2500.0));
+        assert_eq!(
+            sample.measurement_sources.rtt_ms,
+            Some(MetricOrigin::ReceiverMeasured)
+        );
+        assert_eq!(
+            sample.measurement_sources.jitter_ms, None,
+            "provenance for an absent metric must be cleared to None"
+        );
+        assert_eq!(
+            sample.measurement_sources.bitrate_kbps,
+            Some(MetricOrigin::LocalEstimate)
+        );
+        assert_eq!(
+            sample.measurement_sources.delivery,
+            Some(MetricOrigin::LocalEstimate)
+        );
+
+        // JSON round-trip preserves measurement_sources; legacy JSON without it still parses.
+        let reparsed = HealthSample::from_json(&sample.to_json()).unwrap();
+        assert_eq!(reparsed, sample);
+        let mut legacy_json = sample.to_json();
+        legacy_json.as_object_mut().unwrap().remove("measurement_sources");
+        let legacy = HealthSample::from_json(&legacy_json).unwrap();
+        assert!(legacy.measurement_sources.is_empty());
+        assert_eq!(legacy.rtt_ms, Some(12.5));
+        assert_eq!(legacy.jitter_ms, None);
+
+        // 3. Local-estimate proxies for network metrics (RTT, jitter, loss) must NOT
+        //    drive ABR step-downs OR confirm step-ups, and must NOT report healthy.
+        let thresholds = AbrThresholds::new(
+            200.0, 100.0, 50.0, 20.0, 3.0, 1.0, 30, 5, 80.0, 40.0, 2,
+        )
+        .unwrap();
+        let mut monitor =
+            AbrLadderMonitor::new(vec![400, 800, 1500, 3000], thresholds).unwrap();
+        let local_proxy_high = HealthSample::with_sources(
+            1,
+            StreamProtocol::Rtmp,
+            Some(500.0),
+            Some(120.0),
+            Some(25.0),
+            Some(3000.0),
+            Some(0),
+            Some(10.0),
+            10,
+            10_000,
+            MetricSources {
+                rtt_ms: Some(MetricOrigin::LocalEstimate),
+                jitter_ms: Some(MetricOrigin::LocalEstimate),
+                packet_loss_percent: Some(MetricOrigin::LocalEstimate),
+                bitrate_kbps: Some(MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: Some(MetricOrigin::LocalEstimate),
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+            10,
+        )
+        .unwrap();
+        let d_proxy = monitor.on_sample(&local_proxy_high);
+        assert_eq!(
+            d_proxy.action,
+            LadderAction::Unchanged,
+            "local-proxy network metrics must not trigger ABR step-down: {d_proxy:?}"
+        );
+        assert_eq!(monitor.rung(), 3);
+        let v_proxy = ProtocolVerdict::read(StreamProtocol::Srt, &local_proxy_high);
+        assert!(!v_proxy.healthy);
+        assert!(v_proxy
+            .advisories
+            .iter()
+            .any(|a| a.contains("local estimate")));
+
+        // 4. Genuine receiver-measured high RTT DOES step down; local-estimate clean RTT
+        //    cannot confirm step-up; genuine receiver-measured clean metrics + local
+        //    send-window/drop metrics DO step back up.
+        let rx_bad = HealthSample::with_sources(
+            2,
+            StreamProtocol::Srt,
+            Some(350.0),
+            Some(5.0),
+            Some(0.0),
+            Some(1500.0),
+            Some(0),
+            Some(15.0),
+            20,
+            20_000,
+            MetricSources {
+                rtt_ms: Some(MetricOrigin::ReceiverMeasured),
+                jitter_ms: Some(MetricOrigin::ReceiverMeasured),
+                packet_loss_percent: Some(MetricOrigin::ReceiverMeasured),
+                bitrate_kbps: Some(MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: Some(MetricOrigin::LocalEstimate),
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(monitor.on_sample(&rx_bad).action, LadderAction::SteppedDown);
+        assert_eq!(monitor.rung(), 2);
+
+        let local_clean = HealthSample::with_sources(
+            3,
+            StreamProtocol::Srt,
+            Some(10.0),
+            Some(1.0),
+            Some(0.0),
+            Some(1500.0),
+            Some(0),
+            Some(10.0),
+            30,
+            30_000,
+            MetricSources {
+                rtt_ms: Some(MetricOrigin::LocalEstimate),
+                jitter_ms: Some(MetricOrigin::ReceiverMeasured),
+                packet_loss_percent: Some(MetricOrigin::ReceiverMeasured),
+                bitrate_kbps: Some(MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: Some(MetricOrigin::LocalEstimate),
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+            30,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            let held = monitor.on_sample(&local_clean);
+            assert_eq!(held.action, LadderAction::Unchanged);
+            assert!(held
+                .reasons
+                .iter()
+                .any(|r| r.contains("local estimate")));
+        }
+        assert_eq!(monitor.rung(), 2);
+
+        let rx_clean = HealthSample::with_sources(
+            4,
+            StreamProtocol::Srt,
+            Some(10.0),
+            Some(1.0),
+            Some(0.0),
+            Some(1500.0),
+            Some(0),
+            Some(10.0),
+            40,
+            40_000,
+            MetricSources {
+                rtt_ms: Some(MetricOrigin::ReceiverMeasured),
+                jitter_ms: Some(MetricOrigin::ReceiverMeasured),
+                packet_loss_percent: Some(MetricOrigin::ReceiverMeasured),
+                bitrate_kbps: Some(MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: Some(MetricOrigin::LocalEstimate),
+                delivery: Some(MetricOrigin::LocalEstimate),
+            },
+            40,
+        )
+        .unwrap();
+        assert_eq!(monitor.on_sample(&rx_clean).action, LadderAction::Unchanged);
+        assert_eq!(monitor.on_sample(&rx_clean).action, LadderAction::SteppedUp);
+        assert_eq!(monitor.rung(), 3);
     }
 }

@@ -1135,6 +1135,7 @@ pub struct WhipEncoderFeedback {
     pub pli_fir_count: u64,
     pub twcc_reports: u64,
     pub last_loss_percent: f32,
+    pub loss_measured: bool,
 }
 
 impl WhipEncoderFeedback {
@@ -1341,7 +1342,7 @@ pub(crate) struct WhipCongestionController {
     max_kbps: u32,
     current_kbps: u32,
     remb_cap_kbps: Option<u32>,
-    last_loss_ratio: f32,
+    last_loss_ratio: Option<f32>,
 }
 
 impl WhipCongestionController {
@@ -1353,7 +1354,7 @@ impl WhipCongestionController {
             max_kbps,
             current_kbps: max_kbps,
             remb_cap_kbps: None,
-            last_loss_ratio: 0.0,
+            last_loss_ratio: None,
         }
     }
 
@@ -1380,7 +1381,7 @@ impl WhipCongestionController {
         };
 
         if let Some(loss) = loss_ratio {
-            self.last_loss_ratio = loss;
+            self.last_loss_ratio = Some(loss);
             if loss > 0.05 {
                 // Multiplicative decrease proportional to loss (at least 12% step-down).
                 let factor = (1.0 - 0.5 * loss).min(0.88).max(0.5);
@@ -1807,9 +1808,10 @@ pub struct WhipStreamSink {
     video_rtx_ring: VecDeque<(u16, Vec<u8>)>,
     congestion: WhipCongestionController,
     feedback: Arc<Mutex<WhipEncoderFeedback>>,
-    // Live measured wire telemetry (ICE/STUN + RTCP RR/TWCC + send pacing).
-    rtt_ms: f64,
-    jitter_ms: f64,
+    // Live measured wire telemetry (ICE/STUN + RTCP RR/TWCC only; unavailable
+    // receiver metrics stay `None`).
+    rtt_ms: Option<f64>,
+    jitter_ms: Option<f64>,
     last_send_ms: Option<f64>,
     dropped_packets: u64,
     // RFC 9725 teardown info (`DELETE <Location>` on `finish()`).
@@ -2127,7 +2129,7 @@ impl WhipStreamSink {
         );
         let stun_deadline = Instant::now() + timeout.min(Duration::from_secs(6));
         let mut ice_connected = false;
-        let mut ice_rtt_ms = 0.0f64;
+        let mut ice_rtt_ms: Option<f64> = None;
         let mut rx = [0u8; 2048];
         let mut last_send = Instant::now() - Duration::from_secs(1);
         while !ice_connected {
@@ -2146,7 +2148,7 @@ impl WhipStreamSink {
                 if is_stun_packet(pkt) {
                     let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
                     if msg_type == STUN_BINDING_RESPONSE && &pkt[8..20] == tx_id.as_slice() {
-                        ice_rtt_ms = last_send.elapsed().as_secs_f64() * 1_000.0;
+                        ice_rtt_ms = Some(last_send.elapsed().as_secs_f64() * 1_000.0);
                         ice_connected = true;
                     } else if msg_type == STUN_BINDING_REQUEST {
                         let mut peer_tx = [0u8; 12];
@@ -2230,7 +2232,7 @@ impl WhipStreamSink {
             congestion: WhipCongestionController::new(initial_video_bitrate_kbps),
             feedback,
             rtt_ms: ice_rtt_ms,
-            jitter_ms: 0.0,
+            jitter_ms: None,
             last_send_ms: None,
             dropped_packets: 0,
             delete_target,
@@ -2305,31 +2307,42 @@ impl WhipStreamSink {
     }
 
     /// Live measured WHIP/WebRTC wire telemetry for the stream health monitor.
+    ///
+    /// Preserves receiver-dependent readings (`jitter_ms`,
+    /// `packet_loss_percent`) as `None` until RTCP RR / TWCC feedback actually
+    /// arrives, keeps `send_buffer_percent` as `None` (UDP does not expose
+    /// socket send-buffer occupancy; never substitutes a `last_send_ms` proxy),
+    /// and tags local wire transmit rate / drop / delivery counters as
+    /// `LocalEstimate` while tagging ICE/STUN/RTCP measurements as
+    /// `ReceiverMeasured`.
     pub fn telemetry_counters(
         &self,
-        bitrate_kbps: f64,
-    ) -> crate::stream_health::ProtocolCounters {
-        let loss_pct = (f64::from(self.congestion.last_loss_ratio) * 100.0).clamp(0.0, 100.0);
-        let send_pressure = ((self.last_send_ms.unwrap_or(0.0) / 33.3) * 100.0).clamp(0.0, 100.0);
-        crate::stream_health::ProtocolCounters {
-            rtt_ms: if self.rtt_ms.is_finite() && self.rtt_ms >= 0.0 {
-                self.rtt_ms
-            } else {
-                0.0
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        use disc_library::stream_health::{MetricOrigin, MetricSources, ProtocolCounters};
+        let rtt_ms = self.rtt_ms.filter(|v| v.is_finite() && *v >= 0.0);
+        let jitter_ms = self.jitter_ms.filter(|v| v.is_finite() && *v >= 0.0);
+        let packet_loss_percent = self
+            .congestion
+            .last_loss_ratio
+            .map(|ratio| (f64::from(ratio) * 100.0).clamp(0.0, 100.0));
+        let bitrate_kbps = local_tx_bitrate_kbps.filter(|v| v.is_finite() && *v >= 0.0);
+        ProtocolCounters {
+            rtt_ms,
+            jitter_ms,
+            packet_loss_percent,
+            bitrate_kbps,
+            dropped_frames: Some(self.dropped_packets),
+            send_buffer_percent: None,
+            measurement_sources: MetricSources {
+                rtt_ms: rtt_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                jitter_ms: jitter_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                packet_loss_percent: packet_loss_percent.map(|_| MetricOrigin::ReceiverMeasured),
+                bitrate_kbps: bitrate_kbps.map(|_| MetricOrigin::LocalEstimate),
+                dropped_frames: Some(MetricOrigin::LocalEstimate),
+                send_buffer_percent: None,
+                delivery: Some(MetricOrigin::LocalEstimate),
             },
-            jitter_ms: if self.jitter_ms.is_finite() && self.jitter_ms >= 0.0 {
-                self.jitter_ms
-            } else {
-                0.0
-            },
-            packet_loss_percent: loss_pct,
-            bitrate_kbps: if bitrate_kbps.is_finite() && bitrate_kbps >= 0.0 {
-                bitrate_kbps
-            } else {
-                0.0
-            },
-            dropped_frames: self.dropped_packets,
-            send_buffer_percent: send_pressure,
         }
     }
 
@@ -2354,10 +2367,6 @@ impl WhipStreamSink {
             return Err(format!("WHIP SRTP video send failed: {e}"));
         }
         let send_ms = send_start.elapsed().as_secs_f64() * 1_000.0;
-        if let Some(prev) = self.last_send_ms {
-            let delta = (send_ms - prev).abs();
-            self.jitter_ms += (delta - self.jitter_ms) / 16.0;
-        }
         self.last_send_ms = Some(send_ms);
         self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(protected.len() as u64);
         self.video_pkts_sent = self.video_pkts_sent.wrapping_add(1);
@@ -2414,8 +2423,8 @@ impl WhipStreamSink {
                         }
                         let new_br = self.congestion.apply_feedback(&events);
                         if let Some(jitter_ticks) = events.rr_jitter_ticks {
-                            // 90 kHz RTP video clock -> milliseconds.
-                            self.jitter_ms = f64::from(jitter_ticks) / 90.0;
+                            // 90 kHz RTP video clock -> milliseconds (RFC 3550 RR interarrival jitter).
+                            self.jitter_ms = Some(f64::from(jitter_ticks) / 90.0);
                         }
                         if let (Some(lsr), Some(dlsr)) = (events.rr_lsr, events.rr_dlsr) {
                             let now = SystemTime::now()
@@ -2429,11 +2438,10 @@ impl WhipStreamSink {
                             // Compact NTP units are 1/65536 s; ignore implausible wraparound (> 60 s).
                             if rtt_compact < 60 * 65_536 {
                                 let rr_rtt_ms = (f64::from(rtt_compact) / 65_536.0) * 1_000.0;
-                                self.rtt_ms = if self.rtt_ms > 0.0 {
-                                    0.75 * self.rtt_ms + 0.25 * rr_rtt_ms
-                                } else {
-                                    rr_rtt_ms
-                                };
+                                self.rtt_ms = Some(match self.rtt_ms {
+                                    Some(prev) => 0.75 * prev + 0.25 * rr_rtt_ms,
+                                    None => rr_rtt_ms,
+                                });
                             }
                         }
                         if let Ok(mut fb) = self.feedback.lock() {
@@ -2448,7 +2456,10 @@ impl WhipStreamSink {
                             if events.twcc_total > 0 {
                                 fb.twcc_reports += 1;
                             }
-                            fb.last_loss_percent = self.congestion.last_loss_ratio * 100.0;
+                            if let Some(ratio) = self.congestion.last_loss_ratio {
+                                fb.last_loss_percent = ratio * 100.0;
+                                fb.loss_measured = true;
+                            }
                         }
                     }
                 }
@@ -2689,6 +2700,10 @@ impl PacketSink for WhipStreamSink {
             );
         }
         Ok(())
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        Some(WhipStreamSink::telemetry_counters(self, None))
     }
 }
 

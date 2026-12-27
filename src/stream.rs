@@ -123,7 +123,7 @@ impl LiveLink {
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
-    pub fn wire_telemetry(&self) -> (f64, f64, f64, f64) {
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
         self.socket.wire_telemetry()
     }
 }

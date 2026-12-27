@@ -3037,9 +3037,10 @@ pub struct Link {
     acknowledgements: u64,
     telemetry_sent_base: u64,
     telemetry_retrans_base: u64,
+    telemetry_ack_base: u64,
     rtt_ms: Option<f64>,
     last_rtt_sample_ms: Option<f64>,
-    jitter_ms: f64,
+    jitter_ms: Option<f64>,
 }
 
 impl Link {
@@ -3069,9 +3070,10 @@ impl Link {
             acknowledgements: 0,
             telemetry_sent_base: 0,
             telemetry_retrans_base: 0,
+            telemetry_ack_base: 0,
             rtt_ms: None,
             last_rtt_sample_ms: None,
-            jitter_ms: 0.0,
+            jitter_ms: None,
         })
     }
 
@@ -3121,8 +3123,8 @@ impl Link {
         self.rtt_ms
     }
 
-    /// Smoothed inter-ACK RTT jitter, in milliseconds.
-    pub fn jitter_ms(&self) -> f64 {
+    /// Smoothed inter-ACK RTT jitter, in milliseconds (`None` until at least two ACK RTT samples arrive).
+    pub fn jitter_ms(&self) -> Option<f64> {
         self.jitter_ms
     }
 
@@ -3133,8 +3135,9 @@ impl Link {
     }
 
     /// Share of transmitted media packets that required retransmission/loss
-    /// repair, in percent (`0.0..=100.0`).
-    pub fn packet_loss_percent(&self) -> f64 {
+    /// repair, in percent (`0.0..=100.0`), or `None` until peer feedback
+    /// (acknowledgements or loss-triggered retransmissions) has been observed.
+    pub fn packet_loss_percent(&self) -> Option<f64> {
         let sent = self
             .sender
             .total_sent()
@@ -3142,11 +3145,14 @@ impl Link {
         let retrans = self
             .retransmissions
             .saturating_sub(self.telemetry_retrans_base);
+        let acks = self
+            .acknowledgements
+            .saturating_sub(self.telemetry_ack_base);
         let total = sent.saturating_add(retrans);
-        if total == 0 {
-            return 0.0;
+        if total == 0 || (acks == 0 && retrans == 0) {
+            return None;
         }
-        ((retrans as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+        Some(((retrans as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
     }
 
     /// Baseline media-phase telemetry after passphrase negotiation finishes so
@@ -3154,9 +3160,10 @@ impl Link {
     pub(crate) fn reset_media_telemetry(&mut self) {
         self.telemetry_sent_base = self.sender.total_sent();
         self.telemetry_retrans_base = self.retransmissions;
+        self.telemetry_ack_base = self.acknowledgements;
         self.rtt_ms = None;
         self.last_rtt_sample_ms = None;
-        self.jitter_ms = 0.0;
+        self.jitter_ms = None;
     }
 
     /// Split a message into packets and hand back the datagrams that carry
@@ -3225,7 +3232,10 @@ impl Link {
                                     now_us.saturating_sub(sent.sent_at_us) as f64 / 1_000.0;
                                 if let Some(prev) = self.last_rtt_sample_ms {
                                     let delta = (sample_ms - prev).abs();
-                                    self.jitter_ms += (delta - self.jitter_ms) / 16.0;
+                                    self.jitter_ms = Some(match self.jitter_ms {
+                                        Some(cur) => cur + (delta - cur) / 16.0,
+                                        None => delta,
+                                    });
                                 }
                                 self.last_rtt_sample_ms = Some(sample_ms);
                                 self.rtt_ms = Some(match self.rtt_ms {
@@ -3454,7 +3464,7 @@ pub struct SocketLink {
     bytes_received: u64,
     discarded: u64,
     buffered_messages: VecDeque<ReassembledMessage>,
-    handshake_rtt_ms: f64,
+    handshake_rtt_ms: Option<f64>,
 }
 
 impl SocketLink {
@@ -3608,7 +3618,7 @@ impl SocketLink {
             bytes_received: 0,
             discarded: 0,
             buffered_messages: VecDeque::new(),
-            handshake_rtt_ms: 0.0,
+            handshake_rtt_ms: None,
         })
     }
 
@@ -3671,18 +3681,17 @@ impl SocketLink {
 
     /// Snapshot live measured wire telemetry from this SRT socket link:
     /// `(rtt_ms, jitter_ms, packet_loss_percent, send_buffer_percent)`.
-    pub fn wire_telemetry(&self) -> (f64, f64, f64, f64) {
-        let rtt_ms = self.link.rtt_ms().unwrap_or(self.handshake_rtt_ms);
-        let rtt_ms = if rtt_ms.is_finite() && rtt_ms >= 0.0 {
-            rtt_ms
-        } else {
-            0.0
-        };
-        let jitter_ms = if self.link.jitter_ms().is_finite() && self.link.jitter_ms() >= 0.0 {
-            self.link.jitter_ms()
-        } else {
-            0.0
-        };
+    /// Unavailable peer measurements stay `None` rather than defaulting to zero.
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        let rtt_ms = self
+            .link
+            .rtt_ms()
+            .or(self.handshake_rtt_ms)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let jitter_ms = self
+            .link
+            .jitter_ms()
+            .filter(|v| v.is_finite() && *v >= 0.0);
         (
             rtt_ms,
             jitter_ms,
@@ -3813,7 +3822,7 @@ impl SocketLink {
                     }
                     match Packet::decode(&buffer[..read]) {
                         Ok(Packet::Control(control)) => {
-                            self.handshake_rtt_ms = probe_rtt_ms;
+                            self.handshake_rtt_ms = Some(probe_rtt_ms);
                             action = self.handshake.on_packet(&control, now_us());
                         }
                         Ok(Packet::Data(_)) => {

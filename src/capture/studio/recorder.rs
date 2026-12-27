@@ -4738,8 +4738,6 @@ struct EncodedStreamSink {
     whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
     abr_monitor: disc_library::stream_health::AbrLadderMonitor,
     abr_sequence: u64,
-    last_send_ms: Option<f64>,
-    jitter_ms: f64,
 }
 
 impl EncodedStreamSink {
@@ -4855,8 +4853,6 @@ impl EncodedStreamSink {
             whip_feedback,
             abr_monitor,
             abr_sequence: 0,
-            last_send_ms: None,
-            jitter_ms: 0.0,
         }
     }
 
@@ -4962,7 +4958,6 @@ impl PacketSink for EncodedStreamSink {
                         force_key = true;
                     }
                 }
-                let send_started = Instant::now();
                 let res = if self.encoder.is_hardware() {
                     if self.encoder.is_p010() {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
@@ -5117,42 +5112,49 @@ impl PacketSink for EncodedStreamSink {
                     })
                 };
                 if self.dynamic_bitrate {
-                    let budget_ms = (1_000.0 / f64::from(self.fps.max(1))).max(4.0);
-                    let elapsed_ms = send_started.elapsed().as_secs_f64() * 1_000.0;
-                    if let Some(prev) = self.last_send_ms {
-                        let delta = (elapsed_ms - prev).abs();
-                        self.jitter_ms += (delta - self.jitter_ms) / 16.0;
-                    }
-                    self.last_send_ms = Some(elapsed_ms);
-                    let loss_pct = self
-                        .whip_feedback
-                        .as_ref()
-                        .and_then(|fb| fb.lock().ok().map(|g| f64::from(g.last_loss_percent)))
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 100.0);
-                    let send_buf_pct = ((elapsed_ms / budget_ms) * 100.0).clamp(0.0, 100.0);
                     let protocol = if self.whip_feedback.is_some() {
                         disc_library::streaming_outputs::StreamProtocol::Whip
                     } else {
                         disc_library::streaming_outputs::StreamProtocol::Rtmp
                     };
-                    self.abr_sequence = self.abr_sequence.saturating_add(1);
-                    let counters = disc_library::stream_health::ProtocolCounters {
-                        rtt_ms: elapsed_ms,
-                        jitter_ms: self.jitter_ms,
-                        packet_loss_percent: loss_pct,
-                        bitrate_kbps: f64::from(self.active_bitrate_kbps),
-                        dropped_frames: 0,
-                        send_buffer_percent: send_buf_pct,
-                    };
-                    if let Ok(sample) =
-                        counters.to_sample(self.abr_sequence, protocol, packet.pts_ms)
-                    {
-                        let decision = self.abr_monitor.on_sample(&sample);
-                        if decision.kbps_after != self.active_bitrate_kbps
-                            && self.pending_bitrate_kbps.is_none()
+                    // Use truthful transport wire counters from the inner sink
+                    // (preserving unavailable metrics as `None` and keeping
+                    // local estimates distinct from receiver measurements).
+                    let counters = self.inner.telemetry_counters().or_else(|| {
+                        let measured_loss = self.whip_feedback.as_ref().and_then(|fb| {
+                            fb.lock().ok().and_then(|g| {
+                                g.loss_measured
+                                    .then(|| f64::from(g.last_loss_percent).clamp(0.0, 100.0))
+                            })
+                        });
+                        measured_loss.map(|loss_pct| {
+                            disc_library::stream_health::ProtocolCounters {
+                                rtt_ms: None,
+                                jitter_ms: None,
+                                packet_loss_percent: Some(loss_pct),
+                                bitrate_kbps: None,
+                                dropped_frames: None,
+                                send_buffer_percent: None,
+                                measurement_sources: disc_library::stream_health::MetricSources {
+                                    packet_loss_percent: Some(
+                                        disc_library::stream_health::MetricOrigin::ReceiverMeasured,
+                                    ),
+                                    ..Default::default()
+                                },
+                            }
+                        })
+                    });
+                    if let Some(counters) = counters {
+                        self.abr_sequence = self.abr_sequence.saturating_add(1);
+                        if let Ok(sample) =
+                            counters.to_sample(self.abr_sequence, protocol, packet.pts_ms)
                         {
-                            self.pending_bitrate_kbps = Some(decision.kbps_after);
+                            let decision = self.abr_monitor.on_sample(&sample);
+                            if decision.kbps_after != self.active_bitrate_kbps
+                                && self.pending_bitrate_kbps.is_none()
+                            {
+                                self.pending_bitrate_kbps = Some(decision.kbps_after);
+                            }
                         }
                     }
                 }
@@ -5253,6 +5255,10 @@ impl PacketSink for ResilientSink {
             self.keep(&e);
         }
         Ok(())
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        self.inner.telemetry_counters()
     }
 }
 

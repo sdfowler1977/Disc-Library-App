@@ -417,13 +417,12 @@ impl ProductTransport {
 
     fn telemetry_counters(
         &self,
-        bitrate_kbps: f64,
-        frame_budget_ms: f64,
+        local_tx_bitrate_kbps: Option<f64>,
     ) -> disc_library::stream_health::ProtocolCounters {
         match self {
-            Self::Rtmp(rtmp) => rtmp.telemetry_counters(bitrate_kbps, frame_budget_ms),
-            Self::Srt { sink, .. } => sink.telemetry_counters(bitrate_kbps),
-            Self::Whip(whip) => whip.telemetry_counters(bitrate_kbps),
+            Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
         }
     }
 
@@ -1355,18 +1354,18 @@ impl FrameSink for ProductDestinationSink {
 
     fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
         let fps = f64::from(self.fps.max(1));
-        let frame_budget_ms = 1_000.0 / fps;
-        let delivered_kbps = if self.frames_submitted > 0 {
-            let total_wire = self.transport.wire_bytes_total() as f64;
+        let total_wire = self.transport.wire_bytes_total();
+        // Local wire transmit-rate estimate from locally written wire bytes
+        // over submitted-frame media duration (not confirmed receiver
+        // throughput; tagged `LocalEstimate` inside `ProtocolCounters`).
+        let local_tx_kbps = if self.frames_submitted > 0 && total_wire > 0 {
             let media_secs = self.frames_submitted as f64 / fps;
-            (total_wire * 8.0) / (media_secs * 1_000.0)
+            let rate = (total_wire as f64 * 8.0) / (media_secs * 1_000.0);
+            (rate.is_finite() && rate >= 0.0).then_some(rate)
         } else {
-            0.0
+            None
         };
-        Some(
-            self.transport
-                .telemetry_counters(delivered_kbps, frame_budget_ms),
-        )
+        Some(self.transport.telemetry_counters(local_tx_kbps))
     }
 
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), String> {
