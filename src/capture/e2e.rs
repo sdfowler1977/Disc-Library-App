@@ -731,7 +731,7 @@ impl BasicRecorder {
             ));
             writer.set_video_config(encoder.avcc_record());
             self.clip = Some(InstantClip::new(
-                CaptureMode::Basic,
+                CaptureMode::Standard,
                 self.width,
                 self.height,
                 fps,
@@ -749,7 +749,8 @@ impl BasicRecorder {
         let writer = self.writer.as_mut().ok_or("The recorder holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
         if let Some(clip) = self.clip.as_mut() {
-            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+            // Replay-only errors are isolated so primary recording continues.
+            let _ = clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe);
         }
         self.frames += 1;
         self.pts_us += 1_000_000 / u64::from(fps.max(1));
@@ -1033,7 +1034,8 @@ impl PacketSink for StudioSink {
         let writer = self.writer.as_mut().ok_or("The sink holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
         if let Some(clip) = self.clip.as_mut() {
-            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+            // Replay-only errors are isolated so primary recording continues.
+            let _ = clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe);
         }
         self.pts_us += 33_333;
         self.stats.borrow_mut().frames += 1;

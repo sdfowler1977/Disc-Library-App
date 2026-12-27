@@ -92,7 +92,12 @@ impl Color {
     /// A color from four eight-bit samples.
     pub fn from_rgba8(rgba: [u8; 4]) -> Color {
         Color {
-            rgba: [lift8(rgba[0]), lift8(rgba[1]), lift8(rgba[2]), lift8(rgba[3])],
+            rgba: [
+                lift8(rgba[0]),
+                lift8(rgba[1]),
+                lift8(rgba[2]),
+                lift8(rgba[3]),
+            ],
         }
     }
 
@@ -109,17 +114,40 @@ impl Color {
 
 /// A picture in the internal domain: a width, a height and the RGBA samples
 /// of every pixel, each between zero and [`FULL_SCALE`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Picture {
     width: u32,
     height: u32,
-    samples: Vec<u16>,
+    samples: Samples,
+}
+
+// Video frames remain packed at source precision until sampled. A write
+// materializes a wide plane so editing never quantizes a 16-bit value.
+#[derive(Clone, Debug)]
+enum Samples {
+    Wide(Vec<u16>),
+    Packed(Vec<u8>),
+}
+
+impl Eq for Picture {}
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (0..self.width as usize * self.height as usize)
+                .all(|i| self.read(i) == other.read(i))
+    }
 }
 
 impl Picture {
     /// Borrow interleaved RGBA without lowering the compositing precision.
-    pub fn samples(&self) -> &[u16] {
-        &self.samples
+    pub fn samples(&self) -> std::borrow::Cow<'_, [u16]> {
+        match &self.samples {
+            Samples::Wide(data) => std::borrow::Cow::Borrowed(data),
+            Samples::Packed(data) => {
+                std::borrow::Cow::Owned(data.iter().copied().map(lift8).collect())
+            }
+        }
     }
 
     /// A picture from its width, its height and its samples in row order.
@@ -141,12 +169,17 @@ impl Picture {
         Ok(Picture {
             width,
             height,
-            samples,
+            samples: Samples::Wide(samples),
         })
     }
 
     /// A picture lifted from eight-bit RGBA samples.
     pub fn from_rgba8(width: u32, height: u32, samples: &[u8]) -> R<Picture> {
+        Self::from_packed(width, height, samples.to_vec())
+    }
+
+    /// Adopt an already decoded plane without duplicating the video buffer.
+    pub fn from_packed(width: u32, height: u32, samples: Vec<u8>) -> R<Picture> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
@@ -160,11 +193,11 @@ impl Picture {
                 samples.len()
             ));
         }
-        let lifted = samples.iter().map(|&sample| lift8(sample)).collect();
+
         Ok(Picture {
             width,
             height,
-            samples: lifted,
+            samples: Samples::Packed(samples),
         })
     }
 
@@ -178,7 +211,7 @@ impl Picture {
         Picture {
             width,
             height,
-            samples,
+            samples: Samples::Wide(samples),
         }
     }
 
@@ -196,15 +229,17 @@ impl Picture {
     /// the picture.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u16; 4]> {
         if x < self.width && y < self.height {
-            let at = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-            Some([
-                self.samples[at],
-                self.samples[at + 1],
-                self.samples[at + 2],
-                self.samples[at + 3],
-            ])
+            Some(self.read(y as usize * self.width as usize + x as usize))
         } else {
             None
+        }
+    }
+
+    fn read(&self, i: usize) -> [u16; 4] {
+        let at = i * 4;
+        match &self.samples {
+            Samples::Wide(data) => data[at..at + 4].try_into().unwrap(),
+            Samples::Packed(data) => std::array::from_fn(|c| lift8(data[at + c])),
         }
     }
 
@@ -212,7 +247,12 @@ impl Picture {
     pub fn put_pixel(&mut self, x: u32, y: u32, rgba: [u16; 4]) -> R<()> {
         if x < self.width && y < self.height {
             let at = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-            self.samples[at..at + 4].copy_from_slice(&rgba);
+            if let Samples::Packed(bytes) = &self.samples {
+                self.samples = Samples::Wide(bytes.iter().copied().map(lift8).collect());
+            }
+            if let Samples::Wide(samples) = &mut self.samples {
+                samples[at..at + 4].copy_from_slice(&rgba);
+            }
             Ok(())
         } else {
             Err(format!(
@@ -224,7 +264,10 @@ impl Picture {
 
     /// The picture brought back down to eight-bit RGBA.
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.samples.iter().map(|&sample| lower16(sample)).collect()
+        match &self.samples {
+            Samples::Packed(data) => data.clone(),
+            Samples::Wide(data) => data.iter().copied().map(lower16).collect(),
+        }
     }
 
     /// The picture sampled onto a new size, one step at a time: every pixel
@@ -253,7 +296,7 @@ impl Picture {
         Picture {
             width,
             height,
-            samples,
+            samples: Samples::Wide(samples),
         }
     }
 }
@@ -262,9 +305,7 @@ impl Picture {
 /// broadcast standard gives red, green and blue. The weights are a fact of
 /// the domain, not a setting of the program.
 fn luma_of(rgba: [u16; 4]) -> u16 {
-    quantize16(
-        0.2126 * rgba[0] as f64 + 0.7152 * rgba[1] as f64 + 0.0722 * rgba[2] as f64,
-    )
+    quantize16(0.2126 * rgba[0] as f64 + 0.7152 * rgba[1] as f64 + 0.0722 * rgba[2] as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +448,8 @@ pub enum AudioPlan {
         /// How long the incoming sound takes to rise to full.
         fade_in_ms: u64,
     },
+    /// Switch the scene buses at the cut without an amplitude ramp.
+    Switch { point_ms: u64 },
     /// The sound does not change; both sides keep their full gain.
     #[default]
     Hold,
@@ -418,12 +461,24 @@ impl AudioPlan {
     /// [`FULL_SCALE`]. A moment before the start keeps the gain at its
     /// beginning and a moment after the end holds it at its end.
     pub fn gains(self, elapsed_ms: u64, duration_ms: u64) -> (u16, u16) {
+        self.gains_at(elapsed_ms as f64, duration_ms)
+    }
+
+    /// Fractional milliseconds keep PCM envelopes sample-accurate between video frames.
+    pub fn gains_at(self, elapsed_ms: f64, duration_ms: u64) -> (u16, u16) {
         match self {
+            AudioPlan::Switch { point_ms } => {
+                if elapsed_ms < point_ms as f64 {
+                    (FULL_SCALE, 0)
+                } else {
+                    (0, FULL_SCALE)
+                }
+            }
             AudioPlan::CrossFade(shape) => {
                 let p = if duration_ms == 0 {
                     1.0
                 } else {
-                    (elapsed_ms as f64 / duration_ms as f64).clamp(0.0, 1.0)
+                    (elapsed_ms / duration_ms as f64).clamp(0.0, 1.0)
                 };
                 (
                     quantize16(shape.fall(p) * FULL_SCALE as f64),
@@ -435,7 +490,7 @@ impl AudioPlan {
                 fade_out_ms,
                 fade_in_ms,
             } => {
-                let elapsed = elapsed_ms as f64;
+                let elapsed = elapsed_ms;
                 let fade_out = fade_out_ms as f64;
                 let fade_in = fade_in_ms as f64;
                 let out = if fade_out == 0.0 || elapsed >= fade_out {
@@ -474,6 +529,8 @@ pub struct StingerClip {
     frames: Vec<Picture>,
     frame_duration_ms: u64,
     duration_ms: u64,
+    rate: Option<(u32, u32)>,
+    fit_canvas: bool,
 }
 
 impl StingerClip {
@@ -486,6 +543,9 @@ impl StingerClip {
         };
         if frame_duration_ms == 0 {
             return Err("a stinger picture lasts at least one millisecond".to_string());
+        }
+        if first.width == 0 || first.height == 0 {
+            return Err("A stinger needs a nonempty picture".into());
         }
         for (index, frame) in frames.iter().enumerate().skip(1) {
             if frame.width() != first.width() || frame.height() != first.height() {
@@ -507,7 +567,38 @@ impl StingerClip {
             frames,
             frame_duration_ms,
             duration_ms,
+            rate: None,
+            fit_canvas: false,
         })
+    }
+
+    /// A full-canvas video overlay. Keep its rational time base all the way to
+    /// frame selection, including rates such as 30000/1001.
+    pub fn video(frames: Vec<Picture>, rate: (u32, u32)) -> R<Self> {
+        let (num, den) = rate;
+        if num == 0 || den == 0 {
+            return Err("A stinger needs a positive frame rate".into());
+        }
+        let mut clip = Self::new(frames, 1)?;
+        let scale = u128::from(den) * 1000;
+        clip.duration_ms =
+            u64::try_from((clip.frames.len() as u128 * scale).div_ceil(u128::from(num)))
+                .map_err(|_| "Stinger duration overflow")?;
+        clip.frame_duration_ms = scale.div_ceil(u128::from(num)) as u64;
+        clip.rate = Some(rate);
+        clip.fit_canvas = true;
+        Ok(clip)
+    }
+
+    /// Stretch the whole video to a manual duration without rounding individual frames.
+    pub fn set_duration(&mut self, ms: u64) -> R<()> {
+        if ms == 0 {
+            return Err("A stinger clip needs a positive duration".into());
+        }
+        self.rate = None;
+        self.duration_ms = ms;
+        self.frame_duration_ms = ms.div_ceil(self.frames.len() as u64);
+        Ok(())
     }
 
     /// The pictures of the clip, in order.
@@ -528,12 +619,13 @@ impl StingerClip {
     /// The index of the picture shown at the given moment of the clip. The
     /// last picture is held once the clip has run out.
     pub fn frame_index_at(&self, elapsed_ms: u64) -> usize {
-        let index = elapsed_ms / self.frame_duration_ms();
-        if index >= self.frames.len() as u64 {
-            self.frames.len() - 1
-        } else {
-            index as usize
+        if let Some((num, den)) = self.rate {
+            let index = u128::from(elapsed_ms) * u128::from(num) / (1000 * u128::from(den));
+            return index.min((self.frames.len() - 1) as u128) as usize;
         }
+        let index =
+            u128::from(elapsed_ms) * self.frames.len() as u128 / u128::from(self.duration_ms);
+        index.min((self.frames.len() - 1) as u128) as usize
     }
 }
 
@@ -588,6 +680,9 @@ impl StingerSettings {
     /// envelopes, nothing at the start when it fades in, and nothing at the
     /// end when it fades out or once the clip has run out.
     pub fn coverage_at(&self, elapsed_ms: u64) -> f64 {
+        if elapsed_ms >= self.media.duration_ms() {
+            return 0.0;
+        }
         let duration = self.media.duration_ms() as f64;
         let elapsed = elapsed_ms as f64;
         let fade_in = self.media_fade_in_ms as f64;
@@ -693,6 +788,14 @@ impl Transition {
         Transition { kind, duration_ms }
     }
 
+    /// Exclusive scene sources crossfade unless the overlay specifies another plan.
+    pub fn scene_audio(&self) -> AudioPlan {
+        match &self.kind {
+            TransitionKind::Stinger { stinger } => stinger.audio,
+            _ => AudioPlan::CrossFade(AudioShape::Linear),
+        }
+    }
+
     /// How long the change takes, in milliseconds. A cut takes no time; a
     /// stinger lasts as long as its clip; every other kind lasts the time
     /// it was given.
@@ -771,26 +874,23 @@ impl SceneChange {
 
     /// The picture of the change at the given moment.
     pub fn render(&self, elapsed_ms: u64) -> Picture {
-        let t = self.progress(elapsed_ms);
-        match &self.transition.kind {
-            TransitionKind::Cut => self.to.clone(),
-            TransitionKind::CrossFade => render_cross_fade(&self.from, &self.to, t),
-            TransitionKind::Swipe {
-                direction,
-                softness_px,
-            } => render_swipe(&self.from, &self.to, t, *direction, *softness_px),
-            TransitionKind::Slide { direction } => {
-                render_slide(&self.from, &self.to, t, *direction)
-            }
-            TransitionKind::LumaWipe { matte, softness_px } => {
-                render_luma_wipe(&self.from, &self.to, t, matte, *softness_px)
-            }
-            TransitionKind::FadeToColor { color } => {
-                render_fade_to_color(&self.from, &self.to, t, *color)
-            }
-            TransitionKind::Stinger { stinger } => {
-                render_stinger(&self.from, &self.to, stinger, elapsed_ms)
-            }
+        let (width, height) = (self.from.width, self.from.height);
+        let mut samples = vec![0; width as usize * height as usize * 4];
+        self.transition.paint(
+            width,
+            height,
+            elapsed_ms,
+            &mut samples,
+            |next, i| {
+                let source = if next { &self.to } else { &self.from };
+                source.read(i)
+            },
+            |dst, rgba| dst.copy_from_slice(&rgba),
+        );
+        Picture {
+            width,
+            height,
+            samples: Samples::Wide(samples),
         }
     }
 }
@@ -824,331 +924,269 @@ fn mix16(first: u16, second: u16, amount: f64) -> u16 {
 fn composite_over(scene: [u16; 4], clip: [u16; 4], coverage: f64) -> [u16; 4] {
     let alpha = ((clip[3] as f64) * coverage / FULL_SCALE as f64).clamp(0.0, 1.0);
     let scene_alpha = scene[3] as f64 / FULL_SCALE as f64;
+    if alpha == 0.0 {
+        return scene;
+    }
+    let remainder = scene_alpha * (1.0 - alpha);
+    let out_alpha = alpha + remainder;
     let mut out = [0u16; 4];
     for channel in 0..3 {
-        out[channel] = quantize16(clip[channel] as f64 * alpha + scene[channel] as f64 * (1.0 - alpha));
+        out[channel] = quantize16(
+            (clip[channel] as f64 * alpha + scene[channel] as f64 * remainder) / out_alpha,
+        );
     }
-    out[3] = quantize16((alpha + scene_alpha * (1.0 - alpha)) * FULL_SCALE as f64);
+    out[3] = quantize16(out_alpha * FULL_SCALE as f64);
     out
 }
 
-/// The cross-fade: every pixel of the first scene is mixed into the matching
-/// pixel of the second, by the same amount.
-fn render_cross_fade(from: &Picture, to: &Picture, t: f64) -> Picture {
-    let width = from.width();
-    let height = from.height();
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let at = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            for channel in 0..4 {
-                out.push(mix16(
-                    from.samples[at + channel],
-                    to.samples[at + channel],
-                    t,
-                ));
-            }
+impl Transition {
+    /// Render directly into interleaved studio pixels. Only sampled pixels are
+    /// lifted to 16 bits. No temporary full-size RGBA conversions or clip copies.
+    pub fn render_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        from: &[u8],
+        to: &[u8],
+        elapsed_ms: u64,
+    ) -> R<Vec<u8>> {
+        let size = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("Transition canvas overflow")?;
+        if size == 0 || from.len() != size || to.len() != size {
+            return Err("Transition frames do not match the canvas".into());
         }
+        let mut out = Vec::new();
+        out.try_reserve_exact(size)
+            .map_err(|e| format!("Transition canvas: {e}"))?;
+        out.resize(size, 0);
+        self.paint(
+            width,
+            height,
+            elapsed_ms,
+            &mut out,
+            |next, i| {
+                let buf = if next { to } else { from };
+                let at = i * 4;
+                [
+                    lift8(buf[at + 2]),
+                    lift8(buf[at + 1]),
+                    lift8(buf[at]),
+                    lift8(buf[at + 3]),
+                ]
+            },
+            |dst, [r, g, b, a]| {
+                dst.copy_from_slice(&[lower16(b), lower16(g), lower16(r), lower16(a)])
+            },
+        );
+        Ok(out)
     }
-    Picture {
-        width,
-        height,
-        samples: out,
-    }
-}
 
-/// The swipe: an edge crosses the canvas and the new scene comes in behind
-/// it. The edge travels the full span of the canvas plus the soft edge, so
-/// the first moment keeps the whole first scene and the last moment keeps
-/// the whole second, soft edge or hard.
-fn render_swipe(
-    from: &Picture,
-    to: &Picture,
-    t: f64,
-    direction: Direction,
-    softness_px: u32,
-) -> Picture {
-    let width = from.width();
-    let height = from.height();
-    let span = (if direction.is_horizontal() {
-        width
-    } else {
-        height
-    }) as f64;
-    let softness = softness_px as f64;
-    let edge = t * (span + softness);
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let distance = direction.edge_distance(x, y, width, height) as f64;
-            let amount = if softness <= 0.0 {
-                if edge > distance {
-                    1.0
-                } else {
-                    0.0
-                }
+    /// The same kernel serves 16-bit pictures and the live BGRA transport.
+    fn paint<T: Send>(
+        &self,
+        width: u32,
+        height: u32,
+        elapsed_ms: u64,
+        out: &mut [T],
+        read: impl Fn(bool, usize) -> [u16; 4] + Sync,
+        write: impl Fn(&mut [T], [u16; 4]) + Sync,
+    ) {
+        let duration = self.duration_of();
+        let t = if duration == 0 {
+            1.0
+        } else {
+            (elapsed_ms as f64 / duration as f64).min(1.0)
+        };
+        let span = |d: Direction| if d.is_horizontal() { width } else { height };
+        let at = |x: u32, y: u32| y as usize * width as usize + x as usize;
+        let mix =
+            |a: [u16; 4], b: [u16; 4], amount| std::array::from_fn(|c| mix16(a[c], b[c], amount));
+        let blend = |i, amount| {
+            if amount <= 0.0 {
+                read(false, i)
+            } else if amount >= 1.0 {
+                read(true, i)
             } else {
-                ((edge - distance) / softness).clamp(0.0, 1.0)
-            };
-            let at = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            for channel in 0..4 {
-                out.push(mix16(
-                    from.samples[at + channel],
-                    to.samples[at + channel],
-                    amount,
-                ));
+                mix(read(false, i), read(true, i), amount)
             }
+        };
+        let paint = |pixel: &(dyn Fn(usize, u32, u32) -> [u16; 4] + Sync), out: &mut [T]| {
+            parallel_pixels(out, |i, dst| {
+                let x = (i % width as usize) as u32;
+                let y = (i / width as usize) as u32;
+                write(dst, pixel(i, x, y));
+            });
+        };
+        if elapsed_ms >= duration {
+            return parallel_pixels(out, |i, dst| write(dst, read(true, i)));
         }
-    }
-    Picture {
-        width,
-        height,
-        samples: out,
-    }
-}
-
-/// The slide: the old scene is pushed out at the far side of the travel and
-/// the new scene takes its place from the side the travel starts at. The
-/// two scenes always cover the whole canvas between them.
-fn render_slide(from: &Picture, to: &Picture, t: f64, direction: Direction) -> Picture {
-    let width = from.width() as i64;
-    let height = from.height() as i64;
-    let span = if direction.is_horizontal() { width } else { height };
-    let offset = (t * span as f64).round() as i64;
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let pixel = match direction {
-                Direction::Right => {
-                    if x >= offset {
-                        from.pixel((x - offset) as u32, y as u32).unwrap_or([0; 4])
-                    } else {
-                        to.pixel((x - offset + span) as u32, y as u32).unwrap_or([0; 4])
-                    }
-                }
-                Direction::Left => {
-                    if x + offset < width {
-                        from.pixel((x + offset) as u32, y as u32).unwrap_or([0; 4])
-                    } else {
-                        to.pixel((x + offset - span) as u32, y as u32).unwrap_or([0; 4])
-                    }
-                }
-                Direction::Down => {
-                    if y >= offset {
-                        from.pixel(x as u32, (y - offset) as u32).unwrap_or([0; 4])
-                    } else {
-                        to.pixel(x as u32, (y - offset + span) as u32).unwrap_or([0; 4])
-                    }
-                }
-                Direction::Up => {
-                    if y + offset < height {
-                        from.pixel(x as u32, (y + offset) as u32).unwrap_or([0; 4])
-                    } else {
-                        to.pixel(x as u32, (y + offset - span) as u32).unwrap_or([0; 4])
-                    }
-                }
-            };
-            out.extend_from_slice(&pixel);
-        }
-    }
-    Picture {
-        width: width as u32,
-        height: height as u32,
-        samples: out,
-    }
-}
-
-/// The luma matte wipe: the map of light decides which part of the new
-/// scene is shown, and the new scene is shown where the matte is dark. The
-/// threshold travels from below the dark end of the matte to above its
-/// bright end, so the first moment keeps the whole first scene and the last
-/// moment keeps the whole second, soft edge or hard.
-fn render_luma_wipe(
-    from: &Picture,
-    to: &Picture,
-    t: f64,
-    matte: &LumaMatte,
-    softness_px: u32,
-) -> Picture {
-    let width = from.width();
-    let height = from.height();
-
-    // The light of the matte on the canvas, when the matte is a picture,
-    // and the span the soft edge is measured against.
-    let pattern_plane = match matte {
-        LumaMatte::Pattern(picture) => {
-            let sampled = if picture.width() == width && picture.height() == height {
-                picture.clone()
-            } else {
-                picture.resize_nearest(width, height)
-            };
-            let mut plane = Vec::with_capacity((width as usize) * (height as usize));
-            for y in 0..height {
-                for x in 0..width {
-                    plane.push(luma_of(sampled.pixel(x, y).unwrap_or([0; 4])));
-                }
+        match &self.kind {
+            TransitionKind::Cut => unreachable!("cuts have zero duration"),
+            TransitionKind::CrossFade => parallel_pixels(out, |i, dst| write(dst, blend(i, t))),
+            TransitionKind::FadeToColor { color } => {
+                let amount =
+                    2.0 * t.min(1.0 - t) * f64::from(color.rgba[3]) / f64::from(FULL_SCALE);
+                parallel_pixels(out, |i, dst| {
+                    write(dst, mix(read(t > 0.5, i), color.rgba, amount))
+                });
             }
-            Some(plane)
-        }
-        LumaMatte::Ramp(_) => None,
-    };
-    let travel_span = match matte {
-        LumaMatte::Ramp(direction) => {
-            if direction.is_horizontal() {
-                width
-            } else {
-                height
+            TransitionKind::Swipe {
+                direction,
+                softness_px,
+            } => {
+                let soft = f64::from(*softness_px);
+                let edge = t * (f64::from(span(*direction)) + soft);
+                paint(
+                    &|i, x, y| {
+                        let delta = edge - f64::from(direction.edge_distance(x, y, width, height));
+                        if soft == 0.0 {
+                            read(delta > 0.0, i)
+                        } else {
+                            blend(i, delta / soft)
+                        }
+                    },
+                    out,
+                );
             }
-        }
-        LumaMatte::Pattern(_) => width.max(height),
-    } as f64;
-    let softness = softness_px as f64;
-    let soft = if travel_span > 0.0 {
-        softness / travel_span
-    } else {
-        softness
-    };
-
-    // The threshold of the reveal, which travels from below the dark end
-    // of the matte to above its bright end.
-    let threshold = t * (1.0 + soft) - 0.5 * soft;
-
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let value = match &pattern_plane {
-                Some(plane) => {
-                    plane[(y as usize) * (width as usize) + (x as usize)] as f64
-                        / FULL_SCALE as f64
-                }
-                None => {
-                    let direction = match matte {
-                        LumaMatte::Ramp(direction) => *direction,
-                        LumaMatte::Pattern(_) => Direction::Right,
-                    };
-                    let span = if direction.is_horizontal() { width } else { height };
-                    let distance = direction.edge_distance(x, y, width, height);
-                    if span > 1 {
-                        distance as f64 / (span - 1) as f64
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            let amount = if soft <= 0.0 {
-                // A hard edge has no band to blur: at the two boundary
-                // moments the whole picture is one scene or the other, and
-                // in between the new scene is shown where the matte is
-                // darker than the threshold.
-                if t <= 0.0 {
-                    0.0
-                } else if t >= 1.0 {
-                    1.0
-                } else if value < threshold {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                ((threshold - value) / soft + 0.5).clamp(0.0, 1.0)
-            };
-            let at = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            for channel in 0..4 {
-                out.push(mix16(
-                    from.samples[at + channel],
-                    to.samples[at + channel],
-                    amount,
-                ));
+            TransitionKind::Slide { direction } => {
+                let len = span(*direction);
+                let offset = (t * f64::from(len)).round() as u32;
+                paint(
+                    &|_, x, y| {
+                        let distance = direction.edge_distance(x, y, width, height);
+                        let next = distance < offset;
+                        let pos = if next {
+                            len - offset + distance
+                        } else {
+                            distance - offset
+                        };
+                        let source = match direction {
+                            Direction::Right => at(pos, y),
+                            Direction::Left => at(width - 1 - pos, y),
+                            Direction::Down => at(x, pos),
+                            Direction::Up => at(x, height - 1 - pos),
+                        };
+                        read(next, source)
+                    },
+                    out,
+                );
             }
-        }
-    }
-    Picture {
-        width,
-        height,
-        samples: out,
-    }
-}
-
-/// The fade into a color: the first scene fades into the color and the
-/// color fades into the second, meeting at the middle of the change, where
-/// the dip into the color is full. The opacity of the color sets how far
-/// the picture dips into it, on every sample the color carries.
-fn render_fade_to_color(from: &Picture, to: &Picture, t: f64, color: Color) -> Picture {
-    let peak = color.rgba[3] as f64 / FULL_SCALE as f64;
-    let target = color.rgba;
-    let width = from.width();
-    let height = from.height();
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let at = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            // The dip: nothing at either end of the change, full at the
-            // middle of it.
-            let dip = if t <= 0.5 { 2.0 * t } else { 2.0 * (1.0 - t) };
-            let amount = dip * peak;
-            for channel in 0..4 {
-                // Each leg mixes its scene toward the color, so the dip is
-                // zero at both ends of the change and full in the middle.
-                let (first, second) = if t <= 0.5 {
-                    (from.samples[at + channel], target[channel])
-                } else {
-                    (to.samples[at + channel], target[channel])
+            TransitionKind::LumaWipe { matte, softness_px } => {
+                let len = match matte {
+                    LumaMatte::Ramp(d) => span(*d),
+                    LumaMatte::Pattern(_) => width.max(height),
                 };
-                out.push(mix16(first, second, amount));
+                let soft = f64::from(*softness_px) / f64::from(len.max(1));
+                let edge = t * (1.0 + soft);
+                paint(
+                    &|i, x, y| {
+                        let value = match matte {
+                            LumaMatte::Ramp(d) => {
+                                f64::from(d.edge_distance(x, y, width, height))
+                                    / f64::from(len.saturating_sub(1).max(1))
+                            }
+                            LumaMatte::Pattern(pic) => {
+                                f64::from(luma_of(sample(pic, x, y, width, height)))
+                                    / f64::from(FULL_SCALE)
+                            }
+                        };
+                        if soft == 0.0 {
+                            read(value < t, i)
+                        } else {
+                            blend(i, (edge - value) / soft)
+                        }
+                    },
+                    out,
+                );
+            }
+            TransitionKind::Stinger { stinger } => {
+                let next = elapsed_ms >= stinger.transition_point_ms;
+                let coverage = stinger.coverage_at(elapsed_ms);
+                let clip = &stinger.media.frames[stinger.media.frame_index_at(elapsed_ms)];
+                let dx = (i64::from(width) - i64::from(clip.width)) / 2;
+                let dy = (i64::from(height) - i64::from(clip.height)) / 2;
+                paint(
+                    &|i, x, y| {
+                        let base = read(next, i);
+                        let pixel = if stinger.media.fit_canvas {
+                            sample(clip, x, y, width, height)
+                        } else {
+                            clip.pixel((i64::from(x) - dx) as u32, (i64::from(y) - dy) as u32)
+                                .unwrap_or_default()
+                        };
+                        composite_over(base, pixel, coverage)
+                    },
+                    out,
+                );
             }
         }
-    }
-    Picture {
-        width,
-        height,
-        samples: out,
     }
 }
 
-/// The stinger: the clip is played over the change, and the scene under the
-/// clip changes from the first scene to the second at the transition point.
-/// The clip is composited by its own alpha under the coverage of its
-/// envelope, so the first and the last moment of the change show the scene
-/// alone whenever the envelope opens and closes inside the change.
-fn render_stinger(
-    from: &Picture,
-    to: &Picture,
-    stinger: &StingerSettings,
-    elapsed_ms: u64,
-) -> Picture {
-    let mut canvas = if elapsed_ms >= stinger.transition_point_ms {
-        to.clone()
-    } else {
-        from.clone()
+fn sample(picture: &Picture, x: u32, y: u32, width: u32, height: u32) -> [u16; 4] {
+    let scale = |v, src, dst| (u64::from(v) * u64::from(src) / u64::from(dst)) as u32;
+    picture
+        .pixel(
+            scale(x, picture.width, width),
+            scale(y, picture.height, height),
+        )
+        .unwrap_or_default()
+}
+
+/// Separate writers own disjoint contiguous bands, so assembly is deterministic.
+/// Share the available worker slots across concurrent program and preview renders.
+fn parallel_pixels<T: Send>(out: &mut [T], pixel: impl Fn(usize, &mut [T]) + Sync) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    let count = out.len() / 4;
+    if count == 0 {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = count.div_ceil(32768).max(2).min(count).min(cores) - 1;
+    let used = BUSY
+        .try_update(Relaxed, Relaxed, |n| {
+            Some(n + wanted.min((cores - 1).saturating_sub(n)))
+        })
+        .unwrap();
+    let extra = wanted.min((cores - 1).saturating_sub(used));
+    struct Slots(usize);
+    impl Drop for Slots {
+        fn drop(&mut self) {
+            BUSY.fetch_sub(self.0, Relaxed);
+        }
+    }
+    let _slots = Slots(extra);
+    let band = count.div_ceil(extra + 1);
+    let run = |offset: usize, data: &mut [T]| {
+        for (index, dst) in data.chunks_exact_mut(4).enumerate() {
+            pixel(offset + index, dst);
+        }
     };
-    let coverage = stinger.coverage_at(elapsed_ms);
-    if coverage <= 0.0 {
-        return canvas;
+    if extra == 0 {
+        return run(0, out);
     }
-    let clip = &stinger.media.frames()[stinger.media.frame_index_at(elapsed_ms)];
-    let canvas_width = canvas.width() as i64;
-    let canvas_height = canvas.height() as i64;
-    let offset_x = (canvas_width - clip.width() as i64) / 2;
-    let offset_y = (canvas_height - clip.height() as i64) / 2;
-    for y in 0..clip.height() as i64 {
-        let canvas_y = offset_y + y;
-        if canvas_y < 0 || canvas_y >= canvas_height {
-            continue;
-        }
-        for x in 0..clip.width() as i64 {
-            let canvas_x = offset_x + x;
-            if canvas_x < 0 || canvas_x >= canvas_width {
-                continue;
+    // Claim once per band, never per pixel. The caller also drains the queue,
+    // including any work left over if the OS cannot start another thread.
+    let bands = std::sync::Mutex::new(out.chunks_mut(band * 4).enumerate());
+    let drain = || loop {
+        let next = bands.lock().unwrap_or_else(|p| p.into_inner()).next();
+        let Some((index, part)) = next else { break };
+        run(index * band, part);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..extra {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, &drain)
+                .is_err()
+            {
+                break;
             }
-            let scene = canvas
-                .pixel(canvas_x as u32, canvas_y as u32)
-                .unwrap_or([0; 4]);
-            let clip_pixel = clip.pixel(x as u32, y as u32).unwrap_or([0; 4]);
-            let mixed = composite_over(scene, clip_pixel, coverage);
-            let _ = canvas.put_pixel(canvas_x as u32, canvas_y as u32, mixed);
         }
-    }
-    canvas
+        drain();
+    });
 }
 
 // ---------------------------------------------------------------------------

@@ -131,7 +131,10 @@ fn resize_clip(
             crate::media_pipeline::types::MemoryPolicy::Yolo
         }
     };
-    let topology = crate::media_pipeline::compute::ComputeTopology::discover(mem_policy, false);
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        mem_policy,
+        crate::overrides::accelerators_enabled(),
+    );
     let total = clip.frames.len();
     for (index, frame) in clip.frames.iter_mut().enumerate() {
         let (y, u, v) =
