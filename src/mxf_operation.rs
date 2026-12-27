@@ -15,8 +15,9 @@
 //!   streams (preserving 16/24/32-bit WAV precision) with optional frame range.
 //! - `validate`: streaming SMPTE ST 377-1 / ST 378 structural and zero-provenance audit.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -25,13 +26,15 @@ use crate::disc::R;
 use crate::media_pipeline::{
     aac_lc, ac3, color, h264, hevc, mkv, mp2, mp4, mpeg2,
     mxf::{
-        self, IndexMode, MxfAudioCodec, MxfAudioSamples, MxfColorSpace,
-        MxfHighPrecisionAudioTrack, MxfNativeVideoFrame, MxfReader, MxfStreamingAudioTrack,
-        MxfVideoCodec, MxfVideoTrackSpec, MxfWriter, MxfWriterConfig, Rational, SmpteTimecode,
+        self, IndexMode, MxfAudioCodec, MxfAudioTrackSpec, MxfBatchPlan, MxfColorSpace,
+        MxfEncodeOptions, MxfNativeVideoFrame, MxfPcmChunkSource, MxfReader,
+        MxfStreamingAudioTrack, MxfVideoCodec, MxfVideoTrackSpec, MxfWriter, MxfWriterConfig,
+        Rational, SmpteTimecode,
     },
     prores,
     source::{self, SourceKind},
 };
+use crate::memory_budget::ResourceMode;
 use crate::settings_registry::Origin;
 
 pub const ACTIONS: [&str; 5] = ["inspect", "wrap", "seek", "unwrap", "validate"];
@@ -56,6 +59,9 @@ const ALL_FIELDS: &[&str] = &[
     "timecode_drop_frame",
     "colour",
     "title",
+    "batch_frames",
+    "workers",
+    "resource_mode",
     "frame",
     "timecode",
     "timestamp_ms",
@@ -112,6 +118,9 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "timecode_drop_frame",
             "colour",
             "title",
+            "batch_frames",
+            "workers",
+            "resource_mode",
         ]),
         other => Err(format!(
             "Unknown mxf_container action {other:?} (expected inspect, wrap, seek, unwrap, or validate)"
@@ -194,6 +203,17 @@ fn validate_common_options(map: &Map<String, Value>) -> R<()> {
     if let Some(ch) = map.get("channels").and_then(Value::as_u64) {
         if ch == 0 {
             return Err("channels must be at least 1".into());
+        }
+    }
+    if let Some(rm) = map.get("resource_mode").and_then(Value::as_str) {
+        let trimmed = rm.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("auto")
+            && ResourceMode::parse_strict(trimmed).is_none()
+        {
+            return Err(format!(
+                "Invalid resource_mode {rm:?} (expected auto, standard, performance, or yolo)"
+            ));
         }
     }
     Ok(())
@@ -631,13 +651,13 @@ struct AudioLayoutPolicy {
     default_channels: u32,
 }
 
-/// Full-precision decoded PCM audio track ready for layout conformance and MXF encoding.
-struct LoadedPcmTrack {
+/// Streaming full-precision PCM audio track ready for layout conformance and MXF encoding.
+struct OpenedAudioStream {
     name: String,
     codec: MxfAudioCodec,
     sample_rate: u32,
     channels: u32,
-    samples_full_i32: Vec<i32>,
+    source: Box<dyn MxfPcmChunkSource>,
 }
 
 fn read_non_default_setting_u64(
@@ -761,6 +781,45 @@ fn op_wrap(input: &Value) -> R<Value> {
         .unwrap_or("")
         .to_owned();
 
+    let requested_batch_frames = input
+        .get("batch_frames")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            settings
+                .get_int("mxf.batch_frames")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+        })
+        .and_then(|v| (v > 0).then_some(v as usize));
+    let requested_workers = input
+        .get("workers")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            settings
+                .get_int("mxf.workers")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+        })
+        .and_then(|v| (v > 0).then_some(v as usize));
+    let requested_resource_mode = input
+        .get("resource_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| {
+            ResourceMode::parse_strict(s).ok_or_else(|| {
+                format!(
+                    "Invalid resource_mode {s:?} (expected auto, standard, performance, or yolo)"
+                )
+            })
+        })
+        .transpose()?;
+    let encode_options = MxfEncodeOptions {
+        resource_mode: requested_resource_mode,
+        batch_frames: requested_batch_frames,
+        workers: requested_workers,
+    };
+
     // Wire mxf.audio_tracks, mxf.audio_sample_rate_hz, mxf.audio_channels_per_track
     // and corresponding request fields audio_tracks, sample_rate, channels.
     let target_track_count = input
@@ -805,8 +864,8 @@ fn op_wrap(input: &Value) -> R<Value> {
         MxfAudioCodec::parse(&cfg_audio_codec)?
     };
 
-    // Load optional external multi-track audio sources at full precision
-    let mut extra_audio_loaded: Vec<LoadedPcmTrack> = Vec::new();
+    // Open optional external multi-track audio sources as streaming readers at full precision.
+    let mut extra_audio_streams: Vec<OpenedAudioStream> = Vec::new();
     if let Some(arr) = input.get("audio_sources").and_then(Value::as_array) {
         for (idx, item) in arr.iter().enumerate() {
             let apath = item
@@ -814,7 +873,7 @@ fn op_wrap(input: &Value) -> R<Value> {
                 .and_then(Value::as_str)
                 .or_else(|| item.as_str())
                 .ok_or_else(|| format!("audio_sources[{idx}] requires a path"))?;
-            let (sr, ch, pcm_full_i32) = load_audio_file_full_i32(Path::new(apath))?;
+            let (sr, ch, stream_src) = open_audio_file_stream(Path::new(apath))?;
             let tname = item
                 .get("track_name")
                 .and_then(Value::as_str)
@@ -828,12 +887,12 @@ fn op_wrap(input: &Value) -> R<Value> {
                 .map(MxfAudioCodec::parse)
                 .transpose()?
                 .unwrap_or(default_audio_codec);
-            extra_audio_loaded.push(LoadedPcmTrack {
+            extra_audio_streams.push(OpenedAudioStream {
                 name: tname,
                 codec: tcodec,
                 sample_rate: sr,
                 channels: ch,
-                samples_full_i32: pcm_full_i32,
+                source: stream_src,
             });
         }
     }
@@ -848,11 +907,11 @@ fn op_wrap(input: &Value) -> R<Value> {
     let src_kind = source::detect(&source)?;
 
     // Fast path: lossless copy wrap of H.264/HEVC/ProRes/FFV1 MP4 video while
-    // honoring audio_codec (copy OR transcode to pcm24/pcm16/mp2/ac3/etc.),
+    // honoring audio_codec (copy OR streaming transcode to pcm24/pcm16/mp2/ac3/etc.),
     // audio layout (audio_tracks/sample_rate/channels), audio_sources, and
     // stripping all non-playback metadata (H.264/HEVC SEI and AAC ID_FIL!).
     if copy_video && src_kind == SourceKind::Mp4 {
-        let sum = wrap_mp4_copy_video_to_mxf(
+        let (sum, plan) = wrap_mp4_copy_video_to_mxf(
             &source,
             &output,
             &title,
@@ -866,15 +925,16 @@ fn op_wrap(input: &Value) -> R<Value> {
             copy_audio,
             default_audio_codec,
             &audio_layout,
-            extra_audio_loaded,
+            extra_audio_streams,
+            encode_options,
         )?;
-        return build_wrap_response(&source, &output, sum);
+        return build_wrap_response(&source, &output, sum, plan);
     }
 
     // Streaming multicore transcode preserving native bit depth (10-bit ProRes/HEVC,
-    // 4:2:2 chroma, 24/32-bit PCM) without buffering all video frames in memory.
+    // 4:2:2 chroma, 24/32-bit PCM) without buffering full video or audio tracks in memory.
     let vcodec = target_vcodec.unwrap_or(MxfVideoCodec::ProRes422);
-    let summary = transcode_source_streaming_to_mxf(
+    let (summary, plan) = transcode_source_streaming_to_mxf(
         &source,
         src_kind,
         &output,
@@ -890,13 +950,19 @@ fn op_wrap(input: &Value) -> R<Value> {
         &title,
         default_audio_codec,
         &audio_layout,
-        extra_audio_loaded,
+        extra_audio_streams,
+        encode_options,
     )?;
 
-    build_wrap_response(&source, &output, summary)
+    build_wrap_response(&source, &output, summary, plan)
 }
 
-fn build_wrap_response(source: &Path, output: &Path, summary: mxf::MxfWriteSummary) -> R<Value> {
+fn build_wrap_response(
+    source: &Path,
+    output: &Path,
+    summary: mxf::MxfWriteSummary,
+    plan: MxfBatchPlan,
+) -> R<Value> {
     let mut reader = MxfReader::open(output)?;
     let report = reader.validate_streaming();
     let audio_track_details: Vec<Value> = reader
@@ -927,68 +993,214 @@ fn build_wrap_response(source: &Path, output: &Path, summary: mxf::MxfWriteSumma
         "video_codec": reader.metadata().video.as_ref().and_then(|v| v.codec).map(|c| c.key()),
         "audio_tracks": reader.metadata().audio_tracks.len(),
         "audio_track_details": audio_track_details,
+        "resource_mode": plan.mode.key(),
+        "batch_frames": plan.batch_frames,
+        "workers": plan.workers,
+        "uncapped_yolo": plan.uncapped_yolo,
         "valid": report.is_valid(),
         "clean_metadata": report.clean_metadata,
         "findings": report.findings,
     }))
 }
 
+/// Infinite zero-sample PCM producer for padded silent audio tracks (O(1) RAM).
+struct SilenceAudioStreamSource {
+    channels: usize,
+}
+
+impl MxfPcmChunkSource for SilenceAudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let frames = max_frames.max(1);
+        Ok(vec![0i32; frames * self.channels])
+    }
+}
+
+/// Streaming channel remapper and sliding-window linear resampler over full-scale
+/// signed 32-bit PCM so layout conformance operates in O(1 chunk) memory.
+struct ConformingAudioStreamSource {
+    inner: Box<dyn MxfPcmChunkSource>,
+    src_ch: usize,
+    dst_ch: usize,
+    src_sr: u32,
+    dst_sr: u32,
+    buf: VecDeque<i32>,
+    base_src_frame: u64,
+    total_src_frames: u64,
+    out_frame_cursor: u64,
+    eof: bool,
+}
+
+impl ConformingAudioStreamSource {
+    fn new(
+        inner: Box<dyn MxfPcmChunkSource>,
+        src_ch: u32,
+        dst_ch: u32,
+        src_sr: u32,
+        dst_sr: u32,
+    ) -> Self {
+        Self {
+            inner,
+            src_ch: src_ch.max(1) as usize,
+            dst_ch: dst_ch.max(1) as usize,
+            src_sr: src_sr.max(1),
+            dst_sr: dst_sr.max(1),
+            buf: VecDeque::new(),
+            base_src_frame: 0,
+            total_src_frames: 0,
+            out_frame_cursor: 0,
+            eof: false,
+        }
+    }
+
+    fn pull_remapped_chunk(&mut self, frames: usize) -> R<bool> {
+        let raw = self.inner.pull_interleaved_i32(frames.max(512))?;
+        if raw.is_empty() {
+            self.eof = true;
+            return Ok(false);
+        }
+        let remapped = if self.src_ch == self.dst_ch {
+            raw
+        } else {
+            remap_pcm_channels_i32(&raw, self.src_ch, self.dst_ch)
+        };
+        let got_frames = (remapped.len() / self.dst_ch) as u64;
+        self.total_src_frames += got_frames;
+        self.buf.extend(remapped);
+        Ok(got_frames > 0)
+    }
+}
+
+impl MxfPcmChunkSource for ConformingAudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let want = max_frames.max(1);
+        if self.src_sr == self.dst_sr {
+            let raw = self.inner.pull_interleaved_i32(want)?;
+            if raw.is_empty() {
+                return Ok(Vec::new());
+            }
+            if self.src_ch == self.dst_ch {
+                return Ok(raw);
+            }
+            return Ok(remap_pcm_channels_i32(&raw, self.src_ch, self.dst_ch));
+        }
+
+        let ratio = f64::from(self.src_sr) / f64::from(self.dst_sr);
+        let ch = self.dst_ch;
+        let mut out = Vec::with_capacity(want.min(4096) * ch);
+        for _ in 0..want {
+            let pos = self.out_frame_cursor as f64 * ratio;
+            let i0 = pos.floor() as u64;
+            let i1 = i0 + 1;
+            let frac = pos - i0 as f64;
+
+            while !self.eof && self.total_src_frames <= i1 {
+                if !self.pull_remapped_chunk(1024)? {
+                    break;
+                }
+            }
+            if self.eof {
+                if self.total_src_frames == 0 {
+                    break;
+                }
+                let dst_total = ((u128::from(self.total_src_frames) * u128::from(self.dst_sr)
+                    + u128::from(self.src_sr / 2))
+                    / u128::from(self.src_sr))
+                .max(1) as u64;
+                if self.out_frame_cursor >= dst_total {
+                    break;
+                }
+            }
+
+            let max_idx = self.total_src_frames.saturating_sub(1);
+            let c0 = i0.min(max_idx);
+            let c1 = i1.min(max_idx);
+
+            while self.base_src_frame < c0 && self.buf.len() >= ch {
+                self.buf.drain(..ch);
+                self.base_src_frame += 1;
+            }
+            let off0 = (c0.saturating_sub(self.base_src_frame) as usize) * ch;
+            let off1 = (c1.saturating_sub(self.base_src_frame) as usize) * ch;
+            if off0 + ch > self.buf.len() || off1 + ch > self.buf.len() {
+                break;
+            }
+            for c in 0..ch {
+                let s0 = f64::from(self.buf[off0 + c]);
+                let s1 = f64::from(self.buf[off1 + c]);
+                let v = (s0 + (s1 - s0) * frac)
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                out.push(v);
+            }
+            self.out_frame_cursor += 1;
+        }
+        Ok(out)
+    }
+}
+
 /// Apply runtime `audio_tracks`, `sample_rate`, and `channels` layout policy to
-/// full-precision loaded PCM tracks without truncating to 16-bit.
-fn conform_audio_tracks(
-    mut tracks: Vec<LoadedPcmTrack>,
+/// streaming full-precision PCM sources without loading whole tracks in memory.
+fn conform_audio_streams(
+    mut tracks: Vec<OpenedAudioStream>,
     default_codec: MxfAudioCodec,
     layout: &AudioLayoutPolicy,
-    total_edit_units: usize,
-    edit_rate: Rational,
-) -> Vec<LoadedPcmTrack> {
+) -> R<Vec<(MxfAudioTrackSpec, MxfStreamingAudioTrack)>> {
     if let Some(target_n) = layout.target_track_count {
         if target_n == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         tracks.truncate(target_n);
     }
 
-    for trk in &mut tracks {
-        if let Some(target_ch) = layout.target_channels {
-            if trk.channels != target_ch {
-                trk.samples_full_i32 =
-                    remap_pcm_channels_i32(&trk.samples_full_i32, trk.channels as usize, target_ch as usize);
-                trk.channels = target_ch;
-            }
-        }
-        if let Some(target_sr) = layout.target_sample_rate {
-            if trk.sample_rate != target_sr {
-                trk.samples_full_i32 = resample_pcm_i32(
-                    &trk.samples_full_i32,
-                    trk.channels as usize,
+    let mut out = Vec::with_capacity(
+        layout
+            .target_track_count
+            .unwrap_or(tracks.len())
+            .max(tracks.len()),
+    );
+    for trk in tracks {
+        let dst_ch = layout.target_channels.unwrap_or(trk.channels).max(1);
+        let dst_sr = layout.target_sample_rate.unwrap_or(trk.sample_rate).max(1);
+        let source: Box<dyn MxfPcmChunkSource> =
+            if dst_ch == trk.channels && dst_sr == trk.sample_rate {
+                trk.source
+            } else {
+                Box::new(ConformingAudioStreamSource::new(
+                    trk.source,
+                    trk.channels,
+                    dst_ch,
                     trk.sample_rate,
-                    target_sr,
-                );
-                trk.sample_rate = target_sr;
-            }
-        }
+                    dst_sr,
+                ))
+            };
+        out.push(MxfStreamingAudioTrack::from_stream_source(
+            trk.name,
+            trk.codec,
+            dst_sr,
+            dst_ch,
+            source,
+        )?);
     }
 
     if let Some(target_n) = layout.target_track_count {
         let pad_sr = layout.target_sample_rate.unwrap_or(layout.default_sample_rate);
         let pad_ch = layout.target_channels.unwrap_or(layout.default_channels);
-        let total_frames: usize = (0..total_edit_units)
-            .map(|eu| mxf::audio_samples_for_edit_unit(pad_sr, edit_rate, eu as u64))
-            .sum();
-        while tracks.len() < target_n {
-            let idx = tracks.len() + 1;
-            tracks.push(LoadedPcmTrack {
-                name: format!("Sound {idx}"),
-                codec: default_codec,
-                sample_rate: pad_sr,
-                channels: pad_ch,
-                samples_full_i32: vec![0i32; total_frames * pad_ch as usize],
+        while out.len() < target_n {
+            let idx = out.len() + 1;
+            let silence = Box::new(SilenceAudioStreamSource {
+                channels: pad_ch.max(1) as usize,
             });
+            out.push(MxfStreamingAudioTrack::from_stream_source(
+                format!("Sound {idx}"),
+                default_codec,
+                pad_sr,
+                pad_ch,
+                silence,
+            )?);
         }
     }
 
-    tracks
+    Ok(out)
 }
 
 /// Deterministic channel remapping (downmix / upmix) on full-scale signed 32-bit PCM.
@@ -1021,93 +1233,397 @@ fn remap_pcm_channels_i32(samples: &[i32], src_ch: usize, dst_ch: usize) -> Vec<
     out
 }
 
-/// High-precision linear-interpolated sample-rate resampler on full-scale signed 32-bit PCM.
-fn resample_pcm_i32(samples: &[i32], channels: usize, src_sr: u32, dst_sr: u32) -> Vec<i32> {
-    if channels == 0 || src_sr == 0 || dst_sr == 0 || src_sr == dst_sr || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let src_frames = samples.len() / channels;
-    if src_frames <= 1 {
-        return samples.to_vec();
-    }
-    let dst_frames = ((src_frames as u128 * u128::from(dst_sr) + u128::from(src_sr / 2))
-        / u128::from(src_sr))
-        .max(1) as usize;
-    let ratio = f64::from(src_sr) / f64::from(dst_sr);
-    let mut out = Vec::with_capacity(dst_frames * channels);
-    for df in 0..dst_frames {
-        let pos = df as f64 * ratio;
-        let i0 = (pos.floor() as usize).min(src_frames - 1);
-        let i1 = (i0 + 1).min(src_frames - 1);
-        let frac = pos - i0 as f64;
-        let b0 = i0 * channels;
-        let b1 = i1 * channels;
-        for c in 0..channels {
-            let s0 = f64::from(samples[b0 + c]);
-            let s1 = f64::from(samples[b1 + c]);
-            let v = (s0 + (s1 - s0) * frac)
-                .round()
-                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-            out.push(v);
-        }
-    }
-    out
+enum Mp4AudioCodecDecoder {
+    Ac3 {
+        decoder: Box<ac3::Ac3StreamDecoder>,
+        pending_bytes: Vec<u8>,
+    },
+    Aac {
+        decoder: Box<aac_lc::AacLcStreamDecoder>,
+    },
+    Mp2 {
+        decoder: Box<mp2::Mp2Decoder>,
+        pending_bytes: Vec<u8>,
+    },
 }
 
-/// Decode all MP4 audio tracks into full-scale 32-bit PCM without 16-bit truncation.
-fn decode_mp4_audio_tracks_full_i32(
+/// Streaming MP4 audio track decoder reading one sample at a time via
+/// `mp4::read_sample` so MP4 audio tracks never load into memory at once.
+struct Mp4AudioStreamSource {
+    file: File,
+    track: mp4::Mp4Track,
+    sample_cursor: usize,
+    channels: usize,
+    decoder: Mp4AudioCodecDecoder,
+    pcm_queue: VecDeque<i32>,
+}
+
+impl Mp4AudioStreamSource {
+    fn open(source: &Path, track: mp4::Mp4Track) -> R<Option<Self>> {
+        let channels = usize::from(track.channels.max(1));
+        let sample_rate = track.sample_rate.max(8_000);
+        let decoder = if track.is_ac3 {
+            Mp4AudioCodecDecoder::Ac3 {
+                decoder: Box::new(ac3::Ac3StreamDecoder::new()),
+                pending_bytes: Vec::new(),
+            }
+        } else if track.codec == "mp4a" {
+            Mp4AudioCodecDecoder::Aac {
+                decoder: Box::new(aac_lc::AacLcStreamDecoder::new(channels, sample_rate)?),
+            }
+        } else if track.codec == ".mp2" {
+            Mp4AudioCodecDecoder::Mp2 {
+                decoder: Box::new(mp2::Mp2Decoder::new()),
+                pending_bytes: Vec::new(),
+            }
+        } else {
+            return Ok(None);
+        };
+        let file = File::open(source).map_err(|e| format!("Open MP4 audio: {e}"))?;
+        Ok(Some(Self {
+            file,
+            track,
+            sample_cursor: 0,
+            channels,
+            decoder,
+            pcm_queue: VecDeque::new(),
+        }))
+    }
+}
+
+impl MxfPcmChunkSource for Mp4AudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let need_samples = max_frames.max(1) * self.channels;
+        while self.pcm_queue.len() < need_samples && self.sample_cursor < self.track.sizes.len() {
+            let sample = mp4::read_sample(&mut self.file, &self.track, self.sample_cursor)?;
+            self.sample_cursor += 1;
+            match &mut self.decoder {
+                Mp4AudioCodecDecoder::Ac3 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(&sample);
+                    let split = ac3::split_syncframes(pending_bytes);
+                    let mut decoded = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frames_full_i32(frame, &mut decoded)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(decoded);
+                }
+                Mp4AudioCodecDecoder::Aac { decoder } => {
+                    let mut floats = Vec::new();
+                    decoder.decode_frame(&sample, &mut floats)?;
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                Mp4AudioCodecDecoder::Mp2 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(&sample);
+                    let split = mp2::split_syncframes(pending_bytes);
+                    let mut floats = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frame(frame, &mut floats)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+            }
+        }
+        let take = need_samples.min(self.pcm_queue.len());
+        Ok(self.pcm_queue.drain(..take).collect())
+    }
+}
+
+/// Open all supported MP4 audio tracks as streaming decoders without buffering
+/// compressed samples or decoded PCM tracks in memory.
+fn open_mp4_audio_streams(
     source: &Path,
     tracks: &[mp4::Mp4Track],
     target_audio_codec: MxfAudioCodec,
-) -> R<Vec<LoadedPcmTrack>> {
-    let mut file = File::open(source).map_err(|e| format!("Open MP4 audio: {e}"))?;
+    max_tracks: Option<usize>,
+) -> R<Vec<OpenedAudioStream>> {
+    if max_tracks == Some(0) {
+        return Ok(Vec::new());
+    }
     let mut audio_out = Vec::new();
     for (idx, at) in tracks.iter().filter(|t| t.is_audio()).enumerate() {
-        let mut samples_buf = Vec::new();
-        let mut raw_packets = Vec::with_capacity(at.sizes.len());
-        for i in 0..at.sizes.len() {
-            let s = mp4::read_sample(&mut file, at, i)?;
-            samples_buf.extend_from_slice(&s);
-            raw_packets.push(s);
-        }
-        let pcm_full_i32 = if at.is_ac3 {
-            let dec = ac3::decode_pcm(&samples_buf)?;
-            let n = dec.planes.first().map(|p| p.len()).unwrap_or(0);
-            let mut out = Vec::with_capacity(n * dec.planes.len());
-            for f in 0..n {
-                for p in &dec.planes {
-                    out.push(i32::from(p.get(f).copied().unwrap_or(0)) << 16);
-                }
+        if let Some(limit) = max_tracks {
+            if audio_out.len() >= limit {
+                break;
             }
-            out
-        } else if at.codec == "mp4a" {
-            let floats = aac_lc::decode_audio_with_rate(
-                &raw_packets,
-                usize::from(at.channels.max(1)),
-                at.sample_rate.max(8_000),
-            )?;
-            floats
-                .into_iter()
-                .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
-                .collect()
-        } else if at.codec == ".mp2" {
-            let dec = mp2::decode_pcm(&samples_buf)?;
-            dec.samples
-                .into_iter()
-                .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
-                .collect()
-        } else {
-            continue;
-        };
-        audio_out.push(LoadedPcmTrack {
-            name: format!("Sound {}", idx + 1),
-            codec: target_audio_codec,
-            sample_rate: at.sample_rate.max(8_000),
-            channels: u32::from(at.channels.max(1)),
-            samples_full_i32: pcm_full_i32,
-        });
+        }
+        if let Some(stream) = Mp4AudioStreamSource::open(source, at.clone())? {
+            audio_out.push(OpenedAudioStream {
+                name: format!("Sound {}", idx + 1),
+                codec: target_audio_codec,
+                sample_rate: at.sample_rate.max(8_000),
+                channels: u32::from(at.channels.max(1)),
+                source: Box::new(stream),
+            });
+        }
     }
     Ok(audio_out)
+}
+
+enum MxfAudioTrackDecoder {
+    Pcm(MxfAudioCodec),
+    Ac3 {
+        decoder: Box<ac3::Ac3StreamDecoder>,
+        pending_bytes: Vec<u8>,
+    },
+    Aac {
+        decoder: Box<aac_lc::AacLcStreamDecoder>,
+    },
+    Mp2 {
+        decoder: Box<mp2::Mp2Decoder>,
+        pending_bytes: Vec<u8>,
+    },
+    FlacBuffered(VecDeque<i32>),
+}
+
+/// Streaming MXF source audio reader decoding one content package at a time
+/// without loading full tracks into memory.
+struct MxfAudioStreamSource {
+    reader: MxfReader,
+    track_index: usize,
+    channels: usize,
+    eu_cursor: u64,
+    total_eu: u64,
+    decoder: MxfAudioTrackDecoder,
+    pcm_queue: VecDeque<i32>,
+}
+
+impl MxfAudioStreamSource {
+    fn open(source: &Path, track_index: usize) -> R<Self> {
+        let mut reader = MxfReader::open(source)?;
+        let trk = reader
+            .metadata()
+            .audio_tracks
+            .get(track_index)
+            .cloned()
+            .ok_or_else(|| format!("MXF audio track {track_index} out of range"))?;
+        let total_eu = reader.edit_unit_count();
+        let channels = trk.channels.max(1) as usize;
+        let decoder = match trk.codec {
+            c if c.is_pcm() => MxfAudioTrackDecoder::Pcm(c),
+            MxfAudioCodec::Ac3 => MxfAudioTrackDecoder::Ac3 {
+                decoder: Box::new(ac3::Ac3StreamDecoder::new()),
+                pending_bytes: Vec::new(),
+            },
+            MxfAudioCodec::Aac => MxfAudioTrackDecoder::Aac {
+                decoder: Box::new(aac_lc::AacLcStreamDecoder::new(
+                    channels,
+                    trk.sample_rate.max(8_000),
+                )?),
+            },
+            MxfAudioCodec::Mp2 => MxfAudioTrackDecoder::Mp2 {
+                decoder: Box::new(mp2::Mp2Decoder::new()),
+                pending_bytes: Vec::new(),
+            },
+            MxfAudioCodec::Flac => {
+                let decoded = reader.decode_audio_track(track_index, 0, None)?;
+                MxfAudioTrackDecoder::FlacBuffered(decoded.pcm_full_i32.into())
+            }
+            other => return Err(format!("Unsupported MXF source audio codec {:?}", other)),
+        };
+        Ok(Self {
+            reader,
+            track_index,
+            channels,
+            eu_cursor: 0,
+            total_eu,
+            decoder,
+            pcm_queue: VecDeque::new(),
+        })
+    }
+}
+
+impl MxfPcmChunkSource for MxfAudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let need_samples = max_frames.max(1) * self.channels;
+        if let MxfAudioTrackDecoder::FlacBuffered(buf) = &mut self.decoder {
+            let take = need_samples.min(buf.len());
+            return Ok(buf.drain(..take).collect());
+        }
+        while self.pcm_queue.len() < need_samples && self.eu_cursor < self.total_eu {
+            let cp = self.reader.read_content_package(self.eu_cursor)?;
+            self.eu_cursor += 1;
+            let Some(pkt) = cp.audio.get(self.track_index) else {
+                continue;
+            };
+            if pkt.is_empty() {
+                continue;
+            }
+            match &mut self.decoder {
+                MxfAudioTrackDecoder::Pcm(codec) => {
+                    let (_, _, full_i32) = mxf::decode_pcm_bytes_full(*codec, pkt)?;
+                    self.pcm_queue.extend(full_i32);
+                }
+                MxfAudioTrackDecoder::Ac3 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(pkt);
+                    let split = ac3::split_syncframes(pending_bytes);
+                    let mut decoded = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frames_full_i32(frame, &mut decoded)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(decoded);
+                }
+                MxfAudioTrackDecoder::Aac { decoder } => {
+                    let mut floats = Vec::new();
+                    decoder.decode_frame(pkt, &mut floats)?;
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                MxfAudioTrackDecoder::Mp2 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(pkt);
+                    let split = mp2::split_syncframes(pending_bytes);
+                    let mut floats = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frame(frame, &mut floats)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                MxfAudioTrackDecoder::FlacBuffered(_) => unreachable!(),
+            }
+        }
+        let take = need_samples.min(self.pcm_queue.len());
+        Ok(self.pcm_queue.drain(..take).collect())
+    }
+}
+
+enum MkvAudioTrackDecoder {
+    Ac3 {
+        decoder: Box<ac3::Ac3StreamDecoder>,
+        pending_bytes: Vec<u8>,
+    },
+    Aac {
+        decoder: Box<aac_lc::AacLcStreamDecoder>,
+    },
+    Mp2 {
+        decoder: Box<mp2::Mp2Decoder>,
+        pending_bytes: Vec<u8>,
+    },
+    Pcm(MxfAudioCodec),
+}
+
+/// Streaming Matroska audio track decoder backed by `mkv::MkvStreamReader`.
+struct MkvAudioStreamSource {
+    reader: mkv::MkvStreamReader,
+    track_number: u64,
+    channels: usize,
+    decoder: MkvAudioTrackDecoder,
+    pcm_queue: VecDeque<i32>,
+    eof: bool,
+}
+
+impl MkvAudioStreamSource {
+    fn open(source: &Path, track: &mkv::MkvDemuxTrack) -> R<Option<Self>> {
+        let channels = usize::from(track.channels.max(1));
+        let sample_rate = track.sample_rate.max(8_000);
+        let decoder = match track.codec_id.as_str() {
+            "A_AC3" => MkvAudioTrackDecoder::Ac3 {
+                decoder: Box::new(ac3::Ac3StreamDecoder::new()),
+                pending_bytes: Vec::new(),
+            },
+            "A_AAC" => MkvAudioTrackDecoder::Aac {
+                decoder: Box::new(aac_lc::AacLcStreamDecoder::new(channels, sample_rate)?),
+            },
+            "A_MPEG/L2" => MkvAudioTrackDecoder::Mp2 {
+                decoder: Box::new(mp2::Mp2Decoder::new()),
+                pending_bytes: Vec::new(),
+            },
+            "A_PCM/INT/LIT" => MkvAudioTrackDecoder::Pcm(MxfAudioCodec::Pcm16Le),
+            "A_PCM/INT/BIG" => MkvAudioTrackDecoder::Pcm(MxfAudioCodec::Pcm16Be),
+            _ => return Ok(None),
+        };
+        let reader = mkv::MkvStreamReader::open(source)?;
+        Ok(Some(Self {
+            reader,
+            track_number: track.track_number,
+            channels,
+            decoder,
+            pcm_queue: VecDeque::new(),
+            eof: false,
+        }))
+    }
+}
+
+impl MxfPcmChunkSource for MkvAudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let need_samples = max_frames.max(1) * self.channels;
+        while self.pcm_queue.len() < need_samples && !self.eof {
+            let Some(blk) = self.reader.next_block_for_track(self.track_number)? else {
+                self.eof = true;
+                break;
+            };
+            match &mut self.decoder {
+                MkvAudioTrackDecoder::Ac3 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(&blk.data);
+                    let split = ac3::split_syncframes(pending_bytes);
+                    let mut decoded = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frames_full_i32(frame, &mut decoded)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(decoded);
+                }
+                MkvAudioTrackDecoder::Aac { decoder } => {
+                    let mut floats = Vec::new();
+                    decoder.decode_frame(&blk.data, &mut floats)?;
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                MkvAudioTrackDecoder::Mp2 {
+                    decoder,
+                    pending_bytes,
+                } => {
+                    pending_bytes.extend_from_slice(&blk.data);
+                    let split = mp2::split_syncframes(pending_bytes);
+                    let mut floats = Vec::new();
+                    let consumed = split.consumed;
+                    for frame in &split.frames {
+                        decoder.decode_frame(frame, &mut floats)?;
+                    }
+                    pending_bytes.drain(..consumed);
+                    self.pcm_queue.extend(floats.into_iter().map(|s| {
+                        (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                    }));
+                }
+                MkvAudioTrackDecoder::Pcm(codec) => {
+                    let (_, _, full_i32) = mxf::decode_pcm_bytes_full(*codec, &blk.data)?;
+                    self.pcm_queue.extend(full_i32);
+                }
+            }
+        }
+        let take = need_samples.min(self.pcm_queue.len());
+        Ok(self.pcm_queue.drain(..take).collect())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1125,8 +1641,9 @@ fn wrap_mp4_copy_video_to_mxf(
     copy_audio: bool,
     target_audio_codec: MxfAudioCodec,
     audio_layout: &AudioLayoutPolicy,
-    extra_audio_loaded: Vec<LoadedPcmTrack>,
-) -> R<mxf::MxfWriteSummary> {
+    extra_audio_streams: Vec<OpenedAudioStream>,
+    encode_options: MxfEncodeOptions,
+) -> R<(mxf::MxfWriteSummary, MxfBatchPlan)> {
     let tracks = mp4::read_tracks(source)?;
     let video = tracks
         .iter()
@@ -1152,13 +1669,23 @@ fn wrap_mp4_copy_video_to_mxf(
     vspec.codec_private = video.avcc_record.clone();
 
     let total_v = video.sizes.len().max(1);
+    let policy = mxf::resolve_mxf_budget_policy(encode_options.resource_mode);
+    let plan = mxf::compute_mxf_batch_plan(
+        &policy,
+        video.width,
+        video.height,
+        8,
+        Some(total_v),
+        encode_options.batch_frames,
+        encode_options.workers,
+    );
     let src_audio_tracks: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
 
     // Pure audio copy is used ONLY when explicitly requested (`audio_codec == "copy"`),
     // no extra audio sources are added, no sample-rate/channel conversion is required,
     // and requested track count does not require padding new tracks.
     let can_stream_copy_audio = copy_audio
-        && extra_audio_loaded.is_empty()
+        && extra_audio_streams.is_empty()
         && audio_layout.target_sample_rate.is_none()
         && audio_layout.target_channels.is_none()
         && audio_layout
@@ -1248,32 +1775,22 @@ fn wrap_mp4_copy_video_to_mxf(
             writer.write_content_package(Some(&payload), &ap_refs, kf)?;
         }
 
-        return writer.finish();
+        return Ok((writer.finish()?, plan));
     }
 
-    // Video lossless copy + audio transcode/layout conformance honoring selected `audio_codec`!
-    let mut loaded_audio = decode_mp4_audio_tracks_full_i32(source, &tracks, target_audio_codec)?;
-    loaded_audio.extend(extra_audio_loaded);
-    let conformed = conform_audio_tracks(
-        loaded_audio,
+    // Video lossless copy + streaming audio transcode/layout conformance honoring `audio_codec`!
+    let mut source_audio = open_mp4_audio_streams(
+        source,
+        &tracks,
         target_audio_codec,
-        audio_layout,
-        total_v,
-        edit_rate,
-    );
+        audio_layout.target_track_count,
+    )?;
+    source_audio.extend(extra_audio_streams);
+    let conformed = conform_audio_streams(source_audio, target_audio_codec, audio_layout)?;
 
     let mut audio_specs = Vec::with_capacity(conformed.len());
     let mut audio_streams = Vec::with_capacity(conformed.len());
-    for trk in &conformed {
-        let hp = MxfHighPrecisionAudioTrack {
-            track_name: trk.name.clone(),
-            codec: trk.codec,
-            sample_rate: trk.sample_rate,
-            channels: trk.channels,
-            samples: MxfAudioSamples::FullI32(&trk.samples_full_i32),
-        };
-        let (spec, stream) =
-            MxfStreamingAudioTrack::from_high_precision(hp, total_v, edit_rate)?;
+    for (spec, stream) in conformed {
         audio_specs.push(spec);
         audio_streams.push(stream);
     }
@@ -1293,6 +1810,7 @@ fn wrap_mp4_copy_video_to_mxf(
         },
     )?;
 
+    let last_vi = video.sizes.len().saturating_sub(1);
     for vi in 0..video.sizes.len() {
         let raw = mp4::read_sample(&mut file, video, vi)?;
         let kf = video.sync_samples.is_empty() || video.sync_samples.contains(&((vi + 1) as u32));
@@ -1303,20 +1821,48 @@ fn wrap_mp4_copy_video_to_mxf(
         } else {
             raw
         };
+        let is_last = vi == last_vi;
         let mut ap_owned = Vec::with_capacity(audio_streams.len());
         for st in &mut audio_streams {
-            ap_owned.push(st.next_edit_unit_bytes(vi as u64, edit_rate)?);
+            let mut bytes = st.next_edit_unit_bytes(vi as u64, edit_rate)?;
+            if is_last {
+                bytes.extend_from_slice(&st.flush_remaining_bytes()?);
+            }
+            ap_owned.push(bytes);
         }
         let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
         writer.write_content_package(Some(&payload), &ap_refs, kf)?;
     }
 
-    writer.finish()
+    Ok((writer.finish()?, plan))
+}
+
+/// Probe MPEG-2 sequence header by streaming bounded chunks from disk without
+/// loading the entire elementary stream into memory.
+fn probe_mpeg2_sequence_header_streaming(source: &Path) -> R<mpeg2::SequenceInfo> {
+    let mut file = File::open(source).map_err(|e| format!("Open MPEG-2 ES: {e}"))?;
+    let mut probe = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 16 * 1024];
+    const MAX_PROBE_BYTES: usize = 512 * 1024;
+    while probe.len() < MAX_PROBE_BYTES {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("Probe MPEG-2 ES header: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        probe.extend_from_slice(&chunk[..n]);
+        if let Some(seq) = mpeg2::find_sequence_header(&probe) {
+            return Ok(seq);
+        }
+    }
+    mpeg2::find_sequence_header(&probe).ok_or_else(|| "MPEG-2 stream has no sequence header".into())
 }
 
 /// Streaming, multicore transcode of MXF, MP4, MKV, or MPEG-2 ES into MXF OP1a
 /// preserving native bit depth (10-bit ProRes/HEVC, 4:2:2 chroma, 24/32-bit PCM)
-/// and bounded resident memory.
+/// and runtime memory-mode-governed batching without loading entire assets or
+/// tracks into memory.
 #[allow(clippy::too_many_arguments)]
 fn transcode_source_streaming_to_mxf(
     source: &Path,
@@ -1334,8 +1880,15 @@ fn transcode_source_streaming_to_mxf(
     title: &str,
     target_audio_codec: MxfAudioCodec,
     audio_layout: &AudioLayoutPolicy,
-    extra_audio_loaded: Vec<LoadedPcmTrack>,
-) -> R<mxf::MxfWriteSummary> {
+    extra_audio_streams: Vec<OpenedAudioStream>,
+    encode_options: MxfEncodeOptions,
+) -> R<(mxf::MxfWriteSummary, MxfBatchPlan)> {
+    let workers = encode_options
+        .workers
+        .filter(|&w| w > 0)
+        .unwrap_or_else(crate::memory_budget::host_cpu_cores)
+        .max(1);
+
     match kind {
         SourceKind::Mxf => {
             let mut reader = MxfReader::open(source)?;
@@ -1345,45 +1898,30 @@ fn transcode_source_streaming_to_mxf(
             let edit_rate = reader.edit_rate();
             let input_depth = (vid.component_depth as u8).max(8);
 
-            // Decode audio tracks at FULL 32-bit precision (`pcm_full_i32`, never truncated to i16!)
-            let mut source_audio = Vec::with_capacity(meta.audio_tracks.len());
-            for ti in 0..meta.audio_tracks.len() {
-                let a = reader.decode_audio_track(ti, 0, None)?;
-                source_audio.push(LoadedPcmTrack {
-                    name: a.track_name,
+            // Stream source MXF audio tracks at full 32-bit precision without buffering full tracks!
+            let max_src_tracks = audio_layout.target_track_count;
+            let mut source_audio = Vec::new();
+            for (ti, atrk) in meta.audio_tracks.iter().enumerate() {
+                if max_src_tracks.is_some_and(|lim| source_audio.len() >= lim) {
+                    break;
+                }
+                let st = MxfAudioStreamSource::open(source, ti)?;
+                source_audio.push(OpenedAudioStream {
+                    name: atrk.track_name.clone(),
                     codec: target_audio_codec,
-                    sample_rate: a.sample_rate,
-                    channels: a.channels,
-                    samples_full_i32: a.pcm_full_i32,
+                    sample_rate: atrk.sample_rate,
+                    channels: atrk.channels,
+                    source: Box::new(st),
                 });
             }
-            source_audio.extend(extra_audio_loaded);
-            let conformed = conform_audio_tracks(
-                source_audio,
-                target_audio_codec,
-                audio_layout,
-                total,
-                edit_rate,
-            );
-            let hp_audio: Vec<MxfHighPrecisionAudioTrack<'_>> = conformed
-                .iter()
-                .map(|t| MxfHighPrecisionAudioTrack {
-                    track_name: t.name.clone(),
-                    codec: t.codec,
-                    sample_rate: t.sample_rate,
-                    channels: t.channels,
-                    samples: MxfAudioSamples::FullI32(&t.samples_full_i32),
-                })
-                .collect();
+            source_audio.extend(extra_audio_streams);
+            let audio_streams =
+                conform_audio_streams(source_audio, target_audio_codec, audio_layout)?;
 
-            // Stream video in bounded batches preserving native 10-bit 4:2:2 / 8-bit 4:2:2!
             let is_intra_src = vid.codec.is_some_and(MxfVideoCodec::is_all_intra);
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .max(1);
             let src_path = source.to_path_buf();
 
-            mxf::encode_native_frames_to_mxf(
+            mxf::encode_streaming_to_mxf_with_plan(
                 output,
                 vid.width,
                 vid.height,
@@ -1398,11 +1936,11 @@ fn transcode_source_streaming_to_mxf(
                 include_system_item,
                 write_rip,
                 title,
-                total,
+                Some(total),
                 input_depth,
+                encode_options,
                 |start, count| {
                     if is_intra_src && workers > 1 && count >= 2 {
-                        // Parallel intra-frame decode across CPU cores!
                         let mut out: Vec<R<MxfNativeVideoFrame>> = (0..count)
                             .map(|_| Err("uninitialized".into()))
                             .collect();
@@ -1436,14 +1974,14 @@ fn transcode_source_streaming_to_mxf(
                         });
                         out.into_iter().collect()
                     } else {
-                        let mut batch = Vec::with_capacity(count);
+                        let mut batch = Vec::with_capacity(count.min(256));
                         for eu in start..start + count {
                             batch.push(reader.decode_video_frame(eu as u64)?.native);
                         }
                         Ok(batch)
                     }
                 },
-                hp_audio,
+                audio_streams,
             )
         }
         SourceKind::Mp4 => {
@@ -1465,40 +2003,24 @@ fn transcode_source_streaming_to_mxf(
                 8
             };
 
-            let mut source_audio =
-                decode_mp4_audio_tracks_full_i32(source, &tracks, target_audio_codec)?;
-            source_audio.extend(extra_audio_loaded);
-            let conformed = conform_audio_tracks(
-                source_audio,
+            let mut source_audio = open_mp4_audio_streams(
+                source,
+                &tracks,
                 target_audio_codec,
-                audio_layout,
-                total,
-                edit_rate,
-            );
-            let hp_audio: Vec<MxfHighPrecisionAudioTrack<'_>> = conformed
-                .iter()
-                .map(|t| MxfHighPrecisionAudioTrack {
-                    track_name: t.name.clone(),
-                    codec: t.codec,
-                    sample_rate: t.sample_rate,
-                    channels: t.channels,
-                    samples: MxfAudioSamples::FullI32(&t.samples_full_i32),
-                })
-                .collect();
+                audio_layout.target_track_count,
+            )?;
+            source_audio.extend(extra_audio_streams);
+            let audio_streams =
+                conform_audio_streams(source_audio, target_audio_codec, audio_layout)?;
 
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .max(1);
             let src_path = source.to_path_buf();
 
             if matches!(video.codec.as_str(), "avc1" | "avc3") {
-                // Streaming bounded-batch H.264 decoder (with GOP-parallel decode when
-                // multiple independent keyframes fall inside a batch!)
                 let mut stream_file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
                 let mut stream_dec = h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                 let mut decoded_cursor = 0usize;
 
-                mxf::encode_native_frames_to_mxf(
+                mxf::encode_streaming_to_mxf_with_plan(
                     output,
                     video.width,
                     video.height,
@@ -1513,11 +2035,10 @@ fn transcode_source_streaming_to_mxf(
                     include_system_item,
                     write_rip,
                     title,
-                    total,
+                    Some(total),
                     8,
+                    encode_options,
                     |start, count| {
-                        // Collect keyframes inside [start, start + count) to check if we can
-                        // decode independent GOP spans in parallel across CPU cores.
                         let kf_starts: Vec<usize> = video
                             .sync_samples
                             .iter()
@@ -1527,7 +2048,6 @@ fn transcode_source_streaming_to_mxf(
                             })
                             .collect();
                         if workers > 1 && kf_starts.len() >= 2 && kf_starts[0] == start {
-                            // Partition [start..start+count) cleanly on exact keyframe boundaries!
                             let mut spans: Vec<(usize, usize)> = Vec::with_capacity(kf_starts.len());
                             for (i, &ks) in kf_starts.iter().enumerate() {
                                 let ke = kf_starts.get(i + 1).copied().unwrap_or(start + count);
@@ -1567,17 +2087,14 @@ fn transcode_source_streaming_to_mxf(
                                     };
                                 }
                             });
-                            let mut batch = Vec::with_capacity(count);
+                            let mut batch = Vec::with_capacity(count.min(256));
                             for part in span_results {
                                 batch.extend(part?);
                             }
-                            // Re-sync stateful decoder cursor if a subsequent batch needs it
                             decoded_cursor = start + count;
                             return Ok(batch);
                         }
 
-                        // If a prior batch took the parallel path and next batch doesn't start on a KF,
-                        // seek back to the nearest preceding keyframe and preroll cleanly.
                         if decoded_cursor != start {
                             let prev_kf = video
                                 .sync_samples
@@ -1596,7 +2113,7 @@ fn transcode_source_streaming_to_mxf(
                             decoded_cursor = start;
                         }
 
-                        let mut batch = Vec::with_capacity(count);
+                        let mut batch = Vec::with_capacity(count.min(256));
                         for i in start..start + count {
                             let s = mp4::read_sample(&mut stream_file, &video, i)?;
                             let f = stream_dec.decode_avcc_sample(&s)?;
@@ -1611,11 +2128,10 @@ fn transcode_source_streaming_to_mxf(
                         decoded_cursor = start + count;
                         Ok(batch)
                     },
-                    hp_audio,
+                    audio_streams,
                 )
             } else if matches!(video.codec.as_str(), "apco" | "apcs" | "apcn" | "apch") {
-                // Parallel streaming ProRes 10-bit 4:2:2 decode (NO 8-bit 4:2:0 loss!)
-                mxf::encode_native_frames_to_mxf(
+                mxf::encode_streaming_to_mxf_with_plan(
                     output,
                     video.width,
                     video.height,
@@ -1630,10 +2146,11 @@ fn transcode_source_streaming_to_mxf(
                     include_system_item,
                     write_rip,
                     title,
-                    total,
+                    Some(total),
                     input_depth,
+                    encode_options,
                     |start, count| {
-                        let mut raw_samples = Vec::with_capacity(count);
+                        let mut raw_samples = Vec::with_capacity(count.min(256));
                         let mut f = File::open(&src_path).map_err(|e| format!("Open MP4: {e}"))?;
                         for i in start..start + count {
                             raw_samples.push(mp4::read_sample(&mut f, &video, i)?);
@@ -1668,26 +2185,33 @@ fn transcode_source_streaming_to_mxf(
                         });
                         decoded.into_iter().collect()
                     },
-                    hp_audio,
+                    audio_streams,
                 )
             } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
-                // Streaming HEVC decode preserving native 8-bit or 10-bit depth
-                let mut f = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
-                let mut stream = Vec::new();
-                for i in 0..total {
-                    let raw = mp4::read_sample(&mut f, &video, i)?;
-                    let kf = video.sync_samples.is_empty()
-                        || video.sync_samples.contains(&((i + 1) as u32));
-                    stream.extend_from_slice(&hevc::hvcc_to_annexb_clean(
-                        &raw,
-                        Some(&video.avcc_record),
-                        kf || i == 0,
-                    ));
+                // True incremental O(DPB) streaming MP4 HEVC decoder preserving native
+                // 8-bit or 10-bit depth without buffering the compressed stream or
+                // decoded pictures for the whole asset in memory!
+                enum HevcMp4Streamer {
+                    Hvcc(Box<hevc::dec::HvccStreamDecoder>),
+                    AnnexB(Box<hevc::dec::AnnexBStreamDecoder>),
                 }
-                let (_, _, _, frames) = hevc::dec::decode_annexb_native(&stream)?;
-                let depth = frames.first().map_or(8, |fr| fr.depth);
-                let total_dec = frames.len();
-                mxf::encode_native_frames_to_mxf(
+                let mut stream_file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
+                let mut streamer = if !video.avcc_record.is_empty() {
+                    HevcMp4Streamer::Hvcc(Box::new(hevc::dec::HvccStreamDecoder::from_hvcc(
+                        &video.avcc_record,
+                    )?))
+                } else {
+                    HevcMp4Streamer::AnnexB(Box::new(hevc::dec::AnnexBStreamDecoder::new()))
+                };
+                let probed_depth = match &streamer {
+                    HevcMp4Streamer::Hvcc(d) => d.bit_depth().unwrap_or(8),
+                    HevcMp4Streamer::AnnexB(d) => d.bit_depth().unwrap_or(8),
+                };
+                let mut next_sample_idx = 0usize;
+                let mut pending: VecDeque<hevc::dec::DecodedHevcNativeFrame> = VecDeque::new();
+                let mut flushed = false;
+
+                mxf::encode_streaming_to_mxf_with_plan(
                     output,
                     video.width,
                     video.height,
@@ -1702,33 +2226,50 @@ fn transcode_source_streaming_to_mxf(
                     include_system_item,
                     write_rip,
                     title,
-                    total_dec,
-                    depth,
-                    |start, count| {
-                        Ok(frames[start..start + count]
-                            .iter()
-                            .map(|fr| {
-                                if fr.depth > 8 {
-                                    MxfNativeVideoFrame::Yuv420p10 {
-                                        width: fr.width,
-                                        height: fr.height,
-                                        y10: fr.y.clone(),
-                                        u10: fr.u.clone(),
-                                        v10: fr.v.clone(),
+                    Some(total),
+                    probed_depth,
+                    encode_options,
+                    |_start, count| {
+                        while pending.len() < count {
+                            if next_sample_idx < total {
+                                let idx = next_sample_idx;
+                                next_sample_idx += 1;
+                                let raw = mp4::read_sample(&mut stream_file, &video, idx)?;
+                                let produced = match &mut streamer {
+                                    HevcMp4Streamer::Hvcc(d) => d.push_native(&raw)?,
+                                    HevcMp4Streamer::AnnexB(d) => {
+                                        let kf = video.sync_samples.is_empty()
+                                            || video.sync_samples.contains(&((idx + 1) as u32));
+                                        let au = hevc::hvcc_to_annexb_clean(
+                                            &raw,
+                                            Some(&video.avcc_record),
+                                            kf || idx == 0,
+                                        );
+                                        d.push_annexb_native(&au)?
                                     }
-                                } else {
-                                    MxfNativeVideoFrame::Yuv420p8 {
-                                        width: fr.width,
-                                        height: fr.height,
-                                        y: fr.y.iter().map(|&v| v.min(255) as u8).collect(),
-                                        u: fr.u.iter().map(|&v| v.min(255) as u8).collect(),
-                                        v: fr.v.iter().map(|&v| v.min(255) as u8).collect(),
-                                    }
-                                }
-                            })
-                            .collect())
+                                };
+                                pending.extend(produced);
+                            } else if !flushed {
+                                flushed = true;
+                                let tail = match &mut streamer {
+                                    HevcMp4Streamer::Hvcc(d) => d.flush_native(),
+                                    HevcMp4Streamer::AnnexB(d) => d.flush_native(),
+                                };
+                                pending.extend(tail);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        let take = count.min(pending.len());
+                        let mut batch = Vec::with_capacity(take);
+                        for _ in 0..take {
+                            let fr = pending.pop_front().unwrap();
+                            batch.push(hevc_native_to_mxf_frame(fr));
+                        }
+                        Ok(batch)
                     },
-                    hp_audio,
+                    audio_streams,
                 )
             } else {
                 Err(format!(
@@ -1738,31 +2279,21 @@ fn transcode_source_streaming_to_mxf(
             }
         }
         SourceKind::Mpeg2Elementary => {
-            let es = fs::read(source).map_err(|e| format!("Read MPEG-2 ES: {e}"))?;
-            let seq = mpeg2::find_sequence_header(&es)
-                .ok_or("MPEG-2 stream has no sequence header")?;
-            let decoded = mpeg2::decode_mpeg2(&es)
-                .map_err(|e| format!("Decode MPEG-2: {e}"))?;
+            // Stream MPEG-2 ES directly from disk via BufReader<File> + Mpeg2Reader
+            // without ever calling fs::read or buffering all decoded pictures!
+            let seq = probe_mpeg2_sequence_header_streaming(source)?;
             let edit_rate = Rational::new(seq.frame_rate_num as i32, seq.frame_rate_den as i32);
-            let total = decoded.len();
-            let conformed = conform_audio_tracks(
-                extra_audio_loaded,
-                target_audio_codec,
-                audio_layout,
-                total,
-                edit_rate,
-            );
-            let hp_audio: Vec<MxfHighPrecisionAudioTrack<'_>> = conformed
-                .iter()
-                .map(|t| MxfHighPrecisionAudioTrack {
-                    track_name: t.name.clone(),
-                    codec: t.codec,
-                    sample_rate: t.sample_rate,
-                    channels: t.channels,
-                    samples: MxfAudioSamples::FullI32(&t.samples_full_i32),
-                })
-                .collect();
-            mxf::encode_native_frames_to_mxf(
+            let audio_streams =
+                conform_audio_streams(extra_audio_streams, target_audio_codec, audio_layout)?;
+
+            let file = File::open(source).map_err(|e| format!("Open MPEG-2 ES: {e}"))?;
+            let mut buf_reader = BufReader::with_capacity(64 * 1024, file);
+            let mut mpeg2_reader = Box::new(mpeg2::Mpeg2Reader::new());
+            let mut pending: VecDeque<mpeg2::DecodedFrame> = VecDeque::new();
+            let mut read_buf = vec![0u8; 64 * 1024];
+            let mut eof = false;
+
+            mxf::encode_streaming_to_mxf_with_plan(
                 output,
                 seq.width as u32,
                 seq.height as u32,
@@ -1777,36 +2308,58 @@ fn transcode_source_streaming_to_mxf(
                 include_system_item,
                 write_rip,
                 title,
-                total,
+                None,
                 8,
-                |start, count| {
-                    Ok(decoded[start..start + count]
-                        .iter()
-                        .map(|f| MxfNativeVideoFrame::Yuv420p8 {
+                encode_options,
+                |_start, count| {
+                    while pending.len() < count {
+                        let pics = mpeg2_reader
+                            .next_pictures()
+                            .map_err(|e| format!("Decode MPEG-2: {e}"))?;
+                        if !pics.is_empty() {
+                            pending.extend(pics);
+                            continue;
+                        }
+                        if eof {
+                            break;
+                        }
+                        let n = buf_reader
+                            .read(&mut read_buf)
+                            .map_err(|e| format!("Read MPEG-2 ES chunk: {e}"))?;
+                        if n == 0 {
+                            eof = true;
+                            mpeg2_reader.finish();
+                        } else {
+                            mpeg2_reader.push(&read_buf[..n]);
+                        }
+                    }
+                    let take = count.min(pending.len());
+                    let mut batch = Vec::with_capacity(take);
+                    for _ in 0..take {
+                        let f = pending.pop_front().unwrap();
+                        batch.push(MxfNativeVideoFrame::Yuv420p8 {
                             width: f.width,
                             height: f.height,
-                            y: f.y.clone(),
-                            u: f.cb.clone(),
-                            v: f.cr.clone(),
-                        })
-                        .collect())
+                            y: f.y,
+                            u: f.cb,
+                            v: f.cr,
+                        });
+                    }
+                    Ok(batch)
                 },
-                hp_audio,
+                audio_streams,
             )
         }
         SourceKind::Matroska => {
-            let demux = mkv::read_mkv_media(source)?;
-            let vtrk = demux
-                .tracks
+            // Stream Matroska (.mkv) via MkvStreamReader (BufReader<File>, O(1 block) RAM)
+            // without reading the whole file or collecting all blocks in memory!
+            let mut mkv_reader = mkv::MkvStreamReader::open(source)?;
+            let tracks = mkv_reader.tracks().to_vec();
+            let vtrk = tracks
                 .iter()
                 .find(|t| t.track_type == 1)
+                .cloned()
                 .ok_or("Matroska source has no video track")?;
-            let vblocks: Vec<&mkv::MkvBlock> = demux
-                .blocks
-                .iter()
-                .filter(|b| b.track_number == vtrk.track_number)
-                .collect();
-            let total = vblocks.len();
             let fps = if vtrk.default_duration_ns > 0 {
                 ((1_000_000_000u64 + vtrk.default_duration_ns / 2) / vtrk.default_duration_ns)
                     .max(1) as i32
@@ -1814,27 +2367,38 @@ fn transcode_source_streaming_to_mxf(
                 25
             };
             let edit_rate = Rational::new(fps, 1);
-            let conformed = conform_audio_tracks(
-                extra_audio_loaded,
-                target_audio_codec,
-                audio_layout,
-                total,
-                edit_rate,
-            );
-            let hp_audio: Vec<MxfHighPrecisionAudioTrack<'_>> = conformed
-                .iter()
-                .map(|t| MxfHighPrecisionAudioTrack {
-                    track_name: t.name.clone(),
-                    codec: t.codec,
-                    sample_rate: t.sample_rate,
-                    channels: t.channels,
-                    samples: MxfAudioSamples::FullI32(&t.samples_full_i32),
-                })
-                .collect();
+
+            let mut source_audio = Vec::new();
+            for (idx, atrk) in tracks.iter().filter(|t| t.track_type == 2).enumerate() {
+                if audio_layout
+                    .target_track_count
+                    .is_some_and(|lim| source_audio.len() >= lim)
+                {
+                    break;
+                }
+                if let Some(st) = MkvAudioStreamSource::open(source, atrk)? {
+                    source_audio.push(OpenedAudioStream {
+                        name: if atrk.name.trim().is_empty() {
+                            format!("Sound {}", idx + 1)
+                        } else {
+                            atrk.name.clone()
+                        },
+                        codec: target_audio_codec,
+                        sample_rate: atrk.sample_rate.max(8_000),
+                        channels: u32::from(atrk.channels.max(1)),
+                        source: Box::new(st),
+                    });
+                }
+            }
+            source_audio.extend(extra_audio_streams);
+            let audio_streams =
+                conform_audio_streams(source_audio, target_audio_codec, audio_layout)?;
+
+            let vtrack_num = vtrk.track_number;
 
             if vtrk.codec_id == "V_MPEG4/ISO/AVC" {
-                let mut dec = h264::BaselineH264Decoder::from_avcc(&vtrk.codec_private)?;
-                mxf::encode_native_frames_to_mxf(
+                let mut dec = Box::new(h264::BaselineH264Decoder::from_avcc(&vtrk.codec_private)?);
+                mxf::encode_streaming_to_mxf_with_plan(
                     output,
                     vtrk.width,
                     vtrk.height,
@@ -1849,11 +2413,15 @@ fn transcode_source_streaming_to_mxf(
                     include_system_item,
                     write_rip,
                     title,
-                    total,
+                    None,
                     8,
-                    |start, count| {
-                        let mut batch = Vec::with_capacity(count);
-                        for blk in &vblocks[start..start + count] {
+                    encode_options,
+                    |_start, count| {
+                        let mut batch = Vec::with_capacity(count.min(256));
+                        while batch.len() < count {
+                            let Some(blk) = mkv_reader.next_block_for_track(vtrack_num)? else {
+                                break;
+                            };
                             let f = dec.decode_avcc_sample(&blk.data)?;
                             batch.push(MxfNativeVideoFrame::Yuv420p8 {
                                 width: f.width,
@@ -1865,10 +2433,13 @@ fn transcode_source_streaming_to_mxf(
                         }
                         Ok(batch)
                     },
-                    hp_audio,
+                    audio_streams,
                 )
             } else if vtrk.codec_id == "V_FFV1" {
-                mxf::encode_native_frames_to_mxf(
+                let codec_priv = vtrk.codec_private.clone();
+                let vw = vtrk.width as usize;
+                let vh = vtrk.height as usize;
+                mxf::encode_streaming_to_mxf_with_plan(
                     output,
                     vtrk.width,
                     vtrk.height,
@@ -1883,28 +2454,176 @@ fn transcode_source_streaming_to_mxf(
                     include_system_item,
                     write_rip,
                     title,
-                    total,
+                    None,
                     8,
-                    |start, count| {
-                        let mut batch = Vec::with_capacity(count);
-                        for blk in &vblocks[start..start + count] {
-                            let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
-                                &vtrk.codec_private,
-                                &blk.data,
-                                vtrk.width as usize,
-                                vtrk.height as usize,
-                            )?;
+                    encode_options,
+                    |_start, count| {
+                        let mut raw_blocks = Vec::with_capacity(count.min(256));
+                        while raw_blocks.len() < count {
+                            let Some(blk) = mkv_reader.next_block_for_track(vtrack_num)? else {
+                                break;
+                            };
+                            raw_blocks.push(blk.data);
+                        }
+                        if raw_blocks.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let n = raw_blocks.len();
+                        let eff_w = workers.min(n).max(1);
+                        if eff_w <= 1 {
+                            let mut batch = Vec::with_capacity(n);
+                            for data in &raw_blocks {
+                                let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
+                                    &codec_priv,
+                                    data,
+                                    vw,
+                                    vh,
+                                )?;
+                                batch.push(MxfNativeVideoFrame::Yuv420p8 {
+                                    width: vw,
+                                    height: vh,
+                                    y,
+                                    u,
+                                    v,
+                                });
+                            }
+                            return Ok(batch);
+                        }
+                        let mut decoded: Vec<R<MxfNativeVideoFrame>> =
+                            (0..n).map(|_| Err("uninitialized".into())).collect();
+                        let chunk = n.div_ceil(eff_w);
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::new();
+                            for (ci, out_chunk) in decoded.chunks_mut(chunk).enumerate() {
+                                let base = ci * chunk;
+                                let in_chunk = &raw_blocks[base..base + out_chunk.len()];
+                                let priv_ref = &codec_priv;
+                                handles.push(scope.spawn(move || {
+                                    for (slot, data) in out_chunk.iter_mut().zip(in_chunk.iter()) {
+                                        *slot = crate::media_pipeline::ffv1::decode_ffv1_frame(
+                                            priv_ref,
+                                            data,
+                                            vw,
+                                            vh,
+                                        )
+                                        .map(|(y, u, v)| MxfNativeVideoFrame::Yuv420p8 {
+                                            width: vw,
+                                            height: vh,
+                                            y,
+                                            u,
+                                            v,
+                                        });
+                                    }
+                                }));
+                            }
+                            for h in handles {
+                                let _ = h.join();
+                            }
+                        });
+                        decoded.into_iter().collect()
+                    },
+                    audio_streams,
+                )
+            } else if vtrk.codec_id == "V_MPEGH/ISO/HEVC" {
+                let mut hvcc_dec = Box::new(hevc::dec::HvccStreamDecoder::from_hvcc(&vtrk.codec_private)?);
+                let depth = hvcc_dec.bit_depth().unwrap_or(8);
+                let mut pending: VecDeque<hevc::dec::DecodedHevcNativeFrame> = VecDeque::new();
+                let mut flushed = false;
+                mxf::encode_streaming_to_mxf_with_plan(
+                    output,
+                    vtrk.width,
+                    vtrk.height,
+                    edit_rate,
+                    vcodec,
+                    bitrate_kbps,
+                    color_space,
+                    start_tc,
+                    kag_size,
+                    index_mode,
+                    body_interval,
+                    include_system_item,
+                    write_rip,
+                    title,
+                    None,
+                    depth,
+                    encode_options,
+                    |_start, count| {
+                        while pending.len() < count {
+                            if let Some(blk) = mkv_reader.next_block_for_track(vtrack_num)? {
+                                pending.extend(hvcc_dec.push_native(&blk.data)?);
+                            } else if !flushed {
+                                flushed = true;
+                                pending.extend(hvcc_dec.flush_native());
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        let take = count.min(pending.len());
+                        let mut batch = Vec::with_capacity(take);
+                        for _ in 0..take {
+                            batch.push(hevc_native_to_mxf_frame(pending.pop_front().unwrap()));
+                        }
+                        Ok(batch)
+                    },
+                    audio_streams,
+                )
+            } else if vtrk.codec_id == "V_MPEG2" {
+                let mut mpeg2_reader = Box::new(mpeg2::Mpeg2Reader::new());
+                let mut pending: VecDeque<mpeg2::DecodedFrame> = VecDeque::new();
+                let mut eof = false;
+                mxf::encode_streaming_to_mxf_with_plan(
+                    output,
+                    vtrk.width,
+                    vtrk.height,
+                    edit_rate,
+                    vcodec,
+                    bitrate_kbps,
+                    color_space,
+                    start_tc,
+                    kag_size,
+                    index_mode,
+                    body_interval,
+                    include_system_item,
+                    write_rip,
+                    title,
+                    None,
+                    8,
+                    encode_options,
+                    |_start, count| {
+                        while pending.len() < count {
+                            let pics = mpeg2_reader
+                                .next_pictures()
+                                .map_err(|e| format!("Decode MKV MPEG-2: {e}"))?;
+                            if !pics.is_empty() {
+                                pending.extend(pics);
+                                continue;
+                            }
+                            if eof {
+                                break;
+                            }
+                            if let Some(blk) = mkv_reader.next_block_for_track(vtrack_num)? {
+                                mpeg2_reader.push(&blk.data);
+                            } else {
+                                eof = true;
+                                mpeg2_reader.finish();
+                            }
+                        }
+                        let take = count.min(pending.len());
+                        let mut batch = Vec::with_capacity(take);
+                        for _ in 0..take {
+                            let f = pending.pop_front().unwrap();
                             batch.push(MxfNativeVideoFrame::Yuv420p8 {
-                                width: vtrk.width as usize,
-                                height: vtrk.height as usize,
-                                y,
-                                u,
-                                v,
+                                width: f.width,
+                                height: f.height,
+                                y: f.y,
+                                u: f.cb,
+                                v: f.cr,
                             });
                         }
                         Ok(batch)
                     },
-                    hp_audio,
+                    audio_streams,
                 )
             } else {
                 Err(format!(
@@ -1920,41 +2639,264 @@ fn transcode_source_streaming_to_mxf(
     }
 }
 
-/// Load a WAV, FLAC, AC-3, or MP2 audio file into full-scale signed 32-bit PCM
-/// (`i32::MIN..=i32::MAX`), preserving full 24-bit and 32-bit/float precision!
-fn load_audio_file_full_i32(path: &Path) -> R<(u32, u32, Vec<i32>)> {
-    let bytes = fs::read(path).map_err(|e| format!("Read audio {}: {e}", path.display()))?;
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return parse_wav_full_i32(&bytes);
+fn hevc_native_to_mxf_frame(fr: hevc::dec::DecodedHevcNativeFrame) -> MxfNativeVideoFrame {
+    if fr.depth > 8 {
+        MxfNativeVideoFrame::Yuv420p10 {
+            width: fr.width,
+            height: fr.height,
+            y10: fr.y,
+            u10: fr.u,
+            v10: fr.v,
+        }
+    } else {
+        MxfNativeVideoFrame::Yuv420p8 {
+            width: fr.width,
+            height: fr.height,
+            y: fr.y.into_iter().map(|v| v.min(255) as u8).collect(),
+            u: fr.u.into_iter().map(|v| v.min(255) as u8).collect(),
+            v: fr.v.into_iter().map(|v| v.min(255) as u8).collect(),
+        }
     }
-    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
-        let track = disc_library::audio_codecs::flac::decode_flac(&bytes)?;
-        let pcm: Vec<i32> = track
-            .samples
-            .into_iter()
-            .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
-            .collect();
-        return Ok((track.sample_rate, track.channels as u32, pcm));
+}
+
+/// Streaming RIFF WAVE PCM reader backed by `BufReader<File>` preserving full
+/// 16-bit, 24-bit, 32-bit int, and 32-bit float precision without loading the file.
+struct WavAudioStreamSource {
+    reader: BufReader<File>,
+    channels: usize,
+    audio_fmt: u16,
+    bits: u16,
+    remaining_bytes: u64,
+}
+
+impl MxfPcmChunkSource for WavAudioStreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        if self.remaining_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes_per_sample = usize::from(self.bits / 8);
+        let frame_bytes = bytes_per_sample * self.channels;
+        if frame_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let want_bytes = (max_frames.max(1) * frame_bytes).min(self.remaining_bytes as usize);
+        let aligned_bytes = (want_bytes / frame_bytes) * frame_bytes;
+        if aligned_bytes == 0 {
+            self.remaining_bytes = 0;
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![0u8; aligned_bytes];
+        let mut filled = 0usize;
+        while filled < aligned_bytes {
+            let n = self
+                .reader
+                .read(&mut raw[filled..])
+                .map_err(|e| format!("Read WAV audio stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let valid = (filled / frame_bytes) * frame_bytes;
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(filled as u64);
+        if valid == 0 {
+            self.remaining_bytes = 0;
+            return Ok(Vec::new());
+        }
+        let slice = &raw[..valid];
+        let pcm = match (self.audio_fmt, self.bits) {
+            (1, 16) => slice
+                .chunks_exact(2)
+                .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])) << 16)
+                .collect(),
+            (1, 24) => slice
+                .chunks_exact(3)
+                .map(|c| {
+                    let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    i32::from_le_bytes([c[0], c[1], c[2], sign]) << 8
+                })
+                .collect(),
+            (1, 32) => slice
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            (3, 32) => slice
+                .chunks_exact(4)
+                .map(|c| {
+                    let v = f64::from(f32::from_le_bytes(c.try_into().unwrap()).clamp(-1.0, 1.0));
+                    (v * 2_147_483_647.0).round() as i32
+                })
+                .collect(),
+            _ => {
+                return Err(format!(
+                    "Unsupported WAV format={} bits={}",
+                    self.audio_fmt, self.bits
+                ))
+            }
+        };
+        Ok(pcm)
     }
-    if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
-        let dec = ac3::decode_pcm(&bytes)?;
-        let n = dec.planes.first().map(|p| p.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(n * dec.planes.len());
-        for f in 0..n {
-            for p in &dec.planes {
-                out.push(i32::from(p.get(f).copied().unwrap_or(0)) << 16);
+}
+
+/// Streaming external AC-3 file reader backed by `BufReader<File>` + `Ac3StreamDecoder`.
+struct FileAc3StreamSource {
+    reader: BufReader<File>,
+    channels: usize,
+    decoder: ac3::Ac3StreamDecoder,
+    pending_bytes: Vec<u8>,
+    pcm_queue: VecDeque<i32>,
+    eof: bool,
+}
+
+impl MxfPcmChunkSource for FileAc3StreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let need_samples = max_frames.max(1) * self.channels;
+        let mut buf = [0u8; 16 * 1024];
+        while self.pcm_queue.len() < need_samples && !self.eof {
+            let n = self
+                .reader
+                .read(&mut buf)
+                .map_err(|e| format!("Read AC-3 file: {e}"))?;
+            if n == 0 {
+                self.eof = true;
+            } else {
+                self.pending_bytes.extend_from_slice(&buf[..n]);
+            }
+            let split = ac3::split_syncframes(&self.pending_bytes);
+            if !split.frames.is_empty() {
+                let mut decoded = Vec::new();
+                let consumed = split.consumed;
+                for frame in &split.frames {
+                    self.decoder.decode_frames_full_i32(frame, &mut decoded)?;
+                }
+                self.pending_bytes.drain(..consumed);
+                self.pcm_queue.extend(decoded);
             }
         }
-        return Ok((dec.sample_rate, dec.channels as u32, out));
+        let take = need_samples.min(self.pcm_queue.len());
+        Ok(self.pcm_queue.drain(..take).collect())
     }
-    if mp2::looks_like_mpeg_audio(&bytes) {
-        let dec = mp2::decode_pcm(&bytes)?;
-        let pcm: Vec<i32> = dec
+}
+
+/// Streaming external MP2 file reader backed by `BufReader<File>` + `Mp2Decoder`.
+struct FileMp2StreamSource {
+    reader: BufReader<File>,
+    channels: usize,
+    decoder: mp2::Mp2Decoder,
+    pending_bytes: Vec<u8>,
+    pcm_queue: VecDeque<i32>,
+    eof: bool,
+}
+
+impl MxfPcmChunkSource for FileMp2StreamSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let need_samples = max_frames.max(1) * self.channels;
+        let mut buf = [0u8; 16 * 1024];
+        while self.pcm_queue.len() < need_samples && !self.eof {
+            let n = self
+                .reader
+                .read(&mut buf)
+                .map_err(|e| format!("Read MP2 file: {e}"))?;
+            if n == 0 {
+                self.eof = true;
+            } else {
+                self.pending_bytes.extend_from_slice(&buf[..n]);
+            }
+            let split = mp2::split_syncframes(&self.pending_bytes);
+            if !split.frames.is_empty() {
+                let mut floats = Vec::new();
+                let consumed = split.consumed;
+                for frame in &split.frames {
+                    self.decoder.decode_frame(frame, &mut floats)?;
+                }
+                self.pending_bytes.drain(..consumed);
+                self.pcm_queue.extend(floats.into_iter().map(|s| {
+                    (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32
+                }));
+            }
+        }
+        let take = need_samples.min(self.pcm_queue.len());
+        Ok(self.pcm_queue.drain(..take).collect())
+    }
+}
+
+struct VecPcmChunkSource {
+    channels: usize,
+    samples: VecDeque<i32>,
+}
+
+impl MxfPcmChunkSource for VecPcmChunkSource {
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>> {
+        let take = (max_frames.max(1) * self.channels).min(self.samples.len());
+        Ok(self.samples.drain(..take).collect())
+    }
+}
+
+/// Open an external WAV, AC-3, MP2, or FLAC audio file as a streaming full-scale
+/// signed 32-bit PCM source preserving 24-bit and 32-bit/float precision.
+fn open_audio_file_stream(path: &Path) -> R<(u32, u32, Box<dyn MxfPcmChunkSource>)> {
+    let mut file = File::open(path).map_err(|e| format!("Open audio {}: {e}", path.display()))?;
+    let mut header = [0u8; 64];
+    let n = file
+        .read(&mut header)
+        .map_err(|e| format!("Probe audio {}: {e}", path.display()))?;
+    let head = &header[..n];
+
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return open_wav_stream(path);
+    }
+    if head.len() >= 2 && head[0] == 0x0B && head[1] == 0x77 {
+        let info = ac3::parse_frame_header(head)
+            .ok_or_else(|| format!("Invalid AC-3 header in {}", path.display()))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Rewind AC-3 {}: {e}", path.display()))?;
+        return Ok((
+            info.sample_rate.max(1),
+            u32::from(info.channels.max(1)),
+            Box::new(FileAc3StreamSource {
+                reader: BufReader::with_capacity(64 * 1024, file),
+                channels: usize::from(info.channels.max(1)),
+                decoder: ac3::Ac3StreamDecoder::new(),
+                pending_bytes: Vec::new(),
+                pcm_queue: VecDeque::new(),
+                eof: false,
+            }),
+        ));
+    }
+    if mp2::looks_like_mpeg_audio(head) {
+        let info = mp2::parse_frame_header(head)
+            .ok_or_else(|| format!("Invalid MP2 header in {}", path.display()))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Rewind MP2 {}: {e}", path.display()))?;
+        return Ok((
+            info.sample_rate.max(1),
+            u32::from(info.channels.max(1)),
+            Box::new(FileMp2StreamSource {
+                reader: BufReader::with_capacity(64 * 1024, file),
+                channels: usize::from(info.channels.max(1)),
+                decoder: mp2::Mp2Decoder::new(),
+                pending_bytes: Vec::new(),
+                pcm_queue: VecDeque::new(),
+                eof: false,
+            }),
+        ));
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        let bytes = fs::read(path).map_err(|e| format!("Read FLAC {}: {e}", path.display()))?;
+        let track = disc_library::audio_codecs::flac::decode_flac(&bytes)?;
+        let pcm: VecDeque<i32> = track
             .samples
             .into_iter()
             .map(|s| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32)
             .collect();
-        return Ok((dec.sample_rate, dec.channels as u32, pcm));
+        return Ok((
+            track.sample_rate.max(1),
+            track.channels.max(1) as u32,
+            Box::new(VecPcmChunkSource {
+                channels: track.channels.max(1),
+                samples: pcm,
+            }),
+        ));
     }
     Err(format!(
         "Unsupported external audio track format for {}",
@@ -1962,57 +2904,75 @@ fn load_audio_file_full_i32(path: &Path) -> R<(u32, u32, Vec<i32>)> {
     ))
 }
 
-fn parse_wav_full_i32(bytes: &[u8]) -> R<(u32, u32, Vec<i32>)> {
-    let mut pos = 12usize;
+fn open_wav_stream(path: &Path) -> R<(u32, u32, Box<dyn MxfPcmChunkSource>)> {
+    let file = File::open(path).map_err(|e| format!("Open WAV {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Stat WAV {}: {e}", path.display()))?
+        .len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut riff = [0u8; 12];
+    reader
+        .read_exact(&mut riff)
+        .map_err(|e| format!("Read WAV header: {e}"))?;
     let mut sr = 48_000u32;
     let mut ch = 2u16;
     let mut bits = 16u16;
     let mut audio_fmt = 1u16;
-    let mut data: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        let end = pos.saturating_add(size).min(bytes.len());
-        let body = &bytes[pos..end];
-        if id == b"fmt " && body.len() >= 16 {
+    let mut data_offset: Option<(u64, u64)> = None;
+
+    loop {
+        let pos = reader
+            .stream_position()
+            .map_err(|e| format!("WAV position: {e}"))?;
+        if pos + 8 > file_len {
+            break;
+        }
+        let mut hdr = [0u8; 8];
+        reader
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("Read WAV chunk header: {e}"))?;
+        let id = &hdr[0..4];
+        let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let body_pos = pos + 8;
+        let end = body_pos.saturating_add(size).min(file_len);
+        if id == b"fmt " && size >= 16 {
+            let mut body = vec![0u8; size.min(64) as usize];
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| format!("Read WAV fmt chunk: {e}"))?;
             audio_fmt = u16::from_le_bytes([body[0], body[1]]);
             ch = u16::from_le_bytes([body[2], body[3]]);
-            sr = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            sr = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
             bits = u16::from_le_bytes([body[14], body[15]]);
         } else if id == b"data" {
-            data = Some(body);
+            data_offset = Some((body_pos, end.saturating_sub(body_pos)));
+            break;
         }
-        pos = end + (size & 1);
+        let next = end + (size & 1);
+        reader
+            .seek(SeekFrom::Start(next))
+            .map_err(|e| format!("Seek WAV chunk: {e}"))?;
     }
-    let raw = data.ok_or("WAV file has no data chunk")?;
-    let pcm = match (audio_fmt, bits) {
-        (1, 16) => raw
-            .chunks_exact(2)
-            .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])) << 16)
-            .collect(),
-        (1, 24) => raw
-            .chunks_exact(3)
-            .map(|c| {
-                let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                let v24 = i32::from_le_bytes([c[0], c[1], c[2], sign]);
-                v24 << 8
-            })
-            .collect(),
-        (1, 32) => raw
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-            .collect(),
-        (3, 32) => raw
-            .chunks_exact(4)
-            .map(|c| {
-                let v = f64::from(f32::from_le_bytes(c.try_into().unwrap()).clamp(-1.0, 1.0));
-                (v * 2_147_483_647.0).round() as i32
-            })
-            .collect(),
-        _ => return Err(format!("Unsupported WAV format={audio_fmt} bits={bits}")),
-    };
-    Ok((sr.max(1), u32::from(ch.max(1)), pcm))
+
+    let (off, data_len) = data_offset.ok_or("WAV file has no data chunk")?;
+    if !matches!((audio_fmt, bits), (1, 16) | (1, 24) | (1, 32) | (3, 32)) {
+        return Err(format!("Unsupported WAV format={audio_fmt} bits={bits}"));
+    }
+    reader
+        .seek(SeekFrom::Start(off))
+        .map_err(|e| format!("Seek WAV data: {e}"))?;
+    Ok((
+        sr.max(1),
+        u32::from(ch.max(1)),
+        Box::new(WavAudioStreamSource {
+            reader,
+            channels: usize::from(ch.max(1)),
+            audio_fmt,
+            bits,
+            remaining_bytes: data_len,
+        }),
+    ))
 }
 
 /// Write a RIFF WAVE PCM file preserving native 16-bit, 24-bit, or 32-bit sample precision.

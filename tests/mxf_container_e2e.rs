@@ -1181,4 +1181,406 @@ fn mxf_real_media_grainy_film_copy_and_transcode_codecs_e2e() {
             );
         }
     }
+
+    // 6. Verify streaming MP4 AAC audio resample + mono downmix + explicit user title
+    // preservation + --yolo runtime mode on real 1080p material.
+    let real_titled_mxf = dir.join("grainy_titled_yolo.mxf");
+    let yolo_out = bin_cmd(&data_dir)
+        .args([
+            "--yolo",
+            "--mxf-container",
+            &json!({
+                "action": "wrap",
+                "source": real_mp4.to_str().unwrap(),
+                "output": real_titled_mxf.to_str().unwrap(),
+                "video_codec": "copy",
+                "audio_codec": "pcm24",
+                "sample_rate": 44_100,
+                "channels": 1,
+                "title": "Grainy Film Master Copy",
+                "index_mode": "vbr"
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run --yolo --mxf-container on real 1080p");
+    assert!(
+        yolo_out.status.success(),
+        "real 1080p --yolo wrap failed: {}",
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let yolo_json: Value = serde_json::from_slice(&yolo_out.stdout).unwrap();
+    assert_eq!(yolo_json["valid"], json!(true), "{yolo_json}");
+    assert_eq!(yolo_json["clean_metadata"], json!(true), "{yolo_json}");
+    assert_eq!(yolo_json["resource_mode"], json!("yolo"), "{yolo_json}");
+    assert_eq!(yolo_json["uncapped_yolo"], json!(true), "{yolo_json}");
+    assert_eq!(yolo_json["audio_track_details"][0]["sample_rate"], json!(44_100));
+    assert_eq!(yolo_json["audio_track_details"][0]["channels"], json!(1));
+    let insp = cli_mxf_ok(
+        &data_dir,
+        &json!({"action": "inspect", "source": real_titled_mxf.to_str().unwrap()}),
+    );
+    assert_eq!(insp["title"], json!("Grainy Film Master Copy"));
+}
+
+#[test]
+fn mxf_streaming_mp4_audio_hevc_mpeg2_mkv_and_runtime_batch_modes_e2e() {
+    use disc_library::media_pipeline::{ffv1, hevc, mkv, mpeg2};
+
+    let dir = ScratchDir::new("streaming-all-inputs");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Streaming MP4 HEVC (10-bit Main 10) + MP4 AC-3 audio -> MXF ProRes 422 HQ + PCM24
+    let hevc_mp4 = dir.join("source_hevc10_ac3.mp4");
+    {
+        let w = 64usize;
+        let h = 48usize;
+        let frame_count = 6usize;
+        let hvcc_record = hevc::build_hevc_hvcc(w, h, 10, 25, 1, 1, 1, 1).expect("hvcC record");
+        let mut hevc_samples: Vec<Vec<u8>> = Vec::with_capacity(frame_count);
+        for f in 0..frame_count {
+            let mut y10 = vec![0u16; w * h];
+            let mut u10 = vec![512u16; (w / 2) * (h / 2)];
+            let mut v10 = vec![512u16; (w / 2) * (h / 2)];
+            for r in 0..h {
+                for c in 0..w {
+                    y10[r * w + c] = (120 + ((c * 9 + r * 5 + f * 31) % 720)) as u16;
+                }
+            }
+            for i in 0..u10.len() {
+                u10[i] = (300 + ((i + f * 17) % 400)) as u16;
+                v10[i] = (700 - ((i + f * 13) % 350)) as u16;
+            }
+            let annexb = hevc::encode_annexb_idr_yuv420p10(&y10, &u10, &v10, w, h, 25, 1, 1, 1, 1)
+                .expect("encode 10-bit HEVC IDR");
+            // Convert Annex-B 4-byte start-code NAL units into 4-byte length-prefixed hvcC sample
+            let mut starts = Vec::new();
+            let mut pos = 0usize;
+            while pos + 4 <= annexb.len() {
+                if annexb[pos..pos + 4] == [0, 0, 0, 1] {
+                    starts.push(pos);
+                    pos += 4;
+                } else {
+                    pos += 1;
+                }
+            }
+            let mut hvcc_sample = Vec::new();
+            for (idx, &st) in starts.iter().enumerate() {
+                let nal_start = st + 4;
+                let nal_end = starts.get(idx + 1).copied().unwrap_or(annexb.len());
+                let nal = &annexb[nal_start..nal_end];
+                hvcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                hvcc_sample.extend_from_slice(nal);
+            }
+            hevc_samples.push(hvcc_sample);
+        }
+        let mut writer = mp4::Mp4Writer::create(
+            &hevc_mp4,
+            w as u32,
+            h as u32,
+            25,
+            &metadata::playback_tags(&MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"hvc1", *b"hvcC", hvcc_record);
+        let aidx = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let ac3_frames =
+            ac3::split_syncframes(&ac3::generate_ac3_stream(frame_count, ac3::Ac3Role::Main)).frames;
+        for (i, sample) in hevc_samples.iter().enumerate() {
+            writer.write_video_sample(sample, true).unwrap();
+            if let Some(af) = ac3_frames.get(i) {
+                writer.set_audio_frame_samples(aidx, 1536);
+                writer.write_audio_sample(aidx, af).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+
+    let hevc_mxf = dir.join("from_mp4_hevc10.mxf");
+    let hevc_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": hevc_mp4.to_str().unwrap(),
+            "output": hevc_mxf.to_str().unwrap(),
+            "video_codec": "prores_422_hq",
+            "audio_codec": "pcm24",
+            "batch_frames": 2,
+            "title": "HEVC 10-bit Streaming Master"
+        }),
+    );
+    assert_eq!(hevc_res["valid"], json!(true), "{hevc_res}");
+    assert_eq!(hevc_res["clean_metadata"], json!(true), "{hevc_res}");
+    assert_eq!(hevc_res["edit_units"], json!(6));
+    assert_eq!(hevc_res["batch_frames"], json!(2));
+    assert_eq!(hevc_res["audio_tracks"], json!(1));
+    assert_eq!(hevc_res["audio_track_details"][0]["codec"], json!("pcm24"));
+    let mut hevc_r = MxfReader::open(&hevc_mxf).unwrap();
+    assert_eq!(hevc_r.metadata().title, "HEVC 10-bit Streaming Master");
+    let dec_h = hevc_r.decode_video_frame(3).unwrap();
+    assert_eq!((dec_h.width, dec_h.height, dec_h.bit_depth), (64, 48, 10));
+    let dec_ha = hevc_r.decode_audio_track(0, 0, None).unwrap();
+    assert!(!dec_ha.pcm_full_i32.is_empty());
+
+    // 2. Streaming MPEG-2 Elementary (.m2v) + external WAV audio -> MXF
+    let m2v_path = dir.join("source_stream.m2v");
+    let m2v_bytes = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 15,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 3,
+    });
+    fs::write(&m2v_path, &m2v_bytes).unwrap();
+    let wav_path = dir.join("ext_track.wav");
+    let ext_pcm = make_sine_pcm16(48_000, 2, 48_000, 520.0, 0.45);
+    write_wav_file(&wav_path, 48_000, 2, &ext_pcm);
+
+    let m2v_mxf = dir.join("from_mpeg2_es.mxf");
+    let m2v_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": m2v_path.to_str().unwrap(),
+            "output": m2v_mxf.to_str().unwrap(),
+            "video_codec": "prores_422",
+            "audio_codec": "pcm24",
+            "audio_sources": [{"path": wav_path.to_str().unwrap(), "track_name": "Broadcast Mix"}],
+            "batch_frames": 4,
+            "title": "MPEG-2 Stream Archive"
+        }),
+    );
+    assert_eq!(m2v_res["valid"], json!(true), "{m2v_res}");
+    assert_eq!(m2v_res["clean_metadata"], json!(true), "{m2v_res}");
+    assert_eq!(m2v_res["edit_units"], json!(15));
+    assert_eq!(m2v_res["audio_tracks"], json!(1));
+    let mut m2v_r = MxfReader::open(&m2v_mxf).unwrap();
+    assert_eq!(m2v_r.metadata().title, "MPEG-2 Stream Archive");
+    let m2v_frame = m2v_r.decode_video_frame(12).unwrap();
+    assert_eq!((m2v_frame.width, m2v_frame.height), (64, 48));
+    let m2v_audio = m2v_r.decode_audio_track(0, 0, Some(6)).unwrap();
+    assert!(
+        m2v_audio.pcm_i16.iter().any(|&s| s.abs() > 1000),
+        "streamed external WAV audio in MPEG-2 MXF must be non-silent"
+    );
+
+    // 3. Streaming Matroska (.mkv) with H.264 + embedded AC-3 AND Matroska with FFV1 -> MXF
+    let mkv_h264 = dir.join("source_h264_ac3.mkv");
+    {
+        let w = 64usize;
+        let h = 48usize;
+        let frame_count = 10usize;
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 1200));
+        let tracks = vec![
+            mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: "V_MPEG4/ISO/AVC".into(),
+                codec_private: enc.avcc_record(),
+                language: *b"und",
+                name: "Video".into(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: w as u32,
+                    height: h as u32,
+                    default_duration_ns: 40_000_000,
+                    colour: profile::Colour::default(),
+                    bits_per_channel: 8,
+                },
+            },
+            mkv::MkvTrackSpec {
+                track_number: 2,
+                codec_id: "A_AC3".into(),
+                codec_private: Vec::new(),
+                language: *b"eng",
+                name: "Embedded AC-3".into(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Audio {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+            },
+        ];
+        let mut wtr = mkv::MkvWriter::create(&mkv_h264, "", &tracks).unwrap();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let frames = make_gradient_yuv420p(w, h, frame_count);
+        let ac3_frames =
+            ac3::split_syncframes(&ac3::generate_ac3_stream(frame_count, ac3::Ac3Role::Main)).frames;
+        for (i, (y, u, v)) in frames.iter().enumerate() {
+            let (cf, _) = enc.encode_yuv420p(&topo, y, u, v, (i as u64) * 40_000, i % 5 == 0);
+            wtr.write_block(1, (i as u64) * 40, cf.keyframe, &cf.avcc_sample)
+                .unwrap();
+            if let Some(af) = ac3_frames.get(i) {
+                wtr.write_block(2, (i as u64) * 32, true, af).unwrap();
+            }
+        }
+        wtr.finish(Some(400)).unwrap();
+    }
+
+    let mkv_mxf = dir.join("from_mkv_h264.mxf");
+    let mkv_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": mkv_h264.to_str().unwrap(),
+            "output": mkv_mxf.to_str().unwrap(),
+            "video_codec": "prores_422",
+            "audio_codec": "pcm24",
+            "batch_frames": 3
+        }),
+    );
+    assert_eq!(mkv_res["valid"], json!(true), "{mkv_res}");
+    assert_eq!(mkv_res["clean_metadata"], json!(true), "{mkv_res}");
+    assert_eq!(mkv_res["edit_units"], json!(10));
+    assert_eq!(mkv_res["audio_tracks"], json!(1));
+    let mut mkv_r = MxfReader::open(&mkv_mxf).unwrap();
+    let mkv_v = mkv_r.decode_video_frame(5).unwrap();
+    assert_eq!((mkv_v.width, mkv_v.height), (64, 48));
+    let mkv_a = mkv_r.decode_audio_track(0, 0, None).unwrap();
+    assert!(!mkv_a.pcm_full_i32.is_empty());
+
+    // Matroska FFV1 streaming input -> MXF
+    let mkv_ffv1 = dir.join("source_ffv1.mkv");
+    {
+        let w = 64usize;
+        let h = 48usize;
+        let mut enc = ffv1::Ffv1Encoder::new(w, h);
+        let tracks = vec![mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_FFV1".into(),
+            codec_private: enc.config.configuration_record().to_vec(),
+            language: *b"und",
+            name: "FFV1".into(),
+            default_track: true,
+            kind: mkv::MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 40_000_000,
+                colour: profile::Colour::default(),
+                bits_per_channel: 8,
+            },
+        }];
+        let mut wtr = mkv::MkvWriter::create(&mkv_ffv1, "", &tracks).unwrap();
+        let frames = make_gradient_yuv420p(w, h, 8);
+        for (i, (y, u, v)) in frames.iter().enumerate() {
+            let payload = enc.encode_yuv420p(y, u, v);
+            wtr.write_block(1, (i as u64) * 40, true, &payload).unwrap();
+        }
+        wtr.finish(Some(320)).unwrap();
+    }
+    let mkv_ffv1_mxf = dir.join("from_mkv_ffv1.mxf");
+    let ffv1_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": mkv_ffv1.to_str().unwrap(),
+            "output": mkv_ffv1_mxf.to_str().unwrap(),
+            "video_codec": "ffv1",
+            "audio_tracks": 0,
+            "batch_frames": 3
+        }),
+    );
+    assert_eq!(ffv1_res["valid"], json!(true), "{ffv1_res}");
+    assert_eq!(ffv1_res["edit_units"], json!(8));
+
+    // 4. Runtime memory-mode batching (Standard with tight ceiling vs Performance vs uncapped YOLO > 64 frames!)
+    let long_mp4 = dir.join("source_72frames.mp4");
+    make_real_mp4(&long_mp4, 64, 48, 72);
+
+    // Set a tight 64 KiB software ceiling in Standard mode:
+    // bytes_per_frame = 64 * 48 * 2 = 6144 -> Standard budget = 64 KiB / 4 = 16 KiB -> 2 frames/batch!
+    for kv in [
+        "memory_budget.mode=standard",
+        "memory_budget.ceiling_bytes=65536",
+    ] {
+        let out = bin_cmd(&data_dir).args(["--settings-set", kv]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "--settings-set {kv} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let std_mxf = dir.join("batch_standard_tight.mxf");
+    let std_res = cli_mxf_ok(
+        &data_dir,
+        &json!({
+            "action": "wrap",
+            "source": long_mp4.to_str().unwrap(),
+            "output": std_mxf.to_str().unwrap(),
+            "video_codec": "ffv1",
+            "audio_codec": "pcm24"
+        }),
+    );
+    assert_eq!(std_res["valid"], json!(true), "{std_res}");
+    assert_eq!(std_res["edit_units"], json!(72));
+    assert_eq!(std_res["resource_mode"], json!("standard"));
+    assert_eq!(std_res["uncapped_yolo"], json!(false));
+    let std_batch = std_res["batch_frames"].as_u64().unwrap();
+    assert!(
+        std_batch <= 4,
+        "Standard mode with 64 KiB ceiling must tightly bound batch_frames (got {std_batch})"
+    );
+
+    // Performance mode with explicit CLI flag raises batching even under the same 64 KiB ceiling
+    let perf_mxf = dir.join("batch_performance.mxf");
+    let perf_out = bin_cmd(&data_dir)
+        .args([
+            "--memory-budget-mode",
+            "performance",
+            "--mxf-container",
+            &json!({
+                "action": "wrap",
+                "source": long_mp4.to_str().unwrap(),
+                "output": perf_mxf.to_str().unwrap(),
+                "video_codec": "ffv1",
+                "audio_codec": "pcm24"
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(perf_out.status.success());
+    let perf_res: Value = serde_json::from_slice(&perf_out.stdout).unwrap();
+    assert_eq!(perf_res["valid"], json!(true), "{perf_res}");
+    assert_eq!(perf_res["resource_mode"], json!("performance"));
+    assert_eq!(perf_res["uncapped_yolo"], json!(false));
+    let perf_batch = perf_res["batch_frames"].as_u64().unwrap();
+    assert!(
+        perf_batch >= std_batch,
+        "Performance batch_frames ({perf_batch}) must be >= Standard ({std_batch})"
+    );
+
+    // YOLO mode lifts ALL software caps (both the 64 KiB ceiling AND the old 64-frame cap!)
+    // so all 72 frames (> 64!) batch cleanly using available host RAM!
+    let yolo_mxf = dir.join("batch_yolo_uncapped.mxf");
+    let yolo_out = bin_cmd(&data_dir)
+        .args([
+            "--yolo",
+            "--mxf-container",
+            &json!({
+                "action": "wrap",
+                "source": long_mp4.to_str().unwrap(),
+                "output": yolo_mxf.to_str().unwrap(),
+                "video_codec": "ffv1",
+                "audio_codec": "pcm24"
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(yolo_out.status.success());
+    let yolo_res: Value = serde_json::from_slice(&yolo_out.stdout).unwrap();
+    assert_eq!(yolo_res["valid"], json!(true), "{yolo_res}");
+    assert_eq!(yolo_res["edit_units"], json!(72));
+    assert_eq!(yolo_res["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_res["uncapped_yolo"], json!(true));
+    let yolo_batch = yolo_res["batch_frames"].as_u64().unwrap();
+    assert_eq!(
+        yolo_batch, 72,
+        "YOLO mode must lift both software memory ceiling and the old 64-frame cap (got {yolo_batch})"
+    );
 }

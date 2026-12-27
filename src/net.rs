@@ -280,6 +280,72 @@ pub(crate) fn interchange_atoms_constraints() -> V {
     ])
 }
 
+pub(crate) fn enrich_time_remap_properties(props: &mut V) {
+    props["speed"] = json!({"type":"number","exclusiveMinimum":0,
+        "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
+    props["interpolation"] = json!({"type":"string","enum":["motion","blend"]});
+    props["direction"] = json!({"type":"string","enum":["forward","reverse"]});
+    props["ramp_shape"] = json!({"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]});
+    props["speed_points"] = json!({"type":"array","minItems":1,
+        "description":"Source times start at zero and increase strictly.",
+        "items":{"type":"object","additionalProperties":false,
+            "required":["at_seconds","speed"],"properties":{
+                "at_seconds":{"type":"number","minimum":0},
+                "speed":{"type":"number","exclusiveMinimum":0},
+                "direction":{"type":"string","enum":["forward","reverse"]},
+                "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                "hold_seconds":{"type":"number","minimum":0},
+                "bezier_first":{"type":"number","exclusiveMinimum":0},
+                "bezier_second":{"type":"number","exclusiveMinimum":0}
+            }}});
+    props["segments"] = json!({"type":"array","minItems":1,
+        "description":"Explicit timeline segments (play with forward/reverse/ramps, or hold freeze-frames).",
+        "items":{"oneOf":[
+            {"type":"object","additionalProperties":false,
+                "required":["kind","start","end"],"properties":{
+                    "kind":{"const":"play"},
+                    "start":{"type":"number","minimum":0},
+                    "end":{"type":"number","exclusiveMinimum":0},
+                    "speed":{"type":"number","exclusiveMinimum":0},
+                    "from_speed":{"type":"number","exclusiveMinimum":0},
+                    "to_speed":{"type":"number","exclusiveMinimum":0},
+                    "direction":{"type":"string","enum":["forward","reverse"]},
+                    "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                    "bezier_first":{"type":"number","exclusiveMinimum":0},
+                    "bezier_second":{"type":"number","exclusiveMinimum":0}
+                }},
+            {"type":"object","additionalProperties":false,
+                "required":["kind","at","duration"],"properties":{
+                    "kind":{"const":"hold"},
+                    "at":{"type":"number","minimum":0},
+                    "duration":{"type":"number","exclusiveMinimum":0}
+                }}
+        ]}});
+    for field in ["refinements", "search_radius", "window_radius", "max_bitrate_kbps", "keyframe_interval", "audio_bitrate_kbps", "target_fps_num", "target_fps_den"] {
+        props[field] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    }
+    props["container"] = json!({"type":"string","enum":["auto","mp4","hybrid_mp4","fmp4","mov","mkv","webm","avi","ts","flv"]});
+    props["video_codec"] = json!({"type":"string","enum":["auto","h264","h264_intra","hevc_intra","v210","yuv16","rgba16","vp8"]});
+    props["audio_codec"] = json!({"type":"string","enum":["auto","aac","pcm","flac","alac","ac3","vorbis"]});
+    props["rate_control"] = json!({"type":"string","enum":["vbr_1pass","vbr","vbr_2pass","cbr","cqp","crf","lossless"]});
+    props["qp"] = json!({"type":"integer","minimum":0,"maximum":51});
+    props["crf"] = json!({"type":"number","minimum":0,"maximum":51});
+    props["passes"] = json!({"type":"integer","enum":[1,2]});
+    props["target_fps"] = json!({"type":["number","string","null"],"minLength":0});
+    props["cfr"] = json!({"type":"boolean"});
+    props["bit_depth"] = json!({"type":["integer","string"],"enum":[0,8,10,12,16,"auto","8","10","12","16"]});
+    props["chroma"] = json!({"type":"string","enum":["auto","420","422","444"]});
+    props["preserve_alpha"] = json!({"type":"boolean"});
+    props["audio_mode"] = json!({"type":"string","enum":["phase","wsola","resample"]});
+    props["audio_resync"] = json!({"type":"string","enum":["exact","auto","none"]});
+    props["audio_sync_offset_ms"] = json!({"type":"integer"});
+    props["audio_sync_max_offset_ms"] = json!({"type":"integer","minimum":0});
+    props["audio_resync_horizon_ms"] = json!({"type":"integer","minimum":0});
+    props["sync_reference"] = json!({"type":"string","minLength":0});
+    props["audio_bit_depth"] = json!({"type":["integer","string"],"enum":[0,16,24,"auto"]});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","cpu"]});
+}
+
 pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
@@ -316,6 +382,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_track_splitter"
                 | "disc_mastering"
                 | "whep_studio"
+                | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -411,6 +478,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
             "multicam_sync" | "scene_transitions" | "time_remap" => {
+                if name == "time_remap" {
+                    enrich_time_remap_properties(props);
+                }
                 props["source_path"] = json!({"type":"string"});
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});

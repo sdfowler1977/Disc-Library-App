@@ -3618,6 +3618,101 @@ impl HvccStreamDecoder {
     pub(crate) fn flush_signal(&mut self) -> Vec<SignalPicture> {
         self.dec.flush()
     }
+
+    /// Active luma/chroma bit depth declared in the decoded SPS (`8` or `10`), if known.
+    pub fn bit_depth(&self) -> Option<u8> {
+        self.dec.sps_map.iter().flatten().next().map(|s| s.bit_depth)
+    }
+
+    /// Push one `hvcC` length-prefixed MP4/MKV sample and drain any display-ready
+    /// pictures at native 8-bit or 10-bit sample precision without buffering the
+    /// full stream in memory.
+    pub fn push_native(&mut self, sample: &[u8]) -> R<Vec<DecodedHevcNativeFrame>> {
+        Ok(self
+            .push_signal(sample)?
+            .into_iter()
+            .map(|f| DecodedHevcNativeFrame {
+                width: f.width,
+                height: f.height,
+                depth: f.depth,
+                y: f.y,
+                u: f.u,
+                v: f.v,
+            })
+            .collect())
+    }
+
+    /// Flush remaining DPB-reordered pictures at native 8-bit or 10-bit precision.
+    pub fn flush_native(&mut self) -> Vec<DecodedHevcNativeFrame> {
+        self.flush_signal()
+            .into_iter()
+            .map(|f| DecodedHevcNativeFrame {
+                width: f.width,
+                height: f.height,
+                depth: f.depth,
+                y: f.y,
+                u: f.u,
+                v: f.v,
+            })
+            .collect()
+    }
+}
+
+/// Incremental O(DPB) streaming decoder for Annex-B framed HEVC Main and Main 10 streams.
+pub struct AnnexBStreamDecoder {
+    dec: HevcMainDecoder,
+}
+
+impl Default for AnnexBStreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnexBStreamDecoder {
+    pub fn new() -> Self {
+        Self {
+            dec: HevcMainDecoder::new(),
+        }
+    }
+
+    pub fn bit_depth(&self) -> Option<u8> {
+        self.dec.sps_map.iter().flatten().next().map(|s| s.bit_depth)
+    }
+
+    pub fn push_annexb_native(&mut self, access_unit: &[u8]) -> R<Vec<DecodedHevcNativeFrame>> {
+        for nal in split_annex_b_nals(access_unit) {
+            self.dec.feed_nal(nal)?;
+        }
+        Ok(self
+            .dec
+            .drain_ready()
+            .into_iter()
+            .map(|f| DecodedHevcNativeFrame {
+                width: f.width,
+                height: f.height,
+                depth: f.depth,
+                y: f.y,
+                u: f.u,
+                v: f.v,
+            })
+            .collect())
+    }
+
+    pub fn flush_native(&mut self) -> Vec<DecodedHevcNativeFrame> {
+        self.dec
+            .flush()
+            .into_iter()
+            .map(|f| DecodedHevcNativeFrame {
+                width: f.width,
+                height: f.height,
+                depth: f.depth,
+                y: f.y,
+                u: f.u,
+                v: f.v,
+            })
+            .collect()
+    }
 }
 
 fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {

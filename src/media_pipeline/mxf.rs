@@ -17,7 +17,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -5838,6 +5838,41 @@ pub fn encode_native_frame_batch_parallel(
     avcc_record: &[u8],
     workers: usize,
 ) -> R<Vec<(Vec<u8>, bool)>> {
+    encode_native_frame_batch_parallel_with_policy(
+        frames,
+        start_edit_unit,
+        video_codec,
+        edit_rate,
+        bitrate_kbps,
+        color_space,
+        avcc_record,
+        workers,
+        resource_mode_to_memory_policy(crate::memory_budget::shared_config().mode),
+    )
+}
+
+fn resource_mode_to_memory_policy(mode: crate::memory_budget::ResourceMode) -> MemoryPolicy {
+    match mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    }
+}
+
+/// Encode a bounded batch of native-precision frames in parallel across CPU
+/// cores using the active runtime `MemoryPolicy`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_native_frame_batch_parallel_with_policy(
+    frames: &[MxfNativeVideoFrame],
+    start_edit_unit: usize,
+    video_codec: MxfVideoCodec,
+    edit_rate: Rational,
+    bitrate_kbps: u32,
+    color_space: MxfColorSpace,
+    avcc_record: &[u8],
+    workers: usize,
+    memory_policy: MemoryPolicy,
+) -> R<Vec<(Vec<u8>, bool)>> {
     if frames.is_empty() {
         return Ok(Vec::new());
     }
@@ -5860,7 +5895,7 @@ pub fn encode_native_frame_batch_parallel(
         };
         let gop_size = fps_int.max(12) as usize;
         let chunk_size = frames.len().div_ceil(eff_workers).max(gop_size);
-        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let topo = ComputeTopology::discover(memory_policy, false);
         let mut results: Vec<R<Vec<(Vec<u8>, bool)>>> = vec![Ok(Vec::new()); frames.chunks(chunk_size).len()];
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -5924,7 +5959,7 @@ pub fn encode_native_frame_batch_parallel(
                 } else {
                     avcc_record.to_vec()
                 };
-                let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+                let topo = ComputeTopology::discover(memory_policy, false);
                 let (y, u, v) = frame.to_yuv420p8();
                 let frame_us = (u64::from(fps_den) * 1_000_000) / u64::from(fps_num.max(1));
                 let (cf, _) = enc.try_encode_yuv420p(
@@ -6118,9 +6153,158 @@ pub fn prepare_mxf_audio_track_packets(
     Ok((spec, track_pkts))
 }
 
+/// Incremental PCM audio chunk source producing interleaved full-scale signed
+/// 32-bit PCM samples (`i32::MIN..=i32::MAX`) on demand so MXF wrapping and
+/// transcoding never buffer entire audio tracks in memory.
+pub trait MxfPcmChunkSource {
+    /// Pull up to `max_frames` interleaved audio frames (`frames * channels` samples).
+    /// Returning an empty `Vec` signals end-of-stream.
+    fn pull_interleaved_i32(&mut self, max_frames: usize) -> R<Vec<i32>>;
+}
+
+/// Runtime options governing MXF batching and parallelism from R16 memory-budget
+/// settings and explicit user CLI/RPC/UI overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MxfEncodeOptions {
+    /// Explicit R16 resource mode override (`None` = use active process `memory_budget` mode).
+    pub resource_mode: Option<crate::memory_budget::ResourceMode>,
+    /// Explicit batch size in frames (`None` or `Some(0)` = automatic from active memory budget).
+    pub batch_frames: Option<usize>,
+    /// Explicit worker thread count (`None` or `Some(0)` = automatic all usable CPU cores).
+    pub workers: Option<usize>,
+}
+
+/// Resolved runtime batching and worker plan derived from the active R16
+/// [`crate::memory_budget::BudgetPolicy`] and optional user overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MxfBatchPlan {
+    pub mode: crate::memory_budget::ResourceMode,
+    pub workers: usize,
+    pub batch_frames: usize,
+    pub batch_memory_budget_bytes: u64,
+    pub uncapped_yolo: bool,
+}
+
+/// Resolve the active system-memory R16 budget policy for MXF encoding.
+pub fn resolve_mxf_budget_policy(
+    mode_override: Option<crate::memory_budget::ResourceMode>,
+) -> crate::memory_budget::BudgetPolicy {
+    match mode_override {
+        Some(mode) => crate::memory_budget::system_policy_for(mode),
+        None => crate::memory_budget::shared_system_policy(),
+    }
+}
+
+/// Compute the MXF frame batch plan from the active R16 [`crate::memory_budget::BudgetPolicy`],
+/// frame geometry, optional known frame count, and optional runtime overrides.
+///
+/// - **Standard**: scales proportionally with the 50% Standard ceiling (or user-configured
+///   `Ceiling::Bytes`) so streaming stays well within the Standard resident memory budget.
+/// - **Performance**: raises the batch memory budget toward the usable Performance ceiling
+///   while preserving the OS/driver reservation.
+/// - **YOLO**: lifts all software memory and frame-count caps (`UNBOUNDED_CEILING`) and
+///   sizes batches to use available host RAM and all CPU cores without artificial throttling.
+pub fn compute_mxf_batch_plan(
+    policy: &crate::memory_budget::BudgetPolicy,
+    width: u32,
+    height: u32,
+    input_bit_depth: u8,
+    total_frames: Option<usize>,
+    requested_batch_frames: Option<usize>,
+    requested_workers: Option<usize>,
+) -> MxfBatchPlan {
+    use crate::memory_budget::{Ceiling, ResourceMode, UNBOUNDED_CEILING};
+
+    let workers = requested_workers
+        .filter(|&w| w > 0)
+        .unwrap_or_else(crate::memory_budget::host_cpu_cores)
+        .max(1);
+    let bytes_per_frame = u64::from(width.max(1))
+        .saturating_mul(u64::from(height.max(1)))
+        .saturating_mul(if input_bit_depth > 8 { 4 } else { 2 })
+        .max(1);
+
+    let explicit_batch = requested_batch_frames.filter(|&n| n > 0);
+    let ceiling = policy.system_ceiling();
+
+    match policy.mode {
+        ResourceMode::Yolo => {
+            let usable_ram = if policy.capacity.system_available > 0 {
+                policy.capacity.system_available
+            } else {
+                policy.capacity.system_total
+            };
+            let auto_frames = if let Some(req) = explicit_batch {
+                req
+            } else if usable_ram > 0 {
+                let ram_frames = (usable_ram / bytes_per_frame).max(workers as u64);
+                let capped_by_total = match total_frames {
+                    Some(t) if t > 0 => ram_frames.min(t as u64),
+                    _ => ram_frames,
+                };
+                (capped_by_total.min(usize::MAX as u64) as usize).max(1)
+            } else {
+                total_frames
+                    .filter(|&t| t > 0)
+                    .unwrap_or_else(|| workers.saturating_mul(64))
+                    .max(1)
+            };
+            MxfBatchPlan {
+                mode: ResourceMode::Yolo,
+                workers,
+                batch_frames: auto_frames,
+                batch_memory_budget_bytes: UNBOUNDED_CEILING,
+                uncapped_yolo: true,
+            }
+        }
+        ResourceMode::Standard | ResourceMode::Performance => {
+            let is_perf = policy.mode == ResourceMode::Performance;
+            let budget = if ceiling == UNBOUNDED_CEILING {
+                if is_perf {
+                    512u64 << 20
+                } else {
+                    64u64 << 20
+                }
+            } else {
+                let share_div = match (is_perf, policy.ceiling) {
+                    (false, Ceiling::Bytes(_)) => 4u64,
+                    (false, _) => 32u64,
+                    (true, Ceiling::Bytes(_)) => 2u64,
+                    (true, _) => 4u64,
+                };
+                (ceiling / share_div).max(bytes_per_frame).min(ceiling)
+            };
+
+            let max_by_ceiling = if ceiling == UNBOUNDED_CEILING {
+                usize::MAX
+            } else {
+                ((ceiling / bytes_per_frame).max(1).min(usize::MAX as u64)) as usize
+            };
+
+            let frames = if let Some(req) = explicit_batch {
+                req.min(max_by_ceiling).max(1)
+            } else {
+                let from_budget = ((budget / bytes_per_frame).max(1).min(usize::MAX as u64)) as usize;
+                match total_frames {
+                    Some(t) if t > 0 => from_budget.min(t).max(1),
+                    _ => from_budget.max(1),
+                }
+            };
+
+            MxfBatchPlan {
+                mode: policy.mode,
+                workers,
+                batch_frames: frames,
+                batch_memory_budget_bytes: budget,
+                uncapped_yolo: false,
+            }
+        }
+    }
+}
+
 /// Streaming per-edit-unit PCM/compressed audio track feeder so production MXF
-/// transcoding never retains all encoded audio packets across the full movie
-/// in memory at once.
+/// transcoding never retains all encoded audio packets or full decoded audio
+/// tracks in memory at once.
 pub enum MxfStreamingAudioTrack {
     Pcm {
         codec: MxfAudioCodec,
@@ -6128,6 +6312,41 @@ pub enum MxfStreamingAudioTrack {
         channels: usize,
         samples_full_i32: Vec<i32>,
         cursor_frames: usize,
+    },
+    StreamingPcm {
+        codec: MxfAudioCodec,
+        sample_rate: u32,
+        channels: usize,
+        source: Box<dyn MxfPcmChunkSource>,
+        pending: VecDeque<i32>,
+        eof: bool,
+    },
+    StreamingAc3 {
+        sample_rate: u32,
+        channels: usize,
+        source: Box<dyn MxfPcmChunkSource>,
+        encoder: Box<ac3::Ac3StreamEncoder>,
+        pending: VecDeque<i32>,
+        eof: bool,
+        flushed: bool,
+    },
+    StreamingMp2 {
+        sample_rate: u32,
+        channels: usize,
+        source: Box<dyn MxfPcmChunkSource>,
+        encoder: Box<mp2::Mp2Encoder>,
+        pending: VecDeque<f32>,
+        eof: bool,
+        flushed: bool,
+    },
+    StreamingAac {
+        sample_rate: u32,
+        channels: usize,
+        source: Box<dyn MxfPcmChunkSource>,
+        encoder: Box<AacEncoder>,
+        pending: VecDeque<i16>,
+        eof: bool,
+        flushed: bool,
     },
     PreEncoded {
         packets: Vec<Vec<u8>>,
@@ -6164,6 +6383,101 @@ impl MxfStreamingAudioTrack {
         }
     }
 
+    /// Construct a truly streaming MXF audio track backed by an incremental
+    /// [`MxfPcmChunkSource`] without buffering the entire track in RAM.
+    pub fn from_stream_source(
+        track_name: String,
+        codec: MxfAudioCodec,
+        sample_rate: u32,
+        channels: u32,
+        mut source: Box<dyn MxfPcmChunkSource>,
+    ) -> R<(MxfAudioTrackSpec, Self)> {
+        let ch = channels.max(1) as usize;
+        let mut spec = MxfAudioTrackSpec::new(track_name, codec, sample_rate, channels.max(1));
+        if codec.is_pcm() {
+            return Ok((
+                spec,
+                Self::StreamingPcm {
+                    codec,
+                    sample_rate,
+                    channels: ch,
+                    source,
+                    pending: VecDeque::new(),
+                    eof: false,
+                },
+            ));
+        }
+        match codec {
+            MxfAudioCodec::Ac3 => {
+                let encoder = Box::new(ac3::Ac3StreamEncoder::new(sample_rate, ch, 192)?);
+                Ok((
+                    spec,
+                    Self::StreamingAc3 {
+                        sample_rate,
+                        channels: ch,
+                        source,
+                        encoder,
+                        pending: VecDeque::new(),
+                        eof: false,
+                        flushed: false,
+                    },
+                ))
+            }
+            MxfAudioCodec::Mp2 => {
+                let mp2_br = if ch == 1 { 128 } else { 256 };
+                let encoder = Box::new(mp2::Mp2Encoder::new(sample_rate, ch, mp2_br)?);
+                Ok((
+                    spec,
+                    Self::StreamingMp2 {
+                        sample_rate,
+                        channels: ch,
+                        source,
+                        encoder,
+                        pending: VecDeque::new(),
+                        eof: false,
+                        flushed: false,
+                    },
+                ))
+            }
+            MxfAudioCodec::Aac => {
+                let encoder = Box::new(AacEncoder::new(sample_rate, ch as u16, 192));
+                spec.codec_private = encoder.audio_specific_config().to_vec();
+                Ok((
+                    spec,
+                    Self::StreamingAac {
+                        sample_rate,
+                        channels: ch,
+                        source,
+                        encoder,
+                        pending: VecDeque::new(),
+                        eof: false,
+                        flushed: false,
+                    },
+                ))
+            }
+            MxfAudioCodec::Flac => {
+                // FLAC inside MXF is stored as a complete FLAC stream element in EU 0.
+                let mut pcm_f32 = Vec::new();
+                loop {
+                    let chunk = source.pull_interleaved_i32(4096)?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    pcm_f32.extend(chunk.into_iter().map(|s| (f64::from(s) / 2_147_483_648.0) as f32));
+                }
+                let pcm_track = crate::audio_codecs::PcmTrack::new(sample_rate, ch, pcm_f32);
+                let flac_bytes = crate::audio_codecs::flac::encode_flac(&pcm_track)?;
+                Ok((
+                    spec,
+                    Self::PreEncoded {
+                        packets: vec![flac_bytes],
+                    },
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     pub fn next_edit_unit_bytes(&mut self, edit_unit: u64, edit_rate: Rational) -> R<Vec<u8>> {
         match self {
             Self::Pcm {
@@ -6186,10 +6500,264 @@ impl MxfStreamingAudioTrack {
                 *cursor_frames += need;
                 encode_pcm_samples_full_i32(*codec, &slice_buf)
             }
+            Self::StreamingPcm {
+                codec,
+                sample_rate,
+                channels,
+                source,
+                pending,
+                eof,
+            } => {
+                let ch = *channels;
+                let need_frames = audio_samples_for_edit_unit(*sample_rate, edit_rate, edit_unit);
+                let need_samples = need_frames * ch;
+                while pending.len() < need_samples && !*eof {
+                    let missing_frames = (need_samples - pending.len()).div_ceil(ch);
+                    let chunk = source.pull_interleaved_i32(missing_frames)?;
+                    if chunk.is_empty() {
+                        *eof = true;
+                    } else {
+                        pending.extend(chunk);
+                    }
+                }
+                let mut slice_buf = vec![0i32; need_samples];
+                let take = need_samples.min(pending.len());
+                for slot in slice_buf.iter_mut().take(take) {
+                    *slot = pending.pop_front().unwrap_or(0);
+                }
+                encode_pcm_samples_full_i32(*codec, &slice_buf)
+            }
+            Self::StreamingAc3 {
+                sample_rate,
+                channels,
+                source,
+                encoder,
+                pending,
+                eof,
+                ..
+            } => {
+                let ch = *channels;
+                let need_frames = audio_samples_for_edit_unit(*sample_rate, edit_rate, edit_unit);
+                let need_samples = need_frames * ch;
+                while pending.len() < need_samples && !*eof {
+                    let missing_frames = (need_samples - pending.len()).div_ceil(ch);
+                    let chunk = source.pull_interleaved_i32(missing_frames)?;
+                    if chunk.is_empty() {
+                        *eof = true;
+                    } else {
+                        pending.extend(chunk);
+                    }
+                }
+                let take = need_samples.min(pending.len());
+                let mut f32_buf = Vec::with_capacity(take);
+                for _ in 0..take {
+                    let s = pending.pop_front().unwrap_or(0);
+                    f32_buf.push((f64::from(s) / 2_147_483_648.0) as f32);
+                }
+                let mut out = Vec::new();
+                if !f32_buf.is_empty() {
+                    let enc_sr = encoder.sample_rate();
+                    let to_push = if enc_sr != *sample_rate {
+                        crate::audio_codecs::resample_f32(&f32_buf, ch, *sample_rate, enc_sr)
+                    } else {
+                        f32_buf
+                    };
+                    for (frame, _) in encoder.push_f32(&to_push)? {
+                        out.extend_from_slice(&frame);
+                    }
+                }
+                Ok(out)
+            }
+            Self::StreamingMp2 {
+                sample_rate,
+                channels,
+                source,
+                encoder,
+                pending,
+                eof,
+                ..
+            } => {
+                let ch = *channels;
+                let need_frames = audio_samples_for_edit_unit(*sample_rate, edit_rate, edit_unit);
+                let need_samples = need_frames * ch;
+                while pending.len() < need_samples && !*eof {
+                    let missing_frames = (need_samples - pending.len()).div_ceil(ch);
+                    let chunk = source.pull_interleaved_i32(missing_frames)?;
+                    if chunk.is_empty() {
+                        *eof = true;
+                    } else {
+                        pending.extend(
+                            chunk
+                                .into_iter()
+                                .map(|s| (f64::from(s) / 2_147_483_648.0) as f32),
+                        );
+                    }
+                }
+                let frame_samples = 1152 * ch;
+                let mut out = Vec::new();
+                let mut consumed = 0usize;
+                while pending.len() >= frame_samples && consumed < need_samples {
+                    let block: Vec<f32> = pending.drain(..frame_samples).collect();
+                    out.extend_from_slice(&encoder.encode_frame(&block));
+                    consumed += frame_samples;
+                }
+                Ok(out)
+            }
+            Self::StreamingAac {
+                sample_rate,
+                channels,
+                source,
+                encoder,
+                pending,
+                eof,
+                ..
+            } => {
+                let ch = *channels;
+                let need_frames = audio_samples_for_edit_unit(*sample_rate, edit_rate, edit_unit);
+                let need_samples = need_frames * ch;
+                while pending.len() < need_samples && !*eof {
+                    let missing_frames = (need_samples - pending.len()).div_ceil(ch);
+                    let chunk = source.pull_interleaved_i32(missing_frames)?;
+                    if chunk.is_empty() {
+                        *eof = true;
+                    } else {
+                        pending.extend(chunk.into_iter().map(|s| (s >> 16) as i16));
+                    }
+                }
+                let frame_samples = 1024 * ch;
+                let mut out = Vec::new();
+                let mut consumed = 0usize;
+                while pending.len() >= frame_samples && consumed < need_samples {
+                    let block: Vec<i16> = pending.drain(..frame_samples).collect();
+                    for af in encoder.encode_pcm(&block, 0) {
+                        out.extend_from_slice(&af.data);
+                    }
+                    consumed += frame_samples;
+                }
+                Ok(out)
+            }
             Self::PreEncoded { packets } => Ok(packets
                 .get_mut(edit_unit as usize)
                 .map(std::mem::take)
                 .unwrap_or_default()),
+        }
+    }
+
+    /// Flush any remaining buffered samples in compressed streaming audio tracks
+    /// on the final edit unit so trailing audio is never dropped.
+    pub fn flush_remaining_bytes(&mut self) -> R<Vec<u8>> {
+        match self {
+            Self::StreamingAc3 {
+                sample_rate,
+                channels,
+                source,
+                encoder,
+                pending,
+                eof,
+                flushed,
+            } => {
+                if *flushed {
+                    return Ok(Vec::new());
+                }
+                *flushed = true;
+                let ch = *channels;
+                let mut out = Vec::new();
+                while !*eof {
+                    let chunk = source.pull_interleaved_i32(1536)?;
+                    if chunk.is_empty() {
+                        *eof = true;
+                    } else {
+                        pending.extend(chunk);
+                    }
+                    if pending.len() >= 1536 * ch {
+                        let f32_buf: Vec<f32> = pending
+                            .drain(..)
+                            .map(|s| (f64::from(s) / 2_147_483_648.0) as f32)
+                            .collect();
+                        let enc_sr = encoder.sample_rate();
+                        let to_push = if enc_sr != *sample_rate {
+                            crate::audio_codecs::resample_f32(&f32_buf, ch, *sample_rate, enc_sr)
+                        } else {
+                            f32_buf
+                        };
+                        for (frame, _) in encoder.push_f32(&to_push)? {
+                            out.extend_from_slice(&frame);
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    let f32_buf: Vec<f32> = pending
+                        .drain(..)
+                        .map(|s| (f64::from(s) / 2_147_483_648.0) as f32)
+                        .collect();
+                    let enc_sr = encoder.sample_rate();
+                    let to_push = if enc_sr != *sample_rate {
+                        crate::audio_codecs::resample_f32(&f32_buf, ch, *sample_rate, enc_sr)
+                    } else {
+                        f32_buf
+                    };
+                    for (frame, _) in encoder.push_f32(&to_push)? {
+                        out.extend_from_slice(&frame);
+                    }
+                }
+                for (frame, _) in encoder.flush()? {
+                    out.extend_from_slice(&frame);
+                }
+                Ok(out)
+            }
+            Self::StreamingMp2 {
+                channels,
+                encoder,
+                pending,
+                flushed,
+                ..
+            } => {
+                if *flushed {
+                    return Ok(Vec::new());
+                }
+                *flushed = true;
+                let frame_samples = 1152 * *channels;
+                let mut out = Vec::new();
+                while pending.len() >= frame_samples {
+                    let block: Vec<f32> = pending.drain(..frame_samples).collect();
+                    out.extend_from_slice(&encoder.encode_frame(&block));
+                }
+                if !pending.is_empty() {
+                    let mut block: Vec<f32> = pending.drain(..).collect();
+                    block.resize(frame_samples, 0.0);
+                    out.extend_from_slice(&encoder.encode_frame(&block));
+                }
+                Ok(out)
+            }
+            Self::StreamingAac {
+                channels,
+                encoder,
+                pending,
+                flushed,
+                ..
+            } => {
+                if *flushed {
+                    return Ok(Vec::new());
+                }
+                *flushed = true;
+                let frame_samples = 1024 * *channels;
+                let mut out = Vec::new();
+                while pending.len() >= frame_samples {
+                    let block: Vec<i16> = pending.drain(..frame_samples).collect();
+                    for af in encoder.encode_pcm(&block, 0) {
+                        out.extend_from_slice(&af.data);
+                    }
+                }
+                if !pending.is_empty() {
+                    let mut block: Vec<i16> = pending.drain(..).collect();
+                    block.resize(frame_samples, 0);
+                    for af in encoder.encode_pcm(&block, 0) {
+                        out.extend_from_slice(&af.data);
+                    }
+                }
+                Ok(out)
+            }
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -6280,8 +6848,8 @@ pub fn encode_yuv420p_to_mxf(
     )
 }
 
-/// Streaming, multicore MXF OP1a encoder consuming bounded batches of native
-/// video frames (8-bit/10-bit, 4:2:0/4:2:2) and high-precision audio tracks.
+/// Streaming, multicore MXF OP1a encoder consuming runtime-budget-sized batches
+/// of native video frames (8-bit/10-bit, 4:2:0/4:2:2) and high-precision audio tracks.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_native_frames_to_mxf<F>(
     output: &Path,
@@ -6300,7 +6868,7 @@ pub fn encode_native_frames_to_mxf<F>(
     title: &str,
     total_frames: usize,
     input_bit_depth: u8,
-    mut fetch_batch: F,
+    fetch_batch: F,
     audio_inputs: Vec<MxfHighPrecisionAudioTrack<'_>>,
 ) -> R<MxfWriteSummary>
 where
@@ -6309,6 +6877,81 @@ where
     if total_frames == 0 {
         return Err("At least one video frame is required to encode MXF OP1a".into());
     }
+    let mut audio_streams = Vec::with_capacity(audio_inputs.len());
+    for inp in audio_inputs {
+        audio_streams.push(MxfStreamingAudioTrack::from_high_precision(
+            inp,
+            total_frames,
+            edit_rate,
+        )?);
+    }
+    let (summary, _plan) = encode_streaming_to_mxf_with_plan(
+        output,
+        width,
+        height,
+        edit_rate,
+        video_codec,
+        bitrate_kbps,
+        color_space,
+        start_timecode,
+        kag_size,
+        index_mode,
+        body_partition_interval_frames,
+        include_system_item,
+        write_rip,
+        title,
+        Some(total_frames),
+        input_bit_depth,
+        MxfEncodeOptions::default(),
+        fetch_batch,
+        audio_streams,
+    )?;
+    Ok(summary)
+}
+
+/// Fully streaming, multicore MXF OP1a encoder supporting both known-length and
+/// unknown-length (single-pass EOF-terminated) video and audio streams with
+/// runtime R16 memory-mode-aware batch sizing (Standard, Performance, YOLO).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_streaming_to_mxf_with_plan<F>(
+    output: &Path,
+    width: u32,
+    height: u32,
+    edit_rate: Rational,
+    video_codec: MxfVideoCodec,
+    bitrate_kbps: u32,
+    color_space: MxfColorSpace,
+    start_timecode: SmpteTimecode,
+    kag_size: u32,
+    index_mode: IndexMode,
+    body_partition_interval_frames: u32,
+    include_system_item: bool,
+    write_rip: bool,
+    title: &str,
+    total_frames: Option<usize>,
+    input_bit_depth: u8,
+    options: MxfEncodeOptions,
+    mut fetch_batch: F,
+    audio_tracks_with_streams: Vec<(MxfAudioTrackSpec, MxfStreamingAudioTrack)>,
+) -> R<(MxfWriteSummary, MxfBatchPlan)>
+where
+    F: FnMut(usize, usize) -> R<Vec<MxfNativeVideoFrame>>,
+{
+    if total_frames == Some(0) {
+        return Err("At least one video frame is required to encode MXF OP1a".into());
+    }
+
+    let policy = resolve_mxf_budget_policy(options.resource_mode);
+    let plan = compute_mxf_batch_plan(
+        &policy,
+        width,
+        height,
+        input_bit_depth,
+        total_frames,
+        options.batch_frames,
+        options.workers,
+    );
+    let memory_policy = resource_mode_to_memory_policy(plan.mode);
 
     let vspec = prepare_mxf_video_track_spec(
         video_codec,
@@ -6321,11 +6964,9 @@ where
     )?;
     let avcc_record = vspec.codec_private.clone();
 
-    let mut audio_specs = Vec::with_capacity(audio_inputs.len());
-    let mut audio_streams = Vec::with_capacity(audio_inputs.len());
-    for inp in audio_inputs {
-        let (spec, stream) =
-            MxfStreamingAudioTrack::from_high_precision(inp, total_frames, edit_rate)?;
+    let mut audio_specs = Vec::with_capacity(audio_tracks_with_streams.len());
+    let mut audio_streams = Vec::with_capacity(audio_tracks_with_streams.len());
+    for (spec, stream) in audio_tracks_with_streams {
         audio_specs.push(spec);
         audio_streams.push(stream);
     }
@@ -6345,25 +6986,49 @@ where
         },
     )?;
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1);
-    let bytes_per_frame = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(if input_bit_depth > 8 { 4 } else { 2 })
-        .max(1);
-    // Keep bounded batch memory under ~64 MiB while saturating CPU cores.
-    let mem_capped_batch = (64 * 1024 * 1024 / bytes_per_frame).max(workers).min(64);
-    let batch_size = mem_capped_batch.max(1);
-
+    let batch_size = plan.batch_frames.max(1);
     let mut cursor = 0usize;
-    while cursor < total_frames {
-        let count = batch_size.min(total_frames - cursor);
+    // Hold a 1-frame lookahead so compressed streaming audio encoders can flush
+    // their trailing syncframes cleanly onto the exact final edit unit.
+    let mut deferred_last: Option<(u64, Vec<u8>, bool)> = None;
+
+    let write_one = |writer: &mut MxfWriter,
+                     audio_streams: &mut [MxfStreamingAudioTrack],
+                     eu: u64,
+                     vbytes: &[u8],
+                     is_kf: bool,
+                     flush_tail: bool|
+     -> R<()> {
+        let mut ap_owned = Vec::with_capacity(audio_streams.len());
+        for st in audio_streams.iter_mut() {
+            let mut bytes = st.next_edit_unit_bytes(eu, edit_rate)?;
+            if flush_tail {
+                let tail = st.flush_remaining_bytes()?;
+                bytes.extend_from_slice(&tail);
+            }
+            ap_owned.push(bytes);
+        }
+        let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
+        writer.write_content_package(Some(vbytes), &ap_refs, is_kf)?;
+        Ok(())
+    };
+
+    loop {
+        let count = match total_frames {
+            Some(total) => {
+                if cursor >= total {
+                    break;
+                }
+                batch_size.min(total - cursor)
+            }
+            None => batch_size,
+        };
         let batch_frames = fetch_batch(cursor, count)?;
         if batch_frames.is_empty() {
             break;
         }
-        let encoded = encode_native_frame_batch_parallel(
+        let got = batch_frames.len();
+        let encoded = encode_native_frame_batch_parallel_with_policy(
             &batch_frames,
             cursor,
             video_codec,
@@ -6371,24 +7036,39 @@ where
             bitrate_kbps,
             color_space,
             &avcc_record,
-            workers,
+            plan.workers,
+            memory_policy,
         )?;
-        // Drop decoded raw batch immediately before writing
+        // Drop decoded raw batch immediately before writing.
         drop(batch_frames);
 
+        if let Some((prev_eu, prev_v, prev_kf)) = deferred_last.take() {
+            write_one(&mut writer, &mut audio_streams, prev_eu, &prev_v, prev_kf, false)?;
+        }
+
+        let last_idx = encoded.len().saturating_sub(1);
         for (local_i, (vbytes, is_kf)) in encoded.into_iter().enumerate() {
             let eu = (cursor + local_i) as u64;
-            let mut ap_owned = Vec::with_capacity(audio_streams.len());
-            for st in &mut audio_streams {
-                ap_owned.push(st.next_edit_unit_bytes(eu, edit_rate)?);
+            if local_i == last_idx {
+                deferred_last = Some((eu, vbytes, is_kf));
+            } else {
+                write_one(&mut writer, &mut audio_streams, eu, &vbytes, is_kf, false)?;
             }
-            let ap_refs: Vec<&[u8]> = ap_owned.iter().map(Vec::as_slice).collect();
-            writer.write_content_package(Some(&vbytes), &ap_refs, is_kf)?;
         }
-        cursor += count;
+        cursor += got;
+        if total_frames.is_none() && got < count {
+            break;
+        }
     }
 
-    writer.finish()
+    if let Some((last_eu, last_v, last_kf)) = deferred_last.take() {
+        write_one(&mut writer, &mut audio_streams, last_eu, &last_v, last_kf, true)?;
+    } else {
+        return Err("At least one video frame is required to encode MXF OP1a".into());
+    }
+
+    let summary = writer.finish()?;
+    Ok((summary, plan))
 }
 
 /// Fast signature check for MXF Header Partition Pack (with optional Run-In up to 65536 bytes).
@@ -6582,5 +7262,77 @@ mod tests {
         assert!(corrupt_reader.validate_streaming().clean_metadata);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mxf_batch_plan_follows_runtime_memory_modes_and_uncapped_yolo() {
+        use crate::memory_budget::{
+            BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode, DEFAULT_RESERVE_BYTES,
+            UNBOUNDED_CEILING,
+        };
+
+        // 32 GiB host with 24 GiB currently available; 4K 10-bit frames (~33.1 MiB each).
+        let cap = MemoryCapacity::new(32u64 << 30, 24u64 << 30, 0, 0, false);
+        let std_pol = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let perf_pol = BudgetPolicy::new(ResourceMode::Performance, cap);
+        let yolo_pol = BudgetPolicy::new(ResourceMode::Yolo, cap);
+
+        let std_plan = compute_mxf_batch_plan(&std_pol, 3840, 2160, 10, Some(500), None, Some(8));
+        let perf_plan = compute_mxf_batch_plan(&perf_pol, 3840, 2160, 10, Some(500), None, Some(8));
+        let yolo_plan = compute_mxf_batch_plan(&yolo_pol, 3840, 2160, 10, Some(500), None, Some(8));
+
+        assert_eq!(std_plan.mode, ResourceMode::Standard);
+        assert_eq!(perf_plan.mode, ResourceMode::Performance);
+        assert_eq!(yolo_plan.mode, ResourceMode::Yolo);
+        assert!(!std_plan.uncapped_yolo);
+        assert!(!perf_plan.uncapped_yolo);
+        assert!(yolo_plan.uncapped_yolo);
+        assert_eq!(yolo_plan.batch_memory_budget_bytes, UNBOUNDED_CEILING);
+
+        // Standard scales proportionally (~512 MiB on 32 GiB host -> ~16 frames),
+        // Performance raises dramatically (~7.5 GiB -> > 200 frames, exceeding old 64-frame cap),
+        // YOLO lifts all software caps and uses available RAM for all 500 frames!
+        assert!(
+            std_plan.batch_frames < perf_plan.batch_frames,
+            "Performance ({}) must exceed Standard ({})",
+            perf_plan.batch_frames,
+            std_plan.batch_frames
+        );
+        assert!(
+            perf_plan.batch_frames > 64,
+            "Performance must not be capped at 64 frames (got {})",
+            perf_plan.batch_frames
+        );
+        assert_eq!(
+            yolo_plan.batch_frames, 500,
+            "YOLO must use available RAM without 64 MiB / 64-frame cap"
+        );
+
+        // Tight configured ceiling restricts Standard/Performance, but YOLO ignores software ceiling!
+        let tight_std = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(128 << 20),
+        );
+        let tight_yolo = BudgetPolicy::with_ceiling(
+            ResourceMode::Yolo,
+            cap,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(128 << 20),
+        );
+        let p_tight_std =
+            compute_mxf_batch_plan(&tight_std, 3840, 2160, 10, Some(500), None, Some(8));
+        let p_tight_yolo =
+            compute_mxf_batch_plan(&tight_yolo, 3840, 2160, 10, Some(500), None, Some(8));
+        assert!(
+            p_tight_std.batch_frames <= 4,
+            "Tight 128 MiB ceiling must bound 4K 10-bit Standard batch (got {})",
+            p_tight_std.batch_frames
+        );
+        assert_eq!(
+            p_tight_yolo.batch_frames, 500,
+            "YOLO must ignore software ceiling and use available host RAM"
+        );
     }
 }
