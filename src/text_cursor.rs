@@ -1,5 +1,5 @@
-// Track per-field cursor byte offsets locally so credentials and paths are
-// never published as surrounding text while supporting backward and forward
+// Track per-field cursor byte offsets, selection anchors, and surrounding text
+// for `zwp_text_input_v3` while supporting backward and forward
 // surrounding-text deletion on valid UTF-8 boundaries.
 
 /// Geometry of the currently active text caret, recorded during [`App::draw`].
@@ -309,6 +309,7 @@ impl App {
                 "vhs_tune" => &self.restore.vhs_tune,
                 "vhs_hum" => &self.restore.vhs_hum_text,
                 "vhs_hiss" => &self.restore.vhs_hiss_text,
+                "vhs_wow_flutter" => &self.restore.vhs_wow_flutter_text,
                 "vhs_click_threshold" => &self.restore.vhs_click_threshold_text,
                 _ => "",
             },
@@ -352,6 +353,48 @@ impl App {
             },
             _ => "",
         }
+    }
+
+    /// Whether the currently focused field holds a masked secret (`passphrase`
+    /// or `stream_key`) whose contents must not be published to external IMEs.
+    #[allow(dead_code)]
+    fn is_sensitive_text_field(&self) -> bool {
+        if self.pb_open || self.hk_open {
+            return false;
+        }
+        if self.page == Page::Operations {
+            let key = if self.operation.dynamic_editing.is_empty() {
+                self.operation.editing
+            } else {
+                self.operation.dynamic_editing.as_str()
+            };
+            return key == "passphrase" || key == "stream_key";
+        }
+        false
+    }
+
+    /// Current focused field text and UTF-8 byte `(cursor, anchor)` offsets
+    /// formatted for `zwp_text_input_v3.set_surrounding_text`.
+    ///
+    /// Masked secret fields (`passphrase`, `stream_key`) publish empty
+    /// surrounding text so secrets are never shared with external input
+    /// methods.
+    #[allow(dead_code)]
+    fn focused_surrounding_text(&self) -> Option<disc_library::text_input::SurroundingText> {
+        self.focused_text_field()?;
+        if self.is_sensitive_text_field() {
+            return Some(disc_library::text_input::SurroundingText::empty());
+        }
+        let text = self.cursor_value();
+        let (cursor, anchor) = if self.all {
+            (text.len(), 0)
+        } else {
+            let cur = self.text_cursor_byte();
+            (cur, cur)
+        };
+        Some(disc_library::text_input::SurroundingText::from_utf8(
+            text, cursor, anchor,
+        ))
     }
 
     /// Current cursor byte offset within the active focused text field.
@@ -563,6 +606,7 @@ impl App {
                     "vhs_tune" => &mut self.restore.vhs_tune,
                     "vhs_hum" => &mut self.restore.vhs_hum_text,
                     "vhs_hiss" => &mut self.restore.vhs_hiss_text,
+                    "vhs_wow_flutter" => &mut self.restore.vhs_wow_flutter_text,
                     "vhs_click_threshold" => &mut self.restore.vhs_click_threshold_text,
                     _ => return false,
                 };

@@ -180,11 +180,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut last_preedit = String::new();
     loop {
         #[cfg(target_os = "linux")]
-        {
-            let focused_field = a.focused_text_field();
-            if wayland::editing(win, focused_field.as_deref()) {
-                dirty = true;
-            }
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
         }
         while peek_message(&mut msg) {
             let mut hit = None;
@@ -375,11 +372,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 }
             }
             #[cfg(target_os = "linux")]
-            {
-                let focused_field = a.focused_text_field();
-                if wayland::editing(win, focused_field.as_deref()) {
-                    dirty = true;
-                }
+            if sync_wayland_text_input(win, &a) {
+                dirty = true;
             }
         }
         if disc_os_ffi::fs::shutdown_requested() {
@@ -446,6 +440,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             initial_scan=false;
         }
         dirty |= a.poll();
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
         if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
         #[cfg(target_os = "linux")]
         if wayland::preedit(win) != last_preedit {
@@ -489,4 +487,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     crate::dvd_remote_window::close_active_window();
     Ok(())
 }
+#[cfg(target_os = "linux")]
+fn sync_wayland_text_input(win: H, app: &App) -> bool {
+    let focused_field = app.focused_text_field();
+    let surrounding = app.focused_surrounding_text();
+    wayland::editing(win, focused_field.as_deref(), surrounding)
+}
+
 include!("text_cursor.rs");

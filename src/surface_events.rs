@@ -325,10 +325,31 @@ fn apply_ime_sync(s: &mut WState, sync: disc_library::text_input::TextInputSync)
     let sent_any = !sync.ops.is_empty();
     for op in sync.ops {
         #[cfg(test)]
-        s.ime.sent_ops.push(op);
+        s.ime.sent_ops.push(op.clone());
         match op {
             TextInputOp::Enable => request(s.ime.p, 1, &mut []),
             TextInputOp::Disable => request(s.ime.p, 2, &mut []),
+            TextInputOp::SetSurroundingText(surrounding) => {
+                let c_text = std::ffi::CString::new(surrounding.text.as_str()).unwrap_or_else(
+                    |_| {
+                        std::ffi::CString::new(surrounding.text.replace('\0', " "))
+                            .expect("sanitized surrounding text without NUL")
+                    },
+                );
+                request(
+                    s.ime.p,
+                    3,
+                    &mut [
+                        Arg { s: c_text.as_ptr() },
+                        Arg {
+                            i: surrounding.cursor,
+                        },
+                        Arg {
+                            i: surrounding.anchor,
+                        },
+                    ],
+                );
+            }
             TextInputOp::SetCursorRectangle([x, y, w, h]) => request(
                 s.ime.p,
                 6,
@@ -349,15 +370,19 @@ struct InputListener(
     extern "C" fn(P, P, u32),
 );
 extern "C" fn input_enter(_: P, _: P, surface: P) {
-    state(|s| {
+    let (d, sent_any) = state(|s| {
         let hwnd = s
             .wins
             .iter()
             .find(|w| w.surface == surface && !w.closed)
             .map_or(0, |w| w.hwnd);
         let sync = s.ime.state.enter(hwnd);
-        apply_ime_sync(s, sync);
+        let (sent_any, _) = apply_ime_sync(s, sync);
+        (s.d, sent_any)
     });
+    if sent_any && !d.is_null() {
+        wl::flush(d);
+    }
 }
 extern "C" fn input_leave(_: P, _: P, _: P) {
     state(|s| {
@@ -399,9 +424,13 @@ static INPUT: InputListener = InputListener(
     delete_text,
     input_done,
 );
-pub(crate) fn editing(hwnd: H, field: Option<&str>) -> bool {
+pub(crate) fn editing(
+    hwnd: H,
+    field: Option<&str>,
+    surrounding: Option<disc_library::text_input::SurroundingText>,
+) -> bool {
     let (d, sent_any, preedit_changed) = state(|s| {
-        let sync = s.ime.state.set_editing(hwnd, field);
+        let sync = s.ime.state.set_editing(hwnd, field, surrounding);
         let (sent_any, preedit_changed) = apply_ime_sync(s, sync);
         (s.d, sent_any, preedit_changed)
     });
@@ -446,6 +475,53 @@ pub(crate) fn test_text_input_batch(hwnd: H, before: u32, after: u32, commit: &s
     commit_text(p, p, c_commit.as_ptr());
     input_done(p, p, 1);
     state(|s| s.pending.pop_front())
+}
+
+#[cfg(test)]
+pub(crate) fn test_prepare_text_input_window(hwnd: H) {
+    let p = null_mut();
+    let surf = std::ptr::dangling_mut::<u8>().cast();
+    state(|s| {
+        s.ime = Input::default();
+        s.pending.clear();
+        s.wins.clear();
+        let mut win = Win::new(hwnd);
+        win.surface = surf;
+        win.surf_w = 1280;
+        win.surf_h = 750;
+        win.buf_w = 1280;
+        win.buf_h = 750;
+        s.wins.push(win);
+    });
+    input_enter(p, p, surf);
+}
+
+#[cfg(test)]
+pub(crate) fn test_dispatch_active_text_input_batch(
+    before: u32,
+    after: u32,
+    commit: &str,
+) -> Option<Msg> {
+    let c_commit = std::ffi::CString::new(commit).expect("commit text without NUL");
+    let p = null_mut();
+    delete_text(p, p, before, after);
+    commit_text(p, p, c_commit.as_ptr());
+    input_done(p, p, 1);
+    state(|s| s.pending.pop_front())
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_sent_ops() -> Vec<disc_library::text_input::TextInputOp> {
+    state(|s| std::mem::take(&mut s.ime.sent_ops))
+}
+
+#[cfg(test)]
+pub(crate) fn test_reset_text_input_window() {
+    state(|s| {
+        s.wins.clear();
+        s.pending.clear();
+        s.ime = Input::default();
+    });
 }
 
 #[cfg(test)]
@@ -574,7 +650,7 @@ mod wayland_input_tests {
     }
     #[test]
     fn switching_fields_in_same_window_resets_text_input_and_updates_cursor_rect() {
-        use disc_library::text_input::TextInputOp;
+        use disc_library::text_input::{SurroundingText, TextInputOp};
         let p = null_mut();
         let surf = std::ptr::dangling_mut::<u8>().cast();
         state(|s| {
@@ -590,16 +666,32 @@ mod wayland_input_tests {
             s.wins.push(win);
         });
         input_enter(p, p, surf);
-        assert!(!editing(12, Some("settings:json:@search")));
+        let search_initial = SurroundingText::from_utf8("audio", 5, 5);
+        assert!(!editing(
+            12,
+            Some("settings:json:@search"),
+            Some(search_initial.clone()),
+        ));
         set_cursor_rectangle(12, Some([150, 300, 3, 39]));
+        let search_selected = SurroundingText::from_utf8("audio", 5, 0);
+        assert!(!editing(
+            12,
+            Some("settings:json:@search"),
+            Some(search_selected.clone()),
+        ));
         preview(p, p, c"かな".as_ptr(), 0, 3);
         commit_text(p, p, c"stale".as_ptr());
         input_done(p, p, 1);
         assert_eq!(preedit(12), "[か]な");
 
         // Moving to another field in the same window must clear preedit, drop stale
-        // queued events/commits, and disable/commit then enable/commit.
-        assert!(editing(12, Some("settings:json:capture.region")));
+        // queued events/commits, and disable/commit then enable/set_surrounding_text/commit.
+        let region_initial = SurroundingText::from_utf8("0,0,1920,1080", 13, 13);
+        assert!(editing(
+            12,
+            Some("settings:json:capture.region"),
+            Some(region_initial.clone()),
+        ));
         assert!(preedit(12).is_empty());
         assert!(take_commit(12).is_none());
         state(|s| assert!(s.pending.is_empty()));
@@ -613,12 +705,16 @@ mod wayland_input_tests {
                 s.ime.sent_ops,
                 vec![
                     TextInputOp::Enable,
+                    TextInputOp::SetSurroundingText(search_initial),
                     TextInputOp::Commit,
                     TextInputOp::SetCursorRectangle([100, 200, 2, 26]),
+                    TextInputOp::Commit,
+                    TextInputOp::SetSurroundingText(search_selected),
                     TextInputOp::Commit,
                     TextInputOp::Disable,
                     TextInputOp::Commit,
                     TextInputOp::Enable,
+                    TextInputOp::SetSurroundingText(region_initial),
                     TextInputOp::Commit,
                     TextInputOp::SetCursorRectangle([200, 300, 2, 26]),
                     TextInputOp::Commit,
@@ -656,5 +752,317 @@ mod wayland_input_tests {
                 [0x312, 0x312, 0x8002]
             )
         });
+    }
+
+    #[test]
+    fn wayland_wire_transmits_set_surrounding_text_and_applies_combined_delete_insert() {
+        use disc_library::text_input::{apply_surrounding_text_edit, SurroundingText, TextInputOp};
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::{Arc, Mutex};
+
+        fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            buf.extend_from_slice(&v.to_ne_bytes());
+        }
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let len = (s.len() + 1) as u32;
+            push_u32(buf, len);
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        fn write_msg(stream: &mut UnixStream, obj_id: u32, opcode: u16, payload: &[u8]) {
+            let size = (8 + payload.len()) as u32;
+            let mut pkt = Vec::with_capacity(size as usize);
+            push_u32(&mut pkt, obj_id);
+            push_u32(&mut pkt, (size << 16) | (opcode as u32));
+            pkt.extend_from_slice(payload);
+            stream.write_all(&pkt).unwrap();
+            stream.flush().unwrap();
+        }
+        fn read_msg(stream: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+            let mut hdr = [0u8; 8];
+            if stream.read_exact(&mut hdr).is_err() {
+                return None;
+            }
+            let obj_id = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+            let word = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+            let size = (word >> 16) as usize;
+            let opcode = (word & 0xffff) as u16;
+            let mut payload = vec![0u8; size.saturating_sub(8)];
+            if !payload.is_empty() && stream.read_exact(&mut payload).is_err() {
+                return None;
+            }
+            Some((obj_id, opcode, payload))
+        }
+        fn read_u32(payload: &[u8], off: &mut usize) -> u32 {
+            let v = u32::from_ne_bytes(payload[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        }
+        fn read_i32(payload: &[u8], off: &mut usize) -> i32 {
+            let v = i32::from_ne_bytes(payload[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        }
+        fn read_str(payload: &[u8], off: &mut usize) -> String {
+            let len = read_u32(payload, off) as usize;
+            let raw = &payload[*off..*off + len.saturating_sub(1)];
+            let s = String::from_utf8(raw.to_vec()).unwrap();
+            *off += (len + 3) & !3;
+            s
+        }
+
+        struct TempSockDir(std::path::PathBuf);
+        impl Drop for TempSockDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempSockDir(std::env::temp_dir().join(format!(
+            "disc-library-wayland-wire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )));
+        std::fs::create_dir_all(&dir.0).expect("create mock wayland socket dir");
+        let sock_path = dir.0.join("wayland-text-input-test.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock wayland socket");
+
+        let received: Arc<Mutex<Vec<TextInputOp>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_srv = Arc::clone(&received);
+        let (ime_cmd_tx, ime_cmd_rx) = std::sync::mpsc::channel::<(u32, u32, String, u32)>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept wayland client");
+            let mut registry_id = 0u32;
+            let mut compositor_id = 0u32;
+            let mut ti_mgr_id = 0u32;
+            let mut surface_id = 0u32;
+            let mut ti_id = 0u32;
+            let mut sent_globals = false;
+            let mut sent_enter = false;
+
+            while let Some((obj_id, opcode, payload)) = read_msg(&mut stream) {
+                let mut off = 0usize;
+                if obj_id == 1 && opcode == 1 {
+                    // wl_display.get_registry(new_id)
+                    registry_id = read_u32(&payload, &mut off);
+                } else if obj_id == 1 && opcode == 0 {
+                    // wl_display.sync(callback)
+                    let cb_id = read_u32(&payload, &mut off);
+                    if registry_id != 0 && !sent_globals {
+                        for (name, iface, ver) in [
+                            (1u32, "wl_compositor", 4u32),
+                            (2u32, "wl_seat", 5u32),
+                            (3u32, "zwp_text_input_manager_v3", 1u32),
+                        ] {
+                            let mut p = Vec::new();
+                            push_u32(&mut p, name);
+                            push_str(&mut p, iface);
+                            push_u32(&mut p, ver);
+                            write_msg(&mut stream, registry_id, 0, &p);
+                        }
+                        sent_globals = true;
+                    }
+                    if ti_id != 0 && surface_id != 0 && !sent_enter {
+                        let mut p = Vec::new();
+                        push_u32(&mut p, surface_id);
+                        write_msg(&mut stream, ti_id, 0, &p); // zwp_text_input_v3.enter
+                        sent_enter = true;
+                    }
+                    while let Ok((before, after, commit, serial)) = ime_cmd_rx.try_recv() {
+                        if ti_id != 0 {
+                            let mut del = Vec::new();
+                            push_u32(&mut del, before);
+                            push_u32(&mut del, after);
+                            write_msg(&mut stream, ti_id, 4, &del); // delete_surrounding_text
+                            let mut com = Vec::new();
+                            push_str(&mut com, &commit);
+                            write_msg(&mut stream, ti_id, 3, &com); // commit_string
+                            let mut done = Vec::new();
+                            push_u32(&mut done, serial);
+                            write_msg(&mut stream, ti_id, 5, &done); // done
+                        }
+                    }
+                    let mut done = Vec::new();
+                    push_u32(&mut done, 0);
+                    write_msg(&mut stream, cb_id, 0, &done); // wl_callback.done
+                    let mut del = Vec::new();
+                    push_u32(&mut del, cb_id);
+                    write_msg(&mut stream, 1, 1, &del); // wl_display.delete_id
+                } else if obj_id == registry_id && opcode == 0 {
+                    // wl_registry.bind(name, iface, version, new_id)
+                    let name = read_u32(&payload, &mut off);
+                    let _iface = read_str(&payload, &mut off);
+                    let _ver = read_u32(&payload, &mut off);
+                    let new_id = read_u32(&payload, &mut off);
+                    match name {
+                        1 => compositor_id = new_id,
+                        3 => ti_mgr_id = new_id,
+                        _ => {}
+                    }
+                } else if compositor_id != 0 && obj_id == compositor_id && opcode == 0 {
+                    // wl_compositor.create_surface(new_id)
+                    surface_id = read_u32(&payload, &mut off);
+                } else if ti_mgr_id != 0 && obj_id == ti_mgr_id && opcode == 1 {
+                    // zwp_text_input_manager_v3.get_text_input(new_id, seat)
+                    ti_id = read_u32(&payload, &mut off);
+                } else if ti_id != 0 && obj_id == ti_id {
+                    let wire_op = match opcode {
+                        1 => Some(TextInputOp::Enable),
+                        2 => Some(TextInputOp::Disable),
+                        3 => {
+                            let text = read_str(&payload, &mut off);
+                            let cursor = read_i32(&payload, &mut off);
+                            let anchor = read_i32(&payload, &mut off);
+                            Some(TextInputOp::SetSurroundingText(SurroundingText {
+                                text,
+                                cursor,
+                                anchor,
+                            }))
+                        }
+                        6 => {
+                            let x = read_i32(&payload, &mut off);
+                            let y = read_i32(&payload, &mut off);
+                            let w = read_i32(&payload, &mut off);
+                            let h = read_i32(&payload, &mut off);
+                            Some(TextInputOp::SetCursorRectangle([x, y, w, h]))
+                        }
+                        7 => Some(TextInputOp::Commit),
+                        _ => None,
+                    };
+                    if let Some(op) = wire_op {
+                        received_srv.lock().unwrap().push(op);
+                    }
+                }
+            }
+        });
+
+        let d = wl::connect(Some(sock_path.to_str().unwrap()));
+        assert!(!d.is_null(), "libwayland-client must connect to mock server");
+        let reg = wl::display_get_registry(d);
+        assert!(!reg.is_null());
+        wl::add_listener(
+            reg,
+            &REGISTRY_LISTENER as *const wl::WlRegistryListener as *const c_void,
+            cell_ptr(),
+        );
+        state(|s| {
+            *s = WState::new();
+            s.d = d;
+            s.registry = reg;
+        });
+        assert!(wl::roundtrip(d) >= 0);
+
+        let hwnd: H = 55;
+        let surf = state(|s| {
+            assert!(!s.compositor.is_null(), "wl_compositor must be bound");
+            assert!(!s.ime.p.is_null(), "zwp_text_input_v3 proxy must be bound");
+            let surf_iface = wl::core_interface("surface").unwrap();
+            let mut args = [Arg { n: 0 }];
+            let surf = wl::marshal(s.compositor, 0, surf_iface, 4, 0, args.as_mut_ptr());
+            assert!(!surf.is_null());
+            let mut win = Win::new(hwnd);
+            win.surface = surf;
+            win.surf_w = 1000;
+            win.surf_h = 700;
+            win.buf_w = 1000;
+            win.buf_h = 700;
+            s.wins.push(win);
+            surf
+        });
+        // Deliver zwp_text_input_v3.enter(surface).
+        assert!(wl::roundtrip(d) >= 0);
+
+        // 1. Enable input on a field with multi-byte UTF-8 text.
+        let s_initial = SurroundingText::from_utf8("aé🍃日z", 11, 11);
+        editing(hwnd, Some("op:convert:source"), Some(s_initial.clone()));
+        assert!(wl::roundtrip(d) >= 0);
+
+        // 2. Move cursor to byte 7 ("aé🍃|日z").
+        let s_mid = SurroundingText::from_utf8("aé🍃日z", 7, 7);
+        editing(hwnd, Some("op:convert:source"), Some(s_mid.clone()));
+        assert!(wl::roundtrip(d) >= 0);
+
+        // 3. Change selection anchor (select-all: cursor=11, anchor=0).
+        let s_sel = SurroundingText::from_utf8("aé🍃日z", 11, 0);
+        editing(hwnd, Some("op:convert:source"), Some(s_sel.clone()));
+        assert!(wl::roundtrip(d) >= 0);
+
+        // 4. Server sends real wire delete_surrounding_text(4, 3) + commit_string("本") + done(1).
+        ime_cmd_tx.send((4, 3, "本".into(), 1)).unwrap();
+        assert!(wl::roundtrip(d) >= 0);
+        let msg = state(|s| s.pending.pop_front()).expect("wire done must queue 0x8001");
+        assert_eq!((msg.hwnd, msg.id, msg.wp, msg.lp), (hwnd, 0x8001, 4, 3));
+        let commit = take_commit(hwnd).expect("wire commit_string must be queued");
+        assert_eq!(commit, "本");
+        let (after_text, after_cursor) =
+            apply_surrounding_text_edit("aé🍃日z", 7, msg.wp, msg.lp as usize, &commit);
+        assert_eq!(after_text, "aé本z");
+        assert_eq!(after_cursor, 6);
+        let s_after = SurroundingText::from_utf8(&after_text, after_cursor, after_cursor);
+        editing(hwnd, Some("op:convert:source"), Some(s_after.clone()));
+        assert!(wl::roundtrip(d) >= 0);
+
+        // 5. Switch to another field in the same window, then unfocus.
+        let s_other = SurroundingText::from_utf8("out.mp4", 7, 7);
+        editing(hwnd, Some("op:convert:output"), Some(s_other.clone()));
+        editing(hwnd, None, None);
+        assert!(wl::roundtrip(d) >= 0);
+        assert_eq!(wl::display_error(d), 0);
+
+        // Clean up Wayland proxies and close socket so the server thread exits cleanly.
+        let (ime_p, ime_mgr, seat, comp) = state(|s| {
+            let out = (s.ime.p, s.ime.manager, s.seat, s.compositor);
+            *s = WState::new();
+            out
+        });
+        if !ime_p.is_null() {
+            dispose(ime_p);
+        }
+        if !ime_mgr.is_null() {
+            dispose(ime_mgr);
+        }
+        if !surf.is_null() {
+            wl::destroy_proxy(surf);
+        }
+        if !seat.is_null() {
+            wl::destroy_proxy(seat);
+        }
+        if !comp.is_null() {
+            wl::destroy_proxy(comp);
+        }
+        wl::destroy_proxy(reg);
+        wl::flush(d);
+        wl::disconnect(d);
+        server.join().expect("mock wayland server thread joined");
+
+        let wire_ops = received.lock().unwrap().clone();
+        assert_eq!(
+            wire_ops,
+            vec![
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(s_initial),
+                TextInputOp::Commit,
+                TextInputOp::SetSurroundingText(s_mid),
+                TextInputOp::Commit,
+                TextInputOp::SetSurroundingText(s_sel),
+                TextInputOp::Commit,
+                TextInputOp::SetSurroundingText(s_after),
+                TextInputOp::Commit,
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(s_other),
+                TextInputOp::Commit,
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+            ]
+        );
     }
 }
