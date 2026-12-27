@@ -377,6 +377,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
