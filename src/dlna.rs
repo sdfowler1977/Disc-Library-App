@@ -2293,6 +2293,14 @@ fn serve_content(
     };
     let content_type = http_content_type(&path);
     let range = parse_range(range_header, total);
+    // A range the file cannot satisfy is a 416; an absent range is a full body.
+    if range_header.starts_with("bytes=") && range.is_none() {
+        let headers = format!(
+            "Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n",
+        );
+        let _ = write_response(stream, "416 Range Not Satisfiable", &headers, b"");
+        return;
+    }
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(_) => {
